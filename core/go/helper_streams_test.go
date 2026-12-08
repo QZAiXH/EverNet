@@ -1,0 +1,266 @@
+package core_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+)
+
+// Use the test executable as a pipe fault fixture. The lifecycle and diagnostic
+// integration tests start the real Rust helper from Cargo's compiler artifact.
+func TestMain(m *testing.M) {
+	mode := os.Getenv("EVERNET_TICKET02_STREAM_FIXTURE")
+	switch mode {
+	case "noisy_stderr":
+		os.Exit(noisyStderr())
+	case "oversized_stdout":
+		if bufio.NewScanner(os.Stdin).Scan() {
+			fmt.Fprintln(os.Stdout, strings.Repeat(" ", 128*1024))
+		}
+		os.Exit(0)
+	case "closed_stdin":
+		_ = os.Stdin.Close()
+		fmt.Fprintln(os.Stderr, `{"event":"started"}`)
+		time.Sleep(10 * time.Second)
+		os.Exit(1)
+	case "blocked_stdin":
+		os.Exit(blockedStdin())
+	case "bad_shutdown", "wrong_shutdown_id", "wrong_shutdown_id_waits_for_eof", "missing_shutdown_reply",
+		"shutdown_waits_for_eof", "late_shutdown_reply":
+		reader := bufio.NewScanner(os.Stdin)
+		if reader.Scan() {
+			var request struct {
+				ID     uint64 `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(reader.Bytes(), &request) == nil && request.Method == "system.shutdown" {
+				switch mode {
+				case "bad_shutdown":
+					fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"shutdown\":\"invalid\"}}\n", request.ID)
+				case "wrong_shutdown_id", "wrong_shutdown_id_waits_for_eof":
+					fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"shutdown\":true}}\n", request.ID+1)
+					if mode == "wrong_shutdown_id_waits_for_eof" {
+						for reader.Scan() {
+						}
+					}
+				case "shutdown_waits_for_eof":
+					for reader.Scan() {
+					}
+				case "late_shutdown_reply":
+					// Close sends EOF after the RPC deadline. Write a valid acknowledgment then.
+					for reader.Scan() {
+					}
+					if _, err := fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"shutdown\":true}}\n", request.ID); err != nil {
+						os.Exit(1)
+					}
+				}
+				os.Exit(0)
+			}
+		}
+		os.Exit(1)
+	}
+	if status, handled := runUnixHelperFixture(mode); handled {
+		os.Exit(status)
+	}
+	os.Exit(m.Run())
+}
+
+func blockedStdin() int {
+	gate := os.Getenv("EVERNET_TICKET02_STDIN_GATE")
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return 1
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	reader := bufio.NewScanner(os.Stdin)
+	for reader.Scan() {
+		if !strings.Contains(reader.Text(), `"method":"system.ping"`) {
+			// A shutdown frame on the wire defeats the pre-write test.
+			return 1
+		}
+	}
+	if reader.Err() != nil {
+		return 1
+	}
+	return 0
+}
+
+func TestHelperReportsBrokenStdinBeforeTheRequestDeadline(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "closed_stdin")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{RequestTimeout: 10 * time.Second, ShutdownTimeout: 250 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for len(helper.Logs()) == 0 {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("fixture did not close stdin")
+		}
+	}
+	if _, err := helper.Ping(ctx); !errors.Is(err, core.ErrHelperWrite) {
+		t.Fatalf("write to broken stdin = %v", err)
+	}
+}
+
+func TestHelperClosePreservesMalformedShutdownResultOnCleanExit(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		mode string
+		wait error
+	}{
+		{"bad_shutdown", nil},
+		{"wrong_shutdown_id", core.ErrHelperProtocol},
+		{"wrong_shutdown_id_waits_for_eof", core.ErrHelperProtocol},
+		{"missing_shutdown_reply", nil},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", tt.mode)
+			t.Setenv("GORACE", "atexit_sleep_ms=0")
+			helper := startRustHelper(t, binary, core.HelperOptions{ShutdownTimeout: time.Second})
+			if err := helper.Close(); !errors.Is(err, core.ErrHelperProtocol) {
+				t.Fatalf("Close without a matching shutdown acknowledgment = %v", err)
+			}
+			waitForExit(t, helper, tt.wait)
+		})
+	}
+}
+
+func TestHelperClosePreservesShutdownTimeoutOnCleanExit(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"late_shutdown_reply", "shutdown_waits_for_eof"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", mode)
+			t.Setenv("GORACE", "atexit_sleep_ms=0")
+			helper := startRustHelper(t, binary, core.HelperOptions{ShutdownTimeout: time.Second})
+			if err := helper.Close(); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrHelperProtocol) {
+				t.Fatalf("Close after waiting for the shutdown acknowledgment = %v, want deadline exceeded", err)
+			}
+			waitForExit(t, helper, nil)
+		})
+	}
+}
+
+func TestHelperClosePreservesTimeoutBeforeWritingShutdown(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "read-stdin")
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "blocked_stdin")
+	t.Setenv("EVERNET_TICKET02_STDIN_GATE", gate)
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shutdownTimeout = time.Second
+	helper := startRustHelper(t, binary, core.HelperOptions{ShutdownTimeout: shutdownTimeout})
+
+	// Keep the peer from reading while probe frames fill the stdin pipe.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var probes sync.WaitGroup
+	for range 4096 {
+		probes.Go(func() { _, _ = helper.Ping(ctx) })
+	}
+	probes.Wait()
+
+	drain := make(chan error, 1)
+	timer := time.AfterFunc(3*shutdownTimeout/2, func() { drain <- os.WriteFile(gate, nil, 0o600) })
+	defer timer.Stop()
+	err = helper.Close()
+	if gateErr := <-drain; gateErr != nil {
+		t.Fatal(gateErr)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrHelperProtocol) {
+		t.Fatalf("Close before writing the shutdown frame = %v, want deadline exceeded", err)
+	}
+	waitForExit(t, helper, nil)
+}
+
+func noisyStderr() int {
+	for range 64 {
+		fmt.Fprintln(os.Stderr, `{"event":"started","secret":"secret-token"}`)
+	}
+	fmt.Fprintln(os.Stderr, strings.Repeat("secret-token", 16*1024))
+	reader := bufio.NewScanner(os.Stdin)
+	for reader.Scan() {
+		var request struct {
+			ID     uint64 `json:"id"`
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(reader.Bytes(), &request) != nil {
+			return 1
+		}
+		switch request.Method {
+		case "system.ping":
+			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"pong\":true,\"version\":\"0.1.0\",\"ipcProtocolVersion\":\"0.1.0\",\"processingMicros\":0}}\n", request.ID)
+		case "system.shutdown":
+			fmt.Fprintln(os.Stderr, `{"event":"shutdown","secret":"secret-token"}`)
+			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"shutdown\":true}}\n", request.ID)
+			return 0
+		default:
+			return 1
+		}
+	}
+	return 0
+}
+
+func TestHelperDrainsAndRedactsStderrWithoutBlockingRPC(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "noisy_stderr")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{RequestTimeout: 4 * time.Second, ShutdownTimeout: 3 * time.Second})
+	if ping, err := helper.Ping(t.Context()); err != nil || !ping.Pong {
+		t.Fatalf("ping = %+v, %v", ping, err)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logs := helper.Logs()
+	if len(logs) != 32 || logs[30].Event != "log_redacted" || logs[31].Event != "shutdown" {
+		t.Fatalf("expected bounded logs in order, got %+v", logs)
+	}
+	if data, err := json.Marshal(logs); err != nil || strings.Contains(string(data), "secret-token") {
+		t.Fatalf("logs leaked original input: %s, %v", data, err)
+	}
+}
+
+func TestHelperRejectsOversizedStdoutAndReapsChild(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "oversized_stdout")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{})
+	if _, err := helper.Ping(t.Context()); !errors.Is(err, core.ErrHelperProtocol) {
+		t.Fatalf("oversized reply = %v", err)
+	}
+	waitForExit(t, helper, core.ErrHelperProtocol)
+}

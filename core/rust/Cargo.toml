@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/evernet-matrix-core", "crates/evernet-matrix-helper"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde_json = "1.0.151"

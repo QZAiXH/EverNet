@@ -1,0 +1,481 @@
+package core
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+)
+
+const (
+	maxIPCFrameBytes = 64 * 1024
+	ipcVersion       = "0.1.0"
+	pingMethod       = "system.ping"
+	capabilityMethod = "system.capabilities"
+	shutdownMethod   = "system.shutdown"
+)
+
+var (
+	ErrHelperStart    = errors.New("could not start Matrix helper")
+	ErrHelperExited   = errors.New("Matrix helper exited")
+	ErrHelperClosed   = errors.New("Matrix helper is closing")
+	ErrHelperProtocol = errors.New("invalid Matrix helper reply")
+	ErrHelperWrite    = errors.New("Matrix helper stdin write failed")
+	ErrHelperReap     = errors.New("Matrix helper did not finish cleanup before deadline")
+)
+
+// HelperOptions bounds each request and each shutdown phase.
+// Nonpositive durations use two seconds per request and one second per shutdown phase.
+type HelperOptions struct {
+	RequestTimeout  time.Duration
+	ShutdownTimeout time.Duration
+}
+
+type PingResult struct {
+	Pong               bool   `json:"pong"`
+	Version            string `json:"version"`
+	IPCProtocolVersion string `json:"ipcProtocolVersion"`
+	ProcessingMicros   uint64 `json:"processingMicros"`
+}
+
+type HelperCapabilities struct {
+	MatrixEngine       string   `json:"matrixEngine"`
+	IPCProtocolVersion string   `json:"ipcProtocolVersion"`
+	Methods            []string `json:"methods"`
+}
+
+// Helper supervises one bundled Matrix helper for the lifetime of its host context.
+// Requests and Close can run concurrently.
+type Helper struct {
+	process *os.Process
+	stdin   *os.File
+	stdout  *os.File
+	stderr  *os.File
+	options HelperOptions
+
+	outbox    chan helperRequest
+	stopped   chan struct{} // Published with the first terminal IPC error.
+	done      chan struct{} // Closed after Wait and all pipe workers finish.
+	abandon   chan struct{} // Cancels any probes still pending after the drain deadline.
+	stopErr   error         // Published by stopped.
+	waitErr   error         // Published by done.
+	closeErr  error         // Published by closeOnce.
+	stopOnce  sync.Once
+	killOnce  sync.Once
+	closeOnce sync.Once
+	processMu sync.Mutex
+	waiting   bool // Group signaling is disabled before the only reaper enters cmd.Wait.
+	exited    bool
+	mu        sync.Mutex
+	closing   bool
+	drained   chan struct{} // Set at Close and closed when pending becomes empty.
+	id        uint64        // Largest allocated request ID, guarded by mu.
+	pending   map[uint64]chan helperReply
+	logs      helperLogRing
+}
+
+type helperRequest struct {
+	ctx     context.Context
+	abandon <-chan struct{}
+	frame   string
+	written chan<- struct{}
+}
+
+type helperReply struct {
+	Version string          `json:"jsonrpc"`
+	ID      uint64          `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int     `json:"code"`
+		Message *string `json:"message"`
+	} `json:"error"`
+}
+
+// StartHelper launches the supplied executable path with private standard streams.
+// The caller owns the bundled path and must keep hostCtx alive for the helper session.
+func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Helper, error) {
+	if err := hostCtx.Err(); err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, ErrHelperStart
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, ErrHelperStart
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = 2 * time.Second
+	}
+	if opts.ShutdownTimeout <= 0 {
+		opts.ShutdownTimeout = time.Second
+	}
+
+	cmd := exec.Command(absolute)
+	cmd.Env = append(cmd.Environ(), "EVERNET_HELPER_PARENT_PID="+strconv.Itoa(os.Getpid()))
+	setHelperProcessGroup(cmd)
+	// Own the parent pipe ends so Wait can reap without closing unread output.
+	var parentEnds, childEnds [3]*os.File
+	for index := range parentEnds {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			for _, pipe := range parentEnds[:index] {
+				_ = pipe.Close()
+			}
+			return nil, ErrHelperStart
+		}
+		parent, child := reader, writer
+		if index == 0 {
+			parent, child = writer, reader
+		}
+		defer child.Close()
+		parentEnds[index], childEnds[index] = parent, child
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = childEnds[0], childEnds[1], childEnds[2]
+	if err := cmd.Start(); err != nil {
+		for _, pipe := range parentEnds {
+			_ = pipe.Close()
+		}
+		return nil, ErrHelperStart
+	}
+
+	h := &Helper{
+		process: cmd.Process, stdin: parentEnds[0], stdout: parentEnds[1], stderr: parentEnds[2], options: opts,
+		outbox: make(chan helperRequest), stopped: make(chan struct{}), done: make(chan struct{}),
+		abandon: make(chan struct{}), pending: make(map[uint64]chan helperReply),
+	}
+	var workers sync.WaitGroup
+	workers.Go(h.writeRequests)
+	workers.Go(func() { h.readReplies(parentEnds[1]) })
+	workers.Go(func() { h.readLogs(parentEnds[2]) })
+	stopWatching := context.AfterFunc(hostCtx, func() { _ = h.Close() })
+	go func() {
+		err := h.waitProcess(cmd)
+		_ = h.stdin.Close()
+		workersDone := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(workersDone)
+		}()
+		timer := time.NewTimer(h.options.ShutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-workersDone:
+		case <-timer.C:
+			// The direct process has been reaped. A descendant may still own the writer ends.
+			h.closeReaders()
+			<-workersDone
+		}
+		stopWatching()
+		if errors.Is(h.stopErr, ErrHelperProtocol) {
+			h.waitErr = ErrHelperProtocol
+		} else if err != nil {
+			h.waitErr = ErrHelperExited
+		} else if errors.Is(h.stopErr, ErrHelperWrite) {
+			h.waitErr = ErrHelperWrite
+		}
+		close(h.done)
+	}()
+	return h, nil
+}
+
+// PID is for the native host; the diagnostic report excludes process identifiers.
+func (h *Helper) PID() int { return h.process.Pid }
+
+func (h *Helper) Ping(ctx context.Context) (PingResult, error) {
+	var result PingResult
+	if err := h.probe(ctx, pingMethod, &result); err != nil {
+		return PingResult{}, err
+	}
+	if !result.Pong || result.Version == "" || result.IPCProtocolVersion != ipcVersion {
+		return PingResult{}, ErrHelperProtocol
+	}
+	return result, nil
+}
+
+func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
+	var result HelperCapabilities
+	if err := h.probe(ctx, capabilityMethod, &result); err != nil {
+		return HelperCapabilities{}, err
+	}
+	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "skeleton" ||
+		!slices.Equal(result.Methods, []string{pingMethod, capabilityMethod, shutdownMethod}) {
+		return HelperCapabilities{}, ErrHelperProtocol
+	}
+	return result, nil
+}
+
+func (h *Helper) probe(ctx context.Context, method string, result any) error {
+	ctx, cancel := context.WithTimeout(ctx, h.options.RequestTimeout)
+	defer cancel()
+	return h.call(ctx, method, result, nil)
+}
+
+func (h *Helper) call(ctx context.Context, method string, result any, written chan<- struct{}) error {
+	received := make(chan helperReply, 1)
+	var abandon <-chan struct{}
+	h.mu.Lock()
+	if method != shutdownMethod {
+		if h.closing {
+			h.mu.Unlock()
+			return ErrHelperClosed
+		}
+		abandon = h.abandon
+	}
+	if err := ctx.Err(); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.id++
+	id := h.id
+	h.pending[id] = received
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, id)
+		if h.drained != nil && len(h.pending) == 0 {
+			close(h.drained)
+			h.drained = nil
+		}
+		h.mu.Unlock()
+	}()
+
+	frame := fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"method\":%q,\"id\":%d}\n", method, id)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-abandon:
+		return ErrHelperClosed
+	case <-h.stopped:
+		return h.stopErr
+	case h.outbox <- helperRequest{ctx: ctx, abandon: abandon, frame: frame, written: written}:
+	}
+
+	var reply helperReply
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-abandon:
+		return ErrHelperClosed
+	case reply = <-received:
+	case <-h.stopped:
+		// The shutdown reply may already be buffered when stdout reaches EOF.
+		select {
+		case reply = <-received:
+		default:
+			return h.stopErr
+		}
+	}
+	if reply.Error != nil {
+		return fmt.Errorf("%w: JSON-RPC error %d", ErrHelperProtocol, reply.Error.Code)
+	}
+	if err := json.Unmarshal(reply.Result, result); err != nil {
+		return ErrHelperProtocol
+	}
+	return nil
+}
+
+func (h *Helper) writeRequests() {
+	for {
+		select {
+		case <-h.stopped:
+			return
+		case request := <-h.outbox:
+			select {
+			case <-request.abandon:
+				continue
+			default:
+			}
+			if request.ctx.Err() != nil {
+				continue
+			}
+			if _, err := h.stdin.WriteString(request.frame); err != nil {
+				if !errors.Is(err, os.ErrClosed) {
+					h.stop(ErrHelperWrite)
+				}
+				return
+			}
+			if request.written != nil {
+				close(request.written)
+			}
+		}
+	}
+}
+
+func (h *Helper) readReplies(stdout *os.File) {
+	defer stdout.Close()
+	reader := bufio.NewReaderSize(stdout, maxIPCFrameBytes+1)
+	for {
+		frame, err := reader.ReadSlice('\n')
+		if len(frame) == 0 && errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
+			h.stop(ErrHelperExited)
+			return
+		}
+		var reply helperReply
+		if err != nil || json.Unmarshal(frame, &reply) != nil || reply.Version != "2.0" || reply.ID == 0 ||
+			(len(reply.Result) == 0) == (reply.Error == nil) || (reply.Error != nil && reply.Error.Message == nil) {
+			h.stop(ErrHelperProtocol)
+			h.kill()
+			return
+		}
+		h.mu.Lock()
+		if reply.ID > h.id {
+			h.mu.Unlock()
+			h.stop(ErrHelperProtocol)
+			h.kill()
+			return
+		}
+		if received := h.pending[reply.ID]; received != nil {
+			select {
+			case received <- reply:
+			default:
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *Helper) stop(err error) {
+	h.stopOnce.Do(func() {
+		h.stopErr = err
+		close(h.stopped)
+	})
+}
+
+func (h *Helper) kill() {
+	h.killOnce.Do(func() {
+		h.processMu.Lock()
+		defer h.processMu.Unlock()
+		switch {
+		case h.exited:
+			return
+		case h.waiting:
+			// If the exit observer was unavailable, only the managed Process may signal.
+			_ = h.process.Kill()
+		default:
+			killHelperProcessGroup(h.process)
+		}
+	})
+}
+
+func (h *Helper) waitProcess(cmd *exec.Cmd) error {
+	exited := observeHelperExit(cmd.Process.Pid)
+	h.processMu.Lock()
+	if exited {
+		// The exited leader still reserves the PGID until cmd.Wait reaps it.
+		killHelperProcessGroup(cmd.Process)
+	}
+	h.waiting, h.exited = true, exited
+	h.processMu.Unlock()
+	err := cmd.Wait()
+	h.processMu.Lock()
+	h.exited = true
+	h.processMu.Unlock()
+	return err
+}
+
+func (h *Helper) closeReaders() {
+	_ = h.stdout.Close()
+	_ = h.stderr.Close()
+}
+
+func (h *Helper) drainRequests() {
+	h.mu.Lock()
+	h.closing = true
+	if len(h.pending) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	drained := make(chan struct{})
+	h.drained = drained
+	h.mu.Unlock()
+
+	timer := time.NewTimer(h.options.ShutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-drained:
+	case <-h.stopped:
+	case <-timer.C:
+	}
+}
+
+// Wait reports the process exit after reaping and draining the streams.
+func (h *Helper) Wait(ctx context.Context) error {
+	select {
+	case <-h.done:
+		return h.waitErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Reaped reports whether the process has exited and its stream cleanup finished.
+func (h *Helper) Reaped() bool {
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close drains registered probes, attempts an RPC shutdown and EOF, then
+// terminates the process group if needed. All waits have deadlines.
+// Concurrent calls wait for the same completed shutdown.
+func (h *Helper) Close() error {
+	h.closeOnce.Do(func() {
+		h.drainRequests()
+		close(h.abandon)
+		ctx, cancel := context.WithTimeout(context.Background(), h.options.ShutdownTimeout)
+		var result struct {
+			Shutdown bool `json:"shutdown"`
+		}
+		written := make(chan struct{})
+		shutdownErr := h.call(ctx, shutdownMethod, &result, written)
+		cancel()
+		if shutdownErr == nil && !result.Shutdown {
+			shutdownErr = ErrHelperProtocol
+		}
+		if errors.Is(shutdownErr, ErrHelperProtocol) || errors.Is(shutdownErr, ErrHelperWrite) {
+			h.closeErr = shutdownErr
+		}
+		_ = h.stdin.Close()
+
+		ctx, cancel = context.WithTimeout(context.Background(), h.options.ShutdownTimeout)
+		waitErr := h.Wait(ctx)
+		cancel()
+		if errors.Is(waitErr, context.DeadlineExceeded) {
+			h.kill()
+			ctx, cancel = context.WithTimeout(context.Background(), 2*h.options.ShutdownTimeout)
+			waitErr = h.Wait(ctx)
+			cancel()
+			if errors.Is(waitErr, context.DeadlineExceeded) {
+				h.closeReaders()
+				waitErr = ErrHelperReap
+			}
+		}
+		if waitErr == nil && shutdownErr != nil && h.closeErr == nil {
+			if errors.Is(shutdownErr, context.DeadlineExceeded) || errors.Is(shutdownErr, context.Canceled) {
+				h.closeErr = shutdownErr
+			} else {
+				select {
+				case <-written:
+					// An early clean exit after a sent shutdown requires a matching acknowledgment.
+					h.closeErr = ErrHelperProtocol
+				default:
+				}
+			}
+		}
+		h.closeErr = errors.Join(h.closeErr, waitErr)
+	})
+	return h.closeErr
+}

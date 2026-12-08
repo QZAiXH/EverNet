@@ -1,0 +1,18 @@
+[package]
+name = "evernet-matrix-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "evernet-matrix-helper"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+evernet-matrix-core = { path = "../evernet-matrix-core" }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
