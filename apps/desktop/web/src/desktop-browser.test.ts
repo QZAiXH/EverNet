@@ -127,7 +127,7 @@ afterAll(async () => {
 }, hookTimeout)
 
 async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
-  offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData
+  offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -135,7 +135,8 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover }) => {
+      if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const snapshot: Snapshot = {
         checking: false, configuration: 'valid', localCore: 'healthy',
         service: offline ? 'degraded' : 'healthy', latencyMillis: 8, account: loggedOut ? null : { displayName: '浏览器测试账号' },
@@ -179,7 +180,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           },
         },
       })
-    }, { offline: options.offline, loggedOut: options.loggedOut, recoverOnRetry: options.recoverOnRetry })
+    }, {
+      offline: options.offline, loggedOut: options.loggedOut,
+      recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
+    })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
       // existing data prop for this scenario, using the real bridge and dist CSS.
@@ -435,6 +439,25 @@ it('左下角三胶囊纵向排列，联机和传输用原生 Popover，设置�
     expect(bounds.y + bounds.height / 2).toBeCloseTo(720 / 2, 0)
     await expectFocus(dialog.getByRole('tab', { name: '通用' }))
   })
+})
+
+it.each(['联机状态', '传输任务'])('从%s浮层打开快速跳转，Escape 将焦点归还给胶囊', async (name) => {
+  for (const fallbackPopover of [false, true]) {
+    await withDesktop({ width: fallbackPopover ? 320 : 1080, height: 720 }, async (page) => {
+      const trigger = page.getByRole('button', { name, exact: true })
+      const panel = page.getByRole('dialog', { name, exact: true })
+      await trigger.press('Enter')
+      await expectFocus(panel.getByRole('button', { name: `关闭${name}` }))
+      expect(await panel.getAttribute('popover')).toBe(fallbackPopover ? null : 'auto')
+
+      await page.keyboard.press('Control+k')
+      const dialog = page.getByRole('dialog', { name: '快速跳转' })
+      await expectFocus(dialog.getByRole('combobox', { name: '搜索会话' }))
+      await page.keyboard.press('Escape')
+      await expectClosed(dialog, trigger)
+      await panel.waitFor({ state: 'hidden' })
+    }, { fallbackPopover })
+  }
 })
 
 it('窄窗原生抽屉隔离背景，支持 Escape、遮罩和双向快捷键', async () => {

@@ -60,11 +60,11 @@ test:
 		for browser in google-chrome chromium chromium-browser; do \
 			if candidate=$$(command -v "$$browser"); then set -- "$$@" "$$candidate"; fi; \
 		done; \
-		node --experimental-strip-types --input-type=module -e '\
-			import { executableChromiumPaths, launchFirstChromium } from "./src/chromium-launch.mts"; \
-			const { browser, executablePath } = await launchFirstChromium(executableChromiumPaths(process.argv.slice(1))); \
-			await browser.close(); \
-			console.log(executablePath);' -- "$$@" 2>/dev/null; \
+		node --experimental-strip-types --input-type=module -e "$$(printf '%s\n' \
+			'import { executableChromiumPaths, launchFirstChromium } from "./src/chromium-launch.mts";' \
+			'const { browser, executablePath } = await launchFirstChromium(executableChromiumPaths(process.argv.slice(1)));' \
+			'await browser.close();' \
+			'console.log(executablePath);')" -- "$$@" 2>/dev/null; \
 	}; \
 	for package in packages/shared-ts apps/desktop/web; do \
 		[ -f "$$package/package.json" ] || continue; \

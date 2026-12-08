@@ -90,7 +90,11 @@ export function Workspace({ account, connection, invalidConfig, bridge, retry, p
   }
 
   function openModal(next: Modal, control: HTMLElement | null = document.activeElement instanceof HTMLElement ? document.activeElement : null) {
-    modalOpener.current = control
+    // Opening a modal closes the capsule panel, so restore focus to its trigger.
+    const panel = control?.closest('.capsule-popover')
+    modalOpener.current = panel
+      ? frame.current?.querySelector<HTMLButtonElement>(`button[aria-controls="${CSS.escape(panel.id)}"]`) ?? null
+      : control
     if (next === 'settings') setSettingsTab(signOutStatus === 'idle' ? 'general' : 'account')
     setModal(next)
   }
