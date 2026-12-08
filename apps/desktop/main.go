@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+
+	"github.com/QZAiXH/EverNet/apps/desktop/bootstrap"
+	"github.com/egoist/mygo"
+)
+
+//go:embed fallback/index.html
+var fallback embed.FS
+
+const frontendURL = "mygo://localhost/"
+const frontendCSP = "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return err
+	}
+	installDir := filepath.Dir(executable)
+	assets, closeAssets := frontendAssets(installDir)
+	defer closeAssets()
+
+	bridge, stop := bootstrap.Start(context.Background(), findHelper(installDir))
+	defer stop()
+	mygo.App.SetName("EverNet")
+	if err := mygo.Protocol.Handle("mygo", frontendHandler(assets)); err != nil {
+		return err
+	}
+	// MyGo v0.11.1 supplies its own mygo:window chrome controls when creating a page.
+	mygo.Bind(bridge)
+	mygo.App.WhenReady(func() {
+		window := mygo.NewWindow(mygo.WindowOptions{
+			Title: "EverNet", URL: frontendURL, Width: 1280, Height: 800,
+			MinWidth: 320, MinHeight: 480,
+			BackgroundColor: "light-dark(#F4F3EE, #131A19)",
+		})
+		page := window.Page()
+		page.OnWillNavigate(func(event *mygo.NavigateEvent) {
+			if event.URL != frontendURL {
+				event.PreventDefault()
+			}
+		})
+		page.SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+	})
+	return mygo.App.Run()
+}
+
+func findHelper(installDir string) string {
+	name := "evernet-matrix-helper"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	for _, dir := range append([]string{installDir}, devPaths("core/rust/target/debug", "../../core/rust/target/debug", ".")...) {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func devPaths(relative ...string) []string {
+	if os.Getenv("EVERNET_DESKTOP_DEV") != "1" {
+		return nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil
+	}
+	for i, path := range relative {
+		relative[i] = filepath.Join(cwd, path)
+	}
+	return relative
+}
+
+func frontendAssets(installDir string) (fs.FS, func()) {
+	if installed, err := os.OpenRoot(installDir); err == nil {
+		dist, err := installed.OpenRoot(filepath.Join("web", "dist"))
+		_ = installed.Close()
+		if err == nil {
+			if info, err := dist.Stat("index.html"); err == nil && info.Mode().IsRegular() {
+				return dist.FS(), func() { _ = dist.Close() }
+			}
+			_ = dist.Close()
+		}
+	}
+	return openAssets(devPaths("apps/desktop/web/dist", "web/dist")...)
+}
+
+func openAssets(candidates ...string) (fs.FS, func()) {
+	for _, candidate := range candidates {
+		root, err := os.OpenRoot(candidate)
+		if err != nil {
+			continue
+		}
+		if info, err := root.Stat("index.html"); err == nil && info.Mode().IsRegular() {
+			return root.FS(), func() { _ = root.Close() }
+		}
+		_ = root.Close()
+	}
+	assets, _ := fs.Sub(fallback, "fallback")
+	return assets, func() {}
+}
+
+// frontendHandler serves just the bundle's public entry points from the asset root.
+func frontendHandler(assets fs.FS) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", frontendCSP)
+		switch r.URL.Path {
+		case "/":
+			http.ServeFileFS(w, r, assets, "index.html")
+		case "/app.js", "/styles.css", "/theme-init.js":
+			http.ServeFileFS(w, r, assets, r.URL.Path[1:])
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}

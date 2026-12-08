@@ -1,0 +1,21 @@
+{
+  "name": "@evernet/shared-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/index.ts --bundle --format=esm --platform=neutral --outfile=dist/index.js",
+    "test": "vitest run",
+    "test:junit": "./node_modules/.bin/vitest run --reporter=junit --outputFile=\"${JUNIT_OUTPUT_FILE:-junit.xml}\""
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents": false
+  }
+}

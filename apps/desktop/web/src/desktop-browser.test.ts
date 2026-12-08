@@ -1,0 +1,814 @@
+// @vitest-environment node
+/// <reference types="node" />
+import { globSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import { once } from 'node:events'
+import { homedir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
+import { chromium } from 'playwright-core'
+import type { Browser, Locator, Page, ViewportSize } from 'playwright-core'
+import { afterAll, beforeAll, expect, it } from 'vitest'
+import type { Readiness, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
+import { preferenceKey } from './theme'
+
+declare global {
+  interface Window {
+    browserFixture: {
+      setReadiness(value: Partial<Readiness>): void
+      signInCalls: number
+      retryCalls: number
+      rejectSignOut?: () => void
+      resolveSignOut?: () => void
+      signOutCalls: number
+      lostFocus?: boolean
+      nativeCancel?: boolean
+    }
+  }
+}
+
+const dist = new URL('../dist/', import.meta.url)
+const chromiumPaths = findChromiumPaths()
+const hookTimeout = 15_000 + Math.max(0, chromiumPaths.length - 1) * launchTimeout
+let httpServer: Server | undefined
+let browserStartup: Promise<Browser> | undefined
+let origin: string
+
+const populatedWorkspace: WorkspaceData = {
+  spaces: [{
+    id: 'trails', name: '山友',
+    channels: [
+      { id: 'lobby', name: '大厅' },
+      { id: 'routes', name: '路线', messages: [{ id: 'm1', author: '阿川', text: '今晚一起看路线。' }] },
+    ],
+    members: [{ id: 'a', name: '阿川', online: true }, { id: 'b', name: '阿青', online: false }],
+  }],
+  directMessages: [{
+    id: 'dm1', name: '阿青', unread: true,
+    messages: [{ id: 'm2', author: '阿青', text: '周末见。' }],
+    files: [{ id: 'f1', name: '路线.gpx', size: '4 KB' }],
+  }],
+}
+
+function findChromiumPaths(): string[] {
+  const chromeInApp = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+  const caches = [
+    join(homedir(), 'Library/Caches/ms-playwright'),
+    join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'ms-playwright'),
+  ]
+  if (process.env.LOCALAPPDATA) caches.push(join(process.env.LOCALAPPDATA, 'ms-playwright'))
+  const cached = caches.flatMap((cwd) => globSync([
+    `chromium-*/chrome-mac*/${chromeInApp}`,
+    'chromium-*/chrome-linux*/chrome',
+    'chromium-*/chrome-win*/chrome.exe',
+    'chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell',
+    'chromium_headless_shell-*/chrome-headless-shell-win*/chrome-headless-shell.exe',
+  ], { cwd }).sort().reverse().map((path) => join(cwd, path)))
+  const system = [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ...[process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]
+      .filter((path): path is string => Boolean(path))
+      .map((path) => join(path, 'Google/Chrome/Application/chrome.exe')),
+    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)
+      .flatMap((dir) => ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable', 'chrome.exe']
+        .map((name) => join(dir, name))),
+  ]
+  return executableChromiumPaths([process.env.CHROMIUM_PATH ?? '', chromium.executablePath(), ...cached, ...system])
+}
+
+beforeAll(async () => {
+  const assets = new Map<string, { type: string; body: Buffer }>(await Promise.all([
+    ['index.html', 'text/html; charset=utf-8'],
+    ['styles.css', 'text/css'],
+    ['app.js', 'text/javascript'],
+    ['theme-init.js', 'text/javascript'],
+  ].map(async ([file, type]) => {
+    const body = await readFile(new URL(file, dist)).catch((cause: unknown) => {
+      throw new Error(`Cannot read dist/${file}. Run npm run build before the Chromium tests.`, { cause })
+    })
+    return [`/${file}`, { type, body }] as const
+  })))
+  httpServer = createServer((request, response) => {
+    const asset = assets.get(request.url === '/' ? '/index.html' : request.url ?? '')
+    if (!asset) {
+      response.writeHead(404).end()
+      return
+    }
+    response.writeHead(200, { 'Content-Type': asset.type }).end(asset.body)
+  }).listen(0, '127.0.0.1')
+  await once(httpServer, 'listening')
+  const address = httpServer.address()
+  if (!address || typeof address === 'string') throw new Error('Expected a loopback TCP address')
+  origin = `http://127.0.0.1:${address.port}`
+  browserStartup = launchFirstChromium(chromiumPaths).then(({ browser, executablePath }) => {
+    console.info(`Chromium ${browser.version()} (${executablePath})`)
+    return browser
+  })
+  await browserStartup
+}, hookTimeout)
+
+afterAll(async () => {
+  try {
+    // The hook may end before launch settles. Close even a browser returned
+    // after that deadline, and let beforeAll report any launch failure.
+    const browser = await browserStartup?.catch(() => undefined)
+    await browser?.close()
+  } finally {
+    const server = httpServer
+    if (server?.listening) {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+    }
+  }
+}, hookTimeout)
+
+async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
+  offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData
+} = {}) {
+  const browser = await browserStartup!
+  const page = await browser.newPage({ viewport })
+  page.setDefaultTimeout(2_000)
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  try {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry }) => {
+      const snapshot: Snapshot = {
+        checking: false, configuration: 'valid', localCore: 'healthy',
+        service: offline ? 'degraded' : 'healthy', latencyMillis: 8, account: loggedOut ? null : { displayName: '浏览器测试账号' },
+      }
+      window.browserFixture = {
+        setReadiness: (value) => { Object.assign(snapshot, value) },
+        signInCalls: 0,
+        retryCalls: 0,
+        signOutCalls: 0,
+      }
+      Object.assign(window, {
+        mygo: {
+          async call(method: string, ...args: string[]) {
+            switch (method) {
+              case 'BootstrapBridge.GetSnapshot':
+                return { ...snapshot }
+              case 'BootstrapBridge.Retry':
+                window.browserFixture.retryCalls += 1
+                if (recoverOnRetry) snapshot.service = 'healthy'
+                return { ...snapshot }
+              case 'BootstrapBridge.SignIn':
+                window.browserFixture.signInCalls += 1
+                if (args[0] !== 'browser-fixture' || args[1] !== 's0a-test-only') throw new Error('Unexpected sign-in input')
+                snapshot.account = { displayName: '浏览器测试账号' }
+                return snapshot.account
+              case 'BootstrapBridge.GetSanitizedDiagnostics':
+                return { ...snapshot, rustVersion: '0.1.0', diagnosticsText: 'raw browser fixture',
+                  componentVersions: { protocol: '0.1.0', extraFixture: '9.9.9' } }
+              case 'BootstrapBridge.SignOut':
+                window.browserFixture.signOutCalls += 1
+                return new Promise<void>((resolve, reject) => {
+                  window.browserFixture.rejectSignOut = () => reject(new Error('Sign-out fixture failure'))
+                  window.browserFixture.resolveSignOut = () => {
+                    snapshot.account = null
+                    resolve()
+                  }
+                })
+              default:
+                throw new Error(`Unexpected MyGo call: ${method}`)
+            }
+          },
+        },
+      })
+    }, { offline: options.offline, loggedOut: options.loggedOut, recoverOnRetry: options.recoverOnRetry })
+    if (options.data) {
+      // The shipped entry starts with an empty workspace. Seed App through its
+      // existing data prop for this scenario, using the real bridge and dist CSS.
+      const fixture = await build({
+        stdin: {
+          contents: `
+            import { createRoot } from 'react-dom/client'
+            import { App } from './src/app'
+            import { desktopBridge } from './src/bridge'
+            createRoot(document.getElementById('root')!).render(<App bridge={desktopBridge} data={${JSON.stringify(options.data)}} />)
+          `,
+          loader: 'tsx',
+          resolveDir: fileURLToPath(new URL('..', dist)),
+        },
+        bundle: true,
+        jsx: 'automatic',
+        minify: true,
+        write: false,
+      })
+      await page.route(`${origin}/app.js`, (route) => route.fulfill({
+        contentType: 'text/javascript',
+        body: fixture.outputFiles[0].text,
+      }))
+    }
+    await page.goto(origin)
+    if (!options.loggedOut) await page.getByRole('button', { name: '空间信息' }).waitFor()
+    await exercise(page)
+  } finally {
+    await page.close()
+    expect(pageErrors).toEqual([])
+  }
+}
+
+async function expectFocus(control: Locator) {
+  await expect.poll(() => control.evaluate((element) => {
+    const focused = document.activeElement
+    return element === focused ? 'expected control' : focused?.outerHTML.slice(0, 200)
+  })).toBe('expected control')
+}
+
+async function expectClosed(dialog: Locator, trigger: Locator) {
+  await dialog.waitFor({ state: 'detached' })
+  await expectFocus(trigger)
+}
+
+async function clickBackdrop(page: Page, dialog: Locator) {
+  const point = { x: 5, y: 5 }
+  const bounds = await dialog.boundingBox()
+  expect(bounds).not.toBeNull()
+  expect(point.x < bounds!.x || point.y < bounds!.y).toBe(true)
+  await page.mouse.click(point.x, point.y)
+}
+
+async function watchFocusLoss(control: Locator) {
+  await control.evaluate((element) => {
+    window.browserFixture.lostFocus = false
+    const panel = element as HTMLElement
+    panel.addEventListener('focusout', (event) => {
+      if (!event.relatedTarget || event.relatedTarget === document.body) {
+        window.browserFixture.lostFocus = true
+      }
+    })
+  })
+}
+
+it('独立登录页延迟校验空字段，提交后进入真实构建的空工作区', async () => {
+  await withDesktop({ width: 1080, height: 720 }, async (page) => {
+    const welcome = page.getByRole('main')
+    await welcome.getByText('服务已就绪').waitFor()
+    expect(await welcome.getByRole('heading', { name: '欢迎使用 EverNet' }).isVisible()).toBe(true)
+    expect(await page.getByRole('navigation', { name: '空间导航' }).count()).toBe(0)
+    expect(await page.getByRole('complementary', { name: '会话列表' }).count()).toBe(0)
+    expect(await page.getByRole('button', { name: '空间信息' }).count()).toBe(0)
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    const username = welcome.getByLabel('用户名')
+    const password = welcome.getByLabel('密码')
+    const login = welcome.getByRole('button', { name: '登录', exact: true })
+    expect(await username.getAttribute('autocomplete')).toBe('username')
+    expect(await password.getAttribute('autocomplete')).toBe('current-password')
+    expect(await username.getAttribute('aria-invalid')).toBe('false')
+    expect(await password.getAttribute('aria-invalid')).toBe('false')
+    await login.click()
+    await expectFocus(username)
+    for (const [field, error] of [[username, '请输入用户名'], [password, '请输入密码']] as const) {
+      expect(await field.getAttribute('aria-invalid')).toBe('true')
+      expect(await field.evaluate((input) => document.getElementById(input.getAttribute('aria-describedby')!)?.textContent)).toBe(error)
+    }
+    expect(await welcome.locator('[aria-live="polite"]').textContent()).toBe('请输入用户名。请输入密码')
+    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(0)
+
+    await username.fill(' browser-fixture ')
+    await password.fill('s0a-test-only')
+    await login.click()
+    await page.getByRole('heading', { name: '暂无会话' }).waitFor()
+    expect(await page.getByRole('button', { name: '空间信息' }).isVisible()).toBe(true)
+    expect(await page.getByRole('textbox', { name: '消息' }).isDisabled()).toBe(true)
+    expect(await page.getByRole('button', { name: '登录', exact: true }).count()).toBe(0)
+    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
+  }, { loggedOut: true })
+})
+
+it('登录页断网时阻断键盘和点击提交，重试恢复后允许登录', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const alert = page.getByRole('alert')
+    await alert.getByText('暂时无法连接服务，请重试后再登录。').waitFor()
+    const login = page.getByRole('button', { name: '登录', exact: true })
+    const password = page.getByLabel('密码')
+    await page.getByLabel('用户名').fill('browser-fixture')
+    await password.fill('s0a-test-only')
+    expect(await login.isDisabled()).toBe(true)
+    await password.press('Enter')
+    await login.click({ force: true })
+    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(0)
+    expect(await page.getByRole('navigation', { name: '空间导航' }).count()).toBe(0)
+
+    await alert.getByRole('button', { name: '重试' }).click()
+    await page.getByText('服务已就绪').waitFor()
+    expect(await page.evaluate(() => window.browserFixture.retryCalls)).toBe(1)
+    await password.press('Enter')
+    await page.getByRole('heading', { name: '暂无会话' }).waitFor()
+    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
+  }, { loggedOut: true, offline: true, recoverOnRetry: true })
+})
+
+it('Chromium 的中文合成确认和 229 回车保留草稿，普通回车提交', async () => {
+  await withDesktop({ width: 1080, height: 720 }, async (page) => {
+    const input = page.getByRole('textbox', { name: '消息' })
+    const notice = page.getByRole('status').filter({ hasText: '消息功能尚未开放' })
+    await input.focus()
+    const events = await input.evaluateHandle((element) => {
+      const seen: string[] = []
+      for (const type of ['compositionstart', 'compositionupdate', 'compositionend']) {
+        element.addEventListener(type, (event) => seen.push(`${event.type}:${event.isTrusted}`))
+      }
+      element.addEventListener('keydown', (event) => {
+        if (event instanceof KeyboardEvent && event.key === 'Enter') {
+          seen.push(`Enter:${event.isComposing}:${event.keyCode}:${event.isTrusted}`)
+        }
+      })
+      return seen
+    })
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.imeSetComposition', { text: '中文草稿', selectionStart: 4, selectionEnd: 4 })
+    await expect.poll(() => input.inputValue()).toBe('中文草稿')
+    await page.keyboard.press('Enter')
+    expect(await notice.count()).toBe(0)
+    await cdp.send('Input.insertText', { text: '中文草稿' })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+    expect(await notice.count()).toBe(0)
+    expect(await input.inputValue()).toBe('中文草稿')
+    const seen = await events.jsonValue()
+    const enterDuringComposition = 'Enter:true:13:true'
+    const enterAfterComposition = 'Enter:false:229:true'
+    expect(seen.filter((event) => event.startsWith('Enter:'))).toEqual([enterDuringComposition, enterAfterComposition])
+    expect(seen.slice(0, seen.indexOf(enterDuringComposition))).toEqual(expect.arrayContaining([
+      'compositionstart:true', 'compositionupdate:true',
+    ]))
+    expect(seen.slice(seen.indexOf(enterDuringComposition), seen.indexOf(enterAfterComposition))
+      .some((event) => event.startsWith('compositionend:'))).toBe(true)
+
+    await page.keyboard.press('Shift+Enter')
+    expect(await input.inputValue()).toBe('中文草稿\n')
+    expect(await notice.count()).toBe(0)
+    await page.keyboard.press('Enter')
+    await notice.waitFor()
+    expect(await input.inputValue()).toBe('中文草稿\n')
+    await expectFocus(input)
+  }, { data: populatedWorkspace })
+})
+
+it('选择频道和未读私聊会更新消息、共享文件和精简在线离线成员', async () => {
+  await withDesktop({ width: 1080, height: 720 }, async (page) => {
+    const sidebar = page.getByRole('complementary', { name: '会话列表' })
+    await sidebar.getByRole('button', { name: '路线' }).click()
+    expect(await page.getByRole('heading', { name: '路线', level: 1 }).isVisible()).toBe(true)
+    expect(await page.getByRole('list', { name: '聊天消息' }).getByText('今晚一起看路线。').isVisible()).toBe(true)
+
+    await page.getByRole('button', { name: '空间信息' }).click()
+    const drawer = page.getByRole('complementary', { name: '空间信息' })
+    await drawer.getByRole('tab', { name: '成员' }).click()
+    const memberText = await drawer.getByRole('tabpanel', { name: '成员' }).getByRole('listitem')
+      .evaluateAll((items) => items.map((item) => (item as HTMLElement).innerText.trim().split(/\s+/)))
+    expect(memberText).toEqual([['阿川', '在线'], ['阿青', '离线']])
+
+    const directMessages = page.getByRole('button', { name: '私聊', exact: true })
+    expect(await directMessages.getAttribute('aria-describedby')).toBeTruthy()
+    await directMessages.click()
+    await sidebar.getByRole('button', { name: '阿青' }).click()
+    expect(await page.getByRole('heading', { name: '阿青', level: 1 }).isVisible()).toBe(true)
+    expect(await page.getByRole('list', { name: '聊天消息' }).getByText('周末见。').isVisible()).toBe(true)
+    const dmDrawer = page.getByRole('complementary', { name: '联机与文件' })
+    expect(await dmDrawer.getByRole('tab', { name: '成员' }).count()).toBe(0)
+    await dmDrawer.getByRole('tab', { name: '文件' }).click()
+    expect(await dmDrawer.getByRole('tabpanel', { name: '文件' }).getByText('路线.gpx').isVisible()).toBe(true)
+  }, { data: populatedWorkspace })
+})
+
+it('异常静默横幅用 Chromium 剪贴板复制脱敏诊断，重试成功后消失', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const warning = page.getByText('暂时无法连接服务，请检查网络后重试。')
+    await warning.waitFor()
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
+    expect(await page.evaluate(() => window.isSecureContext && typeof navigator.clipboard.write === 'function'
+      && typeof ClipboardItem === 'function')).toBe(true)
+    const copy = page.getByRole('button', { name: '复制诊断' })
+    await copy.click()
+    await page.getByRole('status').filter({ hasText: '已复制' }).waitFor()
+    expect(JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))).toEqual({
+      checking: false, localCore: 'healthy', service: 'degraded', configuration: 'valid',
+      appVersion: '0.1.0-s0a', clientVersion: '0.1.0-s0a', connectionState: 'offline',
+      rustVersion: '0.1.0', componentVersions: { protocol: '0.1.0' },
+    })
+    await expectFocus(copy)
+    await page.getByRole('button', { name: '重试' }).click()
+    await warning.waitFor({ state: 'detached' })
+    expect(await page.evaluate(() => window.browserFixture.retryCalls)).toBe(1)
+    await expectFocus(page.getByRole('button', { name: '空间信息' }))
+  }, { offline: true, recoverOnRetry: true })
+})
+
+it('左下角三胶囊纵向排列，联机和传输用原生 Popover，设置用居中模态', async () => {
+  await withDesktop({ width: 1080, height: 720 }, async (page) => {
+    const nav = page.getByRole('navigation', { name: '空间导航' })
+    const connection = nav.getByRole('button', { name: '联机状态' })
+    const transfers = nav.getByRole('button', { name: '传输任务' })
+    const settings = nav.getByRole('button', { name: '设置', exact: true })
+    const [first, second, third] = await Promise.all([connection, transfers, settings].map((button) => button.boundingBox()))
+    expect(first!.x).toBe(second!.x)
+    expect(second!.x).toBe(third!.x)
+    expect(first!.y + first!.height).toBeLessThan(second!.y)
+    expect(second!.y + second!.height).toBeLessThan(third!.y)
+    expect(first!.y).toBeGreaterThan(720 / 2)
+
+    await connection.click()
+    const connectionPanel = page.getByRole('dialog', { name: '联机状态' })
+    expect(await connectionPanel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
+    expect(await connectionPanel.getByText('服务已就绪').isVisible()).toBe(true)
+    await transfers.click()
+    await connectionPanel.waitFor({ state: 'hidden' })
+    const transferPanel = page.getByRole('dialog', { name: '传输任务' })
+    expect(await transferPanel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
+    expect(await transferPanel.getByText('暂无传输任务').isVisible()).toBe(true)
+    await page.keyboard.press('Escape')
+    await transferPanel.waitFor({ state: 'hidden' })
+    await expectFocus(transfers)
+    await settings.click()
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    expect(await dialog.evaluate((element) => element.matches(':modal'))).toBe(true)
+    const bounds = (await dialog.boundingBox())!
+    expect(bounds.x + bounds.width / 2).toBeCloseTo(1080 / 2, 0)
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(720 / 2, 0)
+    await expectFocus(dialog.getByRole('tab', { name: '通用' }))
+  })
+})
+
+it('窄窗原生抽屉隔离背景，支持 Escape、遮罩和双向快捷键', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '空间信息', exact: true, includeHidden: true })
+    const dialog = page.getByRole('dialog', { name: '空间信息' })
+    const services = dialog.getByRole('tab', { name: '联机服务' })
+    await trigger.click()
+    await expectFocus(services)
+    expect(await dialog.evaluate((element) => element.matches(':modal'))).toBe(true)
+    await trigger.evaluate((element) => element.focus())
+    await expectFocus(services)
+    await page.keyboard.press('Tab')
+    expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await dialog.evaluate((element) => {
+      element.addEventListener('cancel', (event) => { window.browserFixture.nativeCancel = event.isTrusted }, { once: true })
+    })
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    expect(await page.evaluate(() => window.browserFixture.nativeCancel)).toBe(true)
+
+    await trigger.click()
+    await dialog.getByText('暂无联机服务').click()
+    expect(await dialog.isVisible()).toBe(true)
+    await clickBackdrop(page, dialog)
+    await expectClosed(dialog, trigger)
+
+    await page.keyboard.press('Control+.')
+    await expectFocus(services)
+    await page.keyboard.press('Control+.')
+    await expectClosed(dialog, trigger)
+  })
+})
+
+it('1079px 容器覆盖并隔离背景，1080px 容器停靠并保留主界面交互', async () => {
+  await withDesktop({ width: 1079, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '空间信息', exact: true, includeHidden: true })
+    const sidebar = page.getByRole('complementary', { name: '会话列表', includeHidden: true })
+    const primary = page.locator('.workspace-primary')
+    const dialog = page.getByRole('dialog', { name: '空间信息' })
+
+    await trigger.click()
+    const services = dialog.getByRole('tab', { name: '联机服务' })
+    await expectFocus(services)
+    const overlayBounds = (await dialog.boundingBox())!
+    const backgroundBounds = (await primary.boundingBox())!
+    expect(overlayBounds.x).toBeGreaterThan(backgroundBounds.x)
+    expect(overlayBounds.x + overlayBounds.width).toBe(1079)
+    expect(backgroundBounds.width).toBe(1079)
+    expect(await primary.evaluate((element) => (element as HTMLElement).inert)).toBe(true)
+    await trigger.evaluate((element) => element.focus())
+    await expectFocus(services)
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+
+    // A wider viewport leaves the container exactly at the docked threshold.
+    await page.setViewportSize({ width: 1280, height: 720 })
+    await page.locator('.workspace').evaluate((element) => { element.style.width = '1080px' })
+    await trigger.click()
+    const docked = page.getByRole('complementary', { name: '空间信息' })
+    await docked.waitFor({ timeout: 2_000 })
+    const dockedBounds = (await docked.boundingBox())!
+    const primaryBounds = (await primary.boundingBox())!
+    expect(dockedBounds.x).toBe(primaryBounds.x + primaryBounds.width)
+    expect(dockedBounds.x + dockedBounds.width).toBe(1080)
+    expect((await sidebar.boundingBox())?.width).toBe(236)
+    expect(await primary.evaluate((element) => (element as HTMLElement).inert)).toBe(false)
+    expect(await dialog.count()).toBe(0)
+    const sidebarToggle = page.getByRole('button', { name: '收起会话栏' })
+    await sidebarToggle.focus()
+    await expectFocus(sidebarToggle)
+    await page.keyboard.press('Escape')
+    await expectClosed(docked, trigger)
+
+    await page.locator('.workspace').evaluate((element) => { element.style.width = '1079px' })
+    await trigger.click()
+    await expectFocus(services)
+    expect(await primary.evaluate((element) => (element as HTMLElement).inert)).toBe(true)
+  })
+})
+
+it('设置原生对话框关闭后恢复焦点，退出失败时保留重试焦点', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '设置', exact: true })
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    await trigger.click()
+    await expectFocus(dialog.getByRole('tab', { name: '通用' }))
+    await page.keyboard.press('Control+.')
+    expect(await page.getByRole('dialog', { name: '空间信息' }).count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+
+    await trigger.click()
+    await dialog.getByRole('heading', { name: '设置' }).click()
+    expect(await dialog.isVisible()).toBe(true)
+    await clickBackdrop(page, dialog)
+    await expectClosed(dialog, trigger)
+
+    await trigger.click()
+    await dialog.getByRole('tab', { name: '账号' }).click()
+    await dialog.getByRole('button', { name: '退出登录' }).click()
+    const cancel = dialog.getByRole('button', { name: '取消' })
+    const confirm = dialog.getByRole('button', { name: '确认退出' })
+    await expectFocus(cancel)
+    await page.keyboard.press('Tab')
+    await expectFocus(confirm)
+    await watchFocusLoss(dialog)
+    await page.keyboard.press('Enter')
+    await expect.poll(() => confirm.getAttribute('aria-disabled')).toBe('true')
+    expect(await cancel.getAttribute('aria-disabled')).toBe('true')
+    await expectFocus(confirm)
+    await page.keyboard.press('Space')
+    await cancel.click({ force: true })
+    expect(await page.evaluate(() => window.browserFixture.signOutCalls)).toBe(1)
+    await confirm.focus()
+    await page.evaluate(() => window.browserFixture.rejectSignOut!())
+    const error = dialog.getByRole('alert')
+    await error.waitFor()
+    expect(await error.textContent()).toContain('暂时无法退出，请重试。')
+    await expectFocus(confirm)
+    expect(await confirm.isEnabled()).toBe(true)
+    expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => window.browserFixture.signOutCalls)).toBe(2)
+  })
+})
+
+it('设置打开时从 1080px 缩到 1079px，关闭设置后抽屉才覆盖并接管焦点', async () => {
+  await withDesktop({ width: 1080, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '空间信息', exact: true, includeHidden: true })
+    await trigger.click()
+    const docked = page.getByRole('complementary', { name: '空间信息' })
+    await docked.getByRole('tab', { name: '成员' }).click()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const settings = page.getByRole('dialog', { name: '设置' })
+    const theme = settings.getByLabel('主题')
+    await theme.focus()
+    await watchFocusLoss(settings)
+
+    await page.setViewportSize({ width: 1079, height: 720 })
+    await expect.poll(() => page.locator('.workspace').getAttribute('data-drawer-mode')).toBe('overlay')
+    await expectFocus(theme)
+    expect(await page.locator('dialog:modal').count()).toBe(1)
+    await settings.getByRole('tab', { name: '账号' }).click()
+    expect(await settings.getByText('浏览器测试账号').isVisible()).toBe(true)
+    expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
+
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
+    const overlay = page.getByRole('dialog', { name: '空间信息' })
+    const members = overlay.getByRole('tab', { name: '成员' })
+    await expectFocus(members)
+    expect(await members.getAttribute('aria-selected')).toBe('true')
+    await page.keyboard.press('Escape')
+    await expectClosed(overlay, trigger)
+  })
+})
+
+it('创建和加入空间的空播报区已在无障碍树中，首次提交更新原节点', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    await page.getByRole('button', { name: '创建或加入空间' }).click()
+    const dialog = page.getByRole('dialog', { name: '创建或加入空间' })
+    const cdp = await page.context().newCDPSession(page)
+    for (const { tab, label, value, notice } of [
+      { tab: '创建', label: '空间名称', value: '测试空间', notice: '空间创建将在空间功能上线后开放。' },
+      { tab: '加入', label: '邀请码', value: '', notice: '请输入邀请码' },
+    ]) {
+      await dialog.getByRole('tab', { name: tab, exact: true }).click()
+      const input = dialog.getByRole('textbox', { name: label })
+      await input.fill(value)
+      const status = dialog.getByRole('status')
+      const { nodes } = await cdp.send('Accessibility.getFullAXTree')
+      expect(nodes.some((node) => !node.ignored && node.role?.value === 'status'
+        && node.properties?.some((property) => property.name === 'live' && property.value.value === 'polite'))).toBe(true)
+      expect(await status.textContent()).toBe('')
+      const original = await status.elementHandle()
+      await input.press('Enter')
+      await expect.poll(() => status.textContent()).toBe(notice)
+      expect(await status.evaluate((node, previous) => node === previous, original)).toBe(true)
+      expect(await input.getAttribute('aria-invalid')).toBe(String(!value))
+    }
+  })
+})
+
+it('退出等待期间关闭并重开设置仍阻止重复请求，通用页收到失败后可以重试', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '设置', exact: true })
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    const account = dialog.getByRole('tab', { name: '账号' })
+    const general = dialog.getByRole('tab', { name: '通用' })
+    const logout = dialog.getByRole('button', { name: '退出登录' })
+    const confirm = dialog.getByRole('button', { name: '确认退出' })
+    const waiting = dialog.getByRole('status').filter({ hasText: '正在退出登录' })
+
+    await trigger.click()
+    await account.click()
+    await logout.click()
+    await confirm.click()
+    await expect.poll(() => page.evaluate(() => window.browserFixture.signOutCalls)).toBe(1)
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+
+    await trigger.click()
+    await account.click()
+    await expect.poll(() => waiting.isVisible()).toBe(true)
+    expect(await logout.count()).toBe(0)
+    expect(await confirm.isDisabled()).toBe(true)
+    await confirm.focus()
+    await page.keyboard.press('Enter')
+    await confirm.click({ force: true })
+    expect(await page.evaluate(() => window.browserFixture.signOutCalls)).toBe(1)
+
+    await general.click()
+    expect(await general.getAttribute('aria-selected')).toBe('true')
+    expect(await waiting.isVisible()).toBe(true)
+    await page.evaluate(() => window.browserFixture.rejectSignOut!())
+    const error = dialog.getByRole('alert').filter({ hasText: '暂时无法退出，请重试。' })
+    await error.waitFor()
+    expect(await error.evaluate((element) => element.closest('[role="tabpanel"]'))).toBeNull()
+    await expectFocus(confirm)
+    expect(await confirm.isEnabled()).toBe(true)
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => window.browserFixture.signOutCalls)).toBe(2)
+    await page.evaluate(() => window.browserFixture.resolveSignOut!())
+    await page.getByRole('button', { name: '登录', exact: true }).waitFor()
+    expect(await dialog.count()).toBe(0)
+  })
+})
+
+it('设置关闭期间退出失败，重开后显示弹窗级错误并聚焦确认退出', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '设置', exact: true })
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    const logout = dialog.getByRole('button', { name: '退出登录' })
+    const confirm = dialog.getByRole('button', { name: '确认退出' })
+
+    await trigger.click()
+    await dialog.getByRole('tab', { name: '账号' }).click()
+    await logout.click()
+    await confirm.click()
+    await expect.poll(() => page.evaluate(() => window.browserFixture.signOutCalls)).toBe(1)
+    await dialog.getByRole('button', { name: '关闭设置' }).click()
+    await expectClosed(dialog, trigger)
+    await page.evaluate(() => window.browserFixture.rejectSignOut!())
+
+    await trigger.click()
+    const error = dialog.getByRole('alert').filter({ hasText: '暂时无法退出，请重试。' })
+    await error.waitFor()
+    await expectFocus(confirm)
+    const description = await confirm.getAttribute('aria-describedby')
+    expect(description).toBeTruthy()
+    expect(await error.getAttribute('id')).toBe(description)
+    expect(await confirm.isEnabled()).toBe(true)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await expectFocus(logout)
+    expect(await error.count()).toBe(0)
+    expect(await page.evaluate(() => window.browserFixture.signOutCalls)).toBe(1)
+  })
+})
+
+it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无法获得焦点', async () => {
+  const space = 'AlpineTrailAtlas'.repeat(5)
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const longName = page.getByRole('button', { name: space, exact: true })
+    await longName.waitFor()
+    const scrollWidth = () => page.evaluate(() => document.documentElement.scrollWidth)
+    expect(await scrollWidth()).toBeLessThanOrEqual(320)
+    await longName.hover()
+    expect(await scrollWidth()).toBeLessThanOrEqual(320)
+  }, { data: {
+    spaces: [{ id: 'long-space', name: space, channels: [], members: [] }], directMessages: [],
+  } })
+
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const retry = page.getByRole('button', { name: '重试', includeHidden: true })
+    expect(await retry.isVisible()).toBe(true)
+    const headerToggle = page.locator('.chat-heading').getByRole('button', { name: '展开会话栏' })
+    const sidebar = page.getByRole('complementary', { name: '会话列表' })
+    await headerToggle.click()
+    await expectFocus(sidebar.getByRole('button', { name: '收起会话栏' }))
+    expect(await retry.evaluate((element) => Boolean(element.closest('main[inert]')))).toBe(true)
+    await retry.evaluate((element) => element.focus())
+    await expectFocus(sidebar.getByRole('button', { name: '收起会话栏' }))
+    await page.keyboard.press('Tab')
+    expect(await sidebar.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await page.keyboard.press('Escape')
+    await expectClosed(sidebar, headerToggle)
+    await retry.focus()
+    await expectFocus(retry)
+
+    await headerToggle.click()
+    await page.mouse.click(300, 120)
+    await expectClosed(sidebar, headerToggle)
+    await headerToggle.click()
+    await sidebar.getByRole('button', { name: '收起会话栏' }).click()
+    await expectClosed(sidebar, headerToggle)
+
+    await headerToggle.click()
+    await expectFocus(sidebar.getByRole('button', { name: '收起会话栏' }))
+    await page.setViewportSize({ width: 421, height: 640 })
+    const dockedToggle = page.locator('.chat-heading').getByRole('button', { name: '收起会话栏' })
+    await expectFocus(dockedToggle)
+    expect(await retry.evaluate((element) => Boolean(element.closest('main[inert]')))).toBe(false)
+    await retry.click()
+    await expectFocus(retry)
+  }, { offline: true })
+})
+
+it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    await page.getByRole('button', { name: '联机状态' }).click()
+    const panel = page.getByRole('dialog', { name: '联机状态' })
+    expect(await panel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
+    await expectFocus(panel.getByRole('button', { name: '关闭联机状态' }))
+    const toggle = panel.getByRole('switch', { name: '允许游戏客户端联机' })
+    await page.keyboard.press('Tab')
+    await expectFocus(toggle)
+    await watchFocusLoss(panel)
+    expect(await toggle.isEnabled()).toBe(true)
+    const checked = await toggle.getAttribute('aria-checked')
+    await page.evaluate(() => window.browserFixture.setReadiness({ service: 'degraded' }))
+    await expect.poll(() => toggle.getAttribute('aria-disabled')).toBe('true')
+    await expectFocus(toggle)
+    expect(await panel.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await toggle.click({ force: true })
+    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
+    await page.keyboard.press('Space')
+    await expectFocus(toggle)
+    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
+    expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
+  })
+})
+
+it.each([
+  { label: '正在检查服务', readiness: { checking: true } },
+  { label: '连接已断开', readiness: { service: 'degraded' } },
+  { label: '本地组件异常', readiness: { localCore: 'error' } },
+] satisfies { label: string; readiness: Partial<Readiness> }[])('$label 时设置和联机浮层均阻止改写联机偏好', async ({ label, readiness }) => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const capsule = page.getByRole('button', { name: '联机状态' })
+    const popover = page.getByRole('dialog', { name: '联机状态' })
+    const switchName = '允许游戏客户端联机'
+    const capsuleSwitch = popover.getByRole('switch', { name: switchName })
+    await capsule.click()
+    await capsuleSwitch.click()
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'hidden' })
+    const savedPreferences = () => page.evaluate((key) => localStorage.getItem(key), preferenceKey)
+    const saved = await savedPreferences()
+    expect(JSON.parse(saved!).allowGameConnections).toBe(true)
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).click()
+    const settingsSwitch = settings.getByRole('switch', { name: switchName })
+    expect(await settingsSwitch.isEnabled()).toBe(true)
+    await settingsSwitch.focus()
+    await page.evaluate((value) => window.browserFixture.setReadiness(value), readiness)
+    await expect.poll(() => settingsSwitch.getAttribute('aria-disabled'), { timeout: 2000 }).toBe('true')
+    await expectFocus(settingsSwitch)
+    await page.keyboard.press('Space')
+    await settingsSwitch.click({ force: true })
+    expect(await settingsSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await settings.getByRole('switch', { name: '下载完成提醒' }).isEnabled()).toBe(true)
+
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
+    await capsule.click()
+    expect(await popover.getByText(label, { exact: true }).isVisible()).toBe(true)
+    expect(await capsuleSwitch.getAttribute('aria-disabled')).toBe('true')
+    await capsuleSwitch.click({ force: true })
+    await page.keyboard.press('Enter')
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await savedPreferences()).toBe(saved)
+  })
+})

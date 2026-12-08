@@ -1,0 +1,173 @@
+export type ConnectionState = 'online' | 'connecting' | 'offline' | 'core-error'
+export type ProbeStatus = 'healthy' | 'degraded' | 'error' | 'unconfigured'
+
+export interface Readiness {
+  checking: boolean
+  localCore: ProbeStatus
+  service: ProbeStatus
+  configuration: 'valid' | 'invalid'
+  helperUnreaped?: boolean
+}
+
+export interface Snapshot extends Diagnostics {
+  account: Account | null
+}
+
+export interface Account {
+  displayName: string
+}
+
+export const defaultClientVersion = '0.1.0-s0a'
+
+export interface Diagnostics extends Readiness {
+  appVersion?: string
+  clientVersion?: string
+  connectionState?: ConnectionState
+  componentVersions?: Record<string, string>
+  latencyMillis?: number
+  diagnosticsText?: string
+  rustVersion?: string
+  protocolVersion?: string
+}
+
+export interface BootstrapBridge {
+  getSnapshot(): Promise<Snapshot>
+  retry(): Promise<Snapshot>
+  getSanitizedDiagnostics(): Promise<Diagnostics>
+  signIn(username: string, password: string): Promise<Account>
+  signUp(username: string, password: string, displayName: string): Promise<Account>
+  signOut(): Promise<void>
+}
+
+export type Theme = 'system' | 'dark' | 'light'
+export type DrawerTab = 'services' | 'files' | 'members'
+export type ConversationMode = 'space' | 'dm'
+
+export interface ChatMessage {
+  id: string
+  author: string
+  text: string
+  time?: string
+}
+
+export interface SharedFile {
+  id: string
+  name: string
+  size: string
+}
+
+export interface Conversation {
+  id: string
+  name: string
+  unread?: boolean
+  messages?: ChatMessage[]
+  files?: SharedFile[]
+}
+
+export interface Member {
+  id: string
+  name: string
+  online: boolean
+}
+
+export interface Space {
+  id: string
+  name: string
+  channels: Conversation[]
+  members: Member[]
+  files?: SharedFile[]
+}
+
+export interface TransferTask {
+  id: string
+  name: string
+  progress: number
+  status: 'active' | 'paused' | 'completed'
+}
+
+export interface WorkspaceData {
+  spaces: Space[]
+  directMessages: Conversation[]
+  transfers?: TransferTask[]
+}
+
+export interface Preferences {
+  theme: Theme
+  allowGameConnections: boolean
+  downloadNotifications: boolean
+}
+
+export function connectionState(readiness: Readiness): ConnectionState {
+  if (readiness.configuration !== 'valid') return 'offline'
+  if (readiness.helperUnreaped === true) return 'core-error'
+  if (readiness.checking) return 'connecting'
+  if (readiness.localCore === 'error' || readiness.localCore === 'degraded') return 'core-error'
+  if (readiness.service === 'error' || readiness.service === 'degraded') return 'offline'
+  return readiness.localCore === 'healthy' && readiness.service === 'healthy' ? 'online' : 'connecting'
+}
+
+export const connectionCopy = {
+  online: { label: '服务已就绪', description: '', loginError: '' },
+  connecting: { label: '正在检查服务', description: '正在连接 EverNet 服务。', loginError: '' },
+  offline: {
+    label: '连接已断开',
+    description: '暂时无法连接服务，请检查网络后重试。',
+    loginError: '暂时无法连接服务，请重试后再登录。',
+  },
+  'core-error': {
+    label: '本地组件异常',
+    description: '本地安全组件暂不可用，请重试。',
+    loginError: '本地安全组件暂不可用，请重试后再登录。',
+  },
+} satisfies Record<ConnectionState, { label: string; description: string; loginError: string }>
+
+function safeStatus(value: unknown): ProbeStatus {
+  switch (value) {
+    case 'healthy': case 'degraded': case 'error': case 'unconfigured': return value
+    default: return 'unconfigured'
+  }
+}
+
+function safeVersion(value: unknown): string | undefined {
+  if (typeof value === 'string' && /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$/.test(value) && value === value.trim()) {
+    return value
+  }
+}
+
+export function clientVersion(value: unknown): string {
+  return safeVersion(value) ?? defaultClientVersion
+}
+
+export function measuredLatency(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+// Keep the keys aligned with core/go/diagnostics.go.
+const componentKeys = ['control-plane', 'controlPlane', 'evernetHelper', 'gateway', 'matrixCore', 'protocol'] as const
+
+export function formatDiagnostics(diagnostics: Diagnostics): string {
+  const summary: Readiness = {
+    checking: diagnostics.checking === true,
+    localCore: safeStatus(diagnostics.localCore),
+    service: safeStatus(diagnostics.service),
+    configuration: diagnostics.configuration === 'valid' ? 'valid' : 'invalid',
+    helperUnreaped: diagnostics.helperUnreaped === true ? true : undefined,
+  }
+  const state = connectionState(summary)
+  const componentVersions: Record<string, string> = {}
+  for (const key of componentKeys) {
+    const version = safeVersion(diagnostics.componentVersions?.[key])
+    if (version) componentVersions[key] = version
+  }
+  const text = JSON.stringify({
+    ...summary,
+    appVersion: clientVersion(diagnostics.appVersion),
+    clientVersion: clientVersion(diagnostics.clientVersion),
+    connectionState: state,
+    rustVersion: safeVersion(diagnostics.rustVersion),
+    protocolVersion: safeVersion(diagnostics.protocolVersion),
+    componentVersions: Object.keys(componentVersions).length ? componentVersions : undefined,
+    latencyMillis: state === 'online' ? measuredLatency(diagnostics.latencyMillis) : undefined,
+  }, null, 2)
+  return diagnostics.diagnosticsText === text ? diagnostics.diagnosticsText : text
+}

@@ -1,0 +1,38 @@
+{
+  "name": "@evernet/desktop-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild app=src/main.tsx theme-init=src/theme-init.ts --bundle --minify --target=safari16,chrome105,firefox110 --outdir=dist && tailwindcss -i src/styles.css -o dist/styles.css --minify && node -e 'require(\"node:fs\").copyFileSync(\"src/index.html\", \"dist/index.html\")'",
+    "test": "vitest run",
+    "test:junit": "./node_modules/.bin/vitest run --reporter=junit --outputFile=\"${JUNIT_OUTPUT_FILE:-junit.xml}\""
+  },
+  "dependencies": {
+    "@evernet/shared-ts": "file:../../../packages/shared-ts",
+    "lucide-react": "1.88.0",
+    "radix-ui": "1.8.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "@testing-library/dom": "10.4.1",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "26.6.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "jsdom": "31.0.1",
+    "playwright-core": "1.62.1",
+    "shadcn": "4.24.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "@parcel/watcher@2.6.0": true,
+    "fsevents": false
+  }
+}
