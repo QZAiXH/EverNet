@@ -1,0 +1,11 @@
+junit.xml
+node_modules/
+target/
+dist/
+build/
+coverage/
+.cache/
+.vite/
+*.test
+*.prof
+.DS_Store

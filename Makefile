@@ -1,0 +1,102 @@
+JUNIT_XML ?= junit.xml
+chromium_applications_dir := /Applications
+
+.PHONY: test
+test:
+	@set -eu; \
+	if [ -d "$(JUNIT_XML)" ]; then \
+		printf '%s\n' "JUnit output path is a directory: $(JUNIT_XML)" >&2; exit 1; \
+	fi; \
+	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/evernet-test.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' 0; \
+	trap 'exit 1' HUP INT TERM; \
+	export NODE_COMPILE_CACHE="$$tmp/node-compile-cache"; \
+	status=0; \
+	code=0; \
+	(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$tmp/protocol.json" 2>&1 || code=$$?; \
+	if [ "$$code" -ne 0 ]; then cat "$$tmp/protocol.json" >&2; status=1; fi; \
+	set -- -runner "go=$$code=go/protocol=$$tmp/protocol.json"; \
+	code=0; \
+	GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
+	if [ "$$code" -ne 0 ]; then cat "$$tmp/root.json" >&2; status=1; fi; \
+	set -- "$$@" -runner "go=$$code=go/root=$$tmp/root.json"; \
+	if [ -f core/rust/Cargo.toml ]; then \
+		if [ -f core/rust/Cargo.lock ]; then \
+			rust=core/rust; locked=--locked; \
+		else \
+			rust="$$tmp/core/rust"; locked=; \
+			mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
+		fi; \
+		code=0; \
+		(cd "$$rust" && CARGO_TARGET_DIR="$$tmp/target" CARGO_TERM_COLOR=never \
+			cargo test --workspace --no-fail-fast $$locked) > "$$tmp/cargo.log" 2>&1 || code=$$?; \
+		if [ "$$code" -ne 0 ]; then cat "$$tmp/cargo.log" >&2; status=1; fi; \
+		set -- "$$@" -runner "rust=$$code=rust=$$tmp/cargo.log"; \
+	fi; \
+	find_chromium() { \
+		set -- "$${CHROMIUM_PATH:-}"; \
+		browsers_path=$${PLAYWRIGHT_BROWSERS_PATH:-}; \
+		if [ "$$browsers_path" = 0 ]; then browsers_path=./node_modules/playwright-core/.local-browsers; fi; \
+		xdg_browsers_path=; \
+		if [ -n "$${XDG_CACHE_HOME:-}" ] && [ "$$(uname -s)" = Linux ]; then \
+			xdg_browsers_path="$$XDG_CACHE_HOME/ms-playwright"; \
+		fi; \
+		for cache in "$$browsers_path" "$$xdg_browsers_path" "$${HOME:+$$HOME/Library/Caches/ms-playwright}" "$${HOME:+$$HOME/.cache/ms-playwright}"; do \
+			[ -n "$$cache" ] || continue; \
+			set -- "$$@" \
+				"$$cache"/chromium*/chrome-linux*/chrome \
+				"$$cache"/chromium*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium \
+				"$$cache"/chromium*/chrome-mac*/"Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" \
+				"$$cache"/chromium*/chrome-win*/chrome.exe \
+				"$$cache"/chromium*/chrome-*/headless_shell \
+				"$$cache"/chromium*/chrome-headless-shell*/chrome-headless-shell \
+				"$$cache"/chromium*/chrome-headless-shell*/chrome-headless-shell.exe \
+				"$$cache"/chrome-headless-shell*/chrome-headless-shell \
+				"$$cache"/chrome-headless-shell*/chrome-headless-shell*/chrome-headless-shell; \
+		done; \
+		set -- "$$@" \
+			"$(chromium_applications_dir)/Google Chrome.app/Contents/MacOS/Google Chrome" \
+			"$(chromium_applications_dir)/Chromium.app/Contents/MacOS/Chromium"; \
+		for browser in google-chrome chromium chromium-browser; do \
+			if candidate=$$(command -v "$$browser"); then set -- "$$@" "$$candidate"; fi; \
+		done; \
+		node --experimental-strip-types --input-type=module -e '\
+			import { executableChromiumPaths, launchFirstChromium } from "./src/chromium-launch.mts"; \
+			const { browser, executablePath } = await launchFirstChromium(executableChromiumPaths(process.argv.slice(1))); \
+			await browser.close(); \
+			console.log(executablePath);' -- "$$@" 2>/dev/null; \
+	}; \
+	for package in packages/shared-ts apps/desktop/web; do \
+		[ -f "$$package/package.json" ] || continue; \
+		name=$$(printf '%s' "$$package" | tr / -); \
+		base="$$tmp/$$name"; \
+		code=0; \
+		(cd "$$package" || exit; \
+			export JUNIT_OUTPUT_FILE="$$base.xml"; \
+			[ -f package-lock.json ] || { printf '%s\n' "Missing package-lock.json in $$package" >&2; exit 1; }; \
+			if command -v sha256sum > /dev/null 2>&1; then \
+				lock_hash=$$(sha256sum < package-lock.json) || exit $$?; \
+			else \
+				lock_hash=$$(shasum -a 256 < package-lock.json) || exit $$?; \
+			fi; \
+			lock_hash=$${lock_hash%% *}; \
+			marker=node_modules/.evernet-lock.sha256; \
+			if [ ! -x ./node_modules/.bin/vitest ] || [ ! -f "$$marker" ] || [ "$$(cat "$$marker")" != "$$lock_hash" ]; then \
+				PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --prefer-offline --no-audit --no-fund || exit $$?; \
+				[ -x ./node_modules/.bin/vitest ] || { printf '%s\n' "Missing or nonexecutable local Vitest in $$package" >&2; exit 1; }; \
+				printf '%s\n' "$$lock_hash" > "$$marker" || exit $$?; \
+			fi; \
+			if [ -x ./node_modules/.bin/playwright-core ]; then \
+				if browser=$$(find_chromium); then \
+					export CHROMIUM_PATH="$$browser"; \
+				else \
+					unset CHROMIUM_PATH; \
+					./node_modules/.bin/playwright-core install chromium || exit $$?; \
+				fi; \
+			fi; \
+			npm run build && npm run test:junit) > "$$base.log" 2>&1 || code=$$?; \
+		if [ "$$code" -ne 0 ]; then cat "$$base.log" >&2; status=1; fi; \
+		set -- "$$@" -runner "junit=$$code=$$package=$$base"; \
+	done; \
+	GOWORK=off go run ./tools/junitmerge -check -out "$(JUNIT_XML)" "$$@" || status=1; \
+	exit "$$status"

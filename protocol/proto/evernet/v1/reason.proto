@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "errors/errors.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+// The error envelope is emitted by the HTTP error encoder rather than returned
+// as an RPC success message, so expose its schema explicitly to OpenAPI.
+option (openapi.v3.document) = {
+  components: {
+    schemas: {
+      additional_properties: {
+        name: "ErrorResponse"
+        value: {
+          schema: {
+            type: "object"
+            properties: {
+              additional_properties: [
+                {
+                  name: "code"
+                  value: {
+                    schema: {
+                      type: "integer"
+                      format: "int32"
+                    }
+                  }
+                },
+                {
+                  name: "reason"
+                  value: {
+                    schema: {type: "string"}
+                  }
+                },
+                {
+                  name: "message"
+                  value: {
+                    schema: {type: "string"}
+                  }
+                },
+                {
+                  name: "metadata"
+                  value: {
+                    schema: {
+                      type: "object"
+                      additional_properties: {
+                        schema_or_reference: {
+                          schema: {type: "string"}
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+enum Reason {
+  option (errors.default_code) = 500;
+
+  REASON_UNSPECIFIED = 0;
+  REASON_INVALID_REQUEST = 1 [(errors.code) = 400];
+  REASON_INTERNAL = 2 [(errors.code) = 500];
+  REASON_UNAVAILABLE = 3 [(errors.code) = 503];
+}
+
+// ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.
+message ErrorResponse {
+  int32 code = 1;
+  string reason = 2;
+  string message = 3;
+  map<string, string> metadata = 4;
+}

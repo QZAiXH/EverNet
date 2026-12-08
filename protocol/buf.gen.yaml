@@ -1,0 +1,29 @@
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-go-http
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-go-errors
+    out: gen/go
+    opt: paths=source_relative
+  - local: [go, run, ./internal/openapi]
+    out: gen/openapi
+    opt: [version=0.1.0, default_response=false]
+    strategy: all
+  - local: [npx, --yes, --package=ts-proto@2.11.6, protoc-gen-ts_proto]
+    out: gen/ts
+    strategy: all
+    opt:
+      - onlyTypes=true
+      - outputServices=none
+      - useDate=string
+      - stringEnums=true
+      - useOptionals=all
+      - emitImportedFiles=false
+inputs:
+  - directory: .
+    paths:
+      - proto/evernet

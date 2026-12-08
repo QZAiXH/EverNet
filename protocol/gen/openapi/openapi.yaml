@@ -1,0 +1,121 @@
+# Generated with protoc-gen-openapi
+# https://github.com/google/gnostic/tree/master/cmd/protoc-gen-openapi
+
+openapi: 3.0.3
+info:
+    title: ControlPlaneService API
+    description: |-
+        Public HTTP endpoints used before a client obtains an access permit.
+         Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
+    version: 0.1.0
+paths:
+    /v1/capabilities:
+        get:
+            tags:
+                - ControlPlaneService
+            description: Lists the public HTTP and push capabilities advertised by the server.
+            operationId: ControlPlaneService_GetCapabilities
+            responses:
+                default:
+                    description: Control plane error
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetCapabilitiesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetCapabilitiesResponse'
+    /v1/health:
+        get:
+            tags:
+                - ControlPlaneService
+            description: |-
+                Reports readiness and server versions. An unavailable server may return HTTP 503
+                 with reason REASON_UNAVAILABLE.
+            operationId: ControlPlaneService_GetHealth
+            responses:
+                default:
+                    description: Control plane error
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetHealthResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetHealthResponse'
+                "503":
+                    description: Control plane unavailable
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+components:
+    schemas:
+        ErrorResponse:
+            type: object
+            properties:
+                code:
+                    type: integer
+                    format: int32
+                reason:
+                    type: string
+                message:
+                    type: string
+                metadata:
+                    type: object
+                    additionalProperties:
+                        type: string
+        GetCapabilitiesResponse:
+            type: object
+            properties:
+                transport:
+                    type: string
+                    description: The request/response transport is "http".
+                push:
+                    type: array
+                    items:
+                        type: string
+                    description: Supported HTTP push modes, advertised as "ws" and "sse".
+                capabilities:
+                    type: array
+                    items:
+                        type: string
+                    description: Public feature identifiers available on this server.
+        GetHealthResponse:
+            type: object
+            properties:
+                ready:
+                    type: boolean
+                componentVersions:
+                    type: object
+                    additionalProperties:
+                        type: string
+                protocolVersion:
+                    type: string
+                serverTime:
+                    type: string
+                    description: The server's current time, serialized as a UTC RFC 3339 timestamp.
+                    format: date-time
+tags:
+    - name: ControlPlaneService

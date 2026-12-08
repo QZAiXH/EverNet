@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+
+// Public HTTP endpoints used before a client obtains an access permit.
+// Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
+service ControlPlaneService {
+  // Reports readiness and server versions. An unavailable server may return HTTP 503
+  // with reason REASON_UNAVAILABLE.
+  rpc GetHealth(GetHealthRequest) returns (GetHealthResponse) {
+    option (google.api.http) = {get: "/v1/health"};
+    option (openapi.v3.operation) = {
+      responses: {
+        response_or_reference: {
+          name: "503"
+          value: {
+            response: {
+              description: "Control plane unavailable"
+              content: {
+                additional_properties: {
+                  name: "application/json"
+                  value: {
+                    schema: {
+                      reference: {_ref: "#/components/schemas/ErrorResponse"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        default: {
+          response: {
+            description: "Control plane error"
+            content: {
+              additional_properties: {
+                name: "application/json"
+                value: {
+                  schema: {
+                    reference: {_ref: "#/components/schemas/ErrorResponse"}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+  }
+
+  // Lists the public HTTP and push capabilities advertised by the server.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse) {
+    option (google.api.http) = {get: "/v1/capabilities"};
+    option (openapi.v3.operation) = {
+      responses: {
+        default: {
+          response: {
+            description: "Control plane error"
+            content: {
+              additional_properties: {
+                name: "application/json"
+                value: {
+                  schema: {
+                    reference: {_ref: "#/components/schemas/ErrorResponse"}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+message GetHealthRequest {}
+
+message GetHealthResponse {
+  bool ready = 1;
+  map<string, string> component_versions = 2;
+  string protocol_version = 3;
+  // The server's current time, serialized as a UTC RFC 3339 timestamp.
+  google.protobuf.Timestamp server_time = 4;
+}
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  // The request/response transport is "http".
+  string transport = 1;
+  // Supported HTTP push modes, advertised as "ws" and "sse".
+  repeated string push = 2;
+  // Public feature identifiers available on this server.
+  repeated string capabilities = 3;
+}
