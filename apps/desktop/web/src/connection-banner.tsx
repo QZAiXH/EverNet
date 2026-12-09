@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
 import type { RefObject } from 'react'
 import type { BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
-import { Button, Status } from './ui'
+import { Button, configurationErrorCopy, Status } from './ui'
 
 async function writeClipboard(text: Promise<string>) {
   if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
@@ -31,8 +31,9 @@ async function writeClipboard(text: Promise<string>) {
   }
 }
 
-export function ConnectionBanner({ state, invalidConfig, retry, bridge, returnFocus }: {
-  state: Exclude<ConnectionState, 'online'>; invalidConfig: boolean; retry(): void; bridge: BootstrapBridge; returnFocus: RefObject<HTMLButtonElement | null>
+export function ConnectionBanner({ state, invalidConfig, serverConfigInvalid, retry, bridge, returnFocus }: {
+  state: Exclude<ConnectionState, 'online'>; invalidConfig: boolean; serverConfigInvalid: boolean; retry(): void
+  bridge: BootstrapBridge; returnFocus: RefObject<HTMLButtonElement | null>
 }) {
   const root = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -58,13 +59,15 @@ export function ConnectionBanner({ state, invalidConfig, retry, bridge, returnFo
   }
 
   const CopyIcon = feedback.startsWith('已复制') ? Check : Copy
+  const description = invalidConfig ? configurationErrorCopy.local :
+    serverConfigInvalid ? configurationErrorCopy.server : connectionCopy[state].description
   return <div ref={root} className="connection-banner" data-state={state}>
     <div className="banner-message" role="status">
-      <Status state={state} label={invalidConfig ? '服务配置异常' : undefined} />
-      <span>{invalidConfig ? '请联系维护人员检查服务配置。' : connectionCopy[state].description}</span>
+      <Status state={state} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} />
+      <span>{description}</span>
     </div>
     <div className="banner-actions">
-      <Button onClick={retry}>重试</Button>
+      {!invalidConfig && <Button onClick={retry}>重试</Button>}
       <span className="copy-action">
         <Button onClick={() => void copy()}><CopyIcon size={13} aria-hidden />复制诊断</Button>
         <span className="copy-feedback" data-visible={Boolean(feedback)} role="status">{feedback}</span>

@@ -193,6 +193,45 @@ describe('独立登录页', () => {
     click('登录')
     expect(bridge.signIn).not.toHaveBeenCalled()
   })
+
+  it.each(['登录', '创建并登录'])('服务端配置异常时拦截%s，重试恢复后允许提交', async (action) => {
+    const bridge = mockBridge({ service: 'error', serverConfigInvalid: true })
+    bridge.retry.mockResolvedValue({ ...ready, serverConfigInvalid: false })
+    render(<App bridge={bridge} />)
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('服务配置异常，请稍后重试', { exact: true })).toBeTruthy()
+    expect(within(screen.getByRole('status')).getByText('服务配置异常', { exact: true })).toBeTruthy()
+    if (action === '创建并登录') click('创建新账号')
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'user' } })
+    const password = screen.getByLabelText('密码')
+    fireEvent.change(password, { target: { value: 'password' } })
+    password.focus()
+    expect(screen.getByRole('button', { name: action }).getAttribute('aria-disabled')).toBe('true')
+    click(action)
+    fireEvent.keyDown(password, { key: 'Enter' })
+    fireEvent.submit(password.closest('form')!)
+    expect(bridge.signIn).not.toHaveBeenCalled()
+    expect(bridge.signUp).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(password)
+
+    const retry = within(alert).getByRole('button', { name: '重试' })
+    expect(retry.getAttribute('type')).toBe('button')
+    fireEvent.click(retry)
+    await screen.findByText('服务已就绪')
+    expect(bridge.retry).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.keyDown(password, { key: 'Enter' })
+    await screen.findByText('暂无会话')
+    if (action === '登录') expect(bridge.signIn).toHaveBeenCalledExactlyOnceWith('user', 'password')
+    else expect(bridge.signUp).toHaveBeenCalledExactlyOnceWith('user', 'password', 'user')
+  })
+
+  it('本地配置非法时提示联系维护人员，隐藏重试', async () => {
+    render(<App bridge={mockBridge({ configuration: 'invalid', serverConfigInvalid: true })} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe('服务配置异常，请联系维护人员。')
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+  })
 })
 
 describe('聊天工作区', () => {
@@ -268,6 +307,42 @@ describe('聊天工作区', () => {
       rustVersion: '0.1.0', appVersion: '0.1.0-s0a', clientVersion: '0.1.0-s0a' })
     click('重试')
     expect(bridge.retry).toHaveBeenCalledTimes(1)
+  })
+
+  it('轮询更新服务配置标志，重试探测期间保留异常和焦点，恢复后焦点回标题栏', async () => {
+    const bridge = mockBridge({ account, service: 'error' })
+    render(<App bridge={bridge} />)
+    await screen.findByText('暂时无法连接服务，请检查网络后重试。')
+
+    const invalid = { ...ready, account, service: 'error', serverConfigInvalid: true } as const
+    bridge.getSnapshot.mockResolvedValueOnce(invalid).mockRejectedValueOnce(new Error('bridge unavailable'))
+    await screen.findByText('服务配置异常，请稍后重试', { exact: true }, { timeout: 2500 })
+    const status = screen.getByRole('button', { name: '联机状态', description: '当前状态：服务配置异常' })
+    fireEvent.click(status)
+    const panel = screen.getByRole('dialog', { name: '联机状态' })
+    expect(within(panel).getByText('服务配置异常', { exact: true })).toBeTruthy()
+    fireEvent.click(within(panel).getByRole('button', { name: '关闭联机状态' }))
+    await waitFor(() => expect(bridge.getSnapshot).toHaveBeenCalledTimes(3), { timeout: 2500 })
+    expect(screen.getByText('服务配置异常，请稍后重试', { exact: true })).toBeTruthy()
+
+    bridge.retry.mockResolvedValue({ ...invalid, checking: true })
+    const retry = screen.getByRole('button', { name: '重试' })
+    retry.focus()
+    await act(async () => fireEvent.click(retry))
+    expect(bridge.retry).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('服务配置异常，请稍后重试', { exact: true })).toBeTruthy()
+    expect(document.activeElement).toBe(retry)
+
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account })
+    await waitFor(() => expect(screen.queryByRole('button', { name: '重试' })).toBeNull(), { timeout: 2500 })
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '空间信息' }))
+  }, 8000)
+
+  it('工作区本地配置非法时仍能复制诊断，隐藏重试', async () => {
+    render(<App bridge={mockBridge({ account, configuration: 'invalid' })} />)
+    expect(await screen.findByText('服务配置异常，请联系维护人员。', { exact: true })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '复制诊断' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
   })
 
   it('消息输入保护 IME 选词与换行，普通 Enter 留下本地草稿', async () => {

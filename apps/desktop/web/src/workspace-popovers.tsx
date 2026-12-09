@@ -75,12 +75,12 @@ function CapsulePopover({ kind, title, description, icon, children, blocked }: {
   </>
 }
 
-export function ConnectionPopover({ connection, latencyMillis, checked, setChecked, blocked }: {
-  connection: ConnectionState; latencyMillis?: number; checked: boolean; setChecked(value: boolean): void; blocked: boolean
+export function ConnectionPopover({ connection, statusLabel = connectionCopy[connection].label, latencyMillis, checked, setChecked, blocked }: {
+  connection: ConnectionState; statusLabel?: string; latencyMillis?: number; checked: boolean; setChecked(value: boolean): void; blocked: boolean
 }) {
-  return <CapsulePopover kind="status" title="联机状态" description={`当前状态：${connectionCopy[connection].label}`} blocked={blocked}
+  return <CapsulePopover kind="status" title="联机状态" description={`当前状态：${statusLabel}`} blocked={blocked}
     icon={<><Activity aria-hidden /><span className="capsule-mark" data-state={connection} aria-hidden /></>}>
-    <div className="popover-row"><span>当前连接</span><Status state={connection} /></div>
+    <div className="popover-row"><span>当前连接</span><Status state={connection} label={statusLabel} /></div>
     {connection === 'online' && latencyMillis !== undefined && <div className="popover-row">
       <span>服务响应耗时</span><strong>{latencyMillis < 1 ? '< 1' : Math.round(latencyMillis)} ms</strong>
     </div>}

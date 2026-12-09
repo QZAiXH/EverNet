@@ -59,6 +59,12 @@ export function submitOnEnter(event: KeyboardEvent<HTMLFormElement>) {
 
 const statusIcons = { online: Diamond, connecting: CircleDashed, offline: TriangleAlert, 'core-error': SquareX }
 
+export const configurationErrorCopy = {
+  label: '服务配置异常',
+  local: '服务配置异常，请联系维护人员。',
+  server: '服务配置异常，请稍后重试',
+}
+
 export function Status({ state, label = connectionCopy[state].label }: { state: ConnectionState; label?: string }) {
   const Icon = statusIcons[state]
   return <span className="connection-status" data-state={state}><Icon size={13} aria-hidden />{label}</span>

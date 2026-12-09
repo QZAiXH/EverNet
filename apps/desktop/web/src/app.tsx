@@ -22,12 +22,18 @@ function readPreferences(): Preferences {
 
 function updateReadiness(previous: Diagnostics, next: Diagnostics): Diagnostics {
   const { checking, localCore, service, configuration, helperUnreaped } = next
+  const serverConfigInvalid = next.serverConfigInvalid === true ? true : undefined
   const version = clientVersion(next.clientVersion)
   const latencyMillis = measuredLatency(next.latencyMillis)
   if (previous.checking === checking && previous.localCore === localCore && previous.service === service &&
       previous.configuration === configuration && previous.helperUnreaped === helperUnreaped &&
+      previous.serverConfigInvalid === serverConfigInvalid &&
       previous.clientVersion === version && previous.latencyMillis === latencyMillis) return previous
-  return { checking, localCore, service, configuration, helperUnreaped, clientVersion: version, latencyMillis }
+  return { checking, localCore, service, configuration, helperUnreaped, serverConfigInvalid, clientVersion: version, latencyMillis }
+}
+
+function unavailableReadiness(previous: Diagnostics): Diagnostics {
+  return previous.configuration === 'invalid' || previous.serverConfigInvalid === true ? previous : unavailable
 }
 
 export function App({ bridge, data }: { bridge: BootstrapBridge; data?: WorkspaceData }) {
@@ -38,6 +44,7 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
   const requests = useRef(0)
   const connection = connectionState(readiness)
   const invalidConfig = readiness.configuration === 'invalid'
+  const serverConfigInvalid = readiness.configuration === 'valid' && readiness.serverConfigInvalid === true
 
   useLayoutEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
@@ -71,7 +78,7 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
           }
         }
       } catch {
-        if (active && id === requests.current) setReadiness(unavailable)
+        if (active && id === requests.current) setReadiness(unavailableReadiness)
       } finally {
         if (active) timer = setTimeout(() => void refresh(), 1000)
       }
@@ -86,7 +93,7 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
       const snapshot = await bridge.retry()
       if (id === requests.current) setReadiness((previous) => updateReadiness(previous, snapshot))
     } catch {
-      if (id === requests.current) setReadiness(unavailable)
+      if (id === requests.current) setReadiness(unavailableReadiness)
     }
   }
 
@@ -96,11 +103,12 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
     }))
   }
 
-  if (!account) return <AuthScreen bridge={bridge} connection={connection} invalidConfig={invalidConfig} retry={() => void retry()}
-    switchTheme={switchTheme} onAuthenticated={(value) => { initialized.current = true; setAccount(value) }} />
+  if (!account) return <AuthScreen bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+    serverConfigInvalid={serverConfigInvalid} retry={() => void retry()} switchTheme={switchTheme}
+    onAuthenticated={(value) => { initialized.current = true; setAccount(value) }} />
 
   return <Workspace account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
-    clientVersion={clientVersion(readiness.clientVersion)} latencyMillis={readiness.latencyMillis}
+    serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)} latencyMillis={readiness.latencyMillis}
     retry={() => void retry()} preferences={preferences} setPreferences={setPreferences}
     signOut={async () => { await bridge.signOut(); setAccount(null) }} />
 }

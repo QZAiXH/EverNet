@@ -2,10 +2,10 @@ import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
 import type { Account, BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
-import { Button, Field, MountainMark, Status, submitOnEnter } from './ui'
+import { Button, configurationErrorCopy, Field, MountainMark, Status, submitOnEnter } from './ui'
 
-export function AuthScreen({ connection, invalidConfig, switchTheme, bridge, retry, onAuthenticated }: {
-  connection: ConnectionState; invalidConfig: boolean; switchTheme(): void; bridge: BootstrapBridge
+export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, switchTheme, bridge, retry, onAuthenticated }: {
+  connection: ConnectionState; invalidConfig: boolean; serverConfigInvalid: boolean; switchTheme(): void; bridge: BootstrapBridge
   retry(): void; onAuthenticated(account: Account): void
 }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login')
@@ -14,8 +14,9 @@ export function AuthScreen({ connection, invalidConfig, switchTheme, bridge, ret
   const [pending, setPending] = useState(false)
   const submitting = useRef(false)
   const signup = mode === 'signup'
-  const canSubmit = !invalidConfig && connection === 'online'
-  const blocking = invalidConfig ? '服务配置异常，请联系维护人员。' : connectionCopy[connection].loginError
+  const canSubmit = !invalidConfig && !serverConfigInvalid && connection === 'online'
+  const blocking = invalidConfig ? configurationErrorCopy.local :
+    serverConfigInvalid ? configurationErrorCopy.server : connectionCopy[connection].loginError
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -77,7 +78,7 @@ export function AuthScreen({ connection, invalidConfig, switchTheme, bridge, ret
         <span className="sr-only" aria-live="polite">{Object.values(errors).filter(Boolean).join('。')}</span>
       </form>
       <footer className="welcome-foot">
-        <span role="status"><Status state={connection} label={invalidConfig ? '服务配置异常' : undefined} /></span>
+        <span role="status"><Status state={connection} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} /></span>
         <Button variant="link" disabled={pending} onClick={() => {
           setMode(signup ? 'login' : 'signup')
           setErrors({})

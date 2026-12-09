@@ -5,7 +5,7 @@ import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab
 import { ConnectionBanner } from './connection-banner'
 import { Settings } from './settings'
 import type { SettingsTab, SignOutStatus } from './settings'
-import { Button, Dialog, MountainMark, Status, Tabs, submitOnEnter } from './ui'
+import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, submitOnEnter } from './ui'
 import { QuickJump, SpaceDialog } from './workspace-dialogs'
 import { ConnectionPopover, TransfersPopover } from './workspace-popovers'
 
@@ -16,11 +16,13 @@ type Modal = 'settings' | 'quick' | 'space'
 const drawerWidth = 1080
 const compactWidth = 420
 
-export function Workspace({ account, connection, invalidConfig, bridge, retry, preferences, setPreferences, signOut, clientVersion, latencyMillis,
-  data = emptyWorkspace }: {
-  account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; invalidConfig: boolean; bridge: BootstrapBridge; retry(): void
+export function Workspace({ account, connection, invalidConfig, serverConfigInvalid, bridge, retry, preferences, setPreferences, signOut,
+  clientVersion, latencyMillis, data = emptyWorkspace }: {
+  account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; invalidConfig: boolean
+  serverConfigInvalid: boolean; bridge: BootstrapBridge; retry(): void
   preferences: Preferences; setPreferences(value: Preferences): void; signOut(): Promise<void>; data?: WorkspaceData
 }) {
+  const statusLabel = invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined
   const [selection, setSelection] = useState<Selection>({ mode: 'space' })
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState<DrawerTab | null>(null)
@@ -200,7 +202,7 @@ export function Workspace({ account, connection, invalidConfig, bridge, retry, p
           <Button className="rail-add rail-tip" variant="icon" aria-label="创建或加入空间" data-tip="创建或加入空间"
             onClick={(event) => openModal('space', event.currentTarget)}><Plus aria-hidden /></Button>
           <div className="rail-capsules">
-            <ConnectionPopover connection={connection} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
+            <ConnectionPopover connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
             <TransfersPopover tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
@@ -239,8 +241,8 @@ export function Workspace({ account, connection, invalidConfig, bridge, retry, p
               <PanelRight aria-hidden />{dm ? '联机与文件' : '空间信息'}
             </Button>
           </header>
-          {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} retry={retry} bridge={bridge}
-            returnFocus={drawerToggle} />}
+          {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig}
+            serverConfigInvalid={serverConfigInvalid} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           {conversation?.messages?.length ? <ol className="message-list" aria-label="聊天消息">
             {conversation.messages.map((message) => <li key={message.id}>
               <div><strong>{message.author}</strong>{message.time && <span>{message.time}</span>}</div>
@@ -256,10 +258,12 @@ export function Workspace({ account, connection, invalidConfig, bridge, retry, p
         </main>
       </div>
       {visibleDrawer && (overlay ? <Dialog title={dm ? '联机与文件' : '空间信息'} className="drawer-overlay drawer-container" onClose={closeDrawer}>
-        <div id="context-drawer"><DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []} files={files} connection={connection} /></div>
+        <div id="context-drawer"><DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
+          files={files} connection={connection} statusLabel={statusLabel} /></div>
       </Dialog> : <aside id="context-drawer" className="context-drawer drawer-container" aria-label={dm ? '联机与文件' : '空间信息'}>
         <header><h2>{dm ? '联机与文件' : '空间信息'}</h2><Button variant="icon" aria-label="关闭抽屉" onClick={closeDrawer}><X aria-hidden /></Button></header>
-        <DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []} files={files} connection={connection} />
+        <DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
+          files={files} connection={connection} statusLabel={statusLabel} />
       </aside>)}
     </div>
     {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
@@ -270,8 +274,8 @@ export function Workspace({ account, connection, invalidConfig, bridge, retry, p
   </div>
 }
 
-function DrawerPanels({ dm, tab, setTab, members, files, connection }: {
-  dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; files: SharedFile[]; connection: ConnectionState
+function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel }: {
+  dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; files: SharedFile[]; connection: ConnectionState; statusLabel?: string
 }) {
   return <Tabs.Root className="drawer-tabs" value={tab} onValueChange={(value) => setTab(value as DrawerTab)}>
     <Tabs.List className="horizontal-tabs" aria-label="会话详情">
@@ -280,7 +284,7 @@ function DrawerPanels({ dm, tab, setTab, members, files, connection }: {
       {!dm && <Tabs.Trigger value="members" data-initial-focus={tab === 'members' ? '' : undefined}>成员</Tabs.Trigger>}
     </Tabs.List>
     <Tabs.Content className="drawer-panel" value="services">
-      <Status state={connection} /><p>暂无联机服务</p>
+      <Status state={connection} label={statusLabel} /><p>暂无联机服务</p>
     </Tabs.Content>
     <Tabs.Content className="drawer-panel" value="files">
       {files.length ? <ul className="file-list">{files.map((file) => <li key={file.id}>

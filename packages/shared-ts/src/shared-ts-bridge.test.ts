@@ -11,6 +11,9 @@ const cases: [Partial<Readiness>, ConnectionState][] = [
   [{ service: 'unconfigured' }, 'connecting'],
   [{ localCore: 'unconfigured' }, 'connecting'],
   [{ checking: true }, 'connecting'],
+  [{ serverConfigInvalid: true }, 'offline'],
+  [{ serverConfigInvalid: true, checking: true, helperUnreaped: true }, 'offline'],
+  [{ serverConfigInvalid: false }, 'online'],
   [{ helperUnreaped: true, checking: true }, 'core-error'],
   [{ localCore: 'error', service: 'degraded' }, 'core-error'],
   [{ configuration: 'invalid', localCore: 'error' }, 'offline'],
@@ -34,5 +37,15 @@ describe('共享桥接状态', () => {
     const unsafe = { ...ready, localCore: 'secret', configuration: 'secret', rustVersion: '0.1.0\n' } as unknown as Diagnostics
     expect(JSON.parse(formatDiagnostics(unsafe))).toEqual({ checking: false, localCore: 'unconfigured',
       service: 'healthy', configuration: 'invalid', connectionState: 'offline', appVersion: '0.1.0-s0a', clientVersion: '0.1.0-s0a' })
+  })
+
+  it.each([true, false, 'https://private.example/matrix'])('复制诊断只保留严格为 true 的服务配置异常标志（%j）', (flag) => {
+    const unsafe = { ...ready, serverConfigInvalid: flag, defaultHomeserverUrl: 'https://private.example/matrix',
+      serverDisplayName: 'private name', accountRecoveryGuidance: 'private guidance',
+      diagnosticsText: 'private diagnostics' } as Diagnostics
+    expect(JSON.parse(formatDiagnostics(unsafe))).toEqual({
+      ...ready, connectionState: flag === true ? 'offline' : 'online',
+      appVersion: '0.1.0-s0a', clientVersion: '0.1.0-s0a', ...(flag === true ? { serverConfigInvalid: true } : {}),
+    })
   })
 })

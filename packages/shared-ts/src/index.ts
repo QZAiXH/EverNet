@@ -7,6 +7,7 @@ export interface Readiness {
   service: ProbeStatus
   configuration: 'valid' | 'invalid'
   helperUnreaped?: boolean
+  serverConfigInvalid?: boolean
 }
 
 export interface Snapshot extends Diagnostics {
@@ -98,7 +99,7 @@ export interface Preferences {
 }
 
 export function connectionState(readiness: Readiness): ConnectionState {
-  if (readiness.configuration !== 'valid') return 'offline'
+  if (readiness.configuration !== 'valid' || readiness.serverConfigInvalid === true) return 'offline'
   if (readiness.helperUnreaped === true) return 'core-error'
   if (readiness.checking) return 'connecting'
   if (readiness.localCore === 'error' || readiness.localCore === 'degraded') return 'core-error'
@@ -152,6 +153,7 @@ export function formatDiagnostics(diagnostics: Diagnostics): string {
     service: safeStatus(diagnostics.service),
     configuration: diagnostics.configuration === 'valid' ? 'valid' : 'invalid',
     helperUnreaped: diagnostics.helperUnreaped === true ? true : undefined,
+    serverConfigInvalid: diagnostics.serverConfigInvalid === true ? true : undefined,
   }
   const state = connectionState(summary)
   const componentVersions: Record<string, string> = {}

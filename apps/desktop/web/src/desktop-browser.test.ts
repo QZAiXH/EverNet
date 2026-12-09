@@ -21,6 +21,7 @@ declare global {
     browserFixture: {
       setReadiness(value: Partial<Readiness>): void
       signInCalls: number
+      signUpCalls: number
       retryCalls: number
       rejectSignOut?: () => void
       resolveSignOut?: () => void
@@ -128,6 +129,7 @@ afterAll(async () => {
 
 async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
+  readiness?: Partial<Readiness>
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -135,15 +137,17 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const snapshot: Snapshot = {
         checking: false, configuration: 'valid', localCore: 'healthy',
         service: offline ? 'degraded' : 'healthy', latencyMillis: 8, account: loggedOut ? null : { displayName: '浏览器测试账号' },
+        ...readiness,
       }
       window.browserFixture = {
         setReadiness: (value) => { Object.assign(snapshot, value) },
         signInCalls: 0,
+        signUpCalls: 0,
         retryCalls: 0,
         signOutCalls: 0,
       }
@@ -155,13 +159,19 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 return { ...snapshot }
               case 'BootstrapBridge.Retry':
                 window.browserFixture.retryCalls += 1
-                if (recoverOnRetry) snapshot.service = 'healthy'
+                if (recoverOnRetry) {
+                  snapshot.service = 'healthy'
+                  delete snapshot.serverConfigInvalid
+                }
                 return { ...snapshot }
               case 'BootstrapBridge.SignIn':
                 window.browserFixture.signInCalls += 1
                 if (args[0] !== 'browser-fixture' || args[1] !== 's0a-test-only') throw new Error('Unexpected sign-in input')
                 snapshot.account = { displayName: '浏览器测试账号' }
                 return snapshot.account
+              case 'BootstrapBridge.SignUp':
+                window.browserFixture.signUpCalls += 1
+                throw new Error('Unexpected sign-up call')
               case 'BootstrapBridge.GetSanitizedDiagnostics':
                 return { ...snapshot, rustVersion: '0.1.0', diagnosticsText: 'raw browser fixture',
                   componentVersions: { protocol: '0.1.0', extraFixture: '9.9.9' } }
@@ -183,6 +193,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
     }, {
       offline: options.offline, loggedOut: options.loggedOut,
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
+      readiness: options.readiness,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -309,6 +320,41 @@ it('登录页断网时阻断键盘和点击提交，重试恢复后允许登录'
   }, { loggedOut: true, offline: true, recoverOnRetry: true })
 })
 
+it('登录页服务配置异常时阻断登录和注册，键盘重试后恢复登录', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const alert = page.getByRole('alert')
+    await alert.getByText('服务配置异常，请稍后重试', { exact: true }).waitFor()
+    expect(await page.getByRole('status').getByText('服务配置异常', { exact: true }).isVisible()).toBe(true)
+    const password = page.getByLabel('密码')
+    await page.getByLabel('用户名').fill('browser-fixture')
+    for (const action of ['登录', '创建并登录']) {
+      if (action === '创建并登录') await page.getByRole('button', { name: '创建新账号' }).click()
+      await password.fill('s0a-test-only')
+      const submit = page.getByRole('button', { name: action, exact: true })
+      expect(await submit.isDisabled()).toBe(true)
+      await password.press('Enter')
+      await submit.click({ force: true })
+    }
+    expect(await page.evaluate(() => [window.browserFixture.signInCalls, window.browserFixture.signUpCalls])).toEqual([0, 0])
+    expect(await page.getByLabel(/Homeserver/i).count()).toBe(0)
+
+    await page.getByRole('button', { name: '已有账号？去登录' }).click()
+    await password.fill('s0a-test-only')
+    await page.getByRole('button', { name: '切换深浅色' }).focus()
+    await page.keyboard.press('Tab')
+    const retry = alert.getByRole('button', { name: '重试' })
+    await expectFocus(retry)
+    expect(await retry.getAttribute('type')).toBe('button')
+    await page.keyboard.press('Space')
+    await page.getByText('服务已就绪').waitFor()
+    await alert.waitFor({ state: 'detached' })
+    expect(await page.evaluate(() => [window.browserFixture.retryCalls, window.browserFixture.signInCalls])).toEqual([1, 0])
+    await password.press('Enter')
+    await page.getByRole('heading', { name: '暂无会话' }).waitFor()
+    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
+  }, { loggedOut: true, readiness: { service: 'error', serverConfigInvalid: true }, recoverOnRetry: true })
+})
+
 it('Chromium 的中文合成确认和 229 回车保留草稿，普通回车提交', async () => {
   await withDesktop({ width: 1080, height: 720 }, async (page) => {
     const input = page.getByRole('textbox', { name: '消息' })
@@ -404,6 +450,28 @@ it('异常静默横幅用 Chromium 剪贴板复制脱敏诊断，重试成功后
     expect(await page.evaluate(() => window.browserFixture.retryCalls)).toBe(1)
     await expectFocus(page.getByRole('button', { name: '空间信息' }))
   }, { offline: true, recoverOnRetry: true })
+})
+
+it('工作区轮询显示服务配置异常，点击重试后收起横幅并归还焦点', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const warning = page.getByText('服务配置异常，请稍后重试', { exact: true })
+    await page.getByText('暂时无法连接服务，请检查网络后重试。', { exact: true }).waitFor()
+    await page.evaluate(() => window.browserFixture.setReadiness({ serverConfigInvalid: true }))
+    await warning.waitFor()
+    const banner = page.locator('.connection-banner')
+    expect(await banner.getByText('服务配置异常', { exact: true }).isVisible()).toBe(true)
+    expect(await banner.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+    const capsule = page.getByRole('button', { name: '联机状态' })
+    await capsule.click()
+    const panel = page.getByRole('dialog', { name: '联机状态' })
+    expect(await panel.getByText('服务配置异常', { exact: true }).isVisible()).toBe(true)
+    await page.keyboard.press('Escape')
+    await expectFocus(capsule)
+    await banner.getByRole('button', { name: '重试' }).click()
+    await warning.waitFor({ state: 'detached' })
+    expect(await page.evaluate(() => window.browserFixture.retryCalls)).toBe(1)
+    await expectFocus(page.getByRole('button', { name: '空间信息' }))
+  }, { readiness: { service: 'error' }, recoverOnRetry: true })
 })
 
 it('左下角三胶囊纵向排列，联机和传输用原生 Popover，设置用居中模态', async () => {
