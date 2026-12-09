@@ -129,26 +129,26 @@ func (x *GetHealthResponse) GetServerTime() *timestamppb.Timestamp {
 	return nil
 }
 
-type GetCapabilitiesRequest struct {
+type GetBootstrapRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetCapabilitiesRequest) Reset() {
-	*x = GetCapabilitiesRequest{}
+func (x *GetBootstrapRequest) Reset() {
+	*x = GetBootstrapRequest{}
 	mi := &file_evernet_v1_control_plane_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetCapabilitiesRequest) String() string {
+func (x *GetBootstrapRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetCapabilitiesRequest) ProtoMessage() {}
+func (*GetBootstrapRequest) ProtoMessage() {}
 
-func (x *GetCapabilitiesRequest) ProtoReflect() protoreflect.Message {
+func (x *GetBootstrapRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_evernet_v1_control_plane_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -160,37 +160,43 @@ func (x *GetCapabilitiesRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetCapabilitiesRequest.ProtoReflect.Descriptor instead.
-func (*GetCapabilitiesRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetBootstrapRequest.ProtoReflect.Descriptor instead.
+func (*GetBootstrapRequest) Descriptor() ([]byte, []int) {
 	return file_evernet_v1_control_plane_proto_rawDescGZIP(), []int{2}
 }
 
-type GetCapabilitiesResponse struct {
+type GetBootstrapResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The request/response transport is "http".
 	Transport string `protobuf:"bytes,1,opt,name=transport,proto3" json:"transport,omitempty"`
 	// Supported HTTP push modes, advertised as "ws" and "sse".
 	Push []string `protobuf:"bytes,2,rep,name=push,proto3" json:"push,omitempty"`
 	// Public feature identifiers available on this server.
-	Capabilities  []string `protobuf:"bytes,3,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Capabilities []string `protobuf:"bytes,3,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
+	// The recommended Matrix homeserver URL. This may be empty.
+	DefaultHomeserverUrl string `protobuf:"bytes,4,opt,name=default_homeserver_url,json=defaultHomeserverUrl,proto3" json:"default_homeserver_url,omitempty"`
+	// The display name of the control-plane service.
+	ServerDisplayName string `protobuf:"bytes,5,opt,name=server_display_name,json=serverDisplayName,proto3" json:"server_display_name,omitempty"`
+	// Instructions for recovering an account with this service.
+	AccountRecoveryGuidance string `protobuf:"bytes,6,opt,name=account_recovery_guidance,json=accountRecoveryGuidance,proto3" json:"account_recovery_guidance,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
-func (x *GetCapabilitiesResponse) Reset() {
-	*x = GetCapabilitiesResponse{}
+func (x *GetBootstrapResponse) Reset() {
+	*x = GetBootstrapResponse{}
 	mi := &file_evernet_v1_control_plane_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetCapabilitiesResponse) String() string {
+func (x *GetBootstrapResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetCapabilitiesResponse) ProtoMessage() {}
+func (*GetBootstrapResponse) ProtoMessage() {}
 
-func (x *GetCapabilitiesResponse) ProtoReflect() protoreflect.Message {
+func (x *GetBootstrapResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_evernet_v1_control_plane_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -202,30 +208,51 @@ func (x *GetCapabilitiesResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetCapabilitiesResponse.ProtoReflect.Descriptor instead.
-func (*GetCapabilitiesResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetBootstrapResponse.ProtoReflect.Descriptor instead.
+func (*GetBootstrapResponse) Descriptor() ([]byte, []int) {
 	return file_evernet_v1_control_plane_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *GetCapabilitiesResponse) GetTransport() string {
+func (x *GetBootstrapResponse) GetTransport() string {
 	if x != nil {
 		return x.Transport
 	}
 	return ""
 }
 
-func (x *GetCapabilitiesResponse) GetPush() []string {
+func (x *GetBootstrapResponse) GetPush() []string {
 	if x != nil {
 		return x.Push
 	}
 	return nil
 }
 
-func (x *GetCapabilitiesResponse) GetCapabilities() []string {
+func (x *GetBootstrapResponse) GetCapabilities() []string {
 	if x != nil {
 		return x.Capabilities
 	}
 	return nil
+}
+
+func (x *GetBootstrapResponse) GetDefaultHomeserverUrl() string {
+	if x != nil {
+		return x.DefaultHomeserverUrl
+	}
+	return ""
+}
+
+func (x *GetBootstrapResponse) GetServerDisplayName() string {
+	if x != nil {
+		return x.ServerDisplayName
+	}
+	return ""
+}
+
+func (x *GetBootstrapResponse) GetAccountRecoveryGuidance() string {
+	if x != nil {
+		return x.AccountRecoveryGuidance
+	}
+	return ""
 }
 
 var File_evernet_v1_control_plane_proto protoreflect.FileDescriptor
@@ -243,12 +270,15 @@ const file_evernet_v1_control_plane_proto_rawDesc = "" +
 	"serverTime\x1aD\n" +
 	"\x16ComponentVersionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x18\n" +
-	"\x16GetCapabilitiesRequest\"o\n" +
-	"\x17GetCapabilitiesResponse\x12\x1c\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x15\n" +
+	"\x13GetBootstrapRequest\"\x8e\x02\n" +
+	"\x14GetBootstrapResponse\x12\x1c\n" +
 	"\ttransport\x18\x01 \x01(\tR\ttransport\x12\x12\n" +
 	"\x04push\x18\x02 \x03(\tR\x04push\x12\"\n" +
-	"\fcapabilities\x18\x03 \x03(\tR\fcapabilities2\x90\x04\n" +
+	"\fcapabilities\x18\x03 \x03(\tR\fcapabilities\x124\n" +
+	"\x16default_homeserver_url\x18\x04 \x01(\tR\x14defaultHomeserverUrl\x12.\n" +
+	"\x13server_display_name\x18\x05 \x01(\tR\x11serverDisplayName\x12:\n" +
+	"\x19account_recovery_guidance\x18\x06 \x01(\tR\x17accountRecoveryGuidance2\x84\x04\n" +
 	"\x13ControlPlaneService\x12\xa3\x02\n" +
 	"\tGetHealth\x12\x1c.evernet.v1.GetHealthRequest\x1a\x1d.evernet.v1.GetHealthResponse\"\xd8\x01\xbaG\xc2\x01B\xbf\x01\n" +
 	"W\n" +
@@ -265,15 +295,15 @@ const file_evernet_v1_control_plane_proto_rawDesc = "" +
 	"\x10application/json\x12(\n" +
 	"&\x12$\n" +
 	"\"#/components/schemas/ErrorResponse\x82\xd3\xe4\x93\x02\f\x12\n" +
-	"/v1/health\x12\xd2\x01\n" +
-	"\x0fGetCapabilities\x12\".evernet.v1.GetCapabilitiesRequest\x1a#.evernet.v1.GetCapabilitiesResponse\"v\xbaG[BY\n" +
+	"/v1/health\x12\xc6\x01\n" +
+	"\fGetBootstrap\x12\x1f.evernet.v1.GetBootstrapRequest\x1a .evernet.v1.GetBootstrapResponse\"s\xbaG[BY\n" +
 	"W\n" +
 	"U\n" +
 	"\x13Control plane error\x1a>\n" +
 	"<\n" +
 	"\x10application/json\x12(\n" +
 	"&\x12$\n" +
-	"\"#/components/schemas/ErrorResponse\x82\xd3\xe4\x93\x02\x12\x12\x10/v1/capabilitiesB9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	"\"#/components/schemas/ErrorResponse\x82\xd3\xe4\x93\x02\x0f\x12\r/v1/bootstrapB9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_control_plane_proto_rawDescOnce sync.Once
@@ -289,20 +319,20 @@ func file_evernet_v1_control_plane_proto_rawDescGZIP() []byte {
 
 var file_evernet_v1_control_plane_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_evernet_v1_control_plane_proto_goTypes = []any{
-	(*GetHealthRequest)(nil),        // 0: evernet.v1.GetHealthRequest
-	(*GetHealthResponse)(nil),       // 1: evernet.v1.GetHealthResponse
-	(*GetCapabilitiesRequest)(nil),  // 2: evernet.v1.GetCapabilitiesRequest
-	(*GetCapabilitiesResponse)(nil), // 3: evernet.v1.GetCapabilitiesResponse
-	nil,                             // 4: evernet.v1.GetHealthResponse.ComponentVersionsEntry
-	(*timestamppb.Timestamp)(nil),   // 5: google.protobuf.Timestamp
+	(*GetHealthRequest)(nil),      // 0: evernet.v1.GetHealthRequest
+	(*GetHealthResponse)(nil),     // 1: evernet.v1.GetHealthResponse
+	(*GetBootstrapRequest)(nil),   // 2: evernet.v1.GetBootstrapRequest
+	(*GetBootstrapResponse)(nil),  // 3: evernet.v1.GetBootstrapResponse
+	nil,                           // 4: evernet.v1.GetHealthResponse.ComponentVersionsEntry
+	(*timestamppb.Timestamp)(nil), // 5: google.protobuf.Timestamp
 }
 var file_evernet_v1_control_plane_proto_depIdxs = []int32{
 	4, // 0: evernet.v1.GetHealthResponse.component_versions:type_name -> evernet.v1.GetHealthResponse.ComponentVersionsEntry
 	5, // 1: evernet.v1.GetHealthResponse.server_time:type_name -> google.protobuf.Timestamp
 	0, // 2: evernet.v1.ControlPlaneService.GetHealth:input_type -> evernet.v1.GetHealthRequest
-	2, // 3: evernet.v1.ControlPlaneService.GetCapabilities:input_type -> evernet.v1.GetCapabilitiesRequest
+	2, // 3: evernet.v1.ControlPlaneService.GetBootstrap:input_type -> evernet.v1.GetBootstrapRequest
 	1, // 4: evernet.v1.ControlPlaneService.GetHealth:output_type -> evernet.v1.GetHealthResponse
-	3, // 5: evernet.v1.ControlPlaneService.GetCapabilities:output_type -> evernet.v1.GetCapabilitiesResponse
+	3, // 5: evernet.v1.ControlPlaneService.GetBootstrap:output_type -> evernet.v1.GetBootstrapResponse
 	4, // [4:6] is the sub-list for method output_type
 	2, // [2:4] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name

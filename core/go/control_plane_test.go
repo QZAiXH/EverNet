@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	healthJSON       = `{"ready":true,"protocolVersion":"0.1.0","componentVersions":{"control-plane":"0.1.2","untrustedKey":"1.2.3","gateway":"/private/token"},"serverTime":"2026-12-07T01:02:03Z"}`
-	capabilitiesJSON = `{"transport":"http","push":["ws","sse"],"capabilities":["health"]}`
-	unavailableJSON  = `{"code":503,"reason":"REASON_UNAVAILABLE","message":"retry later","metadata":{"private":"secret-token"}}`
+	healthJSON         = `{"ready":true,"protocolVersion":"0.2.0","componentVersions":{"control-plane":"0.1.2","untrustedKey":"1.2.3","gateway":"/private/token"},"serverTime":"2026-12-07T01:02:03Z"}`
+	bootstrapJSON      = `{"transport":"http","push":["ws","sse"],"capabilities":["health"],"defaultHomeserverUrl":"https://matrix.example","serverDisplayName":"EverNet","accountRecoveryGuidance":"Contact support"}`
+	missingDefaultJSON = `{"transport":"http","push":["ws","sse"],"defaultHomeserverUrl":""}`
+	invalidDefaultJSON = `{"transport":"http","push":["ws","sse"],"defaultHomeserverUrl":"https://user:secret-token@matrix.example"}`
+	unavailableJSON    = `{"code":503,"reason":"REASON_UNAVAILABLE","message":"retry later","metadata":{"private":"secret-token"}}`
 )
 
 func TestControlPlaneDecodesFrozenHTTPContract(t *testing.T) {
@@ -29,8 +31,8 @@ func TestControlPlaneDecodesFrozenHTTPContract(t *testing.T) {
 		switch r.URL.EscapedPath() {
 		case "/api%20v1/v1/health":
 			fmt.Fprintln(w, healthJSON)
-		case "/api%20v1/v1/capabilities":
-			fmt.Fprintln(w, capabilitiesJSON)
+		case "/api%20v1/v1/bootstrap":
+			fmt.Fprintln(w, bootstrapJSON)
 		default:
 			http.NotFound(w, r)
 		}
@@ -42,13 +44,15 @@ func TestControlPlaneDecodesFrozenHTTPContract(t *testing.T) {
 	}
 	defer client.Close()
 	health, err := client.Health(t.Context())
-	if err != nil || !health.GetReady() || health.GetComponentVersions()["control-plane"] != "0.1.2" ||
+	if err != nil || !health.GetReady() || health.GetProtocolVersion() != "0.2.0" || health.GetComponentVersions()["control-plane"] != "0.1.2" ||
 		health.GetServerTime().AsTime().Format(time.RFC3339) != "2026-12-07T01:02:03Z" {
 		t.Fatalf("health = %v, %v", health, err)
 	}
-	capabilities, err := client.Capabilities(t.Context())
-	if err != nil || capabilities.GetTransport() != "http" || len(capabilities.GetPush()) != 2 {
-		t.Fatalf("capabilities = %v, %v", capabilities, err)
+	bootstrap, err := client.Bootstrap(t.Context())
+	if err != nil || bootstrap.GetTransport() != "http" || strings.Join(bootstrap.GetPush(), ",") != "ws,sse" ||
+		strings.Join(bootstrap.GetCapabilities(), ",") != "health" || bootstrap.GetDefaultHomeserverUrl() != "https://matrix.example" ||
+		bootstrap.GetServerDisplayName() != "EverNet" || bootstrap.GetAccountRecoveryGuidance() != "Contact support" {
+		t.Fatalf("bootstrap = %v, %v", bootstrap, err)
 	}
 }
 
@@ -63,7 +67,7 @@ func TestControlPlaneClassifiesHTTPFailures(t *testing.T) {
 		{"unavailable", 503, unavailableJSON, core.HTTPStatus},
 		{"redirect", 302, "", core.HTTPRedirect},
 		{"invalid_json", 200, `{"ready":`, core.HTTPInvalidResponse},
-		{"missing_health_shape", 200, capabilitiesJSON, core.HTTPInvalidResponse},
+		{"missing_health_shape", 200, bootstrapJSON, core.HTTPInvalidResponse},
 		{"oversized", 200, strings.Repeat(" ", 128*1024), core.HTTPInvalidResponse},
 		{"non_json_error_status", 502, `<html>secret-token</html>`, core.HTTPStatus},
 	} {
@@ -95,6 +99,30 @@ func TestControlPlaneClassifiesHTTPFailures(t *testing.T) {
 			}
 		})
 	}
+	t.Run("invalid_default_homeserver", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/bootstrap" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, invalidDefaultJSON)
+		}))
+		defer server.Close()
+		client, err := core.NewControlPlaneClient(server.URL, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_, err = client.Bootstrap(t.Context())
+		var failure *core.HTTPError
+		if !errors.As(err, &failure) || failure.Kind != core.HTTPInvalidBootstrapConfig ||
+			failure.StatusCode != http.StatusOK || failure.Reason != "invalid_default_homeserver_url" {
+			t.Fatalf("invalid default failure = %#v (%v)", failure, err)
+		}
+		if strings.Contains(err.Error(), "secret-token") {
+			t.Fatal("error exposed the invalid default URL")
+		}
+	})
 }
 
 func TestControlPlaneRespectsTimeoutAndCancellationDuringBodyRead(t *testing.T) {

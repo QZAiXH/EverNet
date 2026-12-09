@@ -20,17 +20,19 @@ const maxHTTPBodyBytes = 64 * 1024
 type HTTPErrorKind string
 
 const (
-	HTTPInvalidURL               HTTPErrorKind = "invalid_url"
-	HTTPRedirect                 HTTPErrorKind = "redirect_rejected"
-	HTTPTimeout                  HTTPErrorKind = "timeout"
-	HTTPCanceled                 HTTPErrorKind = "canceled"
-	HTTPNetwork                  HTTPErrorKind = "network_unreachable"
-	HTTPStatus                   HTTPErrorKind = "http_error"
-	HTTPInvalidResponse          HTTPErrorKind = "invalid_response"
-	HTTPLoopbackRequired         HTTPErrorKind = "loopback_required"
-	HTTPUnexpectedProtocol       HTTPErrorKind = "unexpected_protocol"
-	HTTPIncompatibleCapabilities HTTPErrorKind = "incompatible_capabilities"
+	HTTPInvalidURL             HTTPErrorKind = "invalid_url"
+	HTTPRedirect               HTTPErrorKind = "redirect_rejected"
+	HTTPTimeout                HTTPErrorKind = "timeout"
+	HTTPCanceled               HTTPErrorKind = "canceled"
+	HTTPNetwork                HTTPErrorKind = "network_unreachable"
+	HTTPStatus                 HTTPErrorKind = "http_error"
+	HTTPInvalidResponse        HTTPErrorKind = "invalid_response"
+	HTTPLoopbackRequired       HTTPErrorKind = "loopback_required"
+	HTTPUnexpectedProtocol     HTTPErrorKind = "unexpected_protocol"
+	HTTPInvalidBootstrapConfig HTTPErrorKind = "invalid_bootstrap_config"
 )
+
+const invalidDefaultHomeserverReason = "invalid_default_homeserver_url"
 
 var errNonLoopbackAddress = errors.New("plain HTTP requires all addresses to be loopback")
 
@@ -47,7 +49,7 @@ type HTTPError struct {
 func (e *HTTPError) Error() string { return "control plane: " + string(e.Kind) }
 func (e *HTTPError) Unwrap() error { return e.cause }
 
-// ControlPlaneClient probes only the frozen HTTP health and capabilities routes.
+// ControlPlaneClient probes the public HTTP health and bootstrap routes.
 type ControlPlaneClient struct {
 	baseURL   string
 	transport *http.Transport
@@ -151,18 +153,25 @@ func (c *ControlPlaneClient) Health(ctx context.Context) (*v1.GetHealthResponse,
 	return &result, nil
 }
 
-func (c *ControlPlaneClient) Capabilities(ctx context.Context) (*v1.GetCapabilitiesResponse, error) {
-	var result v1.GetCapabilitiesResponse
-	if err := c.get(ctx, "/v1/capabilities", &result); err != nil {
+func (c *ControlPlaneClient) Bootstrap(ctx context.Context) (*v1.GetBootstrapResponse, error) {
+	return c.bootstrap(ctx, false)
+}
+
+func (c *ControlPlaneClient) bootstrap(ctx context.Context, hasCustomHomeserver bool) (*v1.GetBootstrapResponse, error) {
+	var result v1.GetBootstrapResponse
+	if err := c.get(ctx, "/v1/bootstrap", &result); err != nil {
 		return nil, err
 	}
 	if reason := capabilitiesMismatch(&result); reason != "" {
-		return nil, &HTTPError{Kind: HTTPIncompatibleCapabilities, StatusCode: http.StatusOK, Reason: reason}
+		return nil, &HTTPError{Kind: HTTPInvalidBootstrapConfig, StatusCode: http.StatusOK, Reason: reason}
+	}
+	if endpoint := result.GetDefaultHomeserverUrl(); !hasCustomHomeserver && endpoint != "" && ValidateBootstrapURL(endpoint) != nil {
+		return nil, &HTTPError{Kind: HTTPInvalidBootstrapConfig, StatusCode: http.StatusOK, Reason: invalidDefaultHomeserverReason}
 	}
 	return &result, nil
 }
 
-func capabilitiesMismatch(response *v1.GetCapabilitiesResponse) string {
+func capabilitiesMismatch(response *v1.GetBootstrapResponse) string {
 	if response.GetTransport() != "http" {
 		return "unsupported_transport"
 	}

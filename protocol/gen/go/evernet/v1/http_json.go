@@ -17,12 +17,12 @@ func (m *GetHealthResponse) UnmarshalJSON(data []byte) error {
 	return unmarshalHTTPJSON.Unmarshal(data, m)
 }
 
-// MarshalJSON keeps empty lists as arrays for HTTP clients.
-func (m *GetCapabilitiesResponse) MarshalJSON() ([]byte, error) {
+// MarshalJSON preserves empty strings and lists for HTTP clients.
+func (m *GetBootstrapResponse) MarshalJSON() ([]byte, error) {
 	return marshalHTTPJSON.Marshal(m)
 }
 
-// UnmarshalJSON decodes the protobuf JSON mapping for capabilities.
-func (m *GetCapabilitiesResponse) UnmarshalJSON(data []byte) error {
+// UnmarshalJSON decodes the protobuf JSON mapping for bootstrap.
+func (m *GetBootstrapResponse) UnmarshalJSON(data []byte) error {
 	return unmarshalHTTPJSON.Unmarshal(data, m)
 }

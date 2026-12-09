@@ -17,12 +17,12 @@ var _ = new(context.Context)
 
 const _ = http.SupportPackageIsVersion3
 
-const OperationControlPlaneServiceGetCapabilities = "/evernet.v1.ControlPlaneService/GetCapabilities"
+const OperationControlPlaneServiceGetBootstrap = "/evernet.v1.ControlPlaneService/GetBootstrap"
 const OperationControlPlaneServiceGetHealth = "/evernet.v1.ControlPlaneService/GetHealth"
 
 type ControlPlaneServiceHTTPServer interface {
-	// GetCapabilities Lists the public HTTP and push capabilities advertised by the server.
-	GetCapabilities(context.Context, *GetCapabilitiesRequest) (*GetCapabilitiesResponse, error)
+	// GetBootstrap Reports the public capabilities and recommended Matrix homeserver.
+	GetBootstrap(context.Context, *GetBootstrapRequest) (*GetBootstrapResponse, error)
 	// GetHealth Reports readiness and server versions. An unavailable server may return HTTP 503
 	// with reason REASON_UNAVAILABLE.
 	GetHealth(context.Context, *GetHealthRequest) (*GetHealthResponse, error)
@@ -31,7 +31,7 @@ type ControlPlaneServiceHTTPServer interface {
 func RegisterControlPlaneServiceHTTPServer(s *http.Server, srv ControlPlaneServiceHTTPServer) {
 	r := s.Route("/")
 	r.Handle("GET", "/v1/health", _ControlPlaneService_GetHealth0_HTTP_Handler(srv))
-	r.Handle("GET", "/v1/capabilities", _ControlPlaneService_GetCapabilities0_HTTP_Handler(srv))
+	r.Handle("GET", "/v1/bootstrap", _ControlPlaneService_GetBootstrap0_HTTP_Handler(srv))
 }
 
 func _ControlPlaneService_GetHealth0_HTTP_Handler(srv ControlPlaneServiceHTTPServer) func(ctx http.Context) error {
@@ -53,28 +53,28 @@ func _ControlPlaneService_GetHealth0_HTTP_Handler(srv ControlPlaneServiceHTTPSer
 	}
 }
 
-func _ControlPlaneService_GetCapabilities0_HTTP_Handler(srv ControlPlaneServiceHTTPServer) func(ctx http.Context) error {
+func _ControlPlaneService_GetBootstrap0_HTTP_Handler(srv ControlPlaneServiceHTTPServer) func(ctx http.Context) error {
 	return func(ctx http.Context) error {
-		var in GetCapabilitiesRequest
+		var in GetBootstrapRequest
 		if err := ctx.BindQuery(&in); err != nil {
 			return err
 		}
-		http.SetOperation(ctx, OperationControlPlaneServiceGetCapabilities)
+		http.SetOperation(ctx, OperationControlPlaneServiceGetBootstrap)
 		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			return srv.GetCapabilities(ctx, req.(*GetCapabilitiesRequest))
+			return srv.GetBootstrap(ctx, req.(*GetBootstrapRequest))
 		})
 		out, err := h(ctx, &in)
 		if err != nil {
 			return err
 		}
-		reply := out.(*GetCapabilitiesResponse)
+		reply := out.(*GetBootstrapResponse)
 		return ctx.Result(200, reply)
 	}
 }
 
 type ControlPlaneServiceHTTPClient interface {
-	// GetCapabilities Lists the public HTTP and push capabilities advertised by the server.
-	GetCapabilities(ctx context.Context, req *GetCapabilitiesRequest, opts ...http.CallOption) (rsp *GetCapabilitiesResponse, err error)
+	// GetBootstrap Reports the public capabilities and recommended Matrix homeserver.
+	GetBootstrap(ctx context.Context, req *GetBootstrapRequest, opts ...http.CallOption) (rsp *GetBootstrapResponse, err error)
 	// GetHealth Reports readiness and server versions. An unavailable server may return HTTP 503
 	// with reason REASON_UNAVAILABLE.
 	GetHealth(ctx context.Context, req *GetHealthRequest, opts ...http.CallOption) (rsp *GetHealthResponse, err error)
@@ -88,14 +88,14 @@ func NewControlPlaneServiceHTTPClient(client *http.Client) ControlPlaneServiceHT
 	return &ControlPlaneServiceHTTPClientImpl{client}
 }
 
-// GetCapabilities Lists the public HTTP and push capabilities advertised by the server.
-func (c *ControlPlaneServiceHTTPClientImpl) GetCapabilities(ctx context.Context, in *GetCapabilitiesRequest, opts ...http.CallOption) (*GetCapabilitiesResponse, error) {
-	var out GetCapabilitiesResponse
-	pattern := "/v1/capabilities"
+// GetBootstrap Reports the public capabilities and recommended Matrix homeserver.
+func (c *ControlPlaneServiceHTTPClientImpl) GetBootstrap(ctx context.Context, in *GetBootstrapRequest, opts ...http.CallOption) (*GetBootstrapResponse, error) {
+	var out GetBootstrapResponse
+	pattern := "/v1/bootstrap"
 	path := http.BuildPath(pattern, in, http.WithQueryParams())
 	opts = append([]http.CallOption{
 		http.Accept("application/protojson"),
-		http.Operation(OperationControlPlaneServiceGetCapabilities),
+		http.Operation(OperationControlPlaneServiceGetBootstrap),
 		http.PathTemplate(pattern),
 	}, opts...)
 	err := c.cc.Invoke(ctx, "GET", path, nil, &out, opts...)

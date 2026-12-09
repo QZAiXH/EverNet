@@ -32,11 +32,12 @@ type BootstrapBridge struct {
 }
 
 type Readiness struct {
-	Checking       bool                  `json:"checking"`
-	LocalCore      core.DiagnosticStatus `json:"localCore"`
-	Service        core.DiagnosticStatus `json:"service"`
-	Configuration  string                `json:"configuration"`
-	HelperUnreaped bool                  `json:"helperUnreaped,omitempty"`
+	Checking            bool                  `json:"checking"`
+	LocalCore           core.DiagnosticStatus `json:"localCore"`
+	Service             core.DiagnosticStatus `json:"service"`
+	Configuration       string                `json:"configuration"`
+	HelperUnreaped      bool                  `json:"helperUnreaped,omitempty"`
+	ServerConfigInvalid bool                  `json:"serverConfigInvalid,omitempty"`
 }
 
 type Snapshot struct {
@@ -167,7 +168,10 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 }
 
 func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
-	readiness := Readiness{Configuration: "valid", LocalCore: report.Rust.Status, Service: report.ControlPlane.Status}
+	readiness := Readiness{
+		Configuration: "valid", LocalCore: report.Rust.Status, Service: report.ControlPlane.Status,
+		ServerConfigInvalid: report.ControlPlane.ServerConfigInvalid,
+	}
 	if readiness.LocalCore == "" {
 		readiness.LocalCore = core.StatusUnconfigured
 	}
@@ -237,7 +241,7 @@ func (b *BootstrapBridge) diagnosticsLocked() Diagnostics {
 
 func (r Readiness) connectionState() string {
 	switch {
-	case r.Configuration != "valid":
+	case r.Configuration != "valid" || r.ServerConfigInvalid:
 		return "offline"
 	case r.HelperUnreaped:
 		return "core-error"

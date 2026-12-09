@@ -19,6 +19,8 @@ const maxBootstrapURLBytes = 8 * 1024
 // ErrInvalidBootstrapURL does not include any part of the rejected URL.
 var ErrInvalidBootstrapURL = errors.New("invalid bootstrap URL")
 
+var ErrMissingDefaultHomeserver = errors.New("missing default homeserver")
+
 // ValidateBootstrapURL accepts HTTPS or an explicit HTTP loopback endpoint.
 func ValidateBootstrapURL(raw string) error {
 	_, err := parseBootstrapURL(raw)
@@ -120,4 +122,34 @@ func SaveBootstrapURL(path, raw string) error {
 		return err
 	}
 	return os.Rename(file.Name(), path)
+}
+
+func LoadCustomHomeserverURL(path string) (string, error) {
+	return LoadBootstrapURL(path)
+}
+
+func SaveCustomHomeserverURL(path, raw string) error {
+	return SaveBootstrapURL(path, raw)
+}
+
+func ClearCustomHomeserverURL(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func ResolveHomeserverURL(defaultURL, customURL string) (string, error) {
+	endpoint := customURL
+	if endpoint == "" {
+		endpoint = defaultURL
+	}
+	if endpoint == "" {
+		return "", ErrMissingDefaultHomeserver
+	}
+	if err := ValidateBootstrapURL(endpoint); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }

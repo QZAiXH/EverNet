@@ -60,24 +60,33 @@ type HTTPProbe struct {
 }
 
 type ControlPlaneDiagnostic struct {
-	Status            DiagnosticStatus  `json:"status"`
-	Health            HTTPProbe         `json:"health"`
-	CapabilitiesProbe HTTPProbe         `json:"capabilitiesProbe"`
-	ProtocolVersion   string            `json:"protocolVersion,omitempty"`
-	ComponentVersions map[string]string `json:"componentVersions,omitempty"`
-	Capabilities      []string          `json:"capabilities,omitempty"`
-	Transport         string            `json:"transport,omitempty"`
-	Push              []string          `json:"push,omitempty"`
+	Status              DiagnosticStatus  `json:"status"`
+	Health              HTTPProbe         `json:"health"`
+	BootstrapProbe      HTTPProbe         `json:"bootstrapProbe"`
+	ServerConfigInvalid bool              `json:"serverConfigInvalid,omitempty"`
+	ProtocolVersion     string            `json:"protocolVersion,omitempty"`
+	ComponentVersions   map[string]string `json:"componentVersions,omitempty"`
+	Capabilities        []string          `json:"capabilities,omitempty"`
+	Transport           string            `json:"transport,omitempty"`
+	Push                []string          `json:"push,omitempty"`
+}
+
+type DiagnoseOptions struct {
+	CustomHomeserverURL string
 }
 
 // Diagnose collects a redacted summary for BootstrapBridge. A WebView confirms
 // its own hop by receiving the bridge result. A nil helper represents a failed
 // or missing local process. A blank URL represents an unconfigured control plane.
 func Diagnose(ctx context.Context, helper *Helper, bootstrapURL string, httpTimeout time.Duration) Diagnosis {
+	return DiagnoseWithOptions(ctx, helper, bootstrapURL, httpTimeout, DiagnoseOptions{})
+}
+
+func DiagnoseWithOptions(ctx context.Context, helper *Helper, bootstrapURL string, httpTimeout time.Duration, opts DiagnoseOptions) Diagnosis {
 	report := Diagnosis{
 		GoHost:       HostDiagnostic{Status: StatusHealthy, GoVersion: runtime.Version(), OS: runtime.GOOS, Arch: runtime.GOARCH},
 		Rust:         diagnoseRust(ctx, helper),
-		ControlPlane: diagnoseControlPlane(ctx, bootstrapURL, httpTimeout),
+		ControlPlane: diagnoseControlPlane(ctx, bootstrapURL, httpTimeout, opts),
 	}
 	report.Status = report.ControlPlane.Status
 	if report.Rust.Status == StatusError {
@@ -126,15 +135,15 @@ func rustProbe(started time.Time, err error) RustProbe {
 	return probe
 }
 
-func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Duration) ControlPlaneDiagnostic {
+func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Duration, opts DiagnoseOptions) ControlPlaneDiagnostic {
 	if endpoint == "" {
 		missing := HTTPProbe{Status: StatusUnconfigured}
-		return ControlPlaneDiagnostic{Status: StatusUnconfigured, Health: missing, CapabilitiesProbe: missing}
+		return ControlPlaneDiagnostic{Status: StatusUnconfigured, Health: missing, BootstrapProbe: missing}
 	}
 	client, err := NewControlPlaneClient(endpoint, timeout)
 	if err != nil {
 		invalid := HTTPProbe{Status: StatusError, ErrorKind: HTTPInvalidURL}
-		return ControlPlaneDiagnostic{Status: StatusError, Health: invalid, CapabilitiesProbe: invalid}
+		return ControlPlaneDiagnostic{Status: StatusError, Health: invalid, BootstrapProbe: invalid}
 	}
 	defer client.Close()
 	started := time.Now()
@@ -144,13 +153,22 @@ func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Dur
 		healthProbe.Status, healthProbe.Reason = StatusDegraded, "not_ready"
 	}
 	started = time.Now()
-	capabilities, capabilitiesErr := client.Capabilities(ctx)
-	result := ControlPlaneDiagnostic{
-		Status: StatusHealthy, Health: healthProbe, CapabilitiesProbe: httpProbe(started, capabilitiesErr),
-		ProtocolVersion: reportVersion(health.GetProtocolVersion()),
-		Transport:       capabilities.GetTransport(),
+	hasCustomHomeserver := ValidateBootstrapURL(opts.CustomHomeserverURL) == nil
+	bootstrap, bootstrapErr := client.bootstrap(ctx, hasCustomHomeserver)
+	bootstrapProbe := httpProbe(started, bootstrapErr)
+	if !hasCustomHomeserver && bootstrapErr == nil && bootstrap.GetDefaultHomeserverUrl() == "" {
+		bootstrapProbe.Status, bootstrapProbe.Reason = StatusError, "default_homeserver_missing"
 	}
-	if capabilitiesErr == nil {
+	if bootstrapProbe.ErrorKind == HTTPInvalidBootstrapConfig && bootstrapProbe.Reason == invalidDefaultHomeserverReason {
+		bootstrapProbe.Status = StatusError
+	}
+	result := ControlPlaneDiagnostic{
+		Status: StatusHealthy, Health: healthProbe, BootstrapProbe: bootstrapProbe,
+		ServerConfigInvalid: bootstrapProbe.Status == StatusError,
+		ProtocolVersion:     reportVersion(health.GetProtocolVersion()),
+		Transport:           bootstrap.GetTransport(),
+	}
+	if bootstrapErr == nil {
 		result.Push = []string{"ws", "sse"}
 	}
 	for name, version := range health.GetComponentVersions() {
@@ -167,7 +185,7 @@ func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Dur
 		}
 	}
 	seen := make(map[string]bool)
-	for _, capability := range capabilities.GetCapabilities() {
+	for _, capability := range bootstrap.GetCapabilities() {
 		switch capability {
 		case "health", "capabilities", "bootstrap", "messaging", "files", "mesh":
 			if !seen[capability] {
@@ -176,7 +194,9 @@ func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Dur
 			}
 		}
 	}
-	if result.Health.Status != StatusHealthy || result.CapabilitiesProbe.Status != StatusHealthy {
+	if result.ServerConfigInvalid {
+		result.Status = StatusError
+	} else if result.Health.Status != StatusHealthy || result.BootstrapProbe.Status != StatusHealthy {
 		result.Status = StatusDegraded
 	}
 	return result
@@ -188,7 +208,7 @@ func httpProbe(started time.Time, err error) HTTPProbe {
 		failure := err.(*HTTPError) // The control-plane client classifies every failure.
 		probe.Status = StatusDegraded
 		probe.ErrorKind, probe.HTTPStatus = failure.Kind, failure.StatusCode
-		if _, known := v1.Reason_value[failure.Reason]; failure.Kind == HTTPIncompatibleCapabilities || known {
+		if _, known := v1.Reason_value[failure.Reason]; failure.Kind == HTTPInvalidBootstrapConfig || known {
 			probe.Reason = failure.Reason
 		}
 	}

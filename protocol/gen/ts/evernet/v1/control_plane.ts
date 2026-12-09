@@ -26,10 +26,10 @@ export interface GetHealthResponse_ComponentVersionsEntry {
   value: string;
 }
 
-export interface GetCapabilitiesRequest {
+export interface GetBootstrapRequest {
 }
 
-export interface GetCapabilitiesResponse {
+export interface GetBootstrapResponse {
   /** The request/response transport is "http". */
   transport?:
     | string
@@ -39,5 +39,17 @@ export interface GetCapabilitiesResponse {
     | string[]
     | undefined;
   /** Public feature identifiers available on this server. */
-  capabilities?: string[] | undefined;
+  capabilities?:
+    | string[]
+    | undefined;
+  /** The recommended Matrix homeserver URL. This may be empty. */
+  defaultHomeserverUrl?:
+    | string
+    | undefined;
+  /** The display name of the control-plane service. */
+  serverDisplayName?:
+    | string
+    | undefined;
+  /** Instructions for recovering an account with this service. */
+  accountRecoveryGuidance?: string | undefined;
 }

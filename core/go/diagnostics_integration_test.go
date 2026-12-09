@@ -52,8 +52,8 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 						w.Header().Set("Location", "/target")
 						w.WriteHeader(tt.status)
 						fmt.Fprint(w, tt.healthBody)
-					case "/secret-token/v1/capabilities":
-						fmt.Fprint(w, `{"transport":"http","push":["ws","sse"],"capabilities":["health","files","secret-token","https://secret-token.invalid"]}`)
+					case "/secret-token/v1/bootstrap":
+						fmt.Fprint(w, `{"transport":"http","push":["ws","sse"],"capabilities":["health","files","secret-token","https://secret-token.invalid"],"defaultHomeserverUrl":"https://matrix.example/private","serverDisplayName":"private display name","accountRecoveryGuidance":"private recovery guidance"}`)
 					default:
 						t.Error("unexpected probe path")
 						http.NotFound(w, r)
@@ -70,8 +70,8 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 				report.Rust.MatrixEngine != "skeleton" || report.Rust.Ping.ElapsedMillis <= 0 || report.Rust.Capabilities.ElapsedMillis <= 0 {
 				t.Fatalf("native probes = %+v, %+v", report.GoHost, report.Rust)
 			}
-			if tt.status != 0 && (report.ControlPlane.CapabilitiesProbe.Status != core.StatusHealthy || report.ControlPlane.Transport != "http") {
-				t.Fatalf("capabilities = %+v", report.ControlPlane)
+			if tt.status != 0 && (report.ControlPlane.BootstrapProbe.Status != core.StatusHealthy || report.ControlPlane.Transport != "http") {
+				t.Fatalf("bootstrap = %+v", report.ControlPlane)
 			}
 			if tt.name == "healthy" && (!reflect.DeepEqual(report.ControlPlane.ComponentVersions, map[string]string{"control-plane": "0.1.2"}) ||
 				!reflect.DeepEqual(report.ControlPlane.Capabilities, []string{"health", "files"}) ||
@@ -82,8 +82,13 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 				t.Fatalf("structured error = %+v", report.ControlPlane.Health)
 			}
 			payload, err := json.Marshal(report)
-			if err != nil || strings.Contains(string(payload), "secret-token") || strings.Contains(string(payload), "retry later") {
-				t.Fatalf("report leaked native details: %s, %v", payload, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, private := range []string{"secret-token", "retry later", "matrix.example", "private display name", "private recovery guidance", "capabilitiesProbe"} {
+				if strings.Contains(string(payload), private) {
+					t.Errorf("report exposed %q: %s", private, payload)
+				}
 			}
 		})
 	}
@@ -103,7 +108,7 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 				switch r.URL.Path {
 				case "/v1/health":
 					fmt.Fprint(w, healthJSON)
-				case "/v1/capabilities":
+				case "/v1/bootstrap":
 					fmt.Fprint(w, tt.body)
 				default:
 					http.NotFound(w, r)
@@ -111,11 +116,58 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 			}))
 			defer server.Close()
 			report := core.Diagnose(t.Context(), helper, server.URL, time.Second)
-			probe := report.ControlPlane.CapabilitiesProbe
+			probe := report.ControlPlane.BootstrapProbe
 			if report.Status != core.StatusDegraded || report.ControlPlane.Status != core.StatusDegraded ||
 				report.ControlPlane.Health.Status != core.StatusHealthy || probe.Status != core.StatusDegraded ||
-				probe.ErrorKind != core.HTTPIncompatibleCapabilities || probe.Reason != tt.reason {
+				probe.ErrorKind != core.HTTPInvalidBootstrapConfig || probe.Reason != tt.reason || report.ControlPlane.ServerConfigInvalid {
 				t.Fatalf("report = %+v", report)
+			}
+		})
+	}
+
+	for _, test := range []struct {
+		name, body, customURL, reason string
+		status                        core.DiagnosticStatus
+		invalidConfig                 bool
+	}{
+		{name: "missing default", body: missingDefaultJSON, status: core.StatusError, invalidConfig: true, reason: "default_homeserver_missing"},
+		{name: "invalid default", body: invalidDefaultJSON, status: core.StatusError, invalidConfig: true, reason: "invalid_default_homeserver_url"},
+		{name: "invalid override cannot cover missing default", body: missingDefaultJSON, customURL: "http://unsafe.example", status: core.StatusError, invalidConfig: true, reason: "default_homeserver_missing"},
+		{name: "override covers missing default", body: missingDefaultJSON, customURL: "https://custom.example/private", status: core.StatusHealthy},
+		{name: "override covers invalid default", body: invalidDefaultJSON, customURL: "https://custom.example/private", status: core.StatusHealthy},
+		{name: "override still requires HTTP transport", body: `{"transport":"other","push":["ws","sse"]}`, customURL: "https://custom.example", reason: "unsupported_transport", status: core.StatusDegraded},
+		{name: "override still rejects gRPC", body: `{"transport":"http","push":["ws","sse"],"capabilities":["gRpC"]}`, customURL: "https://custom.example", reason: "grpc_advertised", status: core.StatusDegraded},
+		{name: "override still requires both push modes", body: `{"transport":"http","push":["ws"]}`, customURL: "https://custom.example", reason: "required_push_modes_missing", status: core.StatusDegraded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/health":
+					fmt.Fprint(w, healthJSON)
+				case "/v1/bootstrap":
+					fmt.Fprint(w, test.body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			report := core.DiagnoseWithOptions(t.Context(), helper, server.URL, time.Second, core.DiagnoseOptions{CustomHomeserverURL: test.customURL})
+			plane := report.ControlPlane
+			if report.Status != test.status || plane.Status != test.status || plane.Health.Status != core.StatusHealthy ||
+				plane.BootstrapProbe.Status != test.status || plane.ServerConfigInvalid != test.invalidConfig || plane.BootstrapProbe.Reason != test.reason {
+				t.Fatalf("report = %+v", report)
+			}
+			payload, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, private := range []string{"secret-token", "matrix.example", "custom.example", "unsafe.example", server.URL} {
+				if strings.Contains(string(payload), private) {
+					t.Errorf("report exposed %q: %s", private, payload)
+				}
+			}
+			if strings.Contains(string(payload), `"serverConfigInvalid":true`) != test.invalidConfig || !strings.Contains(string(payload), `"bootstrapProbe":`) {
+				t.Errorf("incorrect diagnostic JSON: %s", payload)
 			}
 		})
 	}
@@ -125,8 +177,8 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 			switch r.URL.Path {
 			case "/v1/health":
 				fmt.Fprint(w, healthJSON)
-			case "/v1/capabilities":
-				fmt.Fprint(w, capabilitiesJSON)
+			case "/v1/bootstrap":
+				fmt.Fprint(w, bootstrapJSON)
 			default:
 				http.NotFound(w, r)
 			}

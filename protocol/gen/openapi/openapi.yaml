@@ -7,14 +7,14 @@ info:
     description: |-
         Public HTTP endpoints used before a client obtains an access permit.
          Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
-    version: 0.1.0
+    version: 0.2.0
 paths:
-    /v1/capabilities:
+    /v1/bootstrap:
         get:
             tags:
                 - ControlPlaneService
-            description: Lists the public HTTP and push capabilities advertised by the server.
-            operationId: ControlPlaneService_GetCapabilities
+            description: Reports the public capabilities and recommended Matrix homeserver.
+            operationId: ControlPlaneService_GetBootstrap
             responses:
                 default:
                     description: Control plane error
@@ -30,10 +30,10 @@ paths:
                     content:
                         application/json:
                             schema:
-                                $ref: '#/components/schemas/GetCapabilitiesResponse'
+                                $ref: '#/components/schemas/GetBootstrapResponse'
                         application/protojson:
                             schema:
-                                $ref: '#/components/schemas/GetCapabilitiesResponse'
+                                $ref: '#/components/schemas/GetBootstrapResponse'
     /v1/health:
         get:
             tags:
@@ -86,7 +86,7 @@ components:
                     type: object
                     additionalProperties:
                         type: string
-        GetCapabilitiesResponse:
+        GetBootstrapResponse:
             type: object
             properties:
                 transport:
@@ -102,6 +102,15 @@ components:
                     items:
                         type: string
                     description: Public feature identifiers available on this server.
+                defaultHomeserverUrl:
+                    type: string
+                    description: The recommended Matrix homeserver URL. This may be empty.
+                serverDisplayName:
+                    type: string
+                    description: The display name of the control-plane service.
+                accountRecoveryGuidance:
+                    type: string
+                    description: Instructions for recovering an account with this service.
         GetHealthResponse:
             type: object
             properties:

@@ -72,3 +72,67 @@ func TestBootstrapConfigWritesPrivateFileAndPreservesLastValidValue(t *testing.T
 		t.Fatalf("load invalid endpoint = %v", err)
 	}
 }
+
+func TestCustomHomeserverURLPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom-homeserver-url")
+	assertSaved := func(want string) {
+		t.Helper()
+		if got, err := core.LoadCustomHomeserverURL(path); got != want || err != nil {
+			t.Fatalf("saved Homeserver = %q, %v, want %q", got, err, want)
+		}
+	}
+	assertSaved("")
+	for _, endpoint := range []string{"https://matrix.example", "http://localhost:8123/matrix"} {
+		if err := core.SaveCustomHomeserverURL(path, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		if err := core.SaveCustomHomeserverURL(path, "http://unsafe.example"); !errors.Is(err, core.ErrInvalidBootstrapURL) {
+			t.Fatalf("save invalid Homeserver = %v", err)
+		}
+		assertSaved(endpoint)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("file permissions = %o", info.Mode().Perm())
+		}
+	}
+	if err := os.WriteFile(path, []byte("https://matrix.example?credential=secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := core.LoadCustomHomeserverURL(path); got != "" || !errors.Is(err, core.ErrInvalidBootstrapURL) {
+		t.Fatalf("load invalid Homeserver = %q, %v", got, err)
+	}
+	for range 2 {
+		if err := core.ClearCustomHomeserverURL(path); err != nil {
+			t.Fatal(err)
+		}
+		assertSaved("")
+	}
+}
+
+func TestResolveHomeserverURL(t *testing.T) {
+	const recommended = "https://matrix.example"
+	const custom = "http://localhost:8123/matrix"
+	const invalid = "http://unsafe.example"
+	for _, test := range []struct {
+		name, defaultURL, customURL, want string
+		wantError                         error
+	}{
+		{name: "use default", defaultURL: recommended, want: recommended},
+		{name: "prefer custom", defaultURL: recommended, customURL: custom, want: custom},
+		{name: "custom without default", customURL: custom, want: custom},
+		{name: "custom with invalid default", defaultURL: invalid, customURL: custom, want: custom},
+		{name: "missing", wantError: core.ErrMissingDefaultHomeserver},
+		{name: "invalid default", defaultURL: invalid, wantError: core.ErrInvalidBootstrapURL},
+		{name: "invalid custom", defaultURL: recommended, customURL: invalid, wantError: core.ErrInvalidBootstrapURL},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := core.ResolveHomeserverURL(test.defaultURL, test.customURL)
+			if got != test.want || !errors.Is(err, test.wantError) {
+				t.Errorf("resolved Homeserver = %q, %v, want %q, %v", got, err, test.want, test.wantError)
+			}
+		})
+	}
+}

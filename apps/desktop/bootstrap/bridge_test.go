@@ -46,7 +46,10 @@ func TestControlPlaneURL(t *testing.T) {
 
 func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 	const private = "/private/bootstrap/access-token"
+	const homeserver = "https://matrix.example" + private
 	var healthReady atomic.Bool
+	var defaultHomeserver atomic.Value
+	defaultHomeserver.Store(homeserver)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected bootstrap request: %s %s", r.Method, r.URL.Path)
@@ -54,13 +57,13 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/health":
 			if healthReady.Load() {
-				fmt.Fprintf(w, `{"ready":true,"serverTime":"2026-12-08T00:00:00Z","protocolVersion":"0.1.0","componentVersions":{"untrustedKey":"1.2.3","control-plane":"0.1.2","gateway":%q}}`, private)
+				fmt.Fprintf(w, `{"ready":true,"serverTime":"2026-12-08T00:00:00Z","protocolVersion":"0.2.0","componentVersions":{"untrustedKey":"1.2.3","control-plane":"0.1.2","gateway":%q}}`, private)
 				return
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, `{"message":%q,"reason":%q}`, private, private)
-		case "/v1/capabilities":
-			fmt.Fprintf(w, `{"transport":"http","push":["ws","sse"],"capabilities":[%q]}`, private)
+		case "/v1/bootstrap":
+			fmt.Fprintf(w, `{"transport":"http","push":["ws","sse"],"capabilities":[%q],"defaultHomeserverUrl":%q,"serverDisplayName":"private display name","accountRecoveryGuidance":"private recovery guidance"}`, private, defaultHomeserver.Load())
 		default:
 			t.Errorf("unexpected bootstrap path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -89,23 +92,73 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fragment := range []string{`"appVersion":"0.1.0-s0a"`, `"clientVersion":"0.1.0-s0a"`, `"connectionState":"core-error"`, `"protocolVersion":"0.1.0"`, `"control-plane":"0.1.2"`, `"diagnosticsText":`} {
+	for _, fragment := range []string{`"appVersion":"0.1.0-s0a"`, `"clientVersion":"0.1.0-s0a"`, `"connectionState":"core-error"`, `"protocolVersion":"0.2.0"`, `"control-plane":"0.1.2"`, `"diagnosticsText":`} {
 		if !strings.Contains(string(data), fragment) {
 			t.Errorf("diagnostics missing %s: %s", fragment, data)
 		}
 	}
-	for _, forbidden := range []string{private, "untrustedKey", "gateway", "latencyMillis"} {
+	for _, forbidden := range []string{private, "untrustedKey", "gateway", "latencyMillis", "private display name", "private recovery guidance", "serverConfigInvalid"} {
 		if strings.Contains(string(data), forbidden) {
 			t.Errorf("diagnostics exposed %q: %s", forbidden, data)
 		}
 	}
+
+	t.Run("server_configuration", func(t *testing.T) {
+		defaultHomeserver.Store("")
+		bridge := &BootstrapBridge{diagnostics: summarize(core.Diagnosis{}, true), recheck: make(chan struct{}, 1)}
+		bridge.diagnostics.Checking = true
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			bridge.run(ctx, func() managedHelper { return &fixtureHelper{} }, func(managedHelper) core.Diagnosis {
+				report := core.Diagnose(ctx, nil, server.URL, probeTimeout)
+				report.Rust = healthyDiagnosis().Rust
+				return report
+			})
+		}()
+
+		assertConfigError := func(snapshot Snapshot) {
+			t.Helper()
+			if !snapshot.ServerConfigInvalid || snapshot.Configuration != "valid" || snapshot.Service != core.StatusError || snapshot.ConnectionState != "offline" ||
+				!strings.Contains(snapshot.DiagnosticsText, `"serverConfigInvalid": true`) || snapshot.Account != nil {
+				t.Fatalf("server configuration snapshot = %+v", snapshot)
+			}
+			if strings.Contains(snapshot.DiagnosticsText, private) {
+				t.Fatal("server configuration snapshot exposed private data")
+			}
+			if _, err := bridge.SignIn("Alice", "password"); err == nil {
+				t.Error("server configuration error allowed sign-in")
+			}
+			if _, err := bridge.SignUp("Alice", "password", "Alice"); err == nil {
+				t.Error("server configuration error allowed sign-up")
+			}
+		}
+		assertConfigError(awaitProbe(t, bridge))
+		defaultHomeserver.Store("http://matrix.example" + private)
+		if snapshot := bridge.Retry(); !snapshot.Checking || snapshot.ConnectionState != "offline" {
+			t.Fatalf("retry snapshot = %+v", snapshot)
+		}
+		assertConfigError(awaitProbe(t, bridge))
+		defaultHomeserver.Store(homeserver)
+		bridge.Retry()
+		if snapshot := awaitProbe(t, bridge); snapshot.ServerConfigInvalid || snapshot.ConnectionState != "online" || snapshot.Service != core.StatusHealthy ||
+			strings.Contains(snapshot.DiagnosticsText, "serverConfigInvalid") {
+			t.Fatalf("recovered snapshot = %+v", snapshot)
+		}
+		if _, err := bridge.SignIn("Alice", "password"); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestInvalidOverrideSurfacesConfigurationState(t *testing.T) {
 	t.Setenv("EVERNET_CONTROL_PLANE_URL", "file:///private/bootstrap")
 	bridge, stop := Start(t.Context(), "")
 	defer stop()
-	if result := bridge.Retry(); result.Configuration != "invalid" || result.Service != core.StatusError || result.Checking {
+	if result := bridge.Retry(); result.Configuration != "invalid" || result.Service != core.StatusError || result.Checking ||
+		strings.Contains(result.DiagnosticsText, "serverConfigInvalid") {
 		t.Fatalf("invalid configuration snapshot = %+v", result)
 	}
 	if _, err := bridge.SignUp("Alice", "password", "Alice"); err == nil {

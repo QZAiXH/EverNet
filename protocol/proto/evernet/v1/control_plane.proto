@@ -54,9 +54,9 @@ service ControlPlaneService {
     };
   }
 
-  // Lists the public HTTP and push capabilities advertised by the server.
-  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse) {
-    option (google.api.http) = {get: "/v1/capabilities"};
+  // Reports the public capabilities and recommended Matrix homeserver.
+  rpc GetBootstrap(GetBootstrapRequest) returns (GetBootstrapResponse) {
+    option (google.api.http) = {get: "/v1/bootstrap"};
     option (openapi.v3.operation) = {
       responses: {
         default: {
@@ -89,13 +89,19 @@ message GetHealthResponse {
   google.protobuf.Timestamp server_time = 4;
 }
 
-message GetCapabilitiesRequest {}
+message GetBootstrapRequest {}
 
-message GetCapabilitiesResponse {
+message GetBootstrapResponse {
   // The request/response transport is "http".
   string transport = 1;
   // Supported HTTP push modes, advertised as "ws" and "sse".
   repeated string push = 2;
   // Public feature identifiers available on this server.
   repeated string capabilities = 3;
+  // The recommended Matrix homeserver URL. This may be empty.
+  string default_homeserver_url = 4;
+  // The display name of the control-plane service.
+  string server_display_name = 5;
+  // Instructions for recovering an account with this service.
+  string account_recovery_guidance = 6;
 }
