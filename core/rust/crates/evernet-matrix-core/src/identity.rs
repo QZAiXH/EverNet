@@ -77,6 +77,21 @@ impl MatrixService {
         let secrets = MacOsKeychainStore::from_env()
             .map(|store| Box::new(store) as Box<dyn SecretStore>)
             .map_err(|_| UNSUPPORTED_STORAGE);
+        Self::with_environment_profile(output, secrets)
+    }
+
+    #[cfg(feature = "verify-s1")]
+    pub fn with_fixture_secrets(
+        output: mpsc::Sender<Frame>,
+        secrets: impl SecretStore + 'static,
+    ) -> Self {
+        Self::with_environment_profile(output, Ok(Box::new(secrets)))
+    }
+
+    fn with_environment_profile(
+        output: mpsc::Sender<Frame>,
+        secrets: Result<Box<dyn SecretStore>, RpcError>,
+    ) -> Self {
         let profile = std::env::var("EVERNET_PROFILE_ID").unwrap_or_else(|error| match error {
             std::env::VarError::NotPresent => "default".to_owned(),
             _ => String::new(),

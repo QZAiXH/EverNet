@@ -1,5 +1,9 @@
+#[cfg(all(target_os = "macos", feature = "verify-s1"))]
+mod fixture_keychain;
 #[cfg(unix)]
 mod parent_watch;
+#[cfg(all(target_os = "macos", feature = "verify-s1"))]
+mod verify_s1;
 
 use evernet_matrix_core::{
     Frame, MAX_FRAME_BYTES, MatrixService, dispatch, encode_response, invalid_frame,
@@ -25,12 +29,39 @@ fn main() -> ExitCode {
         log("parent_watch_error");
         return ExitCode::FAILURE;
     }
+    #[cfg(all(target_os = "macos", feature = "verify-s1"))]
+    let fixture = match fixture_keychain::FixtureKeychain::from_env() {
+        Ok(fixture) => fixture,
+        Err(label) => {
+            eprintln!("verify-s1 driver: {label}");
+            return ExitCode::FAILURE;
+        }
+    };
     log("started");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(run()),
+        Ok(runtime) => {
+            #[cfg(all(target_os = "macos", feature = "verify-s1"))]
+            {
+                if let Some(mode) = std::env::args().nth(1) {
+                    return runtime.block_on(verify_s1::probe(&fixture, &mode));
+                }
+                let store = match fixture.helper_store() {
+                    Ok(store) => store,
+                    Err(label) => {
+                        eprintln!("verify-s1 driver: {label}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                runtime.block_on(run(|output| {
+                    MatrixService::with_fixture_secrets(output, store)
+                }))
+            }
+            #[cfg(not(all(target_os = "macos", feature = "verify-s1")))]
+            runtime.block_on(run(MatrixService::from_env))
+        }
         Err(_) => {
             log("io_error");
             ExitCode::FAILURE
@@ -38,7 +69,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run() -> ExitCode {
+async fn run(make_service: impl FnOnce(mpsc::Sender<Frame>) -> MatrixService) -> ExitCode {
     let (output, mut replies) = mpsc::channel::<Frame>(MAX_PENDING_FRAMES);
     let (input, mut frames) = mpsc::channel::<Frame>(MAX_PENDING_FRAMES);
     let (end_input, mut input_done) = watch::channel(None);
@@ -66,7 +97,7 @@ async fn run() -> ExitCode {
         let _ = end_output.send(result);
     });
 
-    let mut service = MatrixService::from_env(output.clone());
+    let mut service = make_service(output.clone());
     let success = tokio::select! {
         result = serve(&mut service, &mut frames, &mut input_done, &output, &shutting_down) => result,
         _ = &mut output_done => {

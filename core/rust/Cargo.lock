@@ -818,8 +818,15 @@ dependencies = [
 name = "evernet-matrix-helper"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "evernet-matrix-core",
+ "getrandom 0.4.4",
  "libc",
+ "matrix-sdk",
+ "matrix-sdk-crypto",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
  "serde_json",
  "tokio",
  "zeroize",

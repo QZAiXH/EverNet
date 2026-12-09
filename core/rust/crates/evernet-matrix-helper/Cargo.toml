@@ -5,6 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+verify-s1 = [
+    "evernet-matrix-core/verify-s1",
+    "dep:core-foundation",
+    "dep:getrandom",
+    "dep:matrix-sdk",
+    "dep:matrix-sdk-crypto",
+    "dep:security-framework",
+    "dep:security-framework-sys",
+    "dep:serde",
+]
+
 [[bin]]
 name = "evernet-matrix-helper"
 path = "src/main.rs"
@@ -15,6 +27,15 @@ evernet-matrix-core = { path = "../evernet-matrix-core" }
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 zeroize = "1.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+getrandom = { version = "0.4", optional = true }
+matrix-sdk = { version = "=0.20.0", default-features = false, optional = true }
+matrix-sdk-crypto = { version = "=0.20.0", default-features = false, optional = true }
+security-framework = { version = "=3.7.0", optional = true }
+security-framework-sys = { version = "=2.17.0", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
