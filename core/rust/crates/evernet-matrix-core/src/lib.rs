@@ -3,6 +3,12 @@
 use serde_json::{Value, json};
 use std::time::Instant;
 
+pub mod network;
+pub mod profile;
+pub mod secrets;
+pub mod session_runtime;
+pub mod storage;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const IPC_PROTOCOL_VERSION: &str = "0.1.0";
 pub const MAX_FRAME_BYTES: u64 = 64 * 1024;

@@ -1,0 +1,371 @@
+use std::{
+    collections::HashMap,
+    ffi::{CStr, c_char, c_int},
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    time::Duration,
+};
+
+#[cfg(unix)]
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{OpenOptionsExt, PermissionsExt},
+};
+
+use matrix_sdk::{
+    Client, EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
+    SqliteStoreConfig,
+};
+use matrix_sdk_crypto::CollectStrategy;
+use rusqlite::{Connection, OptionalExtension, auto_extension, ffi};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::{
+    network::{NetworkError, controlled_http_client, parse_homeserver_url},
+    profile::{Profile, ProfileError, private_directory},
+    secrets::SecretStore,
+};
+
+const DATABASE_FILES: [&str; 4] = [
+    STATE_STORE_DATABASE_NAME,
+    EVENT_CACHE_STORE_DATABASE_NAME,
+    MEDIA_STORE_DATABASE_NAME,
+    "matrix-sdk-crypto.sqlite3",
+];
+
+type DatabaseKey = Zeroizing<Vec<u8>>;
+static STORE_KEYS: LazyLock<Mutex<HashMap<PathBuf, Weak<DatabaseKey>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static EXTENSION: OnceLock<Result<(), ()>> = OnceLock::new();
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLCipher is unavailable")]
+    SqlCipherUnavailable,
+    #[error("unable to install SQLCipher connection initialization")]
+    ConnectionInitialization,
+    #[error("unable to open encrypted Matrix storage")]
+    OpenEncryptedStore,
+    #[error("unable to close encrypted Matrix storage")]
+    CloseEncryptedStore,
+    #[error("unable to prepare Matrix store files")]
+    Filesystem(#[from] io::Error),
+    #[error(transparent)]
+    Network(#[from] NetworkError),
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
+}
+
+pub fn sqlcipher_version() -> Result<String, StorageError> {
+    Connection::open_in_memory()
+        .and_then(|connection| {
+            connection.query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
+        })
+        .ok()
+        .filter(|version| !version.trim().is_empty())
+        .ok_or(StorageError::SqlCipherUnavailable)
+}
+
+pub struct MatrixStorage {
+    client: Client,
+    key_registration: RegisteredKey,
+    profile: Profile,
+}
+
+impl MatrixStorage {
+    pub async fn open(
+        profile: Profile,
+        homeserver: &str,
+        secrets: &dyn SecretStore,
+    ) -> Result<Self, StorageError> {
+        let homeserver = parse_homeserver_url(homeserver)?;
+        let http_client = controlled_http_client()?;
+        sqlcipher_version()?;
+        let directory = profile.store_directory();
+        private_directory(&directory)?;
+        let key = profile.database_key(secrets)?;
+        let directory = directory.canonicalize()?;
+        let key_registration = RegisteredKey::new(directory.clone(), key)?;
+        for name in DATABASE_FILES {
+            prepare_database(&directory.join(name))?;
+        }
+        let client = Client::builder()
+            .homeserver_url(homeserver)
+            .http_client(http_client)
+            .disable_well_known_lookup(true)
+            .respect_login_well_known(false)
+            .with_room_key_recipient_strategy(CollectStrategy::OnlyTrustedDevices)
+            .with_event_cache(false)
+            .sqlite_store_with_config_and_cache_path(
+                SqliteStoreConfig::new(&directory),
+                None::<&Path>,
+            )
+            .build()
+            .await
+            .map_err(|_| StorageError::OpenEncryptedStore)?;
+        Ok(Self {
+            client,
+            key_registration,
+            profile,
+        })
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub async fn close(self) -> Result<Profile, StorageError> {
+        self.client
+            .pause()
+            .await
+            .map_err(|_| StorageError::CloseEncryptedStore)?;
+        let Self {
+            client,
+            key_registration,
+            profile,
+        } = self;
+        drop(client);
+        drop(key_registration);
+        Ok(profile)
+    }
+}
+
+fn prepare_database(path: &Path) -> io::Result<()> {
+    if let Ok(metadata) = path.symlink_metadata() {
+        if !metadata.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+struct RegisteredKey {
+    directory: PathBuf,
+    _key: Arc<DatabaseKey>,
+}
+
+impl RegisteredKey {
+    fn new(directory: PathBuf, key: DatabaseKey) -> Result<Self, StorageError> {
+        (*EXTENSION.get_or_init(|| {
+            unsafe { auto_extension::register_auto_extension(configure_matrix_connection) }
+                .map_err(|_| ())
+        }))
+        .map_err(|_| StorageError::ConnectionInitialization)?;
+        let key = Arc::new(key);
+        let mut keys = STORE_KEYS
+            .lock()
+            .map_err(|_| StorageError::ConnectionInitialization)?;
+        let paths = DATABASE_FILES.map(|name| directory.join(name));
+        if paths.iter().any(|path| keys.contains_key(path)) {
+            return Err(StorageError::ConnectionInitialization);
+        }
+        keys.extend(paths.into_iter().map(|path| (path, Arc::downgrade(&key))));
+        Ok(Self {
+            directory,
+            _key: key,
+        })
+    }
+}
+
+impl Drop for RegisteredKey {
+    fn drop(&mut self) {
+        if let Ok(mut keys) = STORE_KEYS.lock() {
+            for name in DATABASE_FILES {
+                keys.remove(&self.directory.join(name));
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn configure_matrix_connection(
+    connection: *mut ffi::sqlite3,
+    error: *mut *mut c_char,
+    _api: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    unsafe { auto_extension::init_auto_extension(connection, error, initialize_connection) }
+}
+
+fn initialize_connection(connection: Connection) -> rusqlite::Result<()> {
+    let filename = unsafe { ffi::sqlite3_db_filename(connection.handle(), c"main".as_ptr()) };
+    if filename.is_null() {
+        return Ok(());
+    }
+    let filename = unsafe { CStr::from_ptr(filename) };
+    #[cfg(unix)]
+    let path = Path::new(std::ffi::OsStr::from_bytes(filename.to_bytes()));
+    #[cfg(not(unix))]
+    let path = Path::new(
+        filename
+            .to_str()
+            .map_err(|_| sqlite_failure(ffi::SQLITE_CANTOPEN))?,
+    );
+    if !DATABASE_FILES
+        .iter()
+        .any(|name| path.file_name().is_some_and(|file| file == *name))
+    {
+        return Ok(());
+    }
+    let key = STORE_KEYS
+        .lock()
+        .map_err(|_| sqlite_failure(ffi::SQLITE_CANTOPEN))?
+        .get(path)
+        .and_then(Weak::upgrade)
+        .ok_or_else(|| sqlite_failure(ffi::SQLITE_CANTOPEN))?;
+    let version: Option<String> = connection
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .optional()?;
+    if version.is_none_or(|version| version.trim().is_empty()) {
+        return Err(sqlite_failure(ffi::SQLITE_CANTOPEN));
+    }
+    let result =
+        unsafe { ffi::sqlite3_key(connection.handle(), key.as_ptr().cast(), key.len() as c_int) };
+    if result != ffi::SQLITE_OK {
+        return Err(sqlite_failure(result));
+    }
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch("PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;")?;
+    connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+}
+
+fn sqlite_failure(code: c_int) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{profile::DATABASE_KEY_BYTES, secrets::MemorySecretStore};
+
+    #[tokio::test]
+    async fn sdk_store_is_encrypted_and_reopens_with_the_profile_key() {
+        println!("PRAGMA cipher_version = {}", sqlcipher_version().unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let secrets = MemorySecretStore::default();
+        let endpoint = "http://127.0.0.1:19999";
+        let first = Profile::open(root.path(), "first").unwrap();
+        let second = Profile::open(root.path(), "second").unwrap();
+        let first_path = first.store_directory();
+        let second_path = second.store_directory();
+        let first = MatrixStorage::open(first, endpoint, &secrets)
+            .await
+            .unwrap();
+        let second = MatrixStorage::open(second, endpoint, &secrets)
+            .await
+            .unwrap();
+        let marker = b"evernet-state-store-cleartext-marker-5fd2";
+        first
+            .client()
+            .state_store()
+            .set_custom_value(b"test-key", marker.to_vec())
+            .await
+            .unwrap();
+        assert!(
+            second
+                .client()
+                .state_store()
+                .get_custom_value(b"test-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        first.client().pause().await.unwrap();
+        first.client().resume().await.unwrap();
+        assert_eq!(
+            first
+                .client()
+                .state_store()
+                .get_custom_value(b"test-key")
+                .await
+                .unwrap()
+                .unwrap(),
+            marker
+        );
+        {
+            let connection = Connection::open(first_path.join(STATE_STORE_DATABASE_NAME)).unwrap();
+            for (pragma, expected) in [("secure_delete", 1), ("temp_store", 2)] {
+                assert_eq!(
+                    connection
+                        .pragma_query_value(None, pragma, |row| row.get::<_, i32>(0))
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+
+        for directory in [&first_path, &second_path] {
+            for name in DATABASE_FILES {
+                let path = directory.join(name);
+                let bytes = fs::read(&path).unwrap();
+                assert!(!bytes.is_empty());
+                assert!(!bytes.starts_with(b"SQLite format 3\0"));
+                #[cfg(unix)]
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            for entry in directory.read_dir().unwrap() {
+                let entry = entry.unwrap();
+                let bytes = fs::read(entry.path()).unwrap();
+                assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+                #[cfg(unix)]
+                assert_eq!(
+                    entry.metadata().unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let first_profile = first.close().await.unwrap();
+        assert!(matches!(
+            Profile::open(root.path(), "first"),
+            Err(ProfileError::InUse)
+        ));
+        assert!(Connection::open(first_path.join(STATE_STORE_DATABASE_NAME)).is_err());
+        let unregistered = root.path().join(STATE_STORE_DATABASE_NAME);
+        assert!(Connection::open(&unregistered).is_err());
+        assert!(fs::read(unregistered).unwrap_or_default().is_empty());
+
+        let wrong_secrets = MemorySecretStore::default();
+        let key = secrets.get_secret("profile:first:db-key").unwrap().unwrap();
+        let mut wrong_key = Zeroizing::new(key.to_vec());
+        assert_eq!(wrong_key.len(), DATABASE_KEY_BYTES);
+        wrong_key[0] ^= 1;
+        wrong_secrets
+            .set_secret("profile:first:db-key", &wrong_key)
+            .unwrap();
+        assert!(matches!(
+            MatrixStorage::open(first_profile, endpoint, &wrong_secrets).await,
+            Err(StorageError::OpenEncryptedStore)
+        ));
+        let first = Profile::open(root.path(), "first").unwrap();
+        let first = MatrixStorage::open(first, endpoint, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .client()
+                .state_store()
+                .get_custom_value(b"test-key")
+                .await
+                .unwrap()
+                .unwrap(),
+            marker
+        );
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    }
+}

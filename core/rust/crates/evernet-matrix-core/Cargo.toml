@@ -6,4 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom = "0.4"
+matrix-sdk = { version = "=0.20.0", default-features = false, features = ["e2e-encryption", "sqlite", "rustls-aws-lc-rs"] }
+matrix-sdk-crypto = { version = "=0.20.0", default-features = false }
+percent-encoding = "2.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher-vendored-openssl"] }
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+zeroize = "1.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.7.0"
