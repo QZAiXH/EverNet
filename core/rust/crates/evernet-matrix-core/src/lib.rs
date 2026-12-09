@@ -1,8 +1,13 @@
-//! S0a Matrix kernel capabilities and transport-independent JSON-RPC dispatch.
+//! Matrix kernel and transport-independent JSON-RPC dispatch.
+#![recursion_limit = "512"]
 
 use serde_json::{Value, json};
+use std::io::{self, Write};
 use std::time::Instant;
+use tokio::sync::mpsc;
+use zeroize::{Zeroize, Zeroizing};
 
+mod identity;
 pub mod network;
 pub mod profile;
 pub mod secrets;
@@ -10,26 +15,42 @@ pub mod session_runtime;
 pub mod storage;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const IPC_PROTOCOL_VERSION: &str = "0.1.0";
-pub const MAX_FRAME_BYTES: u64 = 64 * 1024;
+pub const IPC_PROTOCOL_VERSION: &str = "0.2.0";
+pub const MAX_FRAME_BYTES: u64 = 256 * 1024;
 const PING: &str = "system.ping";
 const CAPABILITIES: &str = "system.capabilities";
 const SHUTDOWN: &str = "system.shutdown";
 const PARSE_ERROR: (i32, &str) = (-32700, "Parse error");
+const METHODS: &[&str] = &[
+    PING,
+    CAPABILITIES,
+    SHUTDOWN,
+    "auth.probe_homeserver",
+    "auth.restore_session",
+    "auth.login",
+    "auth.register",
+    "auth.logout",
+    "session.status",
+    "devices.list",
+    "devices.delete",
+    "verification.request_self",
+    "verification.accept",
+    "verification.start_sas",
+    "verification.confirm_sas",
+    "verification.mismatch_sas",
+    "verification.cancel",
+    "recovery.setup",
+    "recovery.reset_key",
+    "recovery.claim_one_time_key",
+    "recovery.recover_with_key",
+    "recovery.reset_identity",
+];
 
-pub struct Capabilities {
-    pub matrix_engine: &'static str,
-    pub ipc_protocol_version: &'static str,
-    pub methods: [&'static str; 3],
-}
-
-pub fn capabilities() -> Capabilities {
-    Capabilities {
-        matrix_engine: "skeleton",
-        ipc_protocol_version: IPC_PROTOCOL_VERSION,
-        methods: [PING, CAPABILITIES, SHUTDOWN],
-    }
-}
+type RpcError = (i32, &'static str);
+type RpcResult = Result<Value, RpcError>;
+const INVALID_PARAMS: RpcError = (-32602, "Invalid params");
+pub type Frame = Zeroizing<Vec<u8>>;
+pub use identity::MatrixService;
 
 pub struct Dispatch {
     pub response: Option<Value>,
@@ -54,36 +75,141 @@ pub fn invalid_frame() -> Value {
     error_response(&Value::Null, PARSE_ERROR.0, PARSE_ERROR.1)
 }
 
-/// Dispatches one frame, including all requests in a batch before requesting shutdown.
-pub fn dispatch(input: &[u8]) -> Dispatch {
+pub fn encode_response(mut value: Value) -> Frame {
+    let frame = encode_frame(&value).unwrap_or_else(|| {
+        let id = value.get("id").unwrap_or(&Value::Null);
+        encode_frame(&error_response(id, -32010, "Reply exceeds frame limit")).unwrap_or_else(
+            || {
+                encode_frame(&error_response(
+                    &Value::Null,
+                    -32010,
+                    "Reply exceeds frame limit",
+                ))
+                .unwrap()
+            },
+        )
+    });
+    wipe_json(&mut value);
+    frame
+}
+
+fn encode_frame(value: &Value) -> Option<Frame> {
+    struct BoundedFrame(Frame);
+
+    impl Write for BoundedFrame {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.0.len() + data.len() >= MAX_FRAME_BYTES as usize {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = BoundedFrame(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut output, value).ok()?;
+    output.0.push(b'\n');
+    Some(output.0)
+}
+
+struct SensitiveJson(Value);
+
+impl Drop for SensitiveJson {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
+fn wipe_json(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        Value::Object(fields) => fields.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
+#[derive(Clone)]
+struct Events(mpsc::Sender<Frame>);
+
+impl Events {
+    async fn send(&self, method: &'static str, params: Value) {
+        if let Some(frame) =
+            encode_frame(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+        {
+            let _ = self.0.send(frame).await;
+        }
+    }
+}
+
+pub async fn dispatch(service: &mut MatrixService, input: &[u8]) -> Dispatch {
     let Ok(request) = serde_json::from_slice::<Value>(input) else {
         return Dispatch {
             response: Some(invalid_frame()),
             shutdown: false,
         };
     };
-    let Value::Array(batch) = request else {
-        return dispatch_request(&request);
+    let mut request = SensitiveJson(request);
+    let Value::Array(batch) = &mut request.0 else {
+        return dispatch_request(service, &mut request.0).await;
     };
     if batch.is_empty() {
         return Dispatch::rejected(-32600, "Invalid Request");
     }
 
     let mut shutdown = false;
-    let mut responses = Vec::new();
-    for request in &batch {
-        let reply = dispatch_request(request);
+    let mut responses = SensitiveJson(Value::Array(Vec::new()));
+    let mut remaining = MAX_FRAME_BYTES as usize - 3;
+    let mut overflow = false;
+    for request in batch {
+        let reply = dispatch_request(service, request).await;
         shutdown |= reply.shutdown;
-        responses.extend(reply.response);
+        if let Some(response) = reply.response {
+            let mut response = SensitiveJson(response);
+            match encode_frame(&response.0) {
+                Some(encoded) if encoded.len() <= remaining && !overflow => {
+                    remaining -= encoded.len();
+                    responses
+                        .0
+                        .as_array_mut()
+                        .unwrap()
+                        .push(std::mem::take(&mut response.0));
+                }
+                _ => overflow = true,
+            }
+        }
     }
     Dispatch {
-        response: (!responses.is_empty()).then_some(Value::Array(responses)),
+        response: if overflow {
+            Some(error_response(
+                &Value::Null,
+                -32010,
+                "Reply exceeds frame limit",
+            ))
+        } else if responses
+            .0
+            .as_array()
+            .is_some_and(|array| !array.is_empty())
+        {
+            Some(std::mem::take(&mut responses.0))
+        } else {
+            None
+        },
         shutdown,
     }
 }
 
-fn dispatch_request(request: &Value) -> Dispatch {
+async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> Dispatch {
     let started = Instant::now();
+    let params = SensitiveJson(
+        request
+            .get_mut("params")
+            .map_or(Value::Null, std::mem::take),
+    );
     let id = request.get("id");
     let Some(method) = request.get("method").and_then(Value::as_str) else {
         return Dispatch::rejected(-32600, "Invalid Request");
@@ -94,14 +220,14 @@ fn dispatch_request(request: &Value) -> Dispatch {
         return Dispatch::rejected(-32600, "Invalid Request");
     }
 
-    let no_params = match request.get("params") {
-        None => true,
-        Some(Value::Object(fields)) => fields.is_empty(),
-        Some(Value::Array(items)) => items.is_empty(),
+    let no_params = match &params.0 {
+        Value::Null => request.get("params").is_none(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(items) => items.is_empty(),
         _ => false,
     };
     let (result, shutdown) = match method {
-        PING | CAPABILITIES | SHUTDOWN if !no_params => (Err((-32602, "Invalid params")), false),
+        PING | CAPABILITIES | SHUTDOWN if !no_params => (Err(INVALID_PARAMS), false),
         PING => (
             Ok(json!({
                 "pong": true,
@@ -111,24 +237,36 @@ fn dispatch_request(request: &Value) -> Dispatch {
             })),
             false,
         ),
-        CAPABILITIES => {
-            let capabilities = capabilities();
-            (
-                Ok(json!({
-                    "matrixEngine": capabilities.matrix_engine,
-                    "ipcProtocolVersion": capabilities.ipc_protocol_version,
-                    "methods": capabilities.methods,
-                })),
-                false,
-            )
-        }
+        CAPABILITIES => (
+            Ok(json!({
+                "matrixEngine": "matrix-sdk-0.20.0",
+                "ipcProtocolVersion": IPC_PROTOCOL_VERSION,
+                "methods": METHODS,
+                "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
+                "secretStore": if cfg!(target_os = "macos") { "macos-keychain" } else { "unsupported" },
+            })),
+            false,
+        ),
         SHUTDOWN => (Ok(json!({"shutdown": true})), true),
+        "recovery.claim_one_time_key" if id.is_none() => (Err(INVALID_PARAMS), false),
+        method if METHODS.contains(&method) => {
+            (service.call(method, &params.0, no_params).await, false)
+        }
         _ => (Err((-32601, "Method not found")), false),
     };
-    let response = id.map(|id| match result {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => error_response(id, code, message),
-    });
+    let response = match (id, result) {
+        (Some(id), Ok(result)) => {
+            let mut response = json!({"jsonrpc": "2.0", "id": id});
+            response["result"] = result;
+            Some(response)
+        }
+        (Some(id), Err((code, message))) => Some(error_response(id, code, message)),
+        (None, Ok(mut result)) => {
+            wipe_json(&mut result);
+            None
+        }
+        (None, Err(_)) => None,
+    };
     Dispatch { response, shutdown }
 }
 
@@ -136,6 +274,17 @@ fn dispatch_request(request: &Value) -> Dispatch {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn dispatch(input: &[u8]) -> Dispatch {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (output, _input) = mpsc::channel(4);
+                super::dispatch(&mut MatrixService::from_env(output), input).await
+            })
+    }
 
     #[test]
     fn ping_preserves_id_and_reports_versions_and_processing_time() {
@@ -145,7 +294,7 @@ mod tests {
         assert_eq!(response["jsonrpc"], "2.0");
         assert_eq!(response["result"]["pong"], true);
         assert_eq!(response["result"]["version"], "0.1.0");
-        assert_eq!(response["result"]["ipcProtocolVersion"], "0.1.0");
+        assert_eq!(response["result"]["ipcProtocolVersion"], "0.2.0");
         assert!(response["result"]["processingMicros"].is_u64());
         assert!(!reply.shutdown);
     }
@@ -228,7 +377,7 @@ mod tests {
         assert_eq!(response[1]["error"]["code"], -32601);
         assert_eq!(response[1]["id"], "unknown");
         assert_eq!(response[2]["id"], "capabilities");
-        assert_eq!(response[2]["result"]["matrixEngine"], "skeleton");
+        assert_eq!(response[2]["result"]["matrixEngine"], "matrix-sdk-0.20.0");
         assert!(!reply.shutdown);
     }
 

@@ -12,13 +12,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	maxIPCFrameBytes = 64 * 1024
-	ipcVersion       = "0.1.0"
+	maxIPCFrameBytes = 256 * 1024
+	ipcVersion       = "0.2.0"
 	pingMethod       = "system.ping"
 	capabilityMethod = "system.capabilities"
 	shutdownMethod   = "system.shutdown"
@@ -51,6 +52,29 @@ type HelperCapabilities struct {
 	MatrixEngine       string   `json:"matrixEngine"`
 	IPCProtocolVersion string   `json:"ipcProtocolVersion"`
 	Methods            []string `json:"methods"`
+	SQLCipherVersion   string   `json:"sqlcipherVersion"`
+	SecretStore        string   `json:"secretStore"`
+}
+
+type HelperNotification struct {
+	Method string
+	Params json.RawMessage
+}
+
+type HelperRPCError struct {
+	Code int
+}
+
+func (err *HelperRPCError) Error() string { return fmt.Sprintf("Matrix RPC failed (%d)", err.Code) }
+
+var helperMethods = []string{
+	pingMethod, capabilityMethod, shutdownMethod,
+	"auth.probe_homeserver", "auth.restore_session", "auth.login", "auth.register", "auth.logout",
+	"session.status", "devices.list", "devices.delete",
+	"verification.request_self", "verification.accept", "verification.start_sas",
+	"verification.confirm_sas", "verification.mismatch_sas", "verification.cancel",
+	"recovery.setup", "recovery.reset_key", "recovery.claim_one_time_key",
+	"recovery.recover_with_key", "recovery.reset_identity",
 }
 
 // Helper supervises one bundled Matrix helper for the lifetime of its host context.
@@ -62,31 +86,33 @@ type Helper struct {
 	stderr  *os.File
 	options HelperOptions
 
-	outbox    chan helperRequest
-	stopped   chan struct{} // Published with the first terminal IPC error.
-	done      chan struct{} // Closed after Wait and all pipe workers finish.
-	abandon   chan struct{} // Cancels any probes still pending after the drain deadline.
-	stopErr   error         // Published by stopped.
-	waitErr   error         // Published by done.
-	closeErr  error         // Published by closeOnce.
-	stopOnce  sync.Once
-	killOnce  sync.Once
-	closeOnce sync.Once
-	processMu sync.Mutex
-	waiting   bool // Group signaling is disabled before the only reaper enters cmd.Wait.
-	exited    bool
-	mu        sync.Mutex
-	closing   bool
-	drained   chan struct{} // Set at Close and closed when pending becomes empty.
-	id        uint64        // Largest allocated request ID, guarded by mu.
-	pending   map[uint64]chan helperReply
-	logs      helperLogRing
+	outbox         chan helperRequest
+	stopped        chan struct{} // Published with the first terminal IPC error.
+	done           chan struct{} // Closed after Wait and all pipe workers finish.
+	abandon        chan struct{} // Cancels any probes still pending after the drain deadline.
+	stopErr        error         // Published by stopped.
+	waitErr        error         // Published by done.
+	closeErr       error         // Published by closeOnce.
+	stopOnce       sync.Once
+	killOnce       sync.Once
+	closeOnce      sync.Once
+	processMu      sync.Mutex
+	waiting        bool // Group signaling is disabled before the only reaper enters cmd.Wait.
+	exited         bool
+	mu             sync.Mutex
+	closing        bool
+	drained        chan struct{} // Set at Close and closed when pending becomes empty.
+	id             uint64        // Largest allocated request ID, guarded by mu.
+	pending        map[uint64]chan helperReply
+	logs           helperLogRing
+	notifications  chan HelperNotification
+	onNotification func(HelperNotification)
 }
 
 type helperRequest struct {
 	ctx     context.Context
 	abandon <-chan struct{}
-	frame   string
+	frame   []byte
 	written chan<- struct{}
 }
 
@@ -152,7 +178,9 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 		process: cmd.Process, stdin: parentEnds[0], stdout: parentEnds[1], stderr: parentEnds[2], options: opts,
 		outbox: make(chan helperRequest), stopped: make(chan struct{}), done: make(chan struct{}),
 		abandon: make(chan struct{}), pending: make(map[uint64]chan helperReply),
+		notifications: make(chan HelperNotification, 32),
 	}
+	go h.deliverNotifications()
 	var workers sync.WaitGroup
 	workers.Go(h.writeRequests)
 	workers.Go(func() { h.readReplies(parentEnds[1]) })
@@ -207,8 +235,9 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	if err := h.probe(ctx, capabilityMethod, &result); err != nil {
 		return HelperCapabilities{}, err
 	}
-	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "skeleton" ||
-		!slices.Equal(result.Methods, []string{pingMethod, capabilityMethod, shutdownMethod}) {
+	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
+		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
+		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported") {
 		return HelperCapabilities{}, ErrHelperProtocol
 	}
 	return result, nil
@@ -217,10 +246,47 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 func (h *Helper) probe(ctx context.Context, method string, result any) error {
 	ctx, cancel := context.WithTimeout(ctx, h.options.RequestTimeout)
 	defer cancel()
-	return h.call(ctx, method, result, nil)
+	return h.call(ctx, method, nil, result, nil)
 }
 
-func (h *Helper) call(ctx context.Context, method string, result any, written chan<- struct{}) error {
+func (h *Helper) Call(ctx context.Context, method string, params any, result any) error {
+	if !slices.Contains(helperMethods, method) || method == shutdownMethod {
+		return ErrHelperProtocol
+	}
+	if _, set := ctx.Deadline(); !set {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.options.RequestTimeout)
+		defer cancel()
+	}
+	return h.call(ctx, method, params, result, nil)
+}
+
+func (h *Helper) OnNotification(handler func(HelperNotification)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onNotification = handler
+}
+
+func (h *Helper) deliverNotifications() {
+	for {
+		select {
+		case <-h.done:
+			return
+		case notification, open := <-h.notifications:
+			if !open {
+				return
+			}
+			h.mu.Lock()
+			handler := h.onNotification
+			h.mu.Unlock()
+			if handler != nil {
+				handler(notification)
+			}
+		}
+	}
+}
+
+func (h *Helper) call(ctx context.Context, method string, params, result any, written chan<- struct{}) error {
 	received := make(chan helperReply, 1)
 	var abandon <-chan struct{}
 	h.mu.Lock()
@@ -242,6 +308,11 @@ func (h *Helper) call(ctx context.Context, method string, result any, written ch
 	defer func() {
 		h.mu.Lock()
 		delete(h.pending, id)
+		select {
+		case reply := <-received:
+			clear(reply.Result)
+		default:
+		}
 		if h.drained != nil && len(h.pending) == 0 {
 			close(h.drained)
 			h.drained = nil
@@ -249,7 +320,18 @@ func (h *Helper) call(ctx context.Context, method string, result any, written ch
 		h.mu.Unlock()
 	}()
 
-	frame := fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"method\":%q,\"id\":%d}\n", method, id)
+	frame, err := json.Marshal(struct {
+		Version string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		ID      uint64 `json:"id"`
+		Params  any    `json:"params,omitempty"`
+	}{"2.0", method, id, params})
+	if err != nil || len(frame) >= maxIPCFrameBytes {
+		clear(frame)
+		return ErrHelperProtocol
+	}
+	frame = append(frame, '\n')
+	defer func() { clear(frame) }()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -258,6 +340,7 @@ func (h *Helper) call(ctx context.Context, method string, result any, written ch
 	case <-h.stopped:
 		return h.stopErr
 	case h.outbox <- helperRequest{ctx: ctx, abandon: abandon, frame: frame, written: written}:
+		frame = nil
 	}
 
 	var reply helperReply
@@ -276,9 +359,13 @@ func (h *Helper) call(ctx context.Context, method string, result any, written ch
 		}
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("%w: JSON-RPC error %d", ErrHelperProtocol, reply.Error.Code)
+		if method == pingMethod || method == capabilityMethod || method == shutdownMethod {
+			return fmt.Errorf("%w: JSON-RPC error %d", ErrHelperProtocol, reply.Error.Code)
+		}
+		return &HelperRPCError{Code: reply.Error.Code}
 	}
-	if err := json.Unmarshal(reply.Result, result); err != nil {
+	defer clear(reply.Result)
+	if result != nil && json.Unmarshal(reply.Result, result) != nil {
 		return ErrHelperProtocol
 	}
 	return nil
@@ -292,13 +379,17 @@ func (h *Helper) writeRequests() {
 		case request := <-h.outbox:
 			select {
 			case <-request.abandon:
+				clear(request.frame)
 				continue
 			default:
 			}
 			if request.ctx.Err() != nil {
+				clear(request.frame)
 				continue
 			}
-			if _, err := h.stdin.WriteString(request.frame); err != nil {
+			_, err := h.stdin.Write(request.frame)
+			clear(request.frame)
+			if err != nil {
 				if !errors.Is(err, os.ErrClosed) {
 					h.stop(ErrHelperWrite)
 				}
@@ -313,6 +404,9 @@ func (h *Helper) writeRequests() {
 
 func (h *Helper) readReplies(stdout *os.File) {
 	defer stdout.Close()
+	if h.notifications != nil {
+		defer close(h.notifications)
+	}
 	reader := bufio.NewReaderSize(stdout, maxIPCFrameBytes+1)
 	for {
 		frame, err := reader.ReadSlice('\n')
@@ -320,9 +414,31 @@ func (h *Helper) readReplies(stdout *os.File) {
 			h.stop(ErrHelperExited)
 			return
 		}
-		var reply helperReply
-		if err != nil || json.Unmarshal(frame, &reply) != nil || reply.Version != "2.0" || reply.ID == 0 ||
+		var envelope struct {
+			helperReply
+			RawID  json.RawMessage `json:"id"`
+			Method *string         `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err != nil || len(frame) > maxIPCFrameBytes || json.Unmarshal(frame, &envelope) != nil || envelope.Version != "2.0" {
+			clear(frame)
+			h.stop(ErrHelperProtocol)
+			h.kill()
+			return
+		}
+		clear(frame)
+		reply := envelope.helperReply
+		if envelope.RawID == nil && envelope.Method != nil && strings.HasPrefix(*envelope.Method, "event.") &&
+			len(reply.Result) == 0 && reply.Error == nil {
+			select {
+			case h.notifications <- HelperNotification{Method: *envelope.Method, Params: envelope.Params}:
+				continue
+			default:
+			}
+		}
+		if json.Unmarshal(envelope.RawID, &reply.ID) != nil || envelope.Method != nil || reply.ID == 0 ||
 			(len(reply.Result) == 0) == (reply.Error == nil) || (reply.Error != nil && reply.Error.Message == nil) {
+			clear(reply.Result)
 			h.stop(ErrHelperProtocol)
 			h.kill()
 			return
@@ -330,6 +446,7 @@ func (h *Helper) readReplies(stdout *os.File) {
 		h.mu.Lock()
 		if reply.ID > h.id {
 			h.mu.Unlock()
+			clear(reply.Result)
 			h.stop(ErrHelperProtocol)
 			h.kill()
 			return
@@ -337,10 +454,12 @@ func (h *Helper) readReplies(stdout *os.File) {
 		if received := h.pending[reply.ID]; received != nil {
 			select {
 			case received <- reply:
+				reply.Result = nil
 			default:
 			}
 		}
 		h.mu.Unlock()
+		clear(reply.Result)
 	}
 }
 
@@ -440,7 +559,7 @@ func (h *Helper) Close() error {
 			Shutdown bool `json:"shutdown"`
 		}
 		written := make(chan struct{})
-		shutdownErr := h.call(ctx, shutdownMethod, &result, written)
+		shutdownErr := h.call(ctx, shutdownMethod, nil, &result, written)
 		cancel()
 		if shutdownErr == nil && !result.Shutdown {
 			shutdownErr = ErrHelperProtocol

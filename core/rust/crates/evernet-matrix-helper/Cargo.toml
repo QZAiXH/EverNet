@@ -13,6 +13,8 @@ test = false
 [dependencies]
 evernet-matrix-core = { path = "../evernet-matrix-core" }
 serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"

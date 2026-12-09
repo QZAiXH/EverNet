@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,14 +63,15 @@ func startRustHelper(t *testing.T, path string, opts core.HelperOptions) *core.H
 func TestGoRustSubprocess(t *testing.T) {
 	binary := buildRustHelper(t)
 	t.Run("ping_capabilities_and_shutdown", func(t *testing.T) {
-		helper := startRustHelper(t, binary, core.HelperOptions{})
+		helper := startRustHelper(t, binary, core.HelperOptions{RequestTimeout: 6 * time.Second})
 		ping, err := helper.Ping(t.Context())
-		if err != nil || !ping.Pong || ping.Version != "0.1.0" || ping.IPCProtocolVersion != "0.1.0" {
-			t.Fatalf("ping = %+v, %v", ping, err)
+		if err != nil || !ping.Pong || ping.Version != "0.1.0" || ping.IPCProtocolVersion != "0.2.0" {
+			t.Fatalf("ping = %+v, %v, helper events = %v", ping, err, helper.Logs())
 		}
 		capabilities, err := helper.Capabilities(t.Context())
-		if err != nil || capabilities.MatrixEngine != "skeleton" || capabilities.IPCProtocolVersion != "0.1.0" ||
-			strings.Join(capabilities.Methods, ",") != "system.ping,system.capabilities,system.shutdown" {
+		if err != nil || capabilities.MatrixEngine != "matrix-sdk-0.20.0" || capabilities.IPCProtocolVersion != "0.2.0" ||
+			capabilities.SQLCipherVersion == "" || capabilities.SecretStore == "" ||
+			!strings.Contains(strings.Join(capabilities.Methods, ","), "recovery.claim_one_time_key") {
 			t.Fatalf("capabilities = %+v, %v", capabilities, err)
 		}
 		if err := helper.Close(); err != nil {
@@ -77,6 +81,41 @@ func TestGoRustSubprocess(t *testing.T) {
 		logs := helper.Logs()
 		if len(logs) != 2 || logs[0].Event != "started" || logs[1].Event != "shutdown" {
 			t.Fatalf("logs = %+v", logs)
+		}
+	})
+	t.Run("homeserver_probe_roundtrip", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.Header().Set("Content-Type", "application/json")
+			if request.Header.Get("Authorization") != "" {
+				t.Error("probe sent authorization")
+			}
+			switch request.URL.Path {
+			case "/_matrix/client/versions":
+				fmt.Fprint(writer, `{"versions":["v1.16"]}`)
+			case "/_matrix/client/v3/register":
+				var body map[string]any
+				if request.Method != http.MethodPost || json.NewDecoder(request.Body).Decode(&body) != nil ||
+					body["inhibit_login"] != true || body["password"] != nil || body["auth"] != nil {
+					t.Error("unexpected registration probe body")
+				}
+				writer.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(writer, `{"flows":[{"stages":["m.login.dummy"]}],"session":"fixture-session"}`)
+			default:
+				t.Errorf("unexpected Matrix probe path: %s", request.URL.Path)
+				writer.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		helper := startRustHelper(t, binary, core.HelperOptions{})
+		var result struct {
+			Mode   string     `json:"registrationMode"`
+			Stages [][]string `json:"uiaaStages"`
+		}
+		if err := helper.Call(t.Context(), "auth.probe_homeserver", map[string]string{"homeserverUrl": server.URL}, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Mode != "open" || len(result.Stages) != 1 || len(result.Stages[0]) != 1 || result.Stages[0][0] != "m.login.dummy" {
+			t.Fatalf("registration probe result = %+v", result)
 		}
 	})
 	t.Run("direct_parent_eof_reaps_real_helper", func(t *testing.T) {

@@ -1,21 +1,23 @@
 #[cfg(unix)]
 mod parent_watch;
 
-use evernet_matrix_core::{MAX_FRAME_BYTES, dispatch, invalid_frame};
-use serde_json::Value;
+use evernet_matrix_core::{
+    Frame, MAX_FRAME_BYTES, MatrixService, dispatch, encode_response, invalid_frame,
+};
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 const OUTPUT_GRACE: Duration = Duration::from_millis(500);
-const MAX_PENDING_REPLIES: usize = 16;
-
-enum StdioEvent {
-    InputFinished(io::Result<bool>),
-    OutputFinished(io::Result<()>),
-}
+const MAX_PENDING_FRAMES: usize = 16;
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -24,108 +26,142 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     log("started");
-    let (replies, pending) = mpsc::sync_channel(MAX_PENDING_REPLIES);
-    let (finished, events) = mpsc::channel();
-    let input_finished = finished.clone();
-    thread::spawn(move || {
-        let result = serve(io::stdin().lock(), &replies);
-        // Report the input result before closing the reply queue. A successful
-        // output completion must follow the input event.
-        let _ = input_finished.send(StdioEvent::InputFinished(result));
-        drop(replies);
-    });
-    thread::spawn(move || {
-        let stdout = io::stdout();
-        let mut output = stdout.lock();
-        let result = pending
-            .iter()
-            .try_for_each(|response| write_response(&mut output, &response));
-        drop(output);
-        let _ = finished.send(StdioEvent::OutputFinished(result));
-    });
-    let success = match events.recv() {
-        Ok(StdioEvent::InputFinished(Ok(success))) => success,
-        Ok(StdioEvent::InputFinished(Err(error))) if error.kind() == io::ErrorKind::TimedOut => {
-            log("stdout_stalled");
-            exit_without_flushing_stdout(true);
-        }
-        Ok(StdioEvent::InputFinished(Err(_))) => {
-            log("io_error");
-            false
-        }
-        Ok(StdioEvent::OutputFinished(Err(_))) => exit_on_stdout_error(),
-        _ => {
-            log("io_error");
-            return ExitCode::FAILURE;
-        }
-    };
-    match events.recv_timeout(OUTPUT_GRACE) {
-        Ok(StdioEvent::OutputFinished(Ok(()))) if success => ExitCode::SUCCESS,
-        Ok(StdioEvent::OutputFinished(Ok(()))) => ExitCode::FAILURE,
-        Ok(StdioEvent::OutputFinished(Err(_))) => exit_on_stdout_error(),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            log("stdout_stalled");
-            exit_without_flushing_stdout(success);
-        }
-        _ => {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(_) => {
             log("io_error");
             ExitCode::FAILURE
         }
     }
 }
 
-fn exit_on_stdout_error() -> ! {
-    log("stdout_write_error");
-    std::process::exit(1);
+async fn run() -> ExitCode {
+    let (output, mut replies) = mpsc::channel::<Frame>(MAX_PENDING_FRAMES);
+    let (input, mut frames) = mpsc::channel::<Frame>(MAX_PENDING_FRAMES);
+    let (end_input, mut input_done) = watch::channel(None);
+    let (end_output, mut output_done) = oneshot::channel();
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let input_shutdown = shutting_down.clone();
+    thread::spawn(move || {
+        let success =
+            read_input(io::stdin().lock(), &input, &input_shutdown).unwrap_or_else(|_| {
+                log("io_error");
+                false
+            });
+        let _ = end_input.send(Some(success));
+        drop(input);
+    });
+    thread::spawn(move || {
+        let result = (|| {
+            let mut stdout = io::stdout().lock();
+            while let Some(frame) = replies.blocking_recv() {
+                stdout.write_all(&frame)?;
+                stdout.flush()?;
+            }
+            Ok::<_, io::Error>(())
+        })();
+        let _ = end_output.send(result);
+    });
+
+    let mut service = MatrixService::from_env(output.clone());
+    let success = tokio::select! {
+        result = serve(&mut service, &mut frames, &mut input_done, &output, &shutting_down) => result,
+        _ = &mut output_done => {
+            log("stdout_write_error");
+            let _ = service.close().await;
+            return ExitCode::FAILURE;
+        }
+    };
+    let closed = service.close().await.is_ok();
+    drop(service);
+    drop(output);
+    match timeout(OUTPUT_GRACE, output_done).await {
+        Ok(Ok(Ok(()))) if success && closed => ExitCode::SUCCESS,
+        Ok(Ok(Ok(()))) => ExitCode::FAILURE,
+        Ok(_) => {
+            log("stdout_write_error");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            log("stdout_stalled");
+            exit_without_flushing_stdout(success && closed);
+        }
+    }
 }
 
-fn serve(mut input: impl BufRead, replies: &SyncSender<Value>) -> io::Result<bool> {
-    let mut frame = Vec::new();
+fn read_input(
+    mut input: impl BufRead,
+    frames: &mpsc::Sender<Frame>,
+    shutting_down: &AtomicBool,
+) -> io::Result<bool> {
     loop {
-        frame.clear();
+        let mut frame = Zeroizing::new(Vec::new());
         let length = (&mut input)
             .take(MAX_FRAME_BYTES + 1)
             .read_until(b'\n', &mut frame)?;
         if length == 0 {
-            log("stdin_closed");
+            if !shutting_down.load(Ordering::Acquire) {
+                log("stdin_closed");
+            }
             return Ok(true);
         }
         if frame.last() != Some(&b'\n') {
-            queue_response(replies, invalid_frame())?;
             let oversized = length as u64 > MAX_FRAME_BYTES;
             log(if oversized {
                 "frame_too_large"
             } else {
                 "stdin_closed"
             });
+            let _ = frames.blocking_send(frame);
             return Ok(!oversized);
         }
-        let reply = dispatch(&frame);
-        if let Some(response) = reply.response {
-            queue_response(replies, response)?;
-        }
-        if reply.shutdown {
-            log("shutdown");
+        if frames.blocking_send(frame).is_err() {
             return Ok(true);
         }
     }
 }
 
-// Bound memory and time if a live parent sends faster than it reads. EOF and
-// shutdown still give the worker a separate grace period to flush queued replies.
-fn queue_response(replies: &SyncSender<Value>, mut response: Value) -> io::Result<()> {
-    let deadline = Instant::now() + OUTPUT_GRACE;
-    loop {
-        match replies.try_send(response) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
-            Err(TrySendError::Full(_)) if Instant::now() >= deadline => {
-                return Err(io::ErrorKind::TimedOut.into());
+async fn serve(
+    service: &mut MatrixService,
+    frames: &mut mpsc::Receiver<Frame>,
+    input_done: &mut watch::Receiver<Option<bool>>,
+    output: &mpsc::Sender<Frame>,
+    shutting_down: &AtomicBool,
+) -> bool {
+    while let Some(frame) = frames.recv().await {
+        if frame.len() as u64 > MAX_FRAME_BYTES || frame.last() != Some(&b'\n') {
+            if timeout(OUTPUT_GRACE, output.send(encode_response(invalid_frame())))
+                .await
+                .is_err()
+            {
+                return false;
             }
-            Err(TrySendError::Full(pending)) => response = pending,
+            return frame.len() as u64 <= MAX_FRAME_BYTES;
         }
-        thread::sleep(Duration::from_millis(1));
+        let reply = tokio::select! {
+            biased;
+            reply = dispatch(service, &frame) => reply,
+            end = input_done.wait_for(Option::is_some) => return end.ok().and_then(|value| *value).unwrap_or(false),
+        };
+        if reply.shutdown {
+            shutting_down.store(true, Ordering::Release);
+            log("shutdown");
+        }
+        if let Some(response) = reply.response {
+            match timeout(OUTPUT_GRACE, output.send(encode_response(response))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return false,
+                Err(_) => return input_done.borrow().unwrap_or(false),
+            }
+        }
+        if reply.shutdown {
+            return true;
+        }
     }
+    input_done.borrow().unwrap_or(false)
 }
 
 // Normal Rust shutdown flushes global stdout. When its lock is held by a
@@ -144,12 +180,6 @@ fn exit_without_flushing_stdout(success: bool) -> ! {
     }
     // SAFETY: ExitProcess terminates only this process and releases its handles.
     unsafe { ExitProcess(u32::from(!success)) }
-}
-
-fn write_response(output: &mut impl Write, response: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, response)?;
-    output.write_all(b"\n")?;
-    output.flush()
 }
 
 fn log(event: &'static str) {

@@ -145,13 +145,20 @@ fn stdio_broken_stdout_exits_while_stdin_stays_open() {
 fn stdio_roundtrip_flushes_shutdown_reply_before_successful_exit() {
     let mut helper = Helper::start();
     assert_eq!(helper.rpc("system.ping", 1)["result"]["pong"], true);
-    assert_eq!(
-        helper.rpc("system.capabilities", 2)["result"],
-        json!({
-            "matrixEngine": "skeleton",
-            "ipcProtocolVersion": "0.1.0",
-            "methods": ["system.ping", "system.capabilities", "system.shutdown"]
-        })
+    let capabilities = &helper.rpc("system.capabilities", 2)["result"];
+    assert_eq!(capabilities["matrixEngine"], "matrix-sdk-0.20.0");
+    assert_eq!(capabilities["ipcProtocolVersion"], "0.2.0");
+    assert!(
+        capabilities["sqlcipherVersion"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(capabilities["secretStore"].is_string());
+    assert!(
+        capabilities["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recovery.claim_one_time_key"))
     );
     assert_eq!(helper.rpc("system.shutdown", 3)["result"]["shutdown"], true);
     assert!(helper.wait().success());
@@ -201,7 +208,7 @@ fn stdio_oversized_unterminated_frame_gets_error_and_bounded_exit() {
     let mut stdin = helper.child.stdin.take().unwrap();
     let (send, finished) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = stdin.write_all(&vec![b'a'; 80 * 1024]);
+        let result = stdin.write_all(&vec![b'a'; 256 * 1024 + 1]);
         // Keep stdin open until the helper exits so the test cannot pass via EOF.
         let _ = send.send((result, stdin));
     });
@@ -237,10 +244,65 @@ fn stdio_flushes_the_entire_batch_before_shutdown() {
 }
 
 #[test]
+fn stdio_accepts_exact_limit_and_bounds_expanded_batch_responses() {
+    let mut helper = Helper::start();
+    let mut frame = br#"{"jsonrpc":"2.0","method":"system.ping","id":1}"#.to_vec();
+    frame.resize(256 * 1024 - 1, b' ');
+    frame.push(b'\n');
+    helper.send(&frame);
+    assert_eq!(helper.response()["id"], 1);
+
+    let request = r#"{"jsonrpc":"2.0","method":"system.capabilities","id":2}"#;
+    let batch = std::iter::repeat_n(request, 500)
+        .collect::<Vec<_>>()
+        .join(",");
+    helper.send(format!("[{batch}]\n").as_bytes());
+    assert_eq!(helper.response()["error"]["code"], -32010);
+    assert_eq!(helper.rpc("system.shutdown", 3)["result"]["shutdown"], true);
+    assert!(helper.wait().success());
+}
+
+#[test]
 fn stdio_eof_exits_idle_helper_without_a_response() {
     let mut helper = Helper::start();
     drop(helper.child.stdin.take());
     assert!(helper.wait().success());
+    assert_eq!(
+        helper.replies.recv_timeout(DEADLINE),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn stdio_eof_cancels_an_inflight_homeserver_probe() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (send, connected) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        send.send(stream).unwrap();
+    });
+    let mut helper = Helper::start();
+    helper.send(
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "auth.probe_homeserver",
+                "params": {"homeserverUrl": url},
+            })
+        )
+        .as_bytes(),
+    );
+    let _server = connected.recv_timeout(DEADLINE).unwrap();
+    drop(helper.child.stdin.take());
+    assert!(
+        helper
+            .wait_until(Instant::now() + Duration::from_secs(2))
+            .success()
+    );
     assert_eq!(
         helper.replies.recv_timeout(DEADLINE),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -331,10 +393,8 @@ fn stdio_eof_exits_when_parent_keeps_full_stdout_open() {
     let mut stdin = child.stdin.take().unwrap();
     let (_sender, replies) = mpsc::channel();
     let mut helper = Helper { child, replies };
-    // A compact batch fits the frame limit, but its expanded capabilities
-    // responses fill the stdout pipe while the parent finishes writing stdin.
-    let request = r#"{"jsonrpc":"2.0","method":"system.capabilities","id":1}"#;
-    let batch = std::iter::repeat_n(request, 1100)
+    let request = r#"{"jsonrpc":"2.0","method":"system.ping","id":1}"#;
+    let batch = std::iter::repeat_n(request, 1000)
         .collect::<Vec<_>>()
         .join(",");
     let (sender, written) = mpsc::channel();

@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -179,8 +180,8 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 		if calls := bootstrapCalls.Load() - callsBeforeRetry; calls != 2 {
 			t.Fatalf("bootstrap calls = %d, want one in-flight and one follow-up", calls)
 		}
-		if _, err := bridge.SignIn("Alice", "password"); err != nil {
-			t.Fatal(err)
+		if _, err := bridge.SignIn("Alice", "password"); err == nil {
+			t.Fatal("probe fixture without a Matrix RPC implementation authenticated")
 		}
 	})
 }
@@ -203,36 +204,81 @@ func TestInvalidOverrideSurfacesConfigurationState(t *testing.T) {
 	}
 }
 
-func TestBridgeSessionKeepsOnlyDisplayName(t *testing.T) {
+func TestBridgeProjectsMatrixSessionAndPreservesItWhenLogoutFails(t *testing.T) {
+	const homeserver = "https://matrix.example"
+	const password = "private-password-marker"
+	const key = "private-recovery-key-marker"
+	const mxid = "@login-id:matrix.example"
+	const device = "MATRIX-DEVICE"
+	var logoutError = errors.New("remote logout failed")
+	var logoutCalls int
 	bridge := &BootstrapBridge{diagnostics: summarize(core.Diagnosis{
 		Rust: core.RustDiagnostic{Status: core.StatusHealthy}, ControlPlane: core.ControlPlaneDiagnostic{Status: core.StatusHealthy},
-	}, true)}
+	}, true), homeserver: Homeserver{DefaultURL: homeserver, DisplayName: "private-server-name", RecoveryGuidance: "private-recovery-guidance"}}
+	bridge.matrix = matrixFixture(func(method string, params any, result any) error {
+		switch method {
+		case "auth.register":
+			fields := params.(map[string]string)
+			if fields["homeserverUrl"] != homeserver || fields["username"] != "login-id" ||
+				fields["displayName"] != "login-id" || fields["registrationToken"] != "" {
+				t.Fatal("legacy SignUp did not forward the expected fields")
+			}
+			return json.Unmarshal([]byte(`{"mxid":"`+mxid+`","deviceId":"`+device+`","displayName":"login-id","needsRecoveryPrompt":true,"recoveryKey":"`+key+`"}`), result)
+		case "auth.logout":
+			logoutCalls++
+			if logoutCalls == 1 {
+				return logoutError
+			}
+			return json.Unmarshal([]byte(`{"loggedOut":true}`), result)
+		case "recovery.claim_one_time_key":
+			return json.Unmarshal([]byte(`{"recoveryKey":"`+key+`"}`), result)
+		default:
+			t.Fatalf("unexpected RPC %s", method)
+			return nil
+		}
+	})
 	if _, err := bridge.SignIn("  ", "password"); err == nil {
 		t.Fatal("blank user was accepted")
 	}
-	if account, err := bridge.SignUp(" login-id ", "password", " "); err != nil || account.DisplayName != "login-id" {
+	if account, err := bridge.SignUp(" login-id ", password, " "); err != nil || account.DisplayName != "login-id" || account.MXID != mxid {
 		t.Fatalf("blank display name did not default to username: %+v, %v", account, err)
 	}
-	if _, err := bridge.SignIn(" 小明 ", "password"); err != nil {
-		t.Fatal(err)
+	if _, err := bridge.SetCustomHomeserver("https://other.example"); err == nil {
+		t.Fatal("changed server during an active session")
 	}
-	if bridge.GetSnapshot().Account.DisplayName != "小明" {
-		t.Fatal("sign-in did not activate the local account")
+	if claimed, err := bridge.ClaimOneTimeRecoveryKey("ticket"); err != nil || claimed != key {
+		t.Fatal("claim did not pass the recovery key directly to the caller")
 	}
-	bridge.SignOut()
-	if _, err := bridge.SignUp("login-id", "password", " 登山者 "); err != nil {
-		t.Fatal(err)
+	if dismissed, err := bridge.DismissFirstDeviceRecoveryPrompt(); err != nil || dismissed.Account.NeedsRecoveryPrompt {
+		t.Fatal("first-device prompt remained visible")
 	}
 	snapshot := bridge.GetSnapshot()
 	snapshot.Account.DisplayName = "changed by caller"
 	data, err := json.Marshal(bridge.GetSnapshot())
-	if err != nil || !strings.Contains(string(data), `"displayName":"登山者"`) || strings.Contains(string(data), "login-id") || strings.Contains(string(data), "password") {
-		t.Fatalf("unexpected account projection: %s (%v)", data, err)
+	if err != nil || !strings.Contains(string(data), `"displayName":"login-id"`) || strings.Contains(string(data), key) || strings.Contains(string(data), password) {
+		t.Fatal("unsafe snapshot or shared account reference")
 	}
-	bridge.SignOut()
-	if bridge.GetSnapshot().Account != nil {
+	data, err = json.Marshal(bridge.GetSanitizedDiagnostics())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{key, password, homeserver, mxid, device, "private-server-name", "private-recovery-guidance"} {
+		if strings.Contains(string(data), value) {
+			t.Fatal("diagnostic exposed private data")
+		}
+	}
+	if err := bridge.SignOut(); !errors.Is(err, logoutError) || bridge.GetSnapshot().Account == nil {
+		t.Fatal("remote logout failure did not preserve the active session")
+	}
+	if err := bridge.SignOut(); err != nil || bridge.GetSnapshot().Account != nil {
 		t.Fatal("sign-out left a session")
 	}
+}
+
+type matrixFixture func(string, any, any) error
+
+func (fixture matrixFixture) Call(_ context.Context, method string, params, result any) error {
+	return fixture(method, params, result)
 }
 
 func TestBoundMethods(t *testing.T) {
@@ -241,7 +287,13 @@ func TestBoundMethods(t *testing.T) {
 	for i := range service.NumMethod() {
 		methods = append(methods, service.Method(i).Name)
 	}
-	want := []string{"GetSanitizedDiagnostics", "GetSnapshot", "Retry", "SignIn", "SignOut", "SignUp"}
+	want := []string{
+		"AcceptVerification", "CancelVerification", "ClaimOneTimeRecoveryKey", "ClearCustomHomeserver",
+		"ConfirmSasVerification", "DeleteDevice", "DismissFirstDeviceRecoveryPrompt", "GetSanitizedDiagnostics",
+		"GetSnapshot", "ListDevices", "MismatchSasVerification", "ProbeHomeserver", "RecoverWithKey",
+		"RequestSelfVerification", "ResetCryptoIdentity", "ResetRecoveryKey", "Retry", "SetCustomHomeserver",
+		"SetupRecoveryKey", "SignIn", "SignOut", "SignUp", "SignUpWithToken", "StartSasVerification",
+	}
 	if !slices.Equal(methods, want) {
 		t.Fatalf("MyGo method set = %v, want %v", methods, want)
 	}
@@ -315,8 +367,8 @@ func TestBridgeDelaysAuthenticationUntilBothProbesAreHealthy(t *testing.T) {
 	if err := json.Unmarshal([]byte(snapshot.DiagnosticsText), &summary); err != nil || summary.ConnectionState != "online" || summary.ClientVersion != clientVersion {
 		t.Fatalf("formatted consumer summary = %+v (%v)", summary, err)
 	}
-	if _, err := bridge.SignIn("Alice", "password"); err != nil {
-		t.Error(err)
+	if _, err := bridge.SignIn("Alice", "password"); err == nil {
+		t.Error("healthy probes alone authenticated without a Matrix RPC")
 	}
 }
 

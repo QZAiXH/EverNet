@@ -1,0 +1,420 @@
+mod auth;
+mod recovery;
+#[cfg(test)]
+mod tests;
+mod verification;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use matrix_sdk::{
+    Client, LoopCtrl,
+    config::SyncSettings,
+    encryption::{VerificationState, backups::BackupState, recovery::RecoveryState},
+    ruma::{OwnedDeviceId, api::client::uiaa},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use crate::{
+    Events, Frame, INVALID_PARAMS, RpcError, RpcResult,
+    profile::Profile,
+    secrets::{MacOsKeychainStore, SecretStore},
+    session_runtime::SessionRuntime,
+    storage::MatrixStorage,
+};
+
+const MATRIX_ERROR: RpcError = (-32001, "Matrix request failed");
+const NO_SESSION: RpcError = (-32002, "Matrix session is unavailable");
+const STORAGE_ERROR: RpcError = (-32003, "Encrypted profile operation failed");
+const AUTH_ERROR: RpcError = (-32004, "Matrix authentication failed");
+const UNSUPPORTED_AUTH: RpcError = (-32005, "Unsupported Matrix authentication flow");
+const CRYPTO_ERROR: RpcError = (-32006, "Matrix encryption operation failed");
+const VERIFICATION_ERROR: RpcError = (-32007, "Matrix verification could not proceed");
+const REVEAL_ERROR: RpcError = (-32008, "Recovery key ticket is invalid or expired");
+const SESSION_EXISTS: RpcError = (-32009, "Sign out before starting another Matrix session");
+const UNSUPPORTED_STORAGE: RpcError = (-32011, "Native secure storage is unavailable");
+const REGISTRATION_TOKEN_REQUIRED: RpcError = (-32012, "Matrix registration token is required");
+const REGISTRATION_DISABLED: RpcError = (-32013, "Matrix registration is disabled");
+const FIRST_DEVICE_KEY: &[u8] = b"evernet.first-device";
+
+pub struct MatrixService {
+    events: Events,
+    profile_id: String,
+    data_dir: Option<PathBuf>,
+    secrets: Result<Box<dyn SecretStore>, RpcError>,
+    storage: Option<MatrixStorage>,
+    account: Option<Arc<AccountIdentity>>,
+    runtime: SessionRuntime,
+    reveal: recovery::OneTimeRecoverySlot,
+    verification: verification::Flows,
+    pending_logout: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountIdentity {
+    mxid: String,
+    device_id: String,
+    display_name: String,
+    homeserver_url: String,
+    is_first_device: bool,
+    session_generation: u64,
+    #[serde(skip)]
+    backup_error: AtomicBool,
+}
+
+impl MatrixService {
+    pub fn from_env(output: mpsc::Sender<Frame>) -> Self {
+        let secrets = MacOsKeychainStore::from_env()
+            .map(|store| Box::new(store) as Box<dyn SecretStore>)
+            .map_err(|_| UNSUPPORTED_STORAGE);
+        let profile = std::env::var("EVERNET_PROFILE_ID").unwrap_or_else(|error| match error {
+            std::env::VarError::NotPresent => "default".to_owned(),
+            _ => String::new(),
+        });
+        Self::new(output, profile, None, secrets)
+    }
+
+    fn new(
+        output: mpsc::Sender<Frame>,
+        profile_id: String,
+        data_dir: Option<PathBuf>,
+        secrets: Result<Box<dyn SecretStore>, RpcError>,
+    ) -> Self {
+        Self {
+            events: Events(output),
+            profile_id,
+            data_dir,
+            secrets,
+            storage: None,
+            account: None,
+            runtime: SessionRuntime::default(),
+            reveal: recovery::OneTimeRecoverySlot::default(),
+            verification: verification::Flows::default(),
+            pending_logout: false,
+        }
+    }
+
+    pub async fn close(&mut self) -> Result<(), (i32, &'static str)> {
+        self.reveal.clear().await;
+        let stopped = self.runtime.shutdown().await.map_err(|_| CRYPTO_ERROR);
+        self.verification.clear().await;
+        self.account = None;
+        let closed = self.release_storage().await.map(|_| ());
+        stopped.and(closed)
+    }
+
+    async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
+        if let Some(storage) = self.storage.take() {
+            storage
+                .client()
+                .encryption()
+                .wait_for_e2ee_initialization_tasks()
+                .await;
+            return storage.close().await.map(Some).map_err(|_| STORAGE_ERROR);
+        }
+        Ok(None)
+    }
+
+    fn profile(&self) -> Result<Profile, RpcError> {
+        match &self.data_dir {
+            Some(directory) => Profile::open(directory, &self.profile_id),
+            None => Profile::from_env(&self.profile_id),
+        }
+        .map_err(|_| STORAGE_ERROR)
+    }
+
+    fn secrets(&self) -> Result<&dyn SecretStore, RpcError> {
+        self.secrets.as_deref().map_err(|error| *error)
+    }
+
+    fn storage(&self) -> Result<&MatrixStorage, RpcError> {
+        self.storage.as_ref().ok_or(NO_SESSION)
+    }
+
+    fn client(&self) -> Result<&Client, RpcError> {
+        self.account.as_ref().ok_or(NO_SESSION)?;
+        Ok(self.storage()?.client())
+    }
+
+    pub(crate) async fn call(&mut self, method: &str, params: &Value, empty: bool) -> RpcResult {
+        match method {
+            "auth.probe_homeserver" => auth::probe(required(params, "homeserverUrl", 8192)?).await,
+            "auth.restore_session" if empty => self.restore().await,
+            "auth.login" | "auth.register" => self.authenticate(method, params).await,
+            "auth.logout" if empty => self.logout().await,
+            "session.status" if empty => Ok(self.status().await),
+            "devices.list" if empty => self.devices().await,
+            "devices.delete" => self.delete_device(params).await,
+            "verification.request_self" if empty => self.request_self().await,
+            "verification.accept"
+            | "verification.start_sas"
+            | "verification.confirm_sas"
+            | "verification.mismatch_sas"
+            | "verification.cancel" => {
+                self.verification_action(method, required(params, "flowId", 512)?)
+                    .await
+            }
+            "recovery.setup" | "recovery.reset_key" if empty => {
+                self.reveal_recovery_key(method).await
+            }
+            "recovery.claim_one_time_key" => {
+                self.reveal
+                    .claim(required(params, "revealToken", 64)?)
+                    .await
+            }
+            "recovery.recover_with_key" => self.recover(params).await,
+            "recovery.reset_identity" => self.reset_identity(params).await,
+            _ => Err(INVALID_PARAMS),
+        }
+    }
+
+    async fn activate(
+        &mut self,
+        display_name: String,
+        homeserver_url: String,
+        is_first_device: bool,
+    ) -> RpcResult {
+        let client = self.storage()?.client().clone();
+        let meta = client.session_meta().ok_or(NO_SESSION)?;
+        let mxid = meta.user_id.clone();
+        let generation = self.runtime.start().await.map_err(|_| CRYPTO_ERROR)?;
+        let account = Arc::new(AccountIdentity {
+            mxid: mxid.to_string(),
+            device_id: meta.device_id.to_string(),
+            display_name,
+            homeserver_url,
+            is_first_device,
+            session_generation: generation,
+            backup_error: AtomicBool::new(false),
+        });
+        self.account = Some(account.clone());
+        self.install_verification_handler(&client, &mxid);
+        let initial = account_status(&client, &account).await;
+        self.events
+            .send("event.session_changed", initial.clone())
+            .await;
+        self.runtime.spawn(
+            generation,
+            project_session(client.clone(), account, self.events.clone()),
+        );
+        self.runtime.spawn(
+            generation,
+            self.verification
+                .clone()
+                .project(self.events.clone(), generation),
+        );
+        self.runtime.spawn(generation, self.reveal.clone().expire());
+        self.runtime.spawn(generation, async move {
+            let _ = client
+                .sync_with_result_callback(SyncSettings::default(), |result| async move {
+                    if result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.client_api_error_kind(),
+                            Some(matrix_sdk::ruma::api::error::ErrorKind::UnknownToken(_))
+                        )
+                    }) {
+                        return Ok(LoopCtrl::Break);
+                    }
+                    Ok(LoopCtrl::Continue)
+                })
+                .await;
+        });
+        Ok(initial)
+    }
+
+    async fn status(&self) -> Value {
+        match (self.client(), &self.account) {
+            (Ok(client), Some(account)) => account_status(client, account).await,
+            _ => Value::Null,
+        }
+    }
+
+    async fn devices(&self) -> RpcResult {
+        let client = self.client()?;
+        let meta = client.session_meta().ok_or(NO_SESSION)?;
+        let encryption = client.encryption();
+        let response = client.devices().await.map_err(|_| MATRIX_ERROR)?;
+        let mut devices = Vec::with_capacity(response.devices.len());
+        for device in response.devices {
+            let verified = encryption
+                .get_device(&meta.user_id, &device.device_id)
+                .await
+                .map_err(|_| CRYPTO_ERROR)?
+                .is_some_and(|device| device.is_cross_signed_by_owner());
+            devices.push(json!({
+                "deviceId": device.device_id,
+                "displayName": device.display_name,
+                "isCurrent": device.device_id == meta.device_id,
+                "verified": verified,
+                "lastSeenTs": device.last_seen_ts,
+            }));
+        }
+        Ok(json!(devices))
+    }
+
+    async fn delete_device(&self, params: &Value) -> RpcResult {
+        let device: OwnedDeviceId = required(params, "deviceId", 255)?.into();
+        let password = secret(params, "password")?;
+        let client = self.client()?;
+        let meta = client.session_meta().ok_or(NO_SESSION)?;
+        if device == meta.device_id {
+            return Err(INVALID_PARAMS);
+        }
+        let preflight = client
+            .delete_devices(&[], None)
+            .await
+            .err()
+            .ok_or(UNSUPPORTED_AUTH)?;
+        let challenge = preflight.as_uiaa_response().ok_or(MATRIX_ERROR)?;
+        password_auth(client, challenge, &password)?;
+        let devices = [device];
+        let error = client
+            .delete_devices(&devices, None)
+            .await
+            .err()
+            .ok_or(UNSUPPORTED_AUTH)?;
+        let challenge = error.as_uiaa_response().ok_or(MATRIX_ERROR)?;
+        client
+            .delete_devices(&devices, Some(password_auth(client, challenge, &password)?))
+            .await
+            .map_err(|_| AUTH_ERROR)?;
+        self.events.send("event.devices_changed", json!({})).await;
+        self.devices().await
+    }
+}
+
+async fn project_session(client: Client, account: Arc<AccountIdentity>, events: Events) {
+    use futures_util::StreamExt;
+
+    let encryption = client.encryption();
+    let mut devices = std::pin::pin!(
+        futures_util::stream::iter(encryption.devices_stream().await.ok()).flatten()
+    );
+    let mut verification = std::pin::pin!(encryption.verification_state());
+    let mut backups = std::pin::pin!(encryption.backups().state_stream());
+    let mut recovery = std::pin::pin!(encryption.recovery().state_stream());
+    let mut latest = Value::Null;
+    loop {
+        let device_update = tokio::select! {
+            Some(_) = devices.next() => true,
+            Some(_) = verification.next() => false,
+            Some(_) = backups.next() => false,
+            Some(_) = recovery.next() => false,
+            else => break,
+        };
+        if device_update {
+            events.send("event.devices_changed", json!({})).await;
+        }
+        let current = account_status(&client, &account).await;
+        if latest["backupState"] != current["backupState"] {
+            events
+                .send(
+                    "event.backup_state_changed",
+                    json!({"backupState": current["backupState"], "sessionGeneration": account.session_generation}),
+                )
+                .await;
+        }
+        if latest != current {
+            events.send("event.session_changed", current.clone()).await;
+            latest = current;
+        }
+    }
+}
+
+async fn account_status(client: &Client, account: &AccountIdentity) -> Value {
+    let encryption = client.encryption();
+    let recovery = encryption.recovery().state();
+    let backups = encryption.backups();
+    let backup = if account.backup_error.load(Ordering::Relaxed) {
+        "error"
+    } else {
+        match backups.state() {
+            BackupState::Creating
+            | BackupState::Enabling
+            | BackupState::Resuming
+            | BackupState::Downloading => "enabling",
+            BackupState::Enabled => "enabled",
+            BackupState::Unknown => match backups.exists_on_server().await {
+                Ok(true) => "incomplete",
+                Ok(false) => "disabled",
+                Err(_) => "error",
+            },
+            _ => "disabled",
+        }
+    };
+    let recovery = match recovery {
+        RecoveryState::Enabled => "enabled",
+        RecoveryState::Incomplete => "incomplete",
+        RecoveryState::Disabled => "disabled",
+        RecoveryState::Unknown => "unknown",
+    };
+    let verified = encryption.verification_state().get() == VerificationState::Verified;
+    let cross_signing_ready = if let Some(user) = client.user_id() {
+        encryption
+            .get_user_identity(user)
+            .await
+            .is_ok_and(|identity| identity.is_some())
+    } else {
+        false
+    };
+    let mut status = json!(account);
+    status["crossSigningReady"] = json!(cross_signing_ready);
+    status["verificationState"] = json!(if verified { "verified" } else { "unverified" });
+    status["recoveryState"] = json!(recovery);
+    status["backupState"] = json!(backup);
+    status["needsRecoveryPrompt"] = json!(account.is_first_device && recovery != "enabled");
+    status
+}
+
+fn required<'a>(params: &'a Value, field: &str, limit: usize) -> Result<&'a str, RpcError> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= limit)
+        .ok_or(INVALID_PARAMS)
+}
+
+fn optional<'a>(params: &'a Value, field: &str, limit: usize) -> Result<&'a str, RpcError> {
+    match params.get(field) {
+        None => Ok(""),
+        Some(value) => value
+            .as_str()
+            .filter(|value| value.len() <= limit)
+            .ok_or(INVALID_PARAMS),
+    }
+}
+
+fn secret(params: &Value, field: &str) -> Result<Zeroizing<String>, RpcError> {
+    Ok(Zeroizing::new(required(params, field, 4096)?.to_owned()))
+}
+
+fn password_auth(
+    client: &Client,
+    challenge: &uiaa::UiaaInfo,
+    password: &str,
+) -> Result<uiaa::AuthData, RpcError> {
+    if !challenge
+        .flows
+        .iter()
+        .any(|flow| flow.stages == [uiaa::AuthType::Password])
+    {
+        return Err(UNSUPPORTED_AUTH);
+    }
+    let user = client.user_id().ok_or(NO_SESSION)?;
+    let mut auth = uiaa::Password::new(
+        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_string())),
+        password.to_owned(),
+    );
+    auth.session = Some(challenge.session.clone().ok_or(UNSUPPORTED_AUTH)?);
+    Ok(uiaa::AuthData::Password(auth))
+}

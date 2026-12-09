@@ -1,18 +1,16 @@
-// Package bootstrap owns the desktop startup probe and the S0a local session.
+// Package bootstrap owns the desktop startup probe and Matrix session bridge.
 package bootstrap
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"maps"
 	"os"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 const (
@@ -23,12 +21,18 @@ const (
 )
 
 // BootstrapBridge is the complete EverNet service exposed to the WebView.
-// Its methods never take a URL, a file path, or a helper RPC method.
 type BootstrapBridge struct {
-	mu          sync.Mutex
-	diagnostics DiagnosticSummary
-	account     *Account
-	recheck     chan struct{}
+	mu              sync.Mutex
+	operations      sync.Mutex
+	ctx             context.Context
+	matrix          matrixCaller
+	diagnostics     DiagnosticSummary
+	account         *Account
+	generation      uint64
+	homeserver      Homeserver
+	verification    *VerificationState
+	promptDismissed bool
+	recheck         chan struct{}
 }
 
 type Readiness struct {
@@ -42,11 +46,9 @@ type Readiness struct {
 
 type Snapshot struct {
 	Diagnostics
-	Account *Account `json:"account"`
-}
-
-type Account struct {
-	DisplayName string `json:"displayName"`
+	Account            *Account           `json:"account"`
+	Homeserver         Homeserver         `json:"homeserver"`
+	ActiveVerification *VerificationState `json:"activeVerification"`
 }
 
 // DiagnosticSummary contains only whitelisted statuses, versions, and measured latency.
@@ -77,6 +79,7 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 	endpoint, valid := controlPlaneURL(os.LookupEnv)
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := &BootstrapBridge{
+		ctx:         ctx,
 		diagnostics: summarize(core.Diagnosis{}, valid),
 		recheck:     make(chan struct{}, 1),
 	}
@@ -86,14 +89,22 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 		defer close(done)
 		if valid {
 			bridge.run(ctx, func() managedHelper {
-				helper, err := core.StartHelper(ctx, helperPath, core.HelperOptions{RequestTimeout: probeTimeout})
+				helper, err := core.StartHelper(ctx, helperPath, core.HelperOptions{
+					RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
+				})
 				if err != nil {
 					return nil
 				}
 				return helper
 			}, func(helper managedHelper) core.Diagnosis {
 				native, _ := helper.(*core.Helper)
-				return core.Diagnose(ctx, native, endpoint, probeTimeout)
+				bridge.mu.Lock()
+				custom := bridge.homeserver.CustomURL
+				bridge.mu.Unlock()
+				return core.DiagnoseWithOptions(ctx, native, endpoint, probeTimeout, core.DiagnoseOptions{
+					CustomHomeserverURL: custom,
+					OnBootstrap:         bridge.updateBootstrap,
+				})
 			})
 		}
 	}()
@@ -116,13 +127,15 @@ func controlPlaneURL(lookup func(string) (string, bool)) (string, bool) {
 
 func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, diagnose func(managedHelper) core.Diagnosis) {
 	var helper managedHelper
-	var closing bool
+	var closing, restored bool
 	defer func() {
 		if helper != nil {
 			_ = helper.Close()
 		}
 	}()
 	probe := func() {
+		b.operations.Lock()
+		defer b.operations.Unlock()
 		b.mu.Lock()
 		b.diagnostics.Checking = true
 		b.mu.Unlock()
@@ -132,6 +145,12 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 		if helper == nil {
 			helper = start()
+			restored = false
+			if native, ok := helper.(*core.Helper); ok {
+				native.OnNotification(func(event core.HelperNotification) {
+					b.handleNotification(native, event)
+				})
+			}
 		}
 		active := helper
 		if closing {
@@ -139,11 +158,29 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 		report := diagnose(active)
 		if active != nil && report.Rust.Status != core.StatusHealthy {
+			b.mu.Lock()
+			b.matrix = nil
+			b.verification = nil
+			b.mu.Unlock()
 			closeErr := helper.Close()
 			if closeErr == nil || helper.Reaped() {
 				helper = nil
 			} else {
 				closing = true
+			}
+		}
+		if caller, ok := active.(matrixCaller); ok && report.Rust.Status == core.StatusHealthy {
+			b.mu.Lock()
+			b.matrix = caller
+			b.mu.Unlock()
+			if !restored {
+				var account *matrixAccount
+				if b.callMatrix("auth.restore_session", nil, &account) == nil {
+					b.mu.Lock()
+					b.setAccountLocked(account)
+					b.mu.Unlock()
+					restored = true
+				}
 			}
 		}
 		b.mu.Lock()
@@ -165,6 +202,20 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			probe()
 		}
 	}
+}
+
+func (b *BootstrapBridge) updateBootstrap(config *v1.GetBootstrapResponse) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.homeserver.DefaultURL != config.GetDefaultHomeserverUrl() && b.homeserver.CustomURL == "" && b.account == nil {
+		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
+	}
+	b.homeserver.DefaultURL = config.GetDefaultHomeserverUrl()
+	if core.ValidateBootstrapURL(b.homeserver.DefaultURL) != nil {
+		b.homeserver.DefaultURL = ""
+	}
+	b.homeserver.DisplayName = config.GetServerDisplayName()
+	b.homeserver.RecoveryGuidance = config.GetAccountRecoveryGuidance()
 }
 
 func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
@@ -195,10 +246,21 @@ func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
 }
 
 func (b *BootstrapBridge) snapshotLocked() Snapshot {
-	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked()}
+	homeserver := b.homeserver
+	homeserver.EffectiveURL = b.effectiveHomeserverLocked()
+	if homeserver.EffectiveURL != homeserver.DefaultURL {
+		homeserver.DisplayName, homeserver.RecoveryGuidance = "", ""
+	}
+	homeserver.UIAAStages = cloneStages(homeserver.UIAAStages)
+	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver}
 	if b.account != nil {
 		account := *b.account
+		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 		snapshot.Account = &account
+	}
+	if b.verification != nil {
+		verification := b.verification.clone()
+		snapshot.ActiveVerification = &verification
 	}
 	return snapshot
 }
@@ -259,43 +321,4 @@ func (r Readiness) connectionState() string {
 	default:
 		return "connecting"
 	}
-}
-
-func (b *BootstrapBridge) SignIn(username, password string) (Account, error) {
-	return b.signIn(username, password, username)
-}
-
-func (b *BootstrapBridge) SignUp(username, password, displayName string) (Account, error) {
-	return b.signIn(username, password, displayName)
-}
-
-func (b *BootstrapBridge) signIn(username, password, displayName string) (Account, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	ready := b.diagnostics.Readiness
-	if ready.connectionState() != "online" {
-		return Account{}, errors.New("服务暂不可用，请重试后再登录")
-	}
-	username = strings.TrimSpace(username)
-	displayName = strings.TrimSpace(displayName)
-	if displayName == "" {
-		displayName = username
-	}
-	if !validName(username) || !validName(displayName) || len(password) == 0 || len(password) > 4096 {
-		return Account{}, errors.New("请检查填写的账号信息")
-	}
-	// S0a keeps only the display name in memory. There is no remote account API.
-	account := Account{DisplayName: displayName}
-	b.account = &account
-	return account, nil
-}
-
-func validName(value string) bool {
-	return value != "" && len([]rune(value)) <= 64 && !strings.ContainsFunc(value, unicode.IsControl)
-}
-
-func (b *BootstrapBridge) SignOut() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.account = nil
 }

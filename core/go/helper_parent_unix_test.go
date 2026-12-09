@@ -77,7 +77,7 @@ func serveWithGrandchild(mode string) int {
 		}
 		switch {
 		case request.Method == "system.ping":
-			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{"pong":true,"version":"%d","ipcProtocolVersion":"0.1.0"}}`+"\n", request.ID, grandchild.Process.Pid)
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{"pong":true,"version":"%d","ipcProtocolVersion":"0.2.0"}}`+"\n", request.ID, grandchild.Process.Pid)
 		case request.Method == "system.shutdown" && mode == "exited_leader":
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{"shutdown":true}}`+"\n", request.ID)
 			return 0

@@ -49,7 +49,7 @@ func TestHelperCloseWaitsForRegisteredProbesBeforeSendingShutdown(t *testing.T) 
 	case <-time.After(100 * time.Millisecond):
 	}
 	for _, id := range ids {
-		publishReply(t, h, id, `{"pong":true,"version":"0.1.0","ipcProtocolVersion":"0.1.0"}`)
+		publishReply(t, h, id, `{"pong":true,"version":"0.1.0","ipcProtocolVersion":"0.2.0"}`)
 	}
 	for range ids {
 		select {

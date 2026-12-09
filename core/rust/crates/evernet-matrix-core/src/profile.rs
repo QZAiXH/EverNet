@@ -209,6 +209,21 @@ impl Profile {
         store.delete_secret(&self.session_account())
     }
 
+    pub(crate) fn clear(&self, store: &dyn SecretStore) -> Result<(), ProfileError> {
+        match fs::remove_dir_all(self.store_directory()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        store.delete_secret(&format!("profile:{}:db-key", self.id))?;
+        self.delete_session(store)?;
+        match fs::remove_file(self.directory.join("profile-meta.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn session_account(&self) -> String {
         format!("profile:{}:matrix-session", self.id)
     }

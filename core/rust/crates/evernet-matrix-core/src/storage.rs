@@ -17,6 +17,8 @@ use std::os::unix::{
 use matrix_sdk::{
     Client, EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
     SqliteStoreConfig,
+    config::RequestConfig,
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
 };
 use matrix_sdk_crypto::CollectStrategy;
 use rusqlite::{Connection, OptionalExtension, auto_extension, ffi};
@@ -97,6 +99,15 @@ impl MatrixStorage {
             .http_client(http_client)
             .disable_well_known_lookup(true)
             .respect_login_well_known(false)
+            .request_config(
+                RequestConfig::new()
+                    .timeout(Duration::from_secs(12))
+                    .retry_limit(1),
+            )
+            .with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::OneShot,
+                ..Default::default()
+            })
             .with_room_key_recipient_strategy(CollectStrategy::OnlyTrustedDevices)
             .with_event_cache(false)
             .sqlite_store_with_config_and_cache_path(

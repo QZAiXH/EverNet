@@ -25,9 +25,11 @@ func TestMain(m *testing.M) {
 		os.Exit(noisyStderr())
 	case "oversized_stdout":
 		if bufio.NewScanner(os.Stdin).Scan() {
-			fmt.Fprintln(os.Stdout, strings.Repeat(" ", 128*1024))
+			fmt.Fprintln(os.Stdout, strings.Repeat(" ", 256*1024)+`{"jsonrpc":"2.0","id":1,"result":true}`)
 		}
 		os.Exit(0)
+	case "notifications_and_errors":
+		os.Exit(notificationsAndErrors())
 	case "closed_stdin":
 		_ = os.Stdin.Close()
 		fmt.Fprintln(os.Stderr, `{"event":"started"}`)
@@ -73,6 +75,76 @@ func TestMain(m *testing.M) {
 		os.Exit(status)
 	}
 	os.Exit(m.Run())
+}
+
+func notificationsAndErrors() int {
+	if os.Getenv("EVERNET_PROFILE_ID") != "go-fixture-profile" ||
+		os.Getenv("EVERNET_KEYCHAIN_SERVICE") != "go-fixture-service" ||
+		os.Getenv("EVERNET_DATA_DIR") == "" {
+		return 1
+	}
+	reader := bufio.NewScanner(os.Stdin)
+	for reader.Scan() {
+		var request struct {
+			ID     uint64            `json:"id"`
+			Method string            `json:"method"`
+			Params map[string]string `json:"params"`
+		}
+		if json.Unmarshal(reader.Bytes(), &request) != nil {
+			return 1
+		}
+		switch request.Method {
+		case "auth.login":
+			if request.Params["password"] != "fixture-password" {
+				return 1
+			}
+			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","stage":"ready"}}`)
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004,"message":"fixture-password"}}`+"\n", request.ID)
+		case "session.status":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":null}`+"\n", request.ID)
+		case "system.shutdown":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{"shutdown":true}}`+"\n", request.ID)
+			return 0
+		}
+	}
+	return 1
+}
+
+func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
+	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "go-fixture-service")
+	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{})
+	observed := make(chan error, 1)
+	helper.OnNotification(func(event core.HelperNotification) {
+		if event.Method != "event.verification_updated" || !strings.Contains(string(event.Params), `"flowId":"test-flow"`) {
+			observed <- errors.New("unexpected verification notification")
+			return
+		}
+		observed <- helper.Call(t.Context(), "session.status", nil, nil)
+	})
+	err = helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password"}, nil)
+	var rpc *core.HelperRPCError
+	if !errors.As(err, &rpc) || rpc.Code != -32004 || strings.Contains(err.Error(), "fixture-password") {
+		t.Fatal("business error code or redaction was lost")
+	}
+	select {
+	case callbackErr := <-observed:
+		if callbackErr != nil {
+			t.Fatal(callbackErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("notification callback did not finish")
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func blockedStdin() int {
@@ -218,7 +290,7 @@ func noisyStderr() int {
 		}
 		switch request.Method {
 		case "system.ping":
-			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"pong\":true,\"version\":\"0.1.0\",\"ipcProtocolVersion\":\"0.1.0\",\"processingMicros\":0}}\n", request.ID)
+			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"pong\":true,\"version\":\"0.1.0\",\"ipcProtocolVersion\":\"0.2.0\",\"processingMicros\":0}}\n", request.ID)
 		case "system.shutdown":
 			fmt.Fprintln(os.Stderr, `{"event":"shutdown","secret":"secret-token"}`)
 			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"shutdown\":true}}\n", request.ID)

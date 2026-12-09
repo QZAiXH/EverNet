@@ -1,0 +1,425 @@
+package bootstrap
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+)
+
+const identityTimeout = 60 * time.Second
+
+type matrixCaller interface {
+	Call(context.Context, string, any, any) error
+}
+
+type Homeserver struct {
+	EffectiveURL     string     `json:"effectiveUrl"`
+	DefaultURL       string     `json:"defaultUrl"`
+	CustomURL        string     `json:"customUrl"`
+	DisplayName      string     `json:"displayName"`
+	RecoveryGuidance string     `json:"accountRecoveryGuidance"`
+	RegistrationMode string     `json:"registrationMode"`
+	UIAAStages       [][]string `json:"uiaaStages,omitempty"`
+}
+
+type Account struct {
+	MXID                string `json:"mxid"`
+	DeviceID            string `json:"deviceId"`
+	DisplayName         string `json:"displayName"`
+	VerificationState   string `json:"verificationState"`
+	IsFirstDevice       bool   `json:"isFirstDevice"`
+	CrossSigningReady   bool   `json:"crossSigningReady"`
+	RecoveryState       string `json:"recoveryState"`
+	BackupState         string `json:"backupState"`
+	NeedsRecoveryPrompt bool   `json:"needsRecoveryPrompt"`
+	HomeserverURL       string `json:"homeserverUrl,omitempty"`
+}
+
+type matrixAccount struct {
+	Account
+	Generation uint64 `json:"sessionGeneration"`
+}
+
+type DeviceInfo struct {
+	DeviceID    string `json:"deviceId"`
+	DisplayName string `json:"displayName"`
+	IsCurrent   bool   `json:"isCurrent"`
+	Verified    bool   `json:"verified"`
+	LastSeenTs  *int64 `json:"lastSeenTs"`
+}
+
+type VerificationEmoji struct {
+	Symbol      string `json:"symbol"`
+	Description string `json:"description"`
+}
+
+type VerificationState struct {
+	FlowID   string              `json:"flowId"`
+	Stage    string              `json:"stage"`
+	Emojis   []VerificationEmoji `json:"emojis,omitempty"`
+	Decimals []uint16            `json:"decimals,omitempty"`
+	Error    string              `json:"error,omitempty"`
+}
+
+type RecoveryRevealTicket struct {
+	RevealToken string `json:"revealToken"`
+}
+
+func (v VerificationState) clone() VerificationState {
+	v.Emojis = slices.Clone(v.Emojis)
+	v.Decimals = slices.Clone(v.Decimals)
+	return v
+}
+
+func cloneStages(stages [][]string) [][]string {
+	result := slices.Clone(stages)
+	for index := range result {
+		result[index] = slices.Clone(result[index])
+	}
+	return result
+}
+
+func (b *BootstrapBridge) effectiveHomeserverLocked() string {
+	if b.account != nil && b.account.HomeserverURL != "" {
+		return b.account.HomeserverURL
+	}
+	if b.homeserver.CustomURL != "" {
+		return b.homeserver.CustomURL
+	}
+	return b.homeserver.DefaultURL
+}
+
+func (b *BootstrapBridge) SetCustomHomeserver(rawURL string) (Snapshot, error) {
+	if core.ValidateBootstrapURL(rawURL) != nil {
+		return b.GetSnapshot(), errors.New("Matrix 服务地址无效")
+	}
+	return b.setCustomHomeserver(rawURL)
+}
+
+func (b *BootstrapBridge) ClearCustomHomeserver() (Snapshot, error) {
+	return b.setCustomHomeserver("")
+}
+
+func (b *BootstrapBridge) setCustomHomeserver(rawURL string) (Snapshot, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	if b.account != nil {
+		defer b.mu.Unlock()
+		return b.snapshotLocked(), errors.New("请先退出当前账号")
+	}
+	if b.homeserver.CustomURL != rawURL {
+		b.homeserver.CustomURL = rawURL
+		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
+	}
+	b.mu.Unlock()
+	return b.Retry(), nil
+}
+
+func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	homeserver := b.effectiveHomeserverLocked()
+	b.mu.Unlock()
+	if core.ValidateBootstrapURL(homeserver) != nil {
+		return b.GetSnapshot(), errors.New("Matrix 服务地址无效")
+	}
+	var registration struct {
+		Mode   string     `json:"registrationMode"`
+		Stages [][]string `json:"uiaaStages"`
+	}
+	if err := b.callMatrix("auth.probe_homeserver", map[string]string{"homeserverUrl": homeserver}, &registration); err != nil {
+		return b.GetSnapshot(), err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.homeserver.RegistrationMode, b.homeserver.UIAAStages = registration.Mode, registration.Stages
+	return b.snapshotLocked(), nil
+}
+
+func (b *BootstrapBridge) SignIn(username, password string) (Account, error) {
+	return b.authenticate("auth.login", username, password, "", "")
+}
+
+func (b *BootstrapBridge) SignUp(username, password, displayName string) (Account, error) {
+	return b.SignUpWithToken(username, password, displayName, "")
+}
+
+func (b *BootstrapBridge) SignUpWithToken(username, password, displayName, registrationToken string) (Account, error) {
+	return b.authenticate("auth.register", username, password, displayName, registrationToken)
+}
+
+func (b *BootstrapBridge) authenticate(method, username, password, displayName, registrationToken string) (Account, error) {
+	username, displayName = strings.TrimSpace(username), strings.TrimSpace(displayName)
+	if displayName == "" {
+		displayName = username
+	}
+	if !validName(username) || !validName(displayName) || len(password) == 0 || len(password) > 4096 || len(registrationToken) > 4096 {
+		return Account{}, errors.New("请检查填写的账号信息")
+	}
+	b.mu.Lock()
+	ready := b.diagnostics.Readiness.connectionState() == "online"
+	b.mu.Unlock()
+	if !ready {
+		return Account{}, errors.New("服务暂不可用，请重试后再登录")
+	}
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	homeserver := b.effectiveHomeserverLocked()
+	ready = b.diagnostics.Readiness.connectionState() == "online" && b.account == nil
+	b.mu.Unlock()
+	if !ready || core.ValidateBootstrapURL(homeserver) != nil {
+		return Account{}, errors.New("当前无法登录 Matrix 服务")
+	}
+	params := map[string]string{"homeserverUrl": homeserver, "username": username, "password": password}
+	if method == "auth.register" {
+		params["displayName"], params["registrationToken"] = displayName, registrationToken
+	}
+	var account matrixAccount
+	if err := b.callMatrix(method, params, &account); err != nil {
+		return Account{}, err
+	}
+	if account.MXID == "" || account.DeviceID == "" {
+		return Account{}, core.ErrHelperProtocol
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.setAccountLocked(&account)
+	return account.Account, nil
+}
+
+func validName(value string) bool {
+	return value != "" && len([]rune(value)) <= 64 && !strings.ContainsFunc(value, unicode.IsControl)
+}
+
+func (b *BootstrapBridge) SignOut() error {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	active := b.account != nil
+	b.mu.Unlock()
+	if !active {
+		return nil
+	}
+	var result struct {
+		LoggedOut bool `json:"loggedOut"`
+	}
+	if err := b.callMatrix("auth.logout", nil, &result); err != nil {
+		return err
+	}
+	if !result.LoggedOut {
+		return core.ErrHelperProtocol
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.setAccountLocked(nil)
+	return nil
+}
+
+func (b *BootstrapBridge) ListDevices() ([]DeviceInfo, error) {
+	return bridgeCall[[]DeviceInfo](b, "devices.list", nil)
+}
+
+func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo, error) {
+	return bridgeCall[[]DeviceInfo](b, "devices.delete", map[string]string{"deviceId": deviceID, "password": password})
+}
+
+func (b *BootstrapBridge) RequestSelfVerification() (VerificationState, error) {
+	return b.updateVerification("verification.request_self", nil)
+}
+
+func (b *BootstrapBridge) AcceptVerification(flowID string) (VerificationState, error) {
+	return b.updateVerification("verification.accept", map[string]string{"flowId": flowID})
+}
+
+func (b *BootstrapBridge) StartSasVerification(flowID string) (VerificationState, error) {
+	return b.updateVerification("verification.start_sas", map[string]string{"flowId": flowID})
+}
+
+func (b *BootstrapBridge) ConfirmSasVerification(flowID string) (VerificationState, error) {
+	return b.updateVerification("verification.confirm_sas", map[string]string{"flowId": flowID})
+}
+
+func (b *BootstrapBridge) MismatchSasVerification(flowID string) (VerificationState, error) {
+	return b.updateVerification("verification.mismatch_sas", map[string]string{"flowId": flowID})
+}
+
+func (b *BootstrapBridge) CancelVerification(flowID string) (VerificationState, error) {
+	return b.updateVerification("verification.cancel", map[string]string{"flowId": flowID})
+}
+
+func (b *BootstrapBridge) updateVerification(method string, params any) (VerificationState, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	var state VerificationState
+	if err := b.callMatrix(method, params, &state); err != nil {
+		return VerificationState{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.setVerificationLocked(state)
+	return state, nil
+}
+
+func (b *BootstrapBridge) SetupRecoveryKey() (RecoveryRevealTicket, error) {
+	return bridgeCall[RecoveryRevealTicket](b, "recovery.setup", nil)
+}
+
+func (b *BootstrapBridge) ResetRecoveryKey() (RecoveryRevealTicket, error) {
+	return bridgeCall[RecoveryRevealTicket](b, "recovery.reset_key", nil)
+}
+
+func (b *BootstrapBridge) ClaimOneTimeRecoveryKey(revealToken string) (string, error) {
+	type claimedKey struct {
+		Key string `json:"recoveryKey"`
+	}
+	result, err := bridgeCall[claimedKey](b, "recovery.claim_one_time_key", map[string]string{"revealToken": revealToken})
+	if err != nil {
+		return "", err
+	}
+	return result.Key, nil
+}
+
+func (b *BootstrapBridge) RecoverWithKey(recoveryKey string) (Account, error) {
+	return b.updateAccount("recovery.recover_with_key", map[string]string{"recoveryKey": recoveryKey})
+}
+
+func (b *BootstrapBridge) ResetCryptoIdentity(password string) (Account, error) {
+	return b.updateAccount("recovery.reset_identity", map[string]string{"password": password})
+}
+
+func (b *BootstrapBridge) DismissFirstDeviceRecoveryPrompt() (Snapshot, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.account == nil {
+		return b.snapshotLocked(), errors.New("当前没有 Matrix 会话")
+	}
+	b.promptDismissed = true
+	return b.snapshotLocked(), nil
+}
+
+func bridgeCall[Result any](b *BootstrapBridge, method string, params any) (Result, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	var result Result
+	err := b.callMatrix(method, params, &result)
+	return result, err
+}
+
+func (b *BootstrapBridge) updateAccount(method string, params any) (Account, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	var account matrixAccount
+	if err := b.callMatrix(method, params, &account); err != nil {
+		return Account{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.setAccountLocked(&account)
+	account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
+	return account.Account, nil
+}
+
+func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
+	b.mu.Lock()
+	matrix, ctx := b.matrix, b.ctx
+	b.mu.Unlock()
+	if matrix == nil {
+		return core.ErrHelperStart
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
+	defer cancel()
+	return matrix.Call(ctx, method, params, result)
+}
+
+func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) {
+	if account == nil || b.account == nil || b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID {
+		b.promptDismissed = false
+		b.verification = nil
+		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
+	}
+	if account == nil {
+		b.account = nil
+		b.generation = 0
+	} else {
+		b.account = &account.Account
+		b.generation = account.Generation
+	}
+}
+
+func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.HelperNotification) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.matrix != source || b.account == nil {
+		return
+	}
+	switch event.Method {
+	case "event.session_changed":
+		var account matrixAccount
+		if json.Unmarshal(event.Params, &account) == nil && account.Generation == b.generation &&
+			account.DeviceID == b.account.DeviceID && account.MXID == b.account.MXID {
+			b.setAccountLocked(&account)
+		}
+	case "event.verification_updated":
+		var state struct {
+			VerificationState
+			Generation uint64 `json:"sessionGeneration"`
+		}
+		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.generation {
+			b.setVerificationLocked(state.VerificationState)
+		}
+	case "event.backup_state_changed":
+		var state struct {
+			BackupState string `json:"backupState"`
+			Generation  uint64 `json:"sessionGeneration"`
+		}
+		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.generation {
+			switch state.BackupState {
+			case "disabled", "enabling", "enabled", "incomplete", "error":
+				b.account.BackupState = state.BackupState
+			}
+		}
+	}
+}
+
+func (b *BootstrapBridge) setVerificationLocked(state VerificationState) {
+	if state.FlowID == "" {
+		return
+	}
+	if b.verification != nil && b.verification.FlowID == state.FlowID &&
+		verificationProgress(state.Stage) < verificationProgress(b.verification.Stage) {
+		return
+	}
+	state = state.clone()
+	b.verification = &state
+}
+
+func verificationProgress(stage string) int {
+	switch stage {
+	case "created", "requested":
+		return 1
+	case "ready":
+		return 2
+	case "started":
+		return 3
+	case "keys_exchanged":
+		return 4
+	case "confirmed":
+		return 5
+	case "done", "cancelled", "error":
+		return 6
+	default:
+		return 0
+	}
+}

@@ -122,6 +122,11 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 	if len(services) != 1 || services[0][1] != "BootstrapBridge" {
 		t.Fatalf("unexpected application services: %v", services)
 	}
+	for _, method := range []string{"SignOut", "SignUpWithToken", "ClaimOneTimeRecoveryKey", "ConfirmSasVerification"} {
+		if !strings.Contains(string(source), "BootstrapBridge."+method) {
+			t.Errorf("missing Bridge binding for %s", method)
+		}
+	}
 }
 
 func TestFrontendThemeRunsBeforeStyles(t *testing.T) {

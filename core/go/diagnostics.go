@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
+	"strings"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -48,6 +49,8 @@ type RustDiagnostic struct {
 	IPCProtocolVersion string           `json:"ipcProtocolVersion,omitempty"`
 	ProcessingMicros   uint64           `json:"processingMicros"`
 	MatrixEngine       string           `json:"matrixEngine,omitempty"`
+	SQLCipherVersion   string           `json:"sqlcipherVersion,omitempty"`
+	SecretStore        string           `json:"secretStore,omitempty"`
 	Methods            []string         `json:"methods,omitempty"`
 }
 
@@ -73,6 +76,7 @@ type ControlPlaneDiagnostic struct {
 
 type DiagnoseOptions struct {
 	CustomHomeserverURL string
+	OnBootstrap         func(*v1.GetBootstrapResponse)
 }
 
 // Diagnose collects a redacted summary for BootstrapBridge. A WebView confirms
@@ -105,10 +109,12 @@ func diagnoseRust(ctx context.Context, helper *Helper) RustDiagnostic {
 	pingProbe := rustProbe(started, pingErr)
 	started = time.Now()
 	capabilities, capabilitiesErr := helper.Capabilities(ctx)
+	cipherVersion, _, _ := strings.Cut(capabilities.SQLCipherVersion, " ")
 	result := RustDiagnostic{
 		Status: StatusHealthy, Ping: pingProbe, Capabilities: rustProbe(started, capabilitiesErr),
 		Version: reportVersion(ping.Version), IPCProtocolVersion: ping.IPCProtocolVersion,
 		ProcessingMicros: ping.ProcessingMicros, MatrixEngine: capabilities.MatrixEngine, Methods: capabilities.Methods,
+		SQLCipherVersion: reportVersion(cipherVersion), SecretStore: capabilities.SecretStore,
 	}
 	if pingErr != nil || capabilitiesErr != nil {
 		result.Status = StatusError
@@ -170,6 +176,9 @@ func diagnoseControlPlane(ctx context.Context, endpoint string, timeout time.Dur
 	}
 	if bootstrapErr == nil {
 		result.Push = []string{"ws", "sse"}
+		if opts.OnBootstrap != nil {
+			opts.OnBootstrap(bootstrap)
+		}
 	}
 	for name, version := range health.GetComponentVersions() {
 		switch name {

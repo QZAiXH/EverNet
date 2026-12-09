@@ -67,7 +67,7 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 				t.Fatalf("report = %+v", report)
 			}
 			if report.GoHost.Status != core.StatusHealthy || report.GoHost.GoVersion == "" || report.Rust.Status != core.StatusHealthy ||
-				report.Rust.MatrixEngine != "skeleton" || report.Rust.Ping.ElapsedMillis <= 0 || report.Rust.Capabilities.ElapsedMillis <= 0 {
+				report.Rust.MatrixEngine != "matrix-sdk-0.20.0" || report.Rust.Ping.ElapsedMillis <= 0 || report.Rust.Capabilities.ElapsedMillis <= 0 {
 				t.Fatalf("native probes = %+v, %+v", report.GoHost, report.Rust)
 			}
 			if tt.status != 0 && (report.ControlPlane.BootstrapProbe.Status != core.StatusHealthy || report.ControlPlane.Transport != "http") {
