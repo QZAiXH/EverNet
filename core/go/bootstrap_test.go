@@ -116,6 +116,22 @@ func TestCustomHomeserverURLPersistence(t *testing.T) {
 	}
 }
 
+func TestClearCustomHomeserverURLRemovesReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom-homeserver-url")
+	if err := core.SaveCustomHomeserverURL(path, "https://matrix.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.ClearCustomHomeserverURL(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleared configuration file still present or inaccessible: %v", err)
+	}
+}
+
 func TestClearCustomHomeserverURLPreservesDirectory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "custom-homeserver-url")
 	if err := os.Mkdir(path, 0o700); err != nil {

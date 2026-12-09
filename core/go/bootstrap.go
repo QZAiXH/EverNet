@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -134,10 +133,22 @@ func SaveCustomHomeserverURL(path, raw string) error {
 }
 
 func ClearCustomHomeserverURL(path string) error {
-	if err := syscall.Unlink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return &os.PathError{Op: "unlink", Path: path, Err: err}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return &os.PathError{Op: "remove", Path: path, Err: errors.New("is a directory")}
+	}
+
+	err = os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func ResolveHomeserverURL(defaultURL, customURL string) (string, error) {
