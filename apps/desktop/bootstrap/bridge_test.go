@@ -50,6 +50,10 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 	var healthReady atomic.Bool
 	var defaultHomeserver atomic.Value
 	defaultHomeserver.Store(homeserver)
+	var bootstrapCalls atomic.Int32
+	var holdNextBootstrap atomic.Bool
+	inFlight := make(chan struct{})
+	releaseResponse := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected bootstrap request: %s %s", r.Method, r.URL.Path)
@@ -63,7 +67,17 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, `{"message":%q,"reason":%q}`, private, private)
 		case "/v1/bootstrap":
-			fmt.Fprintf(w, `{"transport":"http","push":["ws","sse"],"capabilities":[%q],"defaultHomeserverUrl":%q,"serverDisplayName":"private display name","accountRecoveryGuidance":"private recovery guidance"}`, private, defaultHomeserver.Load())
+			bootstrapCalls.Add(1)
+			endpoint := defaultHomeserver.Load()
+			if holdNextBootstrap.Swap(false) {
+				close(inFlight)
+				select {
+				case <-releaseResponse:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			fmt.Fprintf(w, `{"transport":"http","push":["ws","sse"],"capabilities":[%q],"defaultHomeserverUrl":%q,"serverDisplayName":"private display name","accountRecoveryGuidance":"private recovery guidance"}`, private, endpoint)
 		default:
 			t.Errorf("unexpected bootstrap path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -141,11 +155,29 @@ func TestBridgeProbesAndRetriesWithoutExposingRawDiagnostics(t *testing.T) {
 			t.Fatalf("retry snapshot = %+v", snapshot)
 		}
 		assertConfigError(awaitProbe(t, bridge))
-		defaultHomeserver.Store(homeserver)
+
+		callsBeforeRetry := bootstrapCalls.Load()
+		defaultHomeserver.Store("")
+		holdNextBootstrap.Store(true)
 		bridge.Retry()
+		select {
+		case <-inFlight:
+		case <-time.After(probeTimeout):
+			t.Fatal("retry did not reach the in-flight bootstrap handler")
+		}
+		defaultHomeserver.Store(homeserver)
+		for range 3 {
+			if snapshot := bridge.Retry(); !snapshot.Checking {
+				t.Fatalf("in-flight retry snapshot = %+v", snapshot)
+			}
+		}
+		close(releaseResponse)
 		if snapshot := awaitProbe(t, bridge); snapshot.ServerConfigInvalid || snapshot.ConnectionState != "online" || snapshot.Service != core.StatusHealthy ||
 			strings.Contains(snapshot.DiagnosticsText, "serverConfigInvalid") {
 			t.Fatalf("recovered snapshot = %+v", snapshot)
+		}
+		if calls := bootstrapCalls.Load() - callsBeforeRetry; calls != 2 {
+			t.Fatalf("bootstrap calls = %d, want one in-flight and one follow-up", calls)
 		}
 		if _, err := bridge.SignIn("Alice", "password"); err != nil {
 			t.Fatal(err)
@@ -160,6 +192,11 @@ func TestInvalidOverrideSurfacesConfigurationState(t *testing.T) {
 	if result := bridge.Retry(); result.Configuration != "invalid" || result.Service != core.StatusError || result.Checking ||
 		strings.Contains(result.DiagnosticsText, "serverConfigInvalid") {
 		t.Fatalf("invalid configuration snapshot = %+v", result)
+	}
+	select {
+	case <-bridge.recheck:
+		t.Fatal("invalid configuration queued a retry")
+	default:
 	}
 	if _, err := bridge.SignUp("Alice", "password", "Alice"); err == nil {
 		t.Fatal("invalid configuration allowed sign-up")

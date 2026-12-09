@@ -1,9 +1,9 @@
 import { Check, Copy } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
+import { formatDiagnostics } from '@evernet/shared-ts'
 import type { RefObject } from 'react'
 import type { BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
-import { Button, configurationErrorCopy, Status } from './ui'
+import { Button, Status } from './ui'
 
 async function writeClipboard(text: Promise<string>) {
   if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
@@ -31,8 +31,8 @@ async function writeClipboard(text: Promise<string>) {
   }
 }
 
-export function ConnectionBanner({ state, invalidConfig, serverConfigInvalid, retry, bridge, returnFocus }: {
-  state: Exclude<ConnectionState, 'online'>; invalidConfig: boolean; serverConfigInvalid: boolean; retry(): void
+export function ConnectionBanner({ state, invalidConfig, statusLabel, description, retry, bridge, returnFocus }: {
+  state: Exclude<ConnectionState, 'online'>; invalidConfig: boolean; statusLabel?: string; description: string; retry(): void
   bridge: BootstrapBridge; returnFocus: RefObject<HTMLButtonElement | null>
 }) {
   const root = useRef<HTMLDivElement>(null)
@@ -59,11 +59,9 @@ export function ConnectionBanner({ state, invalidConfig, serverConfigInvalid, re
   }
 
   const CopyIcon = feedback.startsWith('已复制') ? Check : Copy
-  const description = invalidConfig ? configurationErrorCopy.local :
-    serverConfigInvalid ? configurationErrorCopy.server : connectionCopy[state].description
   return <div ref={root} className="connection-banner" data-state={state}>
-    <div className="banner-message" role="status">
-      <Status state={state} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} />
+    <div className="banner-message">
+      <Status state={state} label={statusLabel} />
       <span>{description}</span>
     </div>
     <div className="banner-actions">

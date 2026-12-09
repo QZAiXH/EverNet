@@ -212,9 +212,12 @@ func (b *BootstrapBridge) GetSnapshot() Snapshot {
 func (b *BootstrapBridge) Retry() Snapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.diagnostics.Configuration == "valid" && !b.diagnostics.Checking {
-		b.diagnostics.Checking = true
-		b.recheck <- struct{}{}
+	if b.diagnostics.Configuration == "valid" {
+		select {
+		case b.recheck <- struct{}{}:
+			b.diagnostics.Checking = true
+		default:
+		}
 	}
 	return b.snapshotLocked()
 }

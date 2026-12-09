@@ -1,6 +1,7 @@
 import { Hash, MessageCircle, PanelLeft, PanelRight, Plus, Search, Send, Settings as SettingsIcon, X } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { connectionCopy } from '@evernet/shared-ts'
 import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, SharedFile, WorkspaceData } from '@evernet/shared-ts'
 import { ConnectionBanner } from './connection-banner'
 import { Settings } from './settings'
@@ -23,6 +24,8 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   preferences: Preferences; setPreferences(value: Preferences): void; signOut(): Promise<void>; data?: WorkspaceData
 }) {
   const statusLabel = invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined
+  const connectionDescription = invalidConfig ? configurationErrorCopy.local :
+    serverConfigInvalid ? configurationErrorCopy.server : connectionCopy[connection].description
   const [selection, setSelection] = useState<Selection>({ mode: 'space' })
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState<DrawerTab | null>(null)
@@ -183,6 +186,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   ]
 
   return <div ref={frame} className="workspace" data-auth="logged-in" data-drawer-mode={overlay ? 'overlay' : 'docked'}>
+    <span className="sr-only" role="status" aria-atomic="true">{connectionDescription}</span>
     <div className="workspace-layout">
       <div className="workspace-primary" inert={overlayOpen}>
         <nav className="space-rail" aria-label="空间导航">
@@ -241,8 +245,8 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
               <PanelRight aria-hidden />{dm ? '联机与文件' : '空间信息'}
             </Button>
           </header>
-          {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig}
-            serverConfigInvalid={serverConfigInvalid} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
+          {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
+            description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           {conversation?.messages?.length ? <ol className="message-list" aria-label="聊天消息">
             {conversation.messages.map((message) => <li key={message.id}>
               <div><strong>{message.author}</strong>{message.time && <span>{message.time}</span>}</div>

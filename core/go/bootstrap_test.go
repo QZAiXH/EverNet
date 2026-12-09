@@ -98,6 +98,10 @@ func TestCustomHomeserverURLPersistence(t *testing.T) {
 			t.Fatalf("file permissions = %o", info.Mode().Perm())
 		}
 	}
+	if err := core.ClearCustomHomeserverURL(path); err != nil {
+		t.Fatal(err)
+	}
+	assertSaved("")
 	if err := os.WriteFile(path, []byte("https://matrix.example?credential=secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +113,19 @@ func TestCustomHomeserverURLPersistence(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertSaved("")
+	}
+}
+
+func TestClearCustomHomeserverURLPreservesDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom-homeserver-url")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.ClearCustomHomeserverURL(path); err == nil {
+		t.Error("clearing a directory returned success")
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Fatalf("configuration directory was not preserved: %v, %v", info, err)
 	}
 }
 

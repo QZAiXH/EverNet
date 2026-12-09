@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
 import type { Account, BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
@@ -13,6 +13,13 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
   const [failure, setFailure] = useState('')
   const [pending, setPending] = useState(false)
   const submitting = useRef(false)
+  const usernameInput = useRef<HTMLInputElement>(null)
+  const retryButton = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return
+    return () => {
+      if (document.activeElement === button) usernameInput.current?.focus({ preventScroll: true })
+    }
+  }, [])
   const signup = mode === 'signup'
   const canSubmit = !invalidConfig && !serverConfigInvalid && connection === 'online'
   const blocking = invalidConfig ? configurationErrorCopy.local :
@@ -63,10 +70,10 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
       </div>
       <form noValidate onSubmit={submit} onKeyDown={submitOnEnter}>
         {blocking || failure ? <div className="inline-alert" role="alert">
-          <span>{blocking || failure}</span>{blocking && !invalidConfig && <Button variant="link" onClick={retry}>重试</Button>}
+          <span>{blocking || failure}</span>{blocking && !invalidConfig && <Button ref={retryButton} variant="link" onClick={retry}>重试</Button>}
         </div> : null}
         <div data-slot="field-group">
-          <Field label="用户名" name="username" autoComplete="username" placeholder="输入你的用户名"
+          <Field ref={usernameInput} label="用户名" name="username" autoComplete="username" placeholder="输入你的用户名"
             required maxLength={64} autoCapitalize="none" autoCorrect="off" spellCheck={false} error={errors.username} onChange={() => clearError('username')} />
           {signup && <Field label="显示名称（选填）" name="displayName" autoComplete="name" placeholder="输入显示名称" maxLength={64} />}
           <Field key={mode} label="密码" name="password" type="password" autoComplete={signup ? 'new-password' : 'current-password'}

@@ -320,38 +320,42 @@ it('登录页断网时阻断键盘和点击提交，重试恢复后允许登录'
   }, { loggedOut: true, offline: true, recoverOnRetry: true })
 })
 
-it('登录页服务配置异常时阻断登录和注册，键盘重试后恢复登录', async () => {
+it.each([
+  { action: '登录', retryKey: 'Space' },
+  { action: '创建并登录', retryKey: 'Enter' },
+] as const)('$action 遇到服务配置异常时阻断提交，按 $retryKey 重试后归还焦点', async ({ action, retryKey }) => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
     const alert = page.getByRole('alert')
     await alert.getByText('服务配置异常，请稍后重试', { exact: true }).waitFor()
     expect(await page.getByRole('status').getByText('服务配置异常', { exact: true }).isVisible()).toBe(true)
+    if (action === '创建并登录') await page.getByRole('button', { name: '创建新账号' }).click()
+    const username = page.getByLabel('用户名')
     const password = page.getByLabel('密码')
-    await page.getByLabel('用户名').fill('browser-fixture')
-    for (const action of ['登录', '创建并登录']) {
-      if (action === '创建并登录') await page.getByRole('button', { name: '创建新账号' }).click()
-      await password.fill('s0a-test-only')
-      const submit = page.getByRole('button', { name: action, exact: true })
-      expect(await submit.isDisabled()).toBe(true)
-      await password.press('Enter')
-      await submit.click({ force: true })
-    }
+    await username.fill('browser-fixture')
+    await password.fill('s0a-test-only')
+    const submit = page.getByRole('button', { name: action, exact: true })
+    expect(await submit.isDisabled()).toBe(true)
+    await password.press('Enter')
+    await submit.click({ force: true })
     expect(await page.evaluate(() => [window.browserFixture.signInCalls, window.browserFixture.signUpCalls])).toEqual([0, 0])
     expect(await page.getByLabel(/Homeserver/i).count()).toBe(0)
 
-    await page.getByRole('button', { name: '已有账号？去登录' }).click()
-    await password.fill('s0a-test-only')
     await page.getByRole('button', { name: '切换深浅色' }).focus()
     await page.keyboard.press('Tab')
     const retry = alert.getByRole('button', { name: '重试' })
     await expectFocus(retry)
     expect(await retry.getAttribute('type')).toBe('button')
-    await page.keyboard.press('Space')
+    await page.keyboard.press(retryKey)
     await page.getByText('服务已就绪').waitFor()
     await alert.waitFor({ state: 'detached' })
+    await expectFocus(username)
+    expect(await submit.isEnabled()).toBe(true)
     expect(await page.evaluate(() => [window.browserFixture.retryCalls, window.browserFixture.signInCalls])).toEqual([1, 0])
-    await password.press('Enter')
-    await page.getByRole('heading', { name: '暂无会话' }).waitFor()
-    expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
+    if (action === '登录') {
+      await page.keyboard.press('Enter')
+      await page.getByRole('heading', { name: '暂无会话' }).waitFor()
+      expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
+    }
   }, { loggedOut: true, readiness: { service: 'error', serverConfigInvalid: true }, recoverOnRetry: true })
 })
 
@@ -431,7 +435,7 @@ it('选择频道和未读私聊会更新消息、共享文件和精简在线离�
 
 it('异常静默横幅用 Chromium 剪贴板复制脱敏诊断，重试成功后消失', async () => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
-    const warning = page.getByText('暂时无法连接服务，请检查网络后重试。')
+    const warning = page.getByRole('main').getByText('暂时无法连接服务，请检查网络后重试。')
     await warning.waitFor()
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
     expect(await page.evaluate(() => window.isSecureContext && typeof navigator.clipboard.write === 'function'
@@ -454,11 +458,27 @@ it('异常静默横幅用 Chromium 剪贴板复制脱敏诊断，重试成功后
 
 it('工作区轮询显示服务配置异常，点击重试后收起横幅并归还焦点', async () => {
   await withDesktop({ width: 320, height: 640 }, async (page) => {
-    const warning = page.getByText('服务配置异常，请稍后重试', { exact: true })
-    await page.getByText('暂时无法连接服务，请检查网络后重试。', { exact: true }).waitFor()
-    await page.evaluate(() => window.browserFixture.setReadiness({ serverConfigInvalid: true }))
-    await warning.waitFor()
     const banner = page.locator('.connection-banner')
+    const message = '服务配置异常，请稍后重试'
+    const warning = banner.getByText(message, { exact: true })
+    const titleControl = page.getByRole('button', { name: '空间信息' })
+    await titleControl.focus()
+    const status = page.getByRole('status', { exact: true })
+    expect(await banner.count()).toBe(0)
+    expect(await status.count()).toBe(1)
+    expect(await status.textContent()).toBe('')
+    const original = await status.elementHandle()
+    const cdp = await page.context().newCDPSession(page)
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree')
+    expect(nodes.some((node) => !node.ignored && node.role?.value === 'status'
+      && node.properties?.some((property) => property.name === 'live' && property.value.value === 'polite'))).toBe(true)
+
+    await page.evaluate(() => window.browserFixture.setReadiness({ service: 'error', serverConfigInvalid: true }))
+    await warning.waitFor()
+    await expectFocus(titleControl)
+    const announcement = status.filter({ hasText: message })
+    expect(await announcement.count()).toBe(1)
+    expect(await announcement.evaluate((node, previous) => node === previous, original)).toBe(true)
     expect(await banner.getByText('服务配置异常', { exact: true }).isVisible()).toBe(true)
     expect(await banner.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
     const capsule = page.getByRole('button', { name: '联机状态' })
@@ -468,10 +488,12 @@ it('工作区轮询显示服务配置异常，点击重试后收起横幅并归�
     await page.keyboard.press('Escape')
     await expectFocus(capsule)
     await banner.getByRole('button', { name: '重试' }).click()
-    await warning.waitFor({ state: 'detached' })
+    await banner.waitFor({ state: 'detached' })
+    expect(await status.textContent()).toBe('')
+    expect(await status.evaluate((node, previous) => node === previous, original)).toBe(true)
     expect(await page.evaluate(() => window.browserFixture.retryCalls)).toBe(1)
-    await expectFocus(page.getByRole('button', { name: '空间信息' }))
-  }, { readiness: { service: 'error' }, recoverOnRetry: true })
+    await expectFocus(titleControl)
+  }, { recoverOnRetry: true })
 })
 
 it('左下角三胶囊纵向排列，联机和传输用原生 Popover，设置用居中模态', async () => {
