@@ -224,7 +224,7 @@ func TestBridgeProjectsMatrixSessionAndPreservesItWhenLogoutFails(t *testing.T) 
 				fields["displayName"] != "login-id" || fields["registrationToken"] != "" {
 				t.Fatal("legacy SignUp did not forward the expected fields")
 			}
-			return json.Unmarshal([]byte(`{"mxid":"`+mxid+`","deviceId":"`+device+`","displayName":"login-id","needsRecoveryPrompt":true,"recoveryKey":"`+key+`"}`), result)
+			return json.Unmarshal([]byte(`{"mxid":"`+mxid+`","deviceId":"`+device+`","displayName":"login-id","verificationState":"verified","needsRecoveryPrompt":true,"recoveryKey":"`+key+`"}`), result)
 		case "auth.logout":
 			logoutCalls++
 			if logoutCalls == 1 {
@@ -325,6 +325,66 @@ func TestVerificationBurstFixtureProjectsToTheActiveSession(t *testing.T) {
 	state := bridge.GetSnapshot().ActiveVerification
 	if state == nil || state.FlowID != "test-flow" || state.Stage != "requested" {
 		t.Fatalf("burst fixture projected to %+v, want requested test-flow", state)
+	}
+}
+
+func TestVerificationProjectionKeepsInitiatorAndCurrentFlow(t *testing.T) {
+	source := new(core.Helper)
+	bridge := &BootstrapBridge{matrix: source}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@fixture:example.test", DeviceID: "A"}, Generation: 2})
+	deliver := func(params string) {
+		bridge.handleNotification(source, core.HelperNotification{Method: "event.verification_updated", Params: json.RawMessage(params)})
+	}
+	deliver(`{"sessionGeneration":2,"flowId":"incoming","stage":"requested"}`)
+	deliver(`{"sessionGeneration":2,"flowId":"incoming","stage":"ready"}`)
+	if flow := bridge.GetSnapshot().ActiveVerification; flow == nil || flow.InitiatedHere || flow.Stage != "ready" {
+		t.Fatal("responder lost its role after accepting the request")
+	}
+	deliver(`{"sessionGeneration":2,"flowId":"incoming","stage":"cancelled"}`)
+	deliver(`{"sessionGeneration":2,"flowId":"retry","stage":"created"}`)
+	deliver(`{"sessionGeneration":2,"flowId":"retry","stage":"ready"}`)
+	deliver(`{"sessionGeneration":2,"flowId":"incoming","stage":"cancelled"}`)
+	deliver(`{"sessionGeneration":2,"flowId":"retry","stage":"created"}`)
+	if flow := bridge.GetSnapshot().ActiveVerification; flow == nil || !flow.InitiatedHere || flow.FlowID != "retry" || flow.Stage != "ready" {
+		t.Fatal("a stale notification replaced or regressed the retry flow")
+	}
+}
+
+func TestRecoveryRevealRequiresVerifiedSessionAndRejectsLateKey(t *testing.T) {
+	bridge := &BootstrapBridge{}
+	account := Account{MXID: "@fixture:example.test", DeviceID: "A", VerificationState: "verified"}
+	bridge.setAccountLocked(&matrixAccount{Account: account, Generation: 1})
+	calls := 0
+	bridge.matrix = matrixFixture(func(method string, params, result any) error {
+		calls++
+		switch method {
+		case "recovery.setup":
+			return json.Unmarshal([]byte(`{"revealToken":"synthetic-reveal-ticket"}`), result)
+		case "recovery.claim_one_time_key":
+			bridge.setAccountLocked(&matrixAccount{Account: account, Generation: 2})
+			return json.Unmarshal([]byte(`{"recoveryKey":"synthetic-recovery-key"}`), result)
+		default:
+			t.Fatal("unexpected recovery operation")
+			return nil
+		}
+	})
+	ticket, err := bridge.SetupRecoveryKey()
+	if err != nil || ticket.RevealToken == "" {
+		t.Fatal("verified session did not get a reveal ticket")
+	}
+	if key, err := bridge.ClaimOneTimeRecoveryKey(ticket.RevealToken); key != "" || !errors.Is(err, errMatrixSessionEnded) {
+		t.Fatal("claim did not discard a key after session replacement")
+	}
+	account.VerificationState = "unverified"
+	bridge.setAccountLocked(&matrixAccount{Account: account, Generation: 2})
+	if _, err := bridge.ResetRecoveryKey(); !errors.Is(err, errMatrixSessionEnded) || calls != 2 {
+		t.Fatal("unverified session reached the helper for rotation")
+	}
+	for _, output := range []any{bridge.GetSnapshot(), bridge.GetSanitizedDiagnostics()} {
+		body, err := json.Marshal(output)
+		if err != nil || strings.Contains(string(body), "synthetic-") || strings.Contains(string(body), "revealToken") {
+			t.Fatal("a snapshot or diagnostic included recovery data")
+		}
 	}
 }
 

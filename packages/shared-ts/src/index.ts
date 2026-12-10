@@ -13,6 +13,7 @@ export interface Readiness {
 export interface Snapshot extends Diagnostics {
   account: Account | null
   sessionState: 'restoring' | 'ready' | 'unavailable'
+  sessionGeneration?: number
   homeserver: Homeserver
   activeVerification: VerificationState | null
 }
@@ -45,9 +46,21 @@ export interface Account {
 export interface VerificationState {
   flowId: string
   stage: string
+  initiatedHere?: boolean
   emojis?: { symbol: string; description: string }[]
   decimals?: number[]
-  error?: string
+}
+
+export interface DeviceInfo {
+  deviceId: string
+  displayName: string
+  isCurrent: boolean
+  verified: boolean
+  lastSeenTs: number | null
+}
+
+export interface RecoveryRevealTicket {
+  revealToken: string
 }
 
 export const defaultClientVersion = '0.1.0-s0a'
@@ -74,6 +87,20 @@ export interface BootstrapBridge {
   signUp(username: string, password: string, displayName: string): Promise<Account>
   signUpWithToken(username: string, password: string, displayName: string, token: string): Promise<Account>
   signOut(): Promise<void>
+  requestSelfVerification(): Promise<VerificationState>
+  acceptVerification(flowId: string): Promise<VerificationState>
+  startSasVerification(flowId: string): Promise<VerificationState>
+  confirmSasVerification(flowId: string): Promise<VerificationState>
+  mismatchSasVerification(flowId: string): Promise<VerificationState>
+  cancelVerification(flowId: string): Promise<VerificationState>
+  dismissFirstDeviceRecoveryPrompt(): Promise<Snapshot>
+  setupRecoveryKey(): Promise<RecoveryRevealTicket>
+  resetRecoveryKey(): Promise<RecoveryRevealTicket>
+  claimOneTimeRecoveryKey(revealToken: string): Promise<string>
+  recoverWithKey(recoveryKey: string): Promise<Account>
+  resetCryptoIdentity(password: string): Promise<Account>
+  listDevices(): Promise<DeviceInfo[] | null>
+  deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 
 export type Theme = 'system' | 'dark' | 'light'

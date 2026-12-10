@@ -76,11 +76,11 @@ type VerificationEmoji struct {
 }
 
 type VerificationState struct {
-	FlowID   string              `json:"flowId"`
-	Stage    string              `json:"stage"`
-	Emojis   []VerificationEmoji `json:"emojis,omitempty"`
-	Decimals []uint16            `json:"decimals,omitempty"`
-	Error    string              `json:"error,omitempty"`
+	FlowID        string              `json:"flowId"`
+	Stage         string              `json:"stage"`
+	InitiatedHere bool                `json:"initiatedHere"`
+	Emojis        []VerificationEmoji `json:"emojis,omitempty"`
+	Decimals      []uint16            `json:"decimals,omitempty"`
 }
 
 type RecoveryRevealTicket struct {
@@ -366,27 +366,54 @@ func (b *BootstrapBridge) updateVerification(method string, params any) (Verific
 	if b.account == nil || b.generation != generation {
 		return VerificationState{}, errMatrixSessionEnded
 	}
+	state.InitiatedHere = method == "verification.request_self"
 	b.setVerificationLocked(state)
+	if b.verification != nil && b.verification.FlowID == state.FlowID {
+		state = b.verification.clone()
+	}
 	return state, nil
 }
 
 func (b *BootstrapBridge) SetupRecoveryKey() (RecoveryRevealTicket, error) {
-	return bridgeCall[RecoveryRevealTicket](b, "recovery.setup", nil)
+	return recoveryRevealCall[RecoveryRevealTicket](b, "recovery.setup", nil)
 }
 
 func (b *BootstrapBridge) ResetRecoveryKey() (RecoveryRevealTicket, error) {
-	return bridgeCall[RecoveryRevealTicket](b, "recovery.reset_key", nil)
+	return recoveryRevealCall[RecoveryRevealTicket](b, "recovery.reset_key", nil)
 }
 
 func (b *BootstrapBridge) ClaimOneTimeRecoveryKey(revealToken string) (string, error) {
 	type claimedKey struct {
 		Key string `json:"recoveryKey"`
 	}
-	result, err := bridgeCall[claimedKey](b, "recovery.claim_one_time_key", map[string]string{"revealToken": revealToken})
+	result, err := recoveryRevealCall[claimedKey](b, "recovery.claim_one_time_key", map[string]string{"revealToken": revealToken})
 	if err != nil {
 		return "", err
 	}
 	return result.Key, nil
+}
+
+func recoveryRevealCall[Result any](b *BootstrapBridge, method string, params any) (Result, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	var zero Result
+	b.mu.Lock()
+	generation := b.generation
+	verified := b.account != nil && b.account.VerificationState == "verified" && b.logout == logoutIdle
+	b.mu.Unlock()
+	if !verified {
+		return zero, errMatrixSessionEnded
+	}
+	var result Result
+	if err := b.callMatrix(method, params, &result); err != nil {
+		return zero, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.generation != generation || b.account == nil || b.account.VerificationState != "verified" || b.logout != logoutIdle {
+		return zero, errMatrixSessionEnded
+	}
+	return result, nil
 }
 
 func (b *BootstrapBridge) RecoverWithKey(recoveryKey string) (Account, error) {
@@ -535,9 +562,17 @@ func (b *BootstrapBridge) setVerificationLocked(state VerificationState) {
 	if state.FlowID == "" {
 		return
 	}
-	if b.verification != nil && b.verification.FlowID == state.FlowID &&
-		verificationProgress(state.Stage) < verificationProgress(b.verification.Stage) {
-		return
+	state.InitiatedHere = state.InitiatedHere || state.Stage == "created"
+	if previous := b.verification; previous != nil {
+		if previous.FlowID == state.FlowID {
+			if verificationProgress(state.Stage) < verificationProgress(previous.Stage) {
+				previous.InitiatedHere = previous.InitiatedHere || state.InitiatedHere
+				return
+			}
+			state.InitiatedHere = state.InitiatedHere || previous.InitiatedHere
+		} else if !state.InitiatedHere && state.Stage != "requested" {
+			return
+		}
 	}
 	state = state.clone()
 	b.verification = &state

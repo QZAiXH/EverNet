@@ -53,6 +53,7 @@ type Snapshot struct {
 	Diagnostics
 	Account            *Account           `json:"account"`
 	SessionState       string             `json:"sessionState"`
+	SessionGeneration  uint64             `json:"sessionGeneration,omitempty"`
 	Homeserver         Homeserver         `json:"homeserver"`
 	ActiveVerification *VerificationState `json:"activeVerification"`
 }
@@ -304,6 +305,7 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 		account := *b.account
 		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 		snapshot.Account = &account
+		snapshot.SessionGeneration = b.generation
 	}
 	if b.verification != nil {
 		verification := b.verification.clone()

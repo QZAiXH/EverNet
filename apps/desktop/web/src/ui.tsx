@@ -93,7 +93,7 @@ export function Dialog({ title, onClose, className, children }: {
   }, [])
   return <dialog ref={dialog} className={className} aria-labelledby={titleId}
     closedby={hasLightDismiss ? 'any' : undefined}
-    onClose={onClose}
+    onClose={(event) => { if (event.target === event.currentTarget) onClose() }}
     onPointerDown={hasLightDismiss ? undefined : (event) => {
       if (event.isPrimary) backdropPointer.current = event.button === 0 && onBackdrop(event) ? event.pointerId : null
     }}

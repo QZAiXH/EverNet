@@ -2,8 +2,12 @@ import { Hash, MessageCircle, PanelLeft, PanelRight, Plus, Search, Send, Setting
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
-import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, SharedFile, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, SharedFile, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import { ConnectionBanner } from './connection-banner'
+import { DeviceVerification } from './device-verification'
+import type { SecurityActions } from './device-verification'
+import { RecoveryKeyDialog } from './recovery'
+import type { RecoveryKeyMode } from './recovery'
 import { Settings } from './settings'
 import type { SettingsTab, SignOutStatus } from './settings'
 import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, submitOnEnter } from './ui'
@@ -18,10 +22,11 @@ const drawerWidth = 1080
 const compactWidth = 420
 
 export function Workspace({ account, connection, invalidConfig, serverConfigInvalid, bridge, retry, preferences, setPreferences, signOut,
-  clientVersion, latencyMillis, data = emptyWorkspace }: {
+  clientVersion, latencyMillis, data = emptyWorkspace, security, flow, verifyKeySession }: {
   account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; invalidConfig: boolean
   serverConfigInvalid: boolean; bridge: BootstrapBridge; retry(): void
   preferences: Preferences; setPreferences(value: Preferences): void; signOut(): Promise<void>; data?: WorkspaceData
+  security: SecurityActions; flow?: VerificationState | null; verifyKeySession(): Promise<boolean>
 }) {
   const statusLabel = invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined
   const connectionDescription = invalidConfig ? configurationErrorCopy.local :
@@ -38,6 +43,11 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const [modal, setModal] = useState<Modal | null>(null)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [signOutStatus, setSignOutStatus] = useState<SignOutStatus>('idle')
+  const [recoveryDialog, setRecoveryDialog] = useState<RecoveryKeyMode | null>(null)
+  const recoveryLock = useRef(false)
+  const recoveryOpener = useRef<HTMLElement | null>(null)
+  const settingsOpener = useRef<HTMLButtonElement>(null)
+  const [recoveryPromptError, setRecoveryPromptError] = useState(false)
   const signOutInFlight = useRef(false)
   const drafts = useRef(new Map<string, string>())
   const frame = useRef<HTMLDivElement>(null)
@@ -127,9 +137,23 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     })
   }
 
+  function openRecovery(mode: RecoveryKeyMode) {
+    recoveryOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setRecoveryDialog(mode)
+  }
+
+  function closeRecovery() {
+    setRecoveryDialog(null)
+    requestAnimationFrame(() => {
+      const control = recoveryOpener.current
+      const opener = control?.isConnected && !control.matches(':disabled') ? control : settingsOpener.current
+      opener?.focus({ preventScroll: true })
+    })
+  }
+
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
-      if (modal || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (modal || recoveryDialog || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape') {
         const openPopover = 'showPopover' in HTMLElement.prototype
           ? '.capsule-popover:popover-open' : '.capsule-popover[data-open="true"]'
@@ -163,7 +187,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     }
     document.addEventListener('keydown', handleKey)
     return () => document.removeEventListener('keydown', handleKey)
-  }, [activeDrawer, compactSidebarOpen, modal, overlay, overlayOpen])
+  }, [activeDrawer, compactSidebarOpen, modal, overlay, overlayOpen, recoveryDialog])
 
   function selectMode(next: Selection) {
     setSelection(next)
@@ -209,7 +233,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
             <ConnectionPopover connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
             <TransfersPopover tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
-            <Button className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
+            <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
               aria-haspopup="dialog" onClick={(event) => openModal('settings', event.currentTarget)}><SettingsIcon aria-hidden /></Button>
           </div>
         </nav>
@@ -247,6 +271,30 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
           </header>
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
             description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
+          <div className="workspace-security">
+            <DeviceVerification flow={flow} security={security} surface="workspace" />
+            {account.needsRecoveryPrompt && <section className="security-notice" aria-label="首次设置恢复密钥">
+              <h2>设置恢复密钥</h2>
+              <p>换设备或重装后，可用这把密钥恢复加密身份和已备份的消息。</p>
+              <div className="security-actions">
+                <Button variant="primary" disabled={security.busy || account.backupState === 'enabling'}
+                  onClick={(event) => {
+                    event.currentTarget.focus()
+                    openRecovery(account.recoveryState === 'incomplete' ? 'rotate' : 'setup')
+                  }}>立即设置</Button>
+                <Button disabled={security.busy} onClick={async () => {
+                  setRecoveryPromptError(false)
+                  try {
+                    await security.run(bridge.dismissFirstDeviceRecoveryPrompt)
+                    settingsOpener.current?.focus({ preventScroll: true })
+                  } catch { setRecoveryPromptError(true) }
+                }}>稍后设置</Button>
+              </div>
+              <p className={recoveryPromptError ? 'field-error' : 'sr-only'} role="alert">
+                {recoveryPromptError ? '暂时无法收起提示，请重试。' : ''}
+              </p>
+            </section>}
+          </div>
           {conversation?.messages?.length ? <ol className="message-list" aria-label="聊天消息">
             {conversation.messages.map((message) => <li key={message.id}>
               <div><strong>{message.author}</strong>{message.time && <span>{message.time}</span>}</div>
@@ -271,10 +319,12 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
       </aside>)}
     </div>
     {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
-      onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab}
+      onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}
     {modal === 'space' && <SpaceDialog onClose={closeModal} />}
+    {recoveryDialog && <RecoveryKeyDialog mode={recoveryDialog} security={security} verifySession={verifyKeySession}
+      lock={recoveryLock} onClose={closeRecovery} />}
   </div>
 }
 

@@ -539,6 +539,25 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .settings-panel > button, .signout-confirm { margin-top: 12px; }
 .signout-confirm { display: grid; gap: 6px; }
 .settings-signout-feedback:not(:empty) { padding: 8px 13px; border-block-start: 1px solid var(--border); }
+.security-steps, .security-dialog-body, .security-settings { display: grid; gap: 10px; min-inline-size: 0; }
+.security-steps h2, .security-notice h2 { font-size: 14px; }
+.security-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.security-actions:empty { display: none; }
+.workspace-security { flex: none; max-block-size: 44vh; max-block-size: 44dvh; overflow: auto; }
+.security-notice { display: grid; gap: 8px; padding: 12px 16px; background: var(--surface); border-block-end: 1px solid var(--border); }
+.sas-values { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.sas-emojis, .sas-decimals { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0; margin: 0; list-style: none; }
+.sas-emojis li { display: grid; justify-items: center; min-inline-size: 45px; gap: 2px; color: var(--muted); font-size: 12px; }
+.sas-emojis li span:first-child { font-size: 20px; }
+.sas-decimals li, .recovery-key-value { padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--subtle); }
+.security-settings { gap: 18px; }
+.security-settings h3 { margin: 0; }
+.security-device-list { list-style: none; margin: 0; padding: 0; }
+.security-device-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; padding-block: 8px; border-block-start: 1px solid var(--border); }
+.security-device-list li div { display: grid; min-inline-size: 0; overflow-wrap: anywhere; }
+.security-dialog-body { padding: 14px; overflow-wrap: anywhere; }
+.security-dialog-body .security-actions { justify-content: flex-end; }
+.recovery-key-value { display: block; padding: 10px; user-select: text; }
 [data-slot="switch"] { position: relative; flex: none; width: 36px; height: 22px; border-radius: 999px; border: 1px solid var(--muted); background: var(--subtle); }
 [data-slot="switch"][aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
 [data-slot="switch-thumb"] { display: block; width: 14px; height: 14px; border-radius: 50%; margin-inline-start: 3px; background: var(--muted); }

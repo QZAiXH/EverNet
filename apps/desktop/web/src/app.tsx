@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { clientVersion, connectionState, measuredLatency } from '@evernet/shared-ts'
 import type { BootstrapBridge, Diagnostics, Preferences, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { AuthScreen, SessionGate } from './auth'
+import type { SecurityActions } from './device-verification'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
 import { Workspace } from './workspace'
 
@@ -21,6 +22,11 @@ function readPreferences(): Preferences {
 
 async function readSnapshot(bridge: BootstrapBridge): Promise<Snapshot | null> {
   try { return await bridge.getSnapshot() } catch { return null }
+}
+
+function sessionKey(snapshot: Snapshot | null | undefined) {
+  const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
+  return account ? JSON.stringify([snapshot?.sessionGeneration, account.homeserverUrl, account.mxid, account.deviceId]) : ''
 }
 
 function useBootstrap(bridge: BootstrapBridge) {
@@ -139,14 +145,30 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
       publish(await readSnapshot(bridge))
     })} />
 
-  const accountKey = JSON.stringify([account.homeserverUrl, account.mxid, account.deviceId])
+  const accountKey = sessionKey(snapshot)
+  const security: SecurityActions = {
+    bridge, busy,
+    run: (operation) => change(async (publish) => {
+      try { await operation() } finally { publish(await readSnapshot(bridge)) }
+    }),
+  }
+  async function verifyKeySession() {
+    let current = false
+    await change(async (publish) => {
+      const latest = await readSnapshot(bridge)
+      publish(latest)
+      current = sessionKey(latest) === accountKey && latest?.account?.verificationState === 'verified'
+    })
+    return current
+  }
   if (account.verificationState !== 'verified') {
-    return <SessionGate key={accountKey} account={account} bridge={bridge} busy={busy}
+    return <SessionGate key={accountKey} account={account} security={security} flow={snapshot?.activeVerification}
       switchTheme={switchTheme} signOut={signOut} />
   }
 
   return <Workspace key={accountKey} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
     serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
     latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
-    setPreferences={setPreferences} signOut={signOut} />
+    setPreferences={setPreferences} signOut={signOut} security={security} flow={snapshot?.activeVerification}
+    verifyKeySession={verifyKeySession} />
 }

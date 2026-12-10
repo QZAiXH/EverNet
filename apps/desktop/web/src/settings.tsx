@@ -1,18 +1,22 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
-import type { Account, ConnectionState, Preferences, Theme } from '@evernet/shared-ts'
+import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
+import type { SecurityActions } from './device-verification'
+import { SecurityCredentialDialog } from './recovery'
+import type { RecoveryKeyMode } from './recovery'
 import { Button, Dialog, Switch, Tabs } from './ui'
 import { gameConnectionHint } from './workspace-popovers'
 
 const themeOptions: Record<Theme, string> = { system: '跟随系统', dark: '深色', light: '浅色' }
 
-export type SettingsTab = 'general' | 'account' | 'network'
+export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
-export function Settings({ account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange,
+export function Settings({ account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
   signOutStatus, onSignOut, onCancelSignOut }: {
   account: Account; clientVersion: string; connection: ConnectionState; preferences: Preferences; onChange(value: Preferences): void
   onClose(): void; tab: SettingsTab; onTabChange(value: SettingsTab): void
+  security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void
   signOutStatus: SignOutStatus; onSignOut(): void; onCancelSignOut(): void
 }) {
   const [confirming, setConfirming] = useState(false)
@@ -59,6 +63,7 @@ export function Settings({ account, clientVersion, connection, preferences, onCh
       <Tabs.List className="settings-tabs" aria-label="设置分类">
         <Tabs.Trigger value="general" data-initial-focus={tab === 'general' ? '' : undefined}>通用</Tabs.Trigger>
         <Tabs.Trigger value="account" data-initial-focus={tab === 'account' && !signOutFailed ? '' : undefined}>账号</Tabs.Trigger>
+        <Tabs.Trigger value="security" data-initial-focus={tab === 'security' ? '' : undefined}>安全与设备</Tabs.Trigger>
         <Tabs.Trigger value="network">联机与传输</Tabs.Trigger>
       </Tabs.List>
       <Tabs.Content className="settings-panel" value="general">
@@ -91,6 +96,9 @@ export function Settings({ account, clientVersion, connection, preferences, onCh
               </div>
             </div>}
       </Tabs.Content>
+      <Tabs.Content className="settings-panel" value="security">
+        {tab === 'security' && <SecuritySettings account={account} security={security} openRecovery={openRecovery} />}
+      </Tabs.Content>
       <Tabs.Content className="settings-panel" value="network">
         <h3>联机与传输</h3>
         <Switch label="允许游戏客户端联机" description={gameConnectionHint} checked={preferences.allowGameConnections}
@@ -104,4 +112,99 @@ export function Settings({ account, clientVersion, connection, preferences, onCh
     <p className="settings-signout-feedback dialog-note" role="status">{signingOut ? '正在退出登录…' : ''}</p>
     <p id={errorId} className="settings-signout-feedback field-error" role="alert">{signOutFailed ? '暂时无法退出，请重试。' : ''}</p>
   </Dialog>
+}
+
+const backupCopy = {
+  disabled: '备份未启用',
+  enabling: '正在启用备份',
+  enabled: '备份已启用',
+  incomplete: '备份未完整恢复',
+  error: '备份异常',
+} satisfies Record<Account['backupState'], string>
+
+function SecuritySettings({ account, security, openRecovery }: {
+  account: Account; security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void
+}) {
+  const { bridge, run, busy } = security
+  const [devices, setDevices] = useState<DeviceInfo[]>()
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [reload, setReload] = useState(0)
+  const [selected, setSelected] = useState<DeviceInfo>()
+  const [feedback, setFeedback] = useState('')
+  const deviceHeading = useRef<HTMLHeadingElement>(null)
+  const backupHeading = useId()
+  const deviceHeadingId = useId()
+  const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
+  const recoveryUnavailable = busy || account.backupState === 'enabling'
+
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        const result = await bridge.listDevices()
+        if (active) setDevices(result ?? [])
+      } catch {
+        if (active) setLoadFailed(true)
+      }
+    })()
+    return () => { active = false }
+  }, [bridge, reload])
+
+  return <div className="security-settings">
+    <section className="security-steps" aria-labelledby={backupHeading}>
+      <h3 id={backupHeading}>恢复密钥与备份</h3>
+      <p role="status" data-backup-state={account.backupState}>{backupCopy[account.backupState]}</p>
+      <div className="security-actions"><Button aria-disabled={recoveryUnavailable}
+        onClick={(event) => {
+          if (recoveryUnavailable) return
+          event.currentTarget.focus()
+          openRecovery(rotating ? 'rotate' : 'setup')
+        }}>
+        {rotating ? '轮换恢复密钥' : '设置恢复密钥'}
+      </Button></div>
+    </section>
+    <section className="security-steps" aria-labelledby={deviceHeadingId}>
+      <h3 id={deviceHeadingId} tabIndex={-1} ref={deviceHeading}>设备</h3>
+      <p className={feedback || (!devices && !loadFailed) ? 'dialog-note' : 'sr-only'} role="status">
+        {feedback || (!devices && !loadFailed ? '正在读取设备…' : '')}
+      </p>
+      <p role="alert" className={loadFailed ? 'field-error' : 'sr-only'}>{loadFailed ? '暂时无法读取设备。' : ''}</p>
+      {loadFailed ? <div className="security-actions"><Button onClick={() => {
+        setLoadFailed(false)
+        setReload((value) => value + 1)
+      }}>重试读取设备</Button></div> : devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+      {!!devices?.length && <ul className="security-device-list">
+        {devices.map((device) => {
+          const current = device.isCurrent || device.deviceId === account.deviceId
+          const name = device.displayName || device.deviceId
+          return <li key={device.deviceId} data-device-id={device.deviceId}>
+            <div>
+              <strong>{name}</strong>
+              {name !== device.deviceId && <span className="dialog-note">{device.deviceId}</span>}
+              <span className="dialog-note">{current ? '当前设备 · ' : ''}{(current ? account.verificationState === 'verified' : device.verified) ? '已验证' : '未验证'}</span>
+            </div>
+            {current ? <span className="dialog-note">在账号栏退出</span> :
+              <Button variant="danger" aria-disabled={busy} aria-label={`注销设备 ${name}（${device.deviceId}）`}
+                onClick={(event) => {
+                  if (busy) return
+                  event.currentTarget.focus()
+                  setSelected(device)
+                  setFeedback('')
+                }}>注销设备</Button>}
+          </li>
+        })}
+      </ul>}
+    </section>
+    {selected && <SecurityCredentialDialog action="delete" title="注销其他设备" continueLabel="继续注销"
+      description={<>将注销设备 <strong>{selected.displayName || selected.deviceId}</strong>（{selected.deviceId}）。该设备需要重新登录。</>}
+      submitLabel="确认注销设备" failureCopy="无法注销该设备，请检查 Matrix 密码后重试。"
+      onClose={() => setSelected(undefined)} onSubmit={async (password) => {
+        await run(async () => {
+          const remaining = await bridge.deleteDevice(selected.deviceId, password)
+          setDevices(remaining ?? [])
+          setFeedback('设备已注销。')
+        })
+        requestAnimationFrame(() => deviceHeading.current?.focus({ preventScroll: true }))
+      }} />}
+  </div>
 }

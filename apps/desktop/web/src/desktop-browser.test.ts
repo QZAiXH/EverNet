@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { chromium } from 'playwright-core'
 import type { Browser, Locator, Page, ViewportSize } from 'playwright-core'
 import { afterAll, beforeAll, expect, it } from 'vitest'
-import type { Readiness, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, Readiness, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { preferenceKey } from './theme'
 
@@ -21,6 +21,11 @@ declare global {
     browserFixture: {
       setReadiness(value: Partial<Readiness>): void
       setSession(state: Snapshot['sessionState'], verification?: 'verified' | 'unverified'): void
+      setVerification(value: VerificationState | null): void
+      setBackupState(value: Account['backupState']): void
+      verificationCalls: string[]
+      deletedDevices: string[]
+      recoveryClaims: number
       signInCalls: number
       signUpCalls: number
       tokenSignUpCalls: number
@@ -132,7 +137,7 @@ afterAll(async () => {
 
 async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
-  readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']
+  readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -140,14 +145,18 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
         mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
-        verificationState: 'verified', isFirstDevice: false, crossSigningReady: true,
-        recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
+        verificationState: 'verified', isFirstDevice: !!firstDevice, crossSigningReady: true,
+        recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: !!firstDevice,
       } as const
+      let devices = [
+        { deviceId: 'BROWSER', displayName: '这台电脑', isCurrent: true, verified: true, lastSeenTs: null },
+        { deviceId: 'OTHER', displayName: '另一台电脑', isCurrent: false, verified: false, lastSeenTs: null },
+      ]
       let defaultUrl = missingDefault ? '' : recommended
       const snapshot: Snapshot = {
         checking: false, configuration: 'valid', localCore: 'healthy',
@@ -170,6 +179,13 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           snapshot.sessionState = state
           snapshot.account = verificationState ? { ...account, verificationState } : null
         },
+        setVerification: (value) => { snapshot.activeVerification = value },
+        setBackupState: (backupState) => {
+          if (snapshot.account) snapshot.account = { ...snapshot.account, backupState }
+        },
+        verificationCalls: [],
+        deletedDevices: [],
+        recoveryClaims: 0,
         signInCalls: 0,
         signUpCalls: 0,
         tokenSignUpCalls: 0,
@@ -229,6 +245,36 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                     resolve()
                   }
                 })
+              case 'BootstrapBridge.RequestSelfVerification':
+                window.browserFixture.verificationCalls.push('request')
+                snapshot.activeVerification = { flowId: 'browser-flow', stage: 'created', initiatedHere: true }
+                return snapshot.activeVerification
+              case 'BootstrapBridge.AcceptVerification':
+              case 'BootstrapBridge.StartSasVerification':
+              case 'BootstrapBridge.ConfirmSasVerification':
+                if (snapshot.activeVerification?.flowId !== args[0]) throw new Error('Wrong verification flow')
+                window.browserFixture.verificationCalls.push(method.split('.')[1]!)
+                snapshot.activeVerification = {
+                  ...snapshot.activeVerification!, stage: method.endsWith('AcceptVerification') ? 'ready'
+                    : method.endsWith('StartSasVerification') ? 'started' : 'confirmed',
+                }
+                return snapshot.activeVerification
+              case 'BootstrapBridge.SetupRecoveryKey':
+                if (!snapshot.account) throw new Error('Expected verified fixture')
+                snapshot.account = { ...snapshot.account, recoveryState: 'enabled', backupState: 'enabled', needsRecoveryPrompt: false }
+                return { revealToken: 'synthetic-browser-ticket' }
+              case 'BootstrapBridge.ClaimOneTimeRecoveryKey':
+                if (args[0] !== 'synthetic-browser-ticket' || window.browserFixture.recoveryClaims !== 0) throw new Error('Unexpected recovery claim')
+                window.browserFixture.recoveryClaims++
+                return 'synthetic-browser-recovery-key'
+              case 'BootstrapBridge.ListDevices':
+                return devices.slice()
+              case 'BootstrapBridge.DeleteDevice':
+                if (args[0] !== 'OTHER') throw new Error('Wrong device selection')
+                if (args[1] !== 'synthetic-browser-password') throw new Error('Fixture password rejected')
+                window.browserFixture.deletedDevices.push(args[0])
+                devices = devices.filter((device) => device.deviceId !== args[0])
+                return devices.slice()
               default:
                 throw new Error(`Unexpected MyGo call: ${method}`)
             }
@@ -239,6 +285,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       offline: options.offline, loggedOut: options.loggedOut,
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
+      firstDevice: options.firstDevice,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -462,6 +509,123 @@ it('Chromium 恢复期间保持门禁，设备验证通过后挂载工作区，�
     expect(await workspace.count()).toBe(0)
   }, { sessionState: 'restoring' })
 })
+
+it('Chromium 在两个应用页面完成发起、接受和双端 SAS 比对，等待宿主解锁', async () => {
+  await withDesktop({ width: 1000, height: 760 }, async (first) => {
+    await withDesktop({ width: 320, height: 640 }, async (second) => {
+      await second.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
+      await second.getByRole('button', { name: '请求设备验证' }).click()
+      await second.getByText('等待另一台设备接受验证请求。').waitFor()
+      const flowId = 'browser-flow'
+      await first.evaluate((flowId) => window.browserFixture.setVerification({ flowId, stage: 'requested' }), flowId)
+      const accept = first.getByRole('button', { name: '接受验证' })
+      await accept.focus()
+      await accept.press('Enter')
+      await first.getByText('请求已接受。请在发起请求的设备上开始比对。').waitFor()
+      expect(await first.getByRole('button', { name: '开始比对' }).count()).toBe(0)
+      await second.evaluate((flowId) => window.browserFixture.setVerification({ flowId, stage: 'ready', initiatedHere: true }), flowId)
+      await second.getByRole('button', { name: '开始比对' }).press('Space')
+      await second.getByText('正在交换比对信息…').waitFor()
+      const comparison = { flowId, stage: 'keys_exchanged', decimals: [1234, 2345, 3456],
+        emojis: [
+          { symbol: '🐶', description: 'Dog' }, { symbol: '🌳', description: 'Tree' }, { symbol: '🎈', description: 'Balloon' },
+          { symbol: '🍎', description: 'Apple' }, { symbol: '⚽', description: 'Ball' }, { symbol: '🐱', description: 'Cat' },
+          { symbol: '🌵', description: 'Cactus' },
+        ] }
+      await Promise.all([first, second].map((page) =>
+        page.evaluate((flow) => window.browserFixture.setVerification(flow), comparison)))
+      const numbers = { name: '比对数字' }
+      const emojis = { name: '比对表情' }
+      await second.getByRole('list', numbers).waitFor()
+      expect(await second.getByRole('list', numbers).textContent()).toBe(await first.getByRole('list', numbers).textContent())
+      const emojiRows = (page: Page) => page.getByRole('list', emojis).getByRole('listitem')
+      const secondEmojis = await emojiRows(second).allTextContents()
+      expect(secondEmojis).toHaveLength(7)
+      expect(secondEmojis).toEqual(await emojiRows(first).allTextContents())
+      expect(await second.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+      await Promise.all([first, second].map((page) => page.getByRole('button', { name: '比对一致' }).click()))
+      expect(await first.evaluate(() => window.browserFixture.verificationCalls)).toEqual(['AcceptVerification', 'ConfirmSasVerification'])
+      expect(await second.evaluate(() => window.browserFixture.verificationCalls)).toEqual(['request', 'StartSasVerification', 'ConfirmSasVerification'])
+      expect(await second.getByRole('navigation').count()).toBe(0)
+      await second.evaluate((flowId) => {
+        window.browserFixture.setVerification({ flowId, stage: 'done', initiatedHere: true })
+        window.browserFixture.setSession('ready', 'verified')
+      }, flowId)
+      await second.getByText('暂无会话').waitFor()
+    }, { sessionState: 'restoring' })
+  })
+}, 14_000)
+
+it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定设备的 UIAA 注销', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const setup = page.getByRole('button', { name: '立即设置' })
+    await setup.press('Enter')
+    const reveal = page.getByRole('dialog', { name: '设置恢复密钥' })
+    const settingsButton = page.getByRole('button', { name: '设置', exact: true, includeHidden: true })
+    await expectFocus(reveal.getByRole('button', { name: '取消', exact: true }))
+    await settingsButton.evaluate((node) => node.focus())
+    await expectFocus(reveal.getByRole('button', { name: '取消', exact: true }))
+    await reveal.getByRole('button', { name: '生成恢复密钥' }).press('Enter')
+    const saved = reveal.getByRole('button', { name: '我已保存' })
+    await expectFocus(saved)
+    expect(await page.evaluate(() => window.browserFixture.recoveryClaims)).toBe(1)
+    expect(await reveal.locator('[data-recovery-key-value]').count()).toBe(1)
+    await saved.press('Escape')
+    await expectClosed(reveal, settingsButton)
+    expect(await page.locator('[data-recovery-key-value]').count()).toBe(0)
+    await settingsButton.press('Enter')
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    const general = settings.getByRole('tab', { name: '通用' })
+    await expectFocus(general)
+    await settings.getByLabel('主题').selectOption('dark')
+    await general.press('ArrowDown')
+    await settings.getByRole('tab', { name: '账号' }).press('ArrowDown')
+    const security = settings.getByRole('tab', { name: '安全与设备' })
+    await expectFocus(security)
+    const backup = settings.locator('[data-backup-state]')
+    for (const [state, label] of [
+      ['enabled', '备份已启用'], ['enabling', '正在启用备份'], ['incomplete', '备份未完整恢复'], ['error', '备份异常'], ['disabled', '备份未启用'],
+    ] as const) {
+      await page.evaluate((value) => window.browserFixture.setBackupState(value), state)
+      await backup.filter({ hasText: label }).waitFor()
+    }
+    expect(await settings.getByRole('tab').allTextContents()).toEqual(['通用', '账号', '安全与设备', '联机与传输'])
+    expect(await page.locator('html').getAttribute('data-theme')).toBe('dark')
+    expect(await settings.getByText('当前设备 · 已验证').count()).toBe(1)
+    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    await revoke.press('Enter')
+    const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
+    await expectFocus(confirmation.getByRole('button', { name: '取消', exact: true }))
+    await confirmation.getByText(/将注销设备.*OTHER/).waitFor()
+    await confirmation.getByRole('button', { name: '继续注销' }).press('Enter')
+    const password = confirmation.getByLabel('Matrix 密码')
+    await expectFocus(password)
+    expect(await password.getAttribute('autocomplete')).toBe('current-password')
+    await password.fill('synthetic-wrong-password')
+    await password.press('Enter')
+    await confirmation.getByRole('alert').filter({ hasText: '无法注销该设备' }).waitFor()
+    expect(await password.inputValue()).toBe('')
+    expect(await page.evaluate(() => window.browserFixture.deletedDevices)).toEqual([])
+    await confirmation.getByRole('button', { name: '取消', exact: true }).press('Escape')
+    await expectClosed(confirmation, revoke)
+    await revoke.click()
+    await confirmation.getByRole('button', { name: '继续注销' }).press('Enter')
+    await password.fill('synthetic-browser-password')
+    await password.press('Enter')
+    await confirmation.waitFor({ state: 'detached' })
+    await expectFocus(settings.getByRole('heading', { name: '设备', exact: true }))
+    expect(await settings.locator('[data-device-id="OTHER"]').count()).toBe(0)
+    expect(await page.evaluate(() => window.browserFixture.deletedDevices)).toEqual(['OTHER'])
+    expect(await settings.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth)).toBe(true)
+    await general.press('Home')
+    await settings.getByLabel('主题').selectOption('light')
+    await security.click()
+    expect(await page.locator('html').getAttribute('data-theme')).toBe('light')
+    expect(await settings.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth)).toBe(true)
+    const savedPreferences = await page.evaluate(() => JSON.stringify(localStorage))
+    expect(savedPreferences.includes('synthetic-')).toBe(false)
+  }, { firstDevice: true })
+}, 16_000)
 
 it('Chromium 的中文合成确认和 229 回车保留草稿，普通回车提交', async () => {
   await withDesktop({ width: 1080, height: 720 }, async (page) => {

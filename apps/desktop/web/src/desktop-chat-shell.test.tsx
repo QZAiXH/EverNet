@@ -51,6 +51,23 @@ function mockBridge(initial: Partial<Snapshot> = {}) {
     signUp: vi.fn(authenticate),
     signUpWithToken: vi.fn(authenticate),
     signOut: vi.fn(async () => { snapshot.account = null }),
+    requestSelfVerification: vi.fn(),
+    acceptVerification: vi.fn(),
+    startSasVerification: vi.fn(),
+    confirmSasVerification: vi.fn(),
+    mismatchSasVerification: vi.fn(),
+    cancelVerification: vi.fn(),
+    dismissFirstDeviceRecoveryPrompt: vi.fn(async () => {
+      if (snapshot.account) snapshot.account = { ...snapshot.account, needsRecoveryPrompt: false }
+      return { ...snapshot }
+    }),
+    setupRecoveryKey: vi.fn(),
+    resetRecoveryKey: vi.fn(),
+    claimOneTimeRecoveryKey: vi.fn(),
+    recoverWithKey: vi.fn(),
+    resetCryptoIdentity: vi.fn(),
+    listDevices: vi.fn(async () => []),
+    deleteDevice: vi.fn(),
   } satisfies BootstrapBridge
 }
 
@@ -351,6 +368,182 @@ describe('独立登录页', () => {
 })
 
 describe('聊天工作区', () => {
+  it('首设备可以稍后设置，宿主收起提示后仍可从安全与设备设置密钥', async () => {
+    const bridge = mockBridge({ account: { ...account, isFirstDevice: true, needsRecoveryPrompt: true } })
+    render(<App bridge={bridge} />)
+    await screen.findByText('暂无会话')
+    await act(async () => click('稍后设置'))
+    expect(bridge.dismissFirstDeviceRecoveryPrompt).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: '立即设置' })).toBeNull()
+    expect(bridge.setupRecoveryKey).not.toHaveBeenCalled()
+    click('设置')
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
+    expect(screen.getByRole('button', { name: '设置恢复密钥' })).toBeTruthy()
+  })
+
+  it.each(['setup', 'rotate'] as const)('恢复密钥 %s 在同一轮双击时只生成和领取一次', async (mode) => {
+    const rotate = mode === 'rotate'
+    const first = { ...account, isFirstDevice: true, needsRecoveryPrompt: true }
+    const protectedAccount = { ...account, recoveryState: 'enabled', backupState: 'enabled' } as const
+    const bridge = mockBridge({ account: rotate ? protectedAccount : first })
+    let issue!: (value: { revealToken: string }) => void
+    const generate = vi.fn(() => new Promise<{ revealToken: string }>((resolve) => { issue = resolve }))
+    const claimOneTimeRecoveryKey = vi.fn(async () => 'synthetic-recovery-key')
+    Object.assign(bridge, {
+      setupRecoveryKey: rotate ? vi.fn() : generate,
+      resetRecoveryKey: rotate ? generate : vi.fn(),
+      claimOneTimeRecoveryKey,
+      listDevices: vi.fn(async () => []),
+    })
+    render(<App bridge={bridge} />)
+    if (rotate) {
+      fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+      fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
+      click('轮换恢复密钥')
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: '立即设置' }))
+    }
+    const button = within(screen.getByRole('dialog', { name: rotate ? '轮换恢复密钥' : '设置恢复密钥' }))
+      .getByRole('button', { name: rotate ? '确认轮换' : '生成恢复密钥' })
+    await act(async () => {
+      button.click()
+      button.click()
+    })
+    expect(generate).toHaveBeenCalledTimes(1)
+    expect(claimOneTimeRecoveryKey).not.toHaveBeenCalled()
+    await act(async () => issue({ revealToken: 'synthetic-ticket' }))
+    expect(claimOneTimeRecoveryKey).toHaveBeenCalledExactlyOnceWith('synthetic-ticket')
+    expect(screen.getByText('synthetic-recovery-key')).toBeTruthy()
+    click('我已保存')
+    expect(screen.queryByText('synthetic-recovery-key')).toBeNull()
+    expect(document.body.textContent).not.toContain('synthetic-ticket')
+    expect(JSON.stringify(localStorage)).not.toMatch(/synthetic-(ticket|recovery-key)/)
+  })
+
+  it.each(['关闭时仍在生成', '关闭时仍在领取', '同设备换会话', '卸载'] as const)('密钥迟到回包在%s时被丢弃', async (scenario) => {
+    const first = { ...account, isFirstDevice: true, needsRecoveryPrompt: true }
+    const bridge = mockBridge({ account: first, sessionGeneration: 1 })
+    let resolveIssue!: (ticket: { revealToken: string }) => void
+    let resolveClaim!: (key: string) => void
+    const claiming = scenario !== '关闭时仍在生成'
+    if (claiming) bridge.setupRecoveryKey.mockResolvedValue({ revealToken: 'synthetic-late-ticket' })
+    else bridge.setupRecoveryKey.mockReturnValue(new Promise((resolve) => { resolveIssue = resolve }))
+    bridge.claimOneTimeRecoveryKey.mockReturnValue(new Promise((resolve) => { resolveClaim = resolve }))
+    const app = render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '立即设置' }))
+    const dialog = screen.getByRole<HTMLDialogElement>('dialog', { name: '设置恢复密钥' })
+    await act(async () => click('生成恢复密钥'))
+    expect(bridge.setupRecoveryKey).toHaveBeenCalledTimes(1)
+    if (claiming) expect(bridge.claimOneTimeRecoveryKey).toHaveBeenCalledTimes(1)
+    if (scenario === '卸载') app.unmount()
+    else if (scenario === '同设备换会话') {
+      bridge.getSnapshot.mockResolvedValue({ ...ready, account: first, sessionGeneration: 2 })
+      await waitFor(() => expect(dialog.isConnected).toBe(false), { timeout: 2500 })
+    } else {
+      escapeDialog(dialog)
+      await waitFor(() => expect(dialog.isConnected).toBe(false))
+    }
+    if (scenario !== '卸载') click('立即设置')
+    await act(async () => {
+      if (claiming) resolveClaim('synthetic-late-key')
+      else resolveIssue({ revealToken: 'synthetic-late-ticket' })
+    })
+    expect(screen.queryByText('synthetic-late-key')).toBeNull()
+    expect(screen.queryByRole('button', { name: '我已保存' })).toBeNull()
+    expect(bridge.claimOneTimeRecoveryKey).toHaveBeenCalledTimes(claiming ? 1 : 0)
+  })
+
+  it('未验证设备能重试请求、取消过期流程和报告不匹配，宿主快照决定门禁', async () => {
+    const unverified = { ...account, verificationState: 'unverified' } as const
+    const current = { ...ready, account: unverified }
+    const bridge = mockBridge(current)
+    const comparison = { flowId: 'retry-flow', stage: 'keys_exchanged', initiatedHere: true, decimals: [1234, 2345, 3456] }
+    bridge.requestSelfVerification.mockRejectedValueOnce(new Error('internal fixture'))
+      .mockImplementationOnce(async () => {
+        bridge.getSnapshot.mockResolvedValue({ ...current, activeVerification: { flowId: 'old', stage: 'created' } })
+        return { flowId: 'old', stage: 'created' }
+      })
+      .mockImplementationOnce(async () => {
+        bridge.getSnapshot.mockResolvedValue({ ...current, activeVerification: { ...comparison, stage: 'ready' } })
+        return comparison
+      })
+    bridge.startSasVerification.mockImplementation(async () => {
+      bridge.getSnapshot.mockResolvedValue({ ...current, activeVerification: comparison })
+      return comparison
+    })
+    bridge.cancelVerification.mockRejectedValueOnce(new Error('expired fixture'))
+    bridge.mismatchSasVerification.mockImplementation(async () => {
+      const cancelled = { ...comparison, stage: 'cancelled', decimals: undefined }
+      bridge.getSnapshot.mockResolvedValue({ ...current, activeVerification: cancelled })
+      return cancelled
+    })
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '请求设备验证' }))
+    await screen.findByText('暂时无法发送请求。确认另一台设备在线后重试。')
+    expect(screen.queryByText('internal fixture')).toBeNull()
+    await act(async () => click('请求设备验证'))
+    await screen.findByText('等待另一台设备接受验证请求。')
+    await act(async () => click('取消验证'))
+    expect(bridge.cancelVerification).toHaveBeenCalledExactlyOnceWith('old')
+    expect(screen.getByText('暂时无法取消，请重试。')).toBeTruthy()
+    bridge.getSnapshot.mockResolvedValue({ ...current, activeVerification: { flowId: 'old', stage: 'cancelled' } })
+    await screen.findByText('验证已取消或过期。可以发起新的验证。', {}, { timeout: 2500 })
+    await act(async () => click('重新发起验证'))
+    await act(async () => click('开始比对'))
+    expect(screen.getByRole('list', { name: '比对数字' }).textContent).toBe('123423453456')
+    await act(async () => click('不匹配'))
+    expect(bridge.mismatchSasVerification).toHaveBeenCalledExactlyOnceWith('retry-flow')
+    expect(screen.getByText('已因比对结果不一致而取消验证。')).toBeTruthy()
+    expect(screen.queryByRole('navigation')).toBeNull()
+  })
+
+  it('恢复密钥和重置密码各用一次，宿主快照继续守住门禁', async () => {
+    const unverified = { ...account, verificationState: 'unverified' } as const
+    const bridge = mockBridge({ account: unverified })
+    bridge.recoverWithKey.mockRejectedValueOnce(new Error('private mock'))
+    bridge.resetCryptoIdentity.mockResolvedValue(account)
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '使用恢复密钥' }))
+    const key = screen.getByLabelText<HTMLInputElement>('恢复密钥')
+    fireEvent.change(key, { target: { value: ' synthetic-input-key ' } })
+    fireEvent.keyDown(key, { key: 'Enter', isComposing: true })
+    expect(bridge.recoverWithKey).not.toHaveBeenCalled()
+    await act(async () => fireEvent.keyDown(key, { key: 'Enter' }))
+    expect(bridge.recoverWithKey).toHaveBeenCalledExactlyOnceWith('synthetic-input-key')
+    expect(key.value).toBe('')
+    expect(screen.getByText('无法用这把密钥恢复，请检查完整密钥后重试。')).toBeTruthy()
+    click('取消')
+    click('重置加密身份')
+    expect(screen.queryByLabelText('Matrix 密码')).toBeNull()
+    expect(screen.getByText(/以前的加密消息可能再也无法恢复/)).toBeTruthy()
+    click('继续重置')
+    const password = screen.getByLabelText<HTMLInputElement>('Matrix 密码')
+    expect(document.activeElement).toBe(password)
+    fireEvent.change(password, { target: { value: 'synthetic-reset-password' } })
+    await act(async () => click('确认重置加密身份'))
+    expect(bridge.resetCryptoIdentity).toHaveBeenCalledExactlyOnceWith('synthetic-reset-password')
+    expect(screen.queryByRole('navigation')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(JSON.stringify(localStorage)).not.toContain('synthetic-')
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account })
+    await screen.findByText('暂无会话', {}, { timeout: 2500 })
+  })
+
+  it('单把恢复密钥提交后，由已验证快照打开工作区', async () => {
+    const bridge = mockBridge({ account: { ...account, verificationState: 'unverified' } })
+    bridge.recoverWithKey.mockImplementation(async () => {
+      bridge.getSnapshot.mockResolvedValue({ ...ready, account })
+      return account
+    })
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '使用恢复密钥' }))
+    fireEvent.change(screen.getByLabelText('恢复密钥'), { target: { value: 'synthetic-single-recovery-key' } })
+    await act(async () => click('验证恢复密钥'))
+    expect(bridge.recoverWithKey).toHaveBeenCalledExactlyOnceWith('synthetic-single-recovery-key')
+    expect(await screen.findByText('暂无会话')).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   it('胶囊浮层独立于抽屉，支持消息、共享文件、未读私聊和成员状态', async () => {
     const { container } = render(<App bridge={mockBridge({ account, latencyMillis: 14 })} data={sample} />)
     await screen.findByRole('heading', { name: '大厅' })
@@ -512,7 +705,7 @@ describe('聊天工作区', () => {
     expect(screen.getByText('邀请码将在空间功能上线后可用。')).toBeTruthy()
   })
 
-  it('设置三分类切换主题、调整偏好，并确认退出回到登录页', async () => {
+  it('设置四栏切换主题、查看安全状态、调整偏好，并确认退出回到登录页', async () => {
     const bridge = mockBridge({ account, clientVersion: '1.2.3' })
     render(<App bridge={bridge} />)
     await screen.findByText('暂无会话')
@@ -520,12 +713,15 @@ describe('聊天工作区', () => {
     const dialog = screen.getByRole<HTMLDialogElement>('dialog', { name: '设置' })
     expect(dialog.open).toBe(true)
     const tabs = within(dialog).getByRole('tablist', { name: '设置分类' })
-    expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['通用', '账号', '联机与传输'])
+    expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['通用', '账号', '安全与设备', '联机与传输'])
     for (const value of ['1.2.3', '⌘K / Ctrl+K', '⌘. / Ctrl+.', 'Enter', 'Shift+Enter']) {
       expect(within(dialog).getByText(value)).toBeTruthy()
     }
     fireEvent.change(within(dialog).getByLabelText('主题'), { target: { value: 'light' } })
     expect(document.documentElement.dataset.theme).toBe('light')
+    fireEvent.mouseDown(within(tabs).getByRole('tab', { name: '安全与设备' }), { button: 0 })
+    expect(within(dialog).getByText('备份未启用')).toBeTruthy()
+    expect(await within(dialog).findByText('暂无设备。')).toBeTruthy()
     fireEvent.mouseDown(within(tabs).getByRole('tab', { name: '联机与传输' }), { button: 0 })
     const toggle = within(dialog).getByRole('switch', { name: '允许游戏客户端联机' })
     fireEvent.click(toggle)

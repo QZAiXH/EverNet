@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
-import type { Account, BootstrapBridge, ConnectionState, Homeserver } from '@evernet/shared-ts'
+import type { Account, ConnectionState, Homeserver, VerificationState } from '@evernet/shared-ts'
 import { writeClipboard } from './connection-banner'
+import { DeviceVerification, isActiveVerification } from './device-verification'
+import type { SecurityActions } from './device-verification'
+import { SecurityCredentialDialog } from './recovery'
 import { Button, configurationErrorCopy, Field, MountainMark, Status, submitOnEnter } from './ui'
 
 type AuthMode = 'login' | 'open' | 'token'
@@ -236,23 +239,32 @@ function HomeserverSettings({ homeserver, busy, changeHomeserver, registrationMe
 }
 
 export function SessionGate(props: { switchTheme(): void } | {
-  switchTheme(): void; account: Account; bridge: BootstrapBridge; busy: boolean; signOut(): Promise<void>
+  switchTheme(): void; account: Account; security: SecurityActions; flow?: VerificationState | null; signOut(): Promise<void>
 }) {
   const [feedback, setFeedback] = useState('')
+  const [signingOut, setSigningOut] = useState(false)
+  const [dialog, setDialog] = useState<'recover' | 'reset' | null>(null)
   if (!('account' in props)) {
     return <WelcomeScreen state="restoring" title="正在恢复账号" switchTheme={props.switchTheme}>
       <p role="status"><Status state="connecting" label="正在确认本机的账号和设备状态…" /></p>
     </WelcomeScreen>
   }
-  const { account, bridge, busy, signOut, switchTheme } = props
+  const { account, security, flow, signOut, switchTheme } = props
+  const { bridge, busy, run } = security
   return <WelcomeScreen state="verification-required" title="需要验证此设备" switchTheme={switchTheme}>
     <p className="homeserver-address">{account.mxid} · {account.deviceId}</p>
     <p>设备通过验证后即可打开工作区。</p>
+    <DeviceVerification flow={flow} security={security} surface="gate" />
+    {!isActiveVerification(flow) && <div className="security-actions">
+      <Button disabled={busy} onClick={(event) => { event.currentTarget.focus(); setDialog('recover') }}>使用恢复密钥</Button>
+      <Button disabled={busy} variant="link" onClick={(event) => { event.currentTarget.focus(); setDialog('reset') }}>重置加密身份</Button>
+    </div>}
     <div className="welcome-actions">
       <Button variant="danger" disabled={busy} onClick={async () => {
         setFeedback('')
-        try { await signOut() } catch { setFeedback('暂时无法退出，请重试。') }
-      }}>{busy ? '正在退出登录…' : '退出登录'}</Button>
+        setSigningOut(true)
+        try { await signOut() } catch { setFeedback('暂时无法退出，请重试。') } finally { setSigningOut(false) }
+      }}>{signingOut ? '正在退出登录…' : '退出登录'}</Button>
       <Button onClick={async () => {
         try {
           await writeClipboard(bridge.getSanitizedDiagnostics().then(formatDiagnostics))
@@ -261,5 +273,20 @@ export function SessionGate(props: { switchTheme(): void } | {
       }}>复制诊断</Button>
     </div>
     <p className={feedback ? 'session-feedback' : 'sr-only'} role="status">{feedback}</p>
+    {dialog === 'recover' && <SecurityCredentialDialog action="recover" title="使用恢复密钥" submitLabel="验证恢复密钥"
+      description="输入之前保存的单把恢复密钥，验证这台设备。"
+      failureCopy="无法用这把密钥恢复，请检查完整密钥后重试。" onClose={() => setDialog(null)}
+      onSubmit={async (value) => {
+        await run(() => bridge.recoverWithKey(value))
+        setFeedback('已提交恢复密钥，正在等待设备状态更新。')
+      }} />}
+    {dialog === 'reset' && <SecurityCredentialDialog action="reset" title="重置加密身份" continueLabel="继续重置"
+      submitLabel="确认重置加密身份"
+      description="重置会让旧恢复密钥和备份失效。以前的加密消息可能再也无法恢复。"
+      failureCopy="无法重置加密身份，请检查 Matrix 密码后重试。" onClose={() => setDialog(null)}
+      onSubmit={async (value) => {
+        await run(() => bridge.resetCryptoIdentity(value))
+        setFeedback('已提交加密身份重置，正在等待设备状态更新。')
+      }} />}
   </WelcomeScreen>
 }
