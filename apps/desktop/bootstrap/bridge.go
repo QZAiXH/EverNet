@@ -31,7 +31,10 @@ type BootstrapBridge struct {
 	generation      uint64
 	endedGeneration uint64
 	logout          logoutState
+	restoring       bool
 	homeserver      Homeserver
+	homeserverPath  string
+	probedURL       string
 	verification    *VerificationState
 	promptDismissed bool
 	recheck         chan struct{}
@@ -49,6 +52,7 @@ type Readiness struct {
 type Snapshot struct {
 	Diagnostics
 	Account            *Account           `json:"account"`
+	SessionState       string             `json:"sessionState"`
 	Homeserver         Homeserver         `json:"homeserver"`
 	ActiveVerification *VerificationState `json:"activeVerification"`
 }
@@ -86,13 +90,7 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 func StartWithHelperOptions(ctx context.Context, helperPath string, options core.HelperOptions) (*BootstrapBridge, func()) {
 	endpoint, valid := controlPlaneURL(os.LookupEnv)
 	ctx, cancel := context.WithCancel(ctx)
-	bridge := &BootstrapBridge{
-		ctx:         ctx,
-		diagnostics: summarize(core.Diagnosis{}, valid),
-		logout:      logoutNeedsRestore,
-		recheck:     make(chan struct{}, 1),
-	}
-	bridge.diagnostics.Checking = valid
+	bridge := newBootstrapBridge(ctx, valid)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -121,6 +119,25 @@ func StartWithHelperOptions(ctx context.Context, helperPath string, options core
 	}
 }
 
+func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
+	path := customHomeserverPath()
+	var url string
+	if path != "" {
+		url, _ = core.LoadCustomHomeserverURL(path)
+	}
+	bridge := &BootstrapBridge{
+		ctx:            ctx,
+		diagnostics:    summarize(core.Diagnosis{}, valid),
+		logout:         logoutNeedsRestore,
+		restoring:      valid,
+		homeserver:     Homeserver{CustomURL: url},
+		homeserverPath: path,
+		recheck:        make(chan struct{}, 1),
+	}
+	bridge.diagnostics.Checking = valid
+	return bridge
+}
+
 func controlPlaneURL(lookup func(string) (string, bool)) (string, bool) {
 	endpoint, overridden := lookup("EVERNET_CONTROL_PLANE_URL")
 	if !overridden {
@@ -134,7 +151,7 @@ func controlPlaneURL(lookup func(string) (string, bool)) (string, bool) {
 
 func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, diagnose func(managedHelper) core.Diagnosis) {
 	var helper managedHelper
-	var closing, restored bool
+	var closing bool
 	defer func() {
 		if helper != nil {
 			_ = helper.Close()
@@ -153,11 +170,11 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		if helper == nil {
 			b.mu.Lock()
 			b.logout = logoutNeedsRestore
+			b.restoring = true
 			b.setAccountLocked(nil)
 			b.endedGeneration = 0
 			b.mu.Unlock()
 			helper = start()
-			restored = false
 			if native, ok := helper.(*core.Helper); ok {
 				native.OnNotification(func(event core.HelperNotification) {
 					b.handleNotification(native, event)
@@ -172,7 +189,9 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		if active != nil && report.Rust.Status != core.StatusHealthy {
 			b.mu.Lock()
 			b.matrix = nil
-			b.verification = nil
+			b.logout = logoutNeedsRestore
+			b.setAccountLocked(nil)
+			b.clearHomeserverProbeLocked()
 			b.mu.Unlock()
 			closeErr := helper.Close()
 			if closeErr == nil || helper.Reaped() {
@@ -184,13 +203,18 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		if caller, ok := active.(matrixCaller); ok && report.Rust.Status == core.StatusHealthy {
 			b.mu.Lock()
 			b.matrix = caller
+			needsRestore := b.logout != logoutIdle
 			b.mu.Unlock()
-			if !restored {
-				restored = b.restoreSession() == nil
+			if needsRestore {
+				_ = b.restoreSession()
 			}
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		b.restoring = false
+		if report.ControlPlane.BootstrapProbe.ErrorKind == core.HTTPInvalidBootstrapConfig {
+			b.updateDefaultHomeserverLocked("")
+		}
 		b.diagnostics = summarize(report, true)
 		b.diagnostics.HelperUnreaped = closing
 		b.diagnostics.Checking = len(b.recheck) > 0
@@ -213,15 +237,20 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 func (b *BootstrapBridge) updateBootstrap(config *v1.GetBootstrapResponse) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.homeserver.DefaultURL != config.GetDefaultHomeserverUrl() && b.homeserver.CustomURL == "" && b.account == nil {
-		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
-	}
-	b.homeserver.DefaultURL = config.GetDefaultHomeserverUrl()
-	if core.ValidateBootstrapURL(b.homeserver.DefaultURL) != nil {
-		b.homeserver.DefaultURL = ""
-	}
+	b.updateDefaultHomeserverLocked(config.GetDefaultHomeserverUrl())
 	b.homeserver.DisplayName = config.GetServerDisplayName()
 	b.homeserver.RecoveryGuidance = config.GetAccountRecoveryGuidance()
+}
+
+func (b *BootstrapBridge) updateDefaultHomeserverLocked(rawURL string) {
+	if core.ValidateBootstrapURL(rawURL) != nil {
+		rawURL = ""
+	}
+	previous := b.effectiveHomeserverLocked()
+	b.homeserver.DefaultURL = rawURL
+	if b.effectiveHomeserverLocked() != previous {
+		b.clearHomeserverProbeLocked()
+	}
 }
 
 func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
@@ -254,11 +283,23 @@ func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
 func (b *BootstrapBridge) snapshotLocked() Snapshot {
 	homeserver := b.homeserver
 	homeserver.EffectiveURL = b.effectiveHomeserverLocked()
-	if homeserver.EffectiveURL != homeserver.DefaultURL {
+	if homeserver.DefaultURL == "" || homeserver.EffectiveURL != homeserver.DefaultURL {
 		homeserver.DisplayName, homeserver.RecoveryGuidance = "", ""
 	}
-	homeserver.UIAAStages = cloneStages(homeserver.UIAAStages)
-	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver}
+	if b.probedURL == "" || homeserver.EffectiveURL != b.probedURL {
+		homeserver.RegistrationMode, homeserver.UIAAStages = "unknown", nil
+	} else {
+		homeserver.UIAAStages = cloneStages(homeserver.UIAAStages)
+	}
+	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver, SessionState: "ready"}
+	if b.restoring {
+		snapshot.SessionState = "restoring"
+		return snapshot
+	}
+	if b.logout != logoutIdle {
+		snapshot.SessionState = "unavailable"
+		return snapshot
+	}
 	if b.account != nil {
 		account := *b.account
 		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
@@ -280,6 +321,11 @@ func (b *BootstrapBridge) GetSnapshot() Snapshot {
 func (b *BootstrapBridge) Retry() Snapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.requestProbeLocked()
+	return b.snapshotLocked()
+}
+
+func (b *BootstrapBridge) requestProbeLocked() {
 	if b.diagnostics.Configuration == "valid" {
 		select {
 		case b.recheck <- struct{}{}:
@@ -287,7 +333,6 @@ func (b *BootstrapBridge) Retry() Snapshot {
 		default:
 		}
 	}
-	return b.snapshotLocked()
 }
 
 func (b *BootstrapBridge) GetSanitizedDiagnostics() Diagnostics {

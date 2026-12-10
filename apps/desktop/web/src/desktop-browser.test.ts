@@ -20,8 +20,11 @@ declare global {
   interface Window {
     browserFixture: {
       setReadiness(value: Partial<Readiness>): void
+      setSession(state: Snapshot['sessionState'], verification?: 'verified' | 'unverified'): void
       signInCalls: number
       signUpCalls: number
+      tokenSignUpCalls: number
+      probes: string[]
       retryCalls: number
       rejectSignOut?: () => void
       resolveSignOut?: () => void
@@ -129,7 +132,7 @@ afterAll(async () => {
 
 async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
-  readiness?: Partial<Readiness>
+  readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -137,17 +140,40 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
+      const recommended = 'https://recommended.example'
+      const account = {
+        mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
+        verificationState: 'verified', isFirstDevice: false, crossSigningReady: true,
+        recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
+      } as const
+      let defaultUrl = missingDefault ? '' : recommended
       const snapshot: Snapshot = {
         checking: false, configuration: 'valid', localCore: 'healthy',
-        service: offline ? 'degraded' : 'healthy', latencyMillis: 8, account: loggedOut ? null : { displayName: '浏览器测试账号' },
+        service: offline ? 'degraded' : 'healthy', latencyMillis: 8,
+        account: loggedOut ? null : account, sessionState: sessionState ?? 'ready', activeVerification: null,
+        homeserver: { defaultUrl, effectiveUrl: defaultUrl, customUrl: '', displayName: '',
+          accountRecoveryGuidance: '', registrationMode: 'open' },
         ...readiness,
+      }
+      function changeServer(customUrl: string) {
+        snapshot.homeserver = { ...snapshot.homeserver, defaultUrl, customUrl, effectiveUrl: customUrl || defaultUrl,
+          registrationMode: 'unknown' }
+        snapshot.serverConfigInvalid = !snapshot.homeserver.effectiveUrl
+        snapshot.service = snapshot.serverConfigInvalid ? 'error' : 'healthy'
+        return { ...snapshot }
       }
       window.browserFixture = {
         setReadiness: (value) => { Object.assign(snapshot, value) },
+        setSession: (state, verificationState) => {
+          snapshot.sessionState = state
+          snapshot.account = verificationState ? { ...account, verificationState } : null
+        },
         signInCalls: 0,
         signUpCalls: 0,
+        tokenSignUpCalls: 0,
+        probes: [],
         retryCalls: 0,
         signOutCalls: 0,
       }
@@ -162,16 +188,35 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 if (recoverOnRetry) {
                   snapshot.service = 'healthy'
                   delete snapshot.serverConfigInvalid
+                  if (!defaultUrl) {
+                    defaultUrl = recommended
+                    changeServer(snapshot.homeserver.customUrl)
+                  }
                 }
+                return { ...snapshot }
+              case 'BootstrapBridge.SetCustomHomeserver':
+                return changeServer(args[0]!)
+              case 'BootstrapBridge.ClearCustomHomeserver':
+                return changeServer('')
+              case 'BootstrapBridge.ProbeHomeserver':
+                window.browserFixture.probes.push(snapshot.homeserver.effectiveUrl)
+                snapshot.homeserver = { ...snapshot.homeserver, registrationMode: snapshot.homeserver.customUrl ? 'token' : 'open' }
                 return { ...snapshot }
               case 'BootstrapBridge.SignIn':
                 window.browserFixture.signInCalls += 1
                 if (args[0] !== 'browser-fixture' || args[1] !== 's0a-test-only') throw new Error('Unexpected sign-in input')
-                snapshot.account = { displayName: '浏览器测试账号' }
+                snapshot.account = account
                 return snapshot.account
               case 'BootstrapBridge.SignUp':
                 window.browserFixture.signUpCalls += 1
                 throw new Error('Unexpected sign-up call')
+              case 'BootstrapBridge.SignUpWithToken':
+                window.browserFixture.tokenSignUpCalls += 1
+                if (args.join('|') !== 'browser-fixture|fixture-password|browser-fixture|fixture-token') {
+                  throw new Error('Unexpected token registration input')
+                }
+                snapshot.account = { ...account, verificationState: 'unverified' }
+                return snapshot.account
               case 'BootstrapBridge.GetSanitizedDiagnostics':
                 return { ...snapshot, rustVersion: '0.1.0', diagnosticsText: 'raw browser fixture',
                   componentVersions: { protocol: '0.1.0', extraFixture: '9.9.9' } }
@@ -193,7 +238,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
     }, {
       offline: options.offline, loggedOut: options.loggedOut,
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
-      readiness: options.readiness,
+      readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -220,7 +265,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       }))
     }
     await page.goto(origin)
-    if (!options.loggedOut) await page.getByRole('button', { name: '空间信息' }).waitFor()
+    if (!options.loggedOut && options.sessionState !== 'restoring') await page.getByRole('button', { name: '空间信息' }).waitFor()
     await exercise(page)
   } finally {
     await page.close()
@@ -283,7 +328,7 @@ it('独立登录页延迟校验空字段，提交后进入真实构建的空工�
       expect(await field.getAttribute('aria-invalid')).toBe('true')
       expect(await field.evaluate((input) => document.getElementById(input.getAttribute('aria-describedby')!)?.textContent)).toBe(error)
     }
-    expect(await welcome.locator('[aria-live="polite"]').textContent()).toBe('请输入用户名。请输入密码')
+    expect(await welcome.locator('[aria-live="polite"]').filter({ hasText: '请输入用户名。请输入密码' }).textContent()).toBe('请输入用户名。请输入密码')
     expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(0)
 
     await username.fill(' browser-fixture ')
@@ -331,14 +376,16 @@ it.each([
     if (action === '创建并登录') await page.getByRole('button', { name: '创建新账号' }).click()
     const username = page.getByLabel('用户名')
     const password = page.getByLabel('密码')
-    await username.fill('browser-fixture')
-    await password.fill('s0a-test-only')
     const submit = page.getByRole('button', { name: action, exact: true })
-    expect(await submit.isDisabled()).toBe(true)
-    await password.press('Enter')
-    await submit.click({ force: true })
+    if (action === '登录') {
+      await username.fill('browser-fixture')
+      await password.fill('s0a-test-only')
+      expect(await submit.isDisabled()).toBe(true)
+      await password.press('Enter')
+      await submit.click({ force: true })
+    } else expect(await submit.count()).toBe(0)
     expect(await page.evaluate(() => [window.browserFixture.signInCalls, window.browserFixture.signUpCalls])).toEqual([0, 0])
-    expect(await page.getByLabel(/Homeserver/i).count()).toBe(0)
+    expect(await page.getByLabel(/Homeserver/i).isVisible()).toBe(false)
 
     await page.getByRole('button', { name: '切换深浅色' }).focus()
     await page.keyboard.press('Tab')
@@ -347,7 +394,7 @@ it.each([
     expect(await retry.getAttribute('type')).toBe('button')
     await page.keyboard.press(retryKey)
     await page.getByText('服务已就绪').waitFor()
-    await alert.waitFor({ state: 'detached' })
+    await alert.getByText('服务配置异常，请稍后重试', { exact: true }).waitFor({ state: 'hidden' })
     await expectFocus(username)
     expect(await submit.isEnabled()).toBe(true)
     expect(await page.evaluate(() => [window.browserFixture.retryCalls, window.browserFixture.signInCalls])).toEqual([1, 0])
@@ -357,6 +404,63 @@ it.each([
       expect(await page.evaluate(() => window.browserFixture.signInCalls)).toBe(1)
     }
   }, { loggedOut: true, readiness: { service: 'error', serverConfigInvalid: true }, recoverOnRetry: true })
+})
+
+it('320px 登录页在默认服务异常时可保存自选，按当前探测显示令牌并清除自选', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const notice = page.getByText('服务配置异常，请稍后重试', { exact: true })
+    await notice.waitFor()
+    expect(await page.getByRole('button', { name: '登录', exact: true }).isDisabled()).toBe(true)
+    await page.getByRole('button', { name: '创建新账号' }).click()
+    expect(await page.getByLabel('注册令牌').count()).toBe(0)
+    const advanced = page.getByText('高级服务设置', { exact: true })
+    await advanced.focus()
+    await page.keyboard.press('Enter')
+    const custom = 'https://custom.example'
+    const url = page.getByLabel('自选 Homeserver 地址')
+    const save = page.getByRole('button', { name: '保存自选服务' })
+    await url.fill(custom)
+    await save.click()
+    await page.getByText('当前服务需要注册令牌。').waitFor()
+    await expectFocus(advanced)
+    expect(await page.getByLabel('注册令牌').isVisible()).toBe(true)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    await page.getByRole('button', { name: '使用推荐服务' }).click()
+    await notice.waitFor()
+    expect(await page.getByLabel('注册令牌').count()).toBe(0)
+    await notice.locator('..').getByRole('button', { name: '重试', exact: true }).click()
+    await page.getByText('当前服务开放注册。').waitFor()
+    expect(await page.getByLabel('注册令牌').count()).toBe(0)
+    await url.fill(custom)
+    await save.click()
+    await page.getByLabel('注册令牌').waitFor()
+    await page.getByLabel('用户名').fill('browser-fixture')
+    await page.getByLabel('密码').fill('fixture-password')
+    await page.getByLabel('注册令牌').fill('fixture-token')
+    await page.getByRole('button', { name: '创建并登录' }).click()
+    await page.getByRole('heading', { name: '需要验证此设备' }).waitFor()
+    expect(await page.evaluate(() => window.browserFixture.probes)).toEqual([custom, 'https://recommended.example', custom])
+    expect(await page.evaluate(() => window.browserFixture.tokenSignUpCalls)).toBe(1)
+    expect(await page.getByLabel('注册令牌').count()).toBe(0)
+    expect(await page.getByRole('navigation', { name: '空间导航' }).count()).toBe(0)
+  }, { loggedOut: true, missingDefault: true, readiness: { service: 'error', serverConfigInvalid: true }, recoverOnRetry: true })
+})
+
+it('Chromium 恢复期间保持门禁，设备验证通过后挂载工作区，会话撤销后卸载', async () => {
+  await withDesktop({ width: 960, height: 720 }, async (page) => {
+    const workspace = page.getByRole('navigation', { name: '空间导航' })
+    await page.getByRole('heading', { name: '正在恢复账号' }).waitFor()
+    expect(await workspace.count()).toBe(0)
+    expect(await page.getByRole('button', { name: '登录', exact: true }).count()).toBe(0)
+    await page.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
+    await page.getByRole('heading', { name: '需要验证此设备' }).waitFor()
+    expect(await workspace.count()).toBe(0)
+    await page.evaluate(() => window.browserFixture.setSession('ready', 'verified'))
+    await workspace.waitFor()
+    await page.evaluate(() => window.browserFixture.setSession('ready'))
+    await page.getByRole('heading', { name: '欢迎使用 EverNet' }).waitFor()
+    expect(await workspace.count()).toBe(0)
+  }, { sessionState: 'restoring' })
 })
 
 it('Chromium 的中文合成确认和 229 回车保留草稿，普通回车提交', async () => {

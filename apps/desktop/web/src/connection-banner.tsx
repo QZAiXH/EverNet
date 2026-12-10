@@ -5,7 +5,7 @@ import type { RefObject } from 'react'
 import type { BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
 import { Button, Status } from './ui'
 
-async function writeClipboard(text: Promise<string>) {
+export async function writeClipboard(text: Promise<string>) {
   if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
     try {
       // WebKit needs clipboard activation before the asynchronous native reply.

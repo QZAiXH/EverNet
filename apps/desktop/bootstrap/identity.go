@@ -126,16 +126,30 @@ func (b *BootstrapBridge) setCustomHomeserver(rawURL string) (Snapshot, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	if b.account != nil {
-		defer b.mu.Unlock()
-		return b.snapshotLocked(), errors.New("请先退出当前账号")
-	}
-	if b.homeserver.CustomURL != rawURL {
-		b.homeserver.CustomURL = rawURL
-		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
-	}
+	active := b.account != nil
+	confirmed := !b.restoring && b.logout == logoutIdle
 	b.mu.Unlock()
-	return b.Retry(), nil
+	if active {
+		return b.GetSnapshot(), errors.New("请先退出当前账号")
+	}
+	if !confirmed {
+		return b.GetSnapshot(), errors.New("请先确认当前账号状态")
+	}
+	if err := persistCustomHomeserver(b.homeserverPath, rawURL); err != nil {
+		return b.GetSnapshot(), errors.New("无法保存 Matrix 服务设置")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.homeserver.CustomURL = rawURL
+	b.clearHomeserverProbeLocked()
+	b.diagnostics.ServerConfigInvalid = b.diagnostics.Configuration == "valid" && b.effectiveHomeserverLocked() == ""
+	b.requestProbeLocked()
+	return b.snapshotLocked(), nil
+}
+
+func (b *BootstrapBridge) clearHomeserverProbeLocked() {
+	b.probedURL = ""
+	b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
 }
 
 func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
@@ -143,6 +157,7 @@ func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	homeserver := b.effectiveHomeserverLocked()
+	b.clearHomeserverProbeLocked()
 	b.mu.Unlock()
 	if core.ValidateBootstrapURL(homeserver) != nil {
 		return b.GetSnapshot(), errors.New("Matrix 服务地址无效")
@@ -156,7 +171,13 @@ func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.homeserver.RegistrationMode, b.homeserver.UIAAStages = registration.Mode, registration.Stages
+	if homeserver == b.effectiveHomeserverLocked() {
+		switch registration.Mode {
+		case "open", "token", "disabled":
+			b.probedURL = homeserver
+			b.homeserver.RegistrationMode, b.homeserver.UIAAStages = registration.Mode, registration.Stages
+		}
+	}
 	return b.snapshotLocked(), nil
 }
 
@@ -205,6 +226,7 @@ func (b *BootstrapBridge) authenticate(method, username, password, displayName, 
 	}
 	var account matrixAccount
 	if err := b.callMatrix(method, params, &account); err != nil {
+		b.Retry()
 		return Account{}, err
 	}
 	if account.MXID == "" || account.DeviceID == "" {
@@ -270,10 +292,17 @@ func (b *BootstrapBridge) SignOut() error {
 }
 
 func (b *BootstrapBridge) restoreSession() error {
+	b.mu.Lock()
+	b.restoring = true
+	b.mu.Unlock()
 	var account *matrixAccount
 	err := b.callMatrix("auth.restore_session", nil, &account)
+	if err == nil && account != nil && (account.MXID == "" || account.DeviceID == "") {
+		err = core.ErrHelperProtocol
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.restoring = false
 	var rpc *core.HelperRPCError
 	switch {
 	case err == nil:
@@ -421,10 +450,12 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	if account != nil && b.endedGeneration != 0 && account.Generation <= b.endedGeneration {
 		return false
 	}
-	if account == nil || b.account == nil || b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID {
+	previousURL := b.effectiveHomeserverLocked()
+	newSession := account != nil && (b.account == nil || b.generation != account.Generation ||
+		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID)
+	if account == nil || newSession {
 		b.promptDismissed = false
 		b.verification = nil
-		b.homeserver.RegistrationMode, b.homeserver.UIAAStages = "", nil
 	}
 	if account == nil {
 		b.account = nil
@@ -432,6 +463,12 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	} else {
 		b.account = &account.Account
 		b.generation = account.Generation
+		if newSession {
+			b.logout = logoutIdle
+		}
+	}
+	if previousURL != b.effectiveHomeserverLocked() {
+		b.clearHomeserverProbeLocked()
 	}
 	return true
 }

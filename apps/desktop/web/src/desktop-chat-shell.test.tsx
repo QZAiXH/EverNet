@@ -1,12 +1,22 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BootstrapBridge, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { App } from './app'
 import { readTheme } from './theme'
 
-const account = { displayName: '小明' }
-const ready: Snapshot = { checking: false, localCore: 'healthy', service: 'healthy', configuration: 'valid', account: null }
+const recommended = 'https://matrix.example'
+const account: Account = {
+  mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
+  isFirstDevice: false, crossSigningReady: true, recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
+}
+const ready: Snapshot = {
+  checking: false, localCore: 'healthy', service: 'healthy', configuration: 'valid',
+  account: null, sessionState: 'ready', activeVerification: null, homeserver: {
+    defaultUrl: recommended, effectiveUrl: recommended, customUrl: '',
+    displayName: '', accountRecoveryGuidance: '', registrationMode: 'open',
+  },
+}
 const sample: WorkspaceData = {
   spaces: [{ id: 'space', name: '山友', channels: [{ id: 'lobby', name: '大厅',
     messages: [{ id: 'm', author: '阿川', text: '今晚走山路', time: '20:20' }],
@@ -16,14 +26,31 @@ const sample: WorkspaceData = {
 }
 
 function mockBridge(initial: Partial<Snapshot> = {}) {
+  const snapshot = { ...ready, ...initial }
+  function authenticate(..._args: string[]) {
+    snapshot.account = account
+    return Promise.resolve(account)
+  }
   return {
-    getSnapshot: vi.fn(async () => ({ ...ready, ...initial })),
-    retry: vi.fn(async () => ({ ...ready, ...initial, checking: true })),
+    getSnapshot: vi.fn(async () => ({ ...snapshot })),
+    retry: vi.fn(async () => ({ ...snapshot, checking: true })),
     getSanitizedDiagnostics: vi.fn(async () => ({ ...ready, service: 'degraded' as const,
       rustVersion: '0.1.0', protocolVersion: 'file:///private/token', rawStderr: '/private/token' })),
-    signIn: vi.fn(async () => account),
-    signUp: vi.fn(async () => account),
-    signOut: vi.fn(async () => {}),
+    setCustomHomeserver: vi.fn(async (url: string) => {
+      snapshot.homeserver = { ...snapshot.homeserver, customUrl: url, effectiveUrl: url, registrationMode: 'unknown' }
+      snapshot.serverConfigInvalid = false
+      return { ...snapshot }
+    }),
+    clearCustomHomeserver: vi.fn(async () => {
+      snapshot.homeserver = { ...snapshot.homeserver, customUrl: '', effectiveUrl: snapshot.homeserver.defaultUrl, registrationMode: 'unknown' }
+      snapshot.serverConfigInvalid = !snapshot.homeserver.effectiveUrl
+      return { ...snapshot }
+    }),
+    probeHomeserver: vi.fn(async () => ({ ...snapshot })),
+    signIn: vi.fn(authenticate),
+    signUp: vi.fn(authenticate),
+    signUpWithToken: vi.fn(authenticate),
+    signOut: vi.fn(async () => { snapshot.account = null }),
   } satisfies BootstrapBridge
 }
 
@@ -95,7 +122,8 @@ afterEach(() => {
 describe('独立登录页', () => {
   it('只显示登录卡，加载真实就绪状态与自动填充字段', async () => {
     const { container } = render(<App bridge={mockBridge()} />)
-    expect(container.querySelector('[data-auth="logged-out"]')).not.toBeNull()
+    expect(container.querySelector('[data-auth="restoring"]')).not.toBeNull()
+    await screen.findByRole('heading', { name: '欢迎使用 EverNet' })
     expect(screen.queryByRole('navigation')).toBeNull()
     expect(screen.queryByRole('banner')).toBeNull()
     expect(screen.queryByRole('complementary')).toBeNull()
@@ -149,24 +177,72 @@ describe('独立登录页', () => {
     expect(bridge.signUp).toHaveBeenCalledExactlyOnceWith('local-user', 'local-password', displayName.trim() || 'local-user')
   })
 
-  it('启动探测尚未返回时拦截登录与注册，探测成功后放行', async () => {
-    const bridge = mockBridge()
+  it('启动恢复期间隐藏登录与工作区，恢复后仍等待宿主验证', async () => {
+    const unverified = { ...account, verificationState: 'unverified' } as const
+    const bridge = mockBridge({ account: unverified })
     let finishProbe!: (snapshot: Snapshot) => void
     bridge.getSnapshot.mockReturnValueOnce(new Promise((resolve) => { finishProbe = resolve }))
     render(<App bridge={bridge} />)
-    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'user' } })
-    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'password' } })
-    click('登录')
+    expect(screen.getByRole('heading', { name: '正在恢复账号' })).toBeTruthy()
+    expect(screen.queryByLabelText('密码')).toBeNull()
+    expect(screen.queryByRole('navigation')).toBeNull()
     expect(bridge.signIn).not.toHaveBeenCalled()
-    click('创建新账号')
-    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'password' } })
-    fireEvent.keyDown(screen.getByLabelText('密码'), { key: 'Enter' })
-    expect(bridge.signUp).not.toHaveBeenCalled()
-    finishProbe(ready)
+    await act(async () => finishProbe({ ...ready, account, sessionState: 'restoring' }))
+    expect(screen.queryByRole('navigation')).toBeNull()
+    await screen.findByRole('heading', { name: '需要验证此设备' }, { timeout: 2200 })
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account })
+    await screen.findByText('暂无会话', {}, { timeout: 2200 })
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account: unverified })
+    await screen.findByRole('heading', { name: '需要验证此设备' }, { timeout: 2200 })
+    expect(screen.queryByRole('navigation')).toBeNull()
+    bridge.getSnapshot.mockResolvedValue(ready)
+    await screen.findByRole('heading', { name: '欢迎使用 EverNet' }, { timeout: 2200 })
+    expect(screen.queryByText(account.mxid)).toBeNull()
+  }, 7000)
+
+  it('注册和登录凭据仅用于本次调用，只有后续宿主快照可以解锁', async () => {
+    const bridge = mockBridge({ homeserver: { ...ready.homeserver, registrationMode: 'token' } })
+    bridge.getSnapshot.mockResolvedValue({ ...ready, homeserver: { ...ready.homeserver, registrationMode: 'token' } })
+    render(<App bridge={bridge} />)
     await screen.findByText('服务已就绪')
+    click('创建新账号')
+    const password = screen.getByLabelText<HTMLInputElement>('密码')
+    const token = screen.getByLabelText<HTMLInputElement>('注册令牌')
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'user' } })
+    fireEvent.change(password, { target: { value: 'fixture-password' } })
     click('创建并登录')
-    await screen.findByText('暂无会话')
-    expect(bridge.signUp).toHaveBeenCalledExactlyOnceWith('user', 'password', 'user')
+    expect(token.getAttribute('aria-invalid')).toBe('true')
+    expect(bridge.signUpWithToken).not.toHaveBeenCalled()
+    fireEvent.change(token, { target: { value: 'fixture-join-token' } })
+    await act(async () => click('创建并登录'))
+    expect(bridge.signUpWithToken).toHaveBeenCalledExactlyOnceWith('user', 'fixture-password', 'user', 'fixture-join-token')
+    expect(bridge.signUp).not.toHaveBeenCalled()
+    expect(password.value).toBe('')
+    expect(token.value).toBe('')
+    expect(JSON.stringify(localStorage)).not.toMatch(/fixture-password|fixture-join-token/)
+    expect(screen.queryByRole('navigation')).toBeNull()
+  })
+
+  it('在保存自选服务后探测当前目标，失败或关闭注册时隐藏凭据字段', async () => {
+    const bridge = mockBridge({ homeserver: { ...ready.homeserver, registrationMode: 'disabled' } })
+    render(<App bridge={bridge} />)
+    await screen.findByText('服务已就绪')
+    click('创建新账号')
+    expect(screen.getByText('当前服务已关闭注册。')).toBeTruthy()
+    expect(screen.queryByLabelText('密码')).toBeNull()
+    fireEvent.click(screen.getByText('高级服务设置'))
+    const url = 'https://custom.example'
+    fireEvent.change(screen.getByLabelText('自选 Homeserver 地址'), { target: { value: url } })
+    click('保存自选服务')
+    await screen.findByText(`自选服务 · ${url}`)
+    await screen.findByText('暂时无法确认当前服务的注册方式。')
+    await waitFor(() => expect(bridge.probeHomeserver).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('button', { name: '创建并登录' })).toBeNull()
+    click('重试注册探测')
+    expect(bridge.probeHomeserver).toHaveBeenCalledTimes(2)
+    await screen.findByText('暂时无法确认当前服务的注册方式。')
+    click('使用推荐服务')
+    await screen.findByText(`推荐服务 · ${recommended}`)
   })
 
   it('先应用保存的主题，并兼容旧版偏好和系统主题', async () => {
@@ -200,20 +276,19 @@ describe('独立登录页', () => {
     render(<App bridge={bridge} />)
     const alert = await screen.findByRole('alert')
     expect(within(alert).getByText('服务配置异常，请稍后重试', { exact: true })).toBeTruthy()
-    expect(within(screen.getByRole('status')).getByText('服务配置异常', { exact: true })).toBeTruthy()
+    expect(screen.getAllByRole('status').some((region) => region.textContent === '服务配置异常')).toBe(true)
     if (action === '创建并登录') click('创建新账号')
-    const username = screen.getByLabelText('用户名')
-    fireEvent.change(username, { target: { value: 'user' } })
-    const password = screen.getByLabelText('密码')
-    fireEvent.change(password, { target: { value: 'password' } })
-    password.focus()
-    expect(screen.getByRole('button', { name: action }).getAttribute('aria-disabled')).toBe('true')
-    click(action)
-    fireEvent.keyDown(password, { key: 'Enter' })
-    fireEvent.submit(password.closest('form')!)
+    if (action === '登录') {
+      const password = screen.getByLabelText('密码')
+      password.focus()
+      expect(screen.getByRole('button', { name: action }).getAttribute('aria-disabled')).toBe('true')
+      click(action)
+      fireEvent.keyDown(password, { key: 'Enter' })
+      fireEvent.submit(password.closest('form')!)
+      expect(document.activeElement).toBe(password)
+    } else expect(screen.queryByRole('button', { name: action })).toBeNull()
     expect(bridge.signIn).not.toHaveBeenCalled()
     expect(bridge.signUp).not.toHaveBeenCalled()
-    expect(document.activeElement).toBe(password)
 
     const retry = within(alert).getByRole('button', { name: '重试' })
     expect(retry.getAttribute('type')).toBe('button')
@@ -221,8 +296,11 @@ describe('独立登录页', () => {
     fireEvent.click(retry)
     await screen.findByText('服务已就绪')
     expect(bridge.retry).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('alert').textContent).toBe('')
+    const username = screen.getByLabelText('用户名')
     expect(document.activeElement).toBe(username)
+    fireEvent.change(username, { target: { value: 'user' } })
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'password' } })
     fireEvent.keyDown(username, { key: 'Enter' })
     await screen.findByText('暂无会话')
     if (action === '登录') expect(bridge.signIn).toHaveBeenCalledExactlyOnceWith('user', 'password')
@@ -241,8 +319,27 @@ describe('独立登录页', () => {
     password.focus()
     finishRetry(ready)
     await screen.findByText('服务已就绪')
-    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('alert').textContent).toBe('')
     expect(document.activeElement).toBe(password)
+  })
+
+  it('同一轮重复重试只发起一次请求，账号状态未确认时高级入口只读', async () => {
+    const bridge = mockBridge({ sessionState: 'unavailable' })
+    let finishRetry!: (snapshot: Snapshot) => void
+    bridge.retry.mockReturnValue(new Promise((resolve) => { finishRetry = resolve }))
+    render(<App bridge={bridge} />)
+    const retry = within(await screen.findByRole('alert')).getByRole('button', { name: '重试' })
+    act(() => {
+      retry.click()
+      retry.click()
+    })
+    expect(bridge.retry).toHaveBeenCalledTimes(1)
+    const address = screen.getByLabelText<HTMLInputElement>('自选 Homeserver 地址')
+    expect(address.disabled).toBe(true)
+    fireEvent.submit(address.closest('form')!)
+    expect(bridge.setCustomHomeserver).not.toHaveBeenCalled()
+    await act(async () => finishRetry(ready))
+    expect(address.disabled).toBe(false)
   })
 
   it('本地配置非法时提示联系维护人员，隐藏重试', async () => {
@@ -341,7 +438,7 @@ describe('聊天工作区', () => {
     expect(main.queryByRole('button', { name: '重试' })).toBeNull()
 
     const invalid = { ...ready, account, service: 'error', serverConfigInvalid: true } as const
-    bridge.getSnapshot.mockResolvedValueOnce(invalid).mockRejectedValueOnce(new Error('bridge unavailable'))
+    bridge.getSnapshot.mockResolvedValue(invalid)
     await main.findByText(message, { exact: true }, { timeout: 2500 })
     expect(document.activeElement).toBe(titleControl)
     expect(announcement.textContent).toBe(message)
@@ -450,6 +547,23 @@ describe('聊天工作区', () => {
     expect(await screen.findByRole('button', { name: '登录' })).toBeTruthy()
     expect(bridge.signOut).toHaveBeenCalledTimes(1)
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('退出后忽略先发出的已验证账号快照', async () => {
+    const bridge = mockBridge({ account })
+    render(<App bridge={bridge} />)
+    await screen.findByText('暂无会话')
+    let resolveOld!: (snapshot: Snapshot) => void
+    bridge.getSnapshot.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve }))
+    await waitFor(() => expect(bridge.getSnapshot).toHaveBeenCalledTimes(2), { timeout: 2200 })
+    click('设置')
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '账号' }), { button: 0 })
+    click('退出登录')
+    click('确认退出')
+    await screen.findByRole('heading', { name: '欢迎使用 EverNet' })
+    await act(async () => resolveOld({ ...ready, account }))
+    expect(screen.queryByRole('navigation')).toBeNull()
+    expect(screen.getByRole('heading', { name: '欢迎使用 EverNet' })).toBeTruthy()
   })
 })
 

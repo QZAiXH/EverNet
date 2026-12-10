@@ -247,7 +247,6 @@
 .welcome-brand { display: flex; align-items: center; gap: 10px; }
 .welcome-brand svg { color: var(--accent); flex: none; }
 .welcome-brand h1 { font-size: 20px; letter-spacing: -.025em; }
-.welcome-head p { color: var(--secondary); font-size: 13px; }
 .welcome-card form, [data-slot="field-group"] { display: grid; gap: 12px; }
 .welcome-card [type="submit"] { min-block-size: 36px; margin-block-start: 3px; }
 [data-slot="field"] { display: grid; gap: 5px; }
@@ -280,6 +279,14 @@
   font-size: 12.5px;
 }
 .welcome-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 9px; border-top: 1px solid var(--border); }
+.welcome-alert:not(:has(.inline-alert)) { display: contents; }
+.welcome-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.welcome-actions [type="submit"] { margin-block-start: 0; }
+.welcome-actions p, .session-feedback, .homeserver-address { color: var(--secondary); }
+.homeserver-address { overflow-wrap: anywhere; }
+.homeserver-settings { border-block-start: 1px solid var(--border); padding-block-start: 9px; }
+.homeserver-settings summary { width: fit-content; cursor: pointer; }
+.homeserver-settings form { margin-block-start: 12px; }
 .connection-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--status-ink); }
 [data-state="online"] { --status-color: var(--online); --status-ink: var(--online-ink); }
 [data-state="connecting"], [data-state="offline"] { --status-color: var(--degraded); --status-ink: var(--degraded-ink); }

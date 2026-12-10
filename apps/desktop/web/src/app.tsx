@@ -1,13 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { clientVersion, connectionState, measuredLatency } from '@evernet/shared-ts'
-import type { Account, BootstrapBridge, Diagnostics, Preferences, WorkspaceData } from '@evernet/shared-ts'
-import { AuthScreen } from './auth'
+import type { BootstrapBridge, Diagnostics, Preferences, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import { AuthScreen, SessionGate } from './auth'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
 import { Workspace } from './workspace'
 
 const defaults: Preferences = { theme: 'system', allowGameConnections: false, downloadNotifications: true }
-const initialReadiness: Diagnostics = { checking: true, configuration: 'valid', localCore: 'unconfigured', service: 'unconfigured' }
-const unavailable: Diagnostics = { ...initialReadiness, checking: false, localCore: 'error' }
+const unavailable: Diagnostics = { checking: false, configuration: 'valid', localCore: 'error', service: 'unconfigured' }
 
 function readPreferences(): Preferences {
   try {
@@ -20,28 +19,61 @@ function readPreferences(): Preferences {
   } catch { return { ...defaults, theme: readTheme() } }
 }
 
-function updateReadiness(previous: Diagnostics, next: Diagnostics): Diagnostics {
-  const { checking, localCore, service, configuration, helperUnreaped } = next
-  const serverConfigInvalid = next.serverConfigInvalid === true ? true : undefined
-  const version = clientVersion(next.clientVersion)
-  const latencyMillis = measuredLatency(next.latencyMillis)
-  if (previous.checking === checking && previous.localCore === localCore && previous.service === service &&
-      previous.configuration === configuration && previous.helperUnreaped === helperUnreaped &&
-      previous.serverConfigInvalid === serverConfigInvalid &&
-      previous.clientVersion === version && previous.latencyMillis === latencyMillis) return previous
-  return { checking, localCore, service, configuration, helperUnreaped, serverConfigInvalid, clientVersion: version, latencyMillis }
+async function readSnapshot(bridge: BootstrapBridge): Promise<Snapshot | null> {
+  try { return await bridge.getSnapshot() } catch { return null }
 }
 
-function unavailableReadiness(previous: Diagnostics): Diagnostics {
-  return previous.configuration === 'invalid' || previous.serverConfigInvalid === true ? previous : unavailable
+function useBootstrap(bridge: BootstrapBridge) {
+  const [projection, setProjection] = useState<{ bridge: BootstrapBridge; snapshot: Snapshot | null }>()
+  const sequence = useRef(0)
+  const mutation = useRef(false)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let inFlight: number | undefined
+    async function refresh() {
+      if (mutation.current || inFlight === sequence.current) return
+      const request = ++sequence.current
+      inFlight = request
+      const snapshot = await readSnapshot(bridge)
+      if (inFlight === request) inFlight = undefined
+      if (request === sequence.current) setProjection({ bridge, snapshot })
+    }
+    setBusy(false)
+    void refresh()
+    const timer = setInterval(() => void refresh(), 1000)
+    return () => {
+      clearInterval(timer)
+      sequence.current++
+      mutation.current = false
+    }
+  }, [bridge])
+
+  const change = useCallback(async (operation: (publish: (snapshot: Snapshot | null) => void) => Promise<void>) => {
+    if (mutation.current) throw new Error('请等待当前操作完成')
+    const request = ++sequence.current
+    mutation.current = true
+    setBusy(true)
+    try {
+      await operation((snapshot) => {
+        if (request === sequence.current) setProjection({ bridge, snapshot })
+      })
+    } finally {
+      if (request === sequence.current) {
+        mutation.current = false
+        setBusy(false)
+      }
+    }
+  }, [bridge])
+
+  return { snapshot: projection?.bridge === bridge ? projection.snapshot : undefined, change, busy }
 }
 
 export function App({ bridge, data }: { bridge: BootstrapBridge; data?: WorkspaceData }) {
-  const [account, setAccount] = useState<Account | null>(null)
+  const { snapshot, change, busy } = useBootstrap(bridge)
   const [preferences, setPreferences] = useState(readPreferences)
-  const [readiness, setReadiness] = useState(initialReadiness)
-  const initialized = useRef(false)
-  const requests = useRef(0)
+  const readiness = snapshot ?? unavailable
+  const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
   const connection = connectionState(readiness)
   const invalidConfig = readiness.configuration === 'invalid'
   const serverConfigInvalid = readiness.configuration === 'valid' && readiness.serverConfigInvalid === true
@@ -63,38 +95,23 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
     } catch { /* Window preferences still apply. */ }
   }, [preferences])
 
-  useEffect(() => {
-    let active = true
-    let timer: ReturnType<typeof setTimeout>
-    async function refresh() {
-      const id = ++requests.current
-      try {
-        const snapshot = await bridge.getSnapshot()
-        if (active && id === requests.current) {
-          setReadiness((previous) => updateReadiness(previous, snapshot))
-          if (!initialized.current) {
-            setAccount(snapshot.account)
-            initialized.current = true
-          }
-        }
-      } catch {
-        if (active && id === requests.current) setReadiness(unavailableReadiness)
-      } finally {
-        if (active) timer = setTimeout(() => void refresh(), 1000)
-      }
-    }
-    void refresh()
-    return () => { active = false; clearTimeout(timer) }
-  }, [bridge])
+  const probeRegistration = useCallback(() => change(async (publish) => {
+    try { publish(await bridge.probeHomeserver()) } catch { publish(await readSnapshot(bridge)) }
+  }), [bridge, change])
 
-  async function retry() {
-    const id = ++requests.current
-    try {
-      const snapshot = await bridge.retry()
-      if (id === requests.current) setReadiness((previous) => updateReadiness(previous, snapshot))
-    } catch {
-      if (id === requests.current) setReadiness(unavailableReadiness)
-    }
+  function retry() {
+    if (busy) return
+    void change(async (publish) => {
+      try { publish(await bridge.retry()) } catch { publish(await readSnapshot(bridge)) }
+    }).catch(() => {})
+  }
+
+  async function signOut() {
+    await change(async (publish) => {
+      await bridge.signOut()
+      publish(null)
+      publish(await readSnapshot(bridge))
+    })
   }
 
   function switchTheme() {
@@ -103,12 +120,33 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
     }))
   }
 
-  if (!account) return <AuthScreen bridge={bridge} connection={connection} invalidConfig={invalidConfig}
-    serverConfigInvalid={serverConfigInvalid} retry={() => void retry()} switchTheme={switchTheme}
-    onAuthenticated={(value) => { initialized.current = true; setAccount(value) }} />
+  if (snapshot === undefined || snapshot?.sessionState === 'restoring') {
+    return <SessionGate switchTheme={switchTheme} />
+  }
+  if (!account) return <AuthScreen connection={connection} invalidConfig={invalidConfig} busy={busy}
+    serverConfigInvalid={serverConfigInvalid} homeserver={snapshot?.homeserver}
+    sessionReady={snapshot?.sessionState === 'ready'} retry={retry} switchTheme={switchTheme}
+    probeRegistration={probeRegistration}
+    changeHomeserver={(url) => change(async (publish) => {
+      publish(await (url ? bridge.setCustomHomeserver(url) : bridge.clearCustomHomeserver()))
+    })}
+    authenticate={(mode, username, password, displayName, token) => change(async (publish) => {
+      switch (mode) {
+        case 'login': await bridge.signIn(username, password); break
+        case 'open': await bridge.signUp(username, password, displayName); break
+        case 'token': await bridge.signUpWithToken(username, password, displayName, token); break
+      }
+      publish(await readSnapshot(bridge))
+    })} />
 
-  return <Workspace account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
-    serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)} latencyMillis={readiness.latencyMillis}
-    retry={() => void retry()} preferences={preferences} setPreferences={setPreferences}
-    signOut={async () => { await bridge.signOut(); setAccount(null) }} />
+  const accountKey = JSON.stringify([account.homeserverUrl, account.mxid, account.deviceId])
+  if (account.verificationState !== 'verified') {
+    return <SessionGate key={accountKey} account={account} bridge={bridge} busy={busy}
+      switchTheme={switchTheme} signOut={signOut} />
+  }
+
+  return <Workspace key={accountKey} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+    serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
+    latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
+    setPreferences={setPreferences} signOut={signOut} />
 }

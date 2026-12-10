@@ -1,0 +1,49 @@
+package bootstrap
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+)
+
+func customHomeserverPath() string {
+	profile, present := os.LookupEnv("EVERNET_PROFILE_ID")
+	if !present {
+		profile = "default"
+	}
+	if profile == "" || len(profile) > 128 || strings.Trim(profile, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
+		return ""
+	}
+	root, present := os.LookupEnv("EVERNET_DATA_DIR")
+	if !present {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		root = filepath.Join(home, ".evernet")
+		if runtime.GOOS == "darwin" {
+			root = filepath.Join(home, "Library", "Application Support", "EverNet")
+		}
+	}
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "homeserver-"+profile+".url")
+}
+
+func persistCustomHomeserver(path, rawURL string) error {
+	if path == "" {
+		return errors.New("Homeserver storage unavailable")
+	}
+	if rawURL == "" {
+		return core.ClearCustomHomeserverURL(path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return core.SaveCustomHomeserverURL(path, rawURL)
+}

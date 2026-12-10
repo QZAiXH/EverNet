@@ -12,10 +12,42 @@ export interface Readiness {
 
 export interface Snapshot extends Diagnostics {
   account: Account | null
+  sessionState: 'restoring' | 'ready' | 'unavailable'
+  homeserver: Homeserver
+  activeVerification: VerificationState | null
+}
+
+export type RegistrationMode = 'open' | 'token' | 'disabled' | 'unknown'
+
+export interface Homeserver {
+  effectiveUrl: string
+  defaultUrl: string
+  customUrl: string
+  displayName: string
+  accountRecoveryGuidance: string
+  registrationMode: RegistrationMode
+  uiaaStages?: string[][]
 }
 
 export interface Account {
+  mxid: string
+  deviceId: string
   displayName: string
+  verificationState: 'verified' | 'unverified'
+  isFirstDevice: boolean
+  crossSigningReady: boolean
+  recoveryState: 'enabled' | 'incomplete' | 'disabled' | 'unknown'
+  backupState: 'disabled' | 'enabling' | 'enabled' | 'incomplete' | 'error'
+  needsRecoveryPrompt: boolean
+  homeserverUrl?: string
+}
+
+export interface VerificationState {
+  flowId: string
+  stage: string
+  emojis?: { symbol: string; description: string }[]
+  decimals?: number[]
+  error?: string
 }
 
 export const defaultClientVersion = '0.1.0-s0a'
@@ -35,8 +67,12 @@ export interface BootstrapBridge {
   getSnapshot(): Promise<Snapshot>
   retry(): Promise<Snapshot>
   getSanitizedDiagnostics(): Promise<Diagnostics>
+  setCustomHomeserver(url: string): Promise<Snapshot>
+  clearCustomHomeserver(): Promise<Snapshot>
+  probeHomeserver(): Promise<Snapshot>
   signIn(username: string, password: string): Promise<Account>
   signUp(username: string, password: string, displayName: string): Promise<Account>
+  signUpWithToken(username: string, password: string, displayName: string, token: string): Promise<Account>
   signOut(): Promise<void>
 }
 
