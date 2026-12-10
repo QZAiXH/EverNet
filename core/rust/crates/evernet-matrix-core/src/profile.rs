@@ -26,6 +26,8 @@ pub enum ProfileError {
     InvalidProfileId,
     #[error("profile storage directory is unavailable")]
     MissingDataDirectory,
+    #[error("profile storage directory is unavailable")]
+    Directory(#[source] io::Error),
     #[error("profile is already open")]
     InUse,
     #[error("invalid profile metadata")]
@@ -86,11 +88,14 @@ impl Profile {
         builder.recursive(true);
         #[cfg(unix)]
         builder.mode(0o700);
-        builder.create(root)?;
-        let profiles = root.canonicalize()?.join("profiles");
-        private_directory(&profiles)?;
+        builder.create(root).map_err(ProfileError::Directory)?;
+        let profiles = root
+            .canonicalize()
+            .map_err(ProfileError::Directory)?
+            .join("profiles");
+        private_directory(&profiles).map_err(ProfileError::Directory)?;
         let directory = profiles.join(id);
-        private_directory(&directory)?;
+        private_directory(&directory).map_err(ProfileError::Directory)?;
 
         let lock_path = directory.join(".profile.lock");
         let mut options = OpenOptions::new();

@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Events, Frame, INVALID_PARAMS, OUTPUT_STALLED, RpcError, RpcResult,
-    profile::Profile,
+    profile::{Profile, ProfileError},
     secrets::{MacOsKeychainStore, SecretStore},
     session_runtime::SessionRuntime,
     storage::MatrixStorage,
@@ -200,12 +200,11 @@ impl MatrixService {
         Ok(self.storage.take().map(MatrixStorage::into_profile))
     }
 
-    fn profile(&self) -> Result<Profile, RpcError> {
+    fn profile(&self) -> Result<Profile, ProfileError> {
         match &self.data_dir {
             Some(directory) => Profile::open(directory, &self.profile_id),
             None => Profile::from_env(&self.profile_id),
         }
-        .map_err(|_| STORAGE_ERROR)
     }
 
     fn secrets(&self) -> Result<&dyn SecretStore, RpcError> {

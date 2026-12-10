@@ -12,10 +12,12 @@ use matrix_sdk::{
 use super::*;
 use crate::{
     network::{controlled_http_client, parse_homeserver_url},
-    profile::{ProfileError, ProfileMetadata},
+    profile::ProfileMetadata,
     secrets::{KEYCHAIN_NOT_AVAILABLE, MatrixSession, SecretError},
     storage::StorageError,
 };
+
+const KEYCHAIN_AVAILABILITY_PROBE: &str = "evernet:unwritten-keychain-availability-probe";
 
 pub(super) async fn probe(homeserver: &str) -> RpcResult {
     let url = parse_homeserver_url(homeserver).map_err(|_| INVALID_PARAMS)?;
@@ -75,7 +77,7 @@ impl MatrixService {
         let registration_token =
             Zeroizing::new(optional(params, "registrationToken", 4096)?.to_owned());
         self.secrets()?;
-        let mut profile = self.profile()?;
+        let mut profile = self.profile().map_err(|_| STORAGE_ERROR)?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             profile = self.resume_profile_cleanup(profile)?;
         }
@@ -217,7 +219,13 @@ impl MatrixService {
             return Ok(Value::Null);
         }
         let secrets = self.secrets()?;
-        let profile = self.profile()?;
+        let profile = self.profile().map_err(|error| match error {
+            ProfileError::MissingDataDirectory | ProfileError::Directory(_) => secrets
+                .get_secret(KEYCHAIN_AVAILABILITY_PROBE)
+                .err()
+                .map_or(STORAGE_ERROR, restore_secret_error),
+            _ => STORAGE_ERROR,
+        })?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             self.resume_profile_cleanup(profile)?;
             return Ok(Value::Null);

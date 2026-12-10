@@ -32,6 +32,75 @@ async fn restore_reports_unavailable_secure_storage_before_a_profile_error() {
     assert_eq!(restored["error"]["code"], -32011);
 }
 
+struct ReadOnlyKeychainFixture {
+    error: Option<i32>,
+    queried: Arc<AtomicBool>,
+}
+
+impl SecretStore for ReadOnlyKeychainFixture {
+    fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
+        assert!(!account.starts_with("profile:"), "queried a Profile secret");
+        assert!(
+            !self.queried.swap(true, Ordering::Relaxed),
+            "queried the Keychain more than once"
+        );
+        match self.error {
+            Some(code) => Err(SecretError::Keychain(code)),
+            None => Ok(None),
+        }
+    }
+
+    fn set_secret(&self, _account: &str, _value: &Zeroizing<Vec<u8>>) -> Result<(), SecretError> {
+        panic!("unexpected Keychain write")
+    }
+
+    fn delete_secret(&self, _account: &str) -> Result<(), SecretError> {
+        panic!("unexpected Keychain deletion")
+    }
+}
+
+#[tokio::test]
+async fn restore_checks_keychain_on_directory_failure_but_preserves_lock_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let unavailable = root.path().join("unusable");
+    std::fs::write(&unavailable, b"fixture").unwrap();
+    let _locked = Profile::open(root.path(), "locked").unwrap();
+    let bad_lock = root.path().join("profiles/bad-lock/.profile.lock");
+    std::fs::create_dir_all(&bad_lock).unwrap();
+
+    let (output, _events) = mpsc::channel(1);
+    for (data_dir, profile_id, status, expected, should_query) in [
+        (unavailable.as_path(), "default", Some(-25291), -32011, true),
+        (unavailable.as_path(), "default", None, -32003, true),
+        (unavailable.as_path(), "default", Some(-25308), -32003, true),
+        (root.path(), "locked", None, -32003, false),
+        (root.path(), "locked", Some(-25291), -32003, false),
+        (root.path(), "bad-lock", Some(-25291), -32003, false),
+    ] {
+        let queried = Arc::new(AtomicBool::new(false));
+        let secrets = ReadOnlyKeychainFixture {
+            error: status,
+            queried: queried.clone(),
+        };
+        let mut service = MatrixService::new(
+            output.clone(),
+            profile_id.into(),
+            Some(data_dir.to_owned()),
+            Ok(Box::new(secrets)),
+        );
+        let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+        assert_eq!(
+            restored["error"]["code"], expected,
+            "Profile {profile_id}, Keychain status {status:?}"
+        );
+        assert_eq!(
+            queried.load(Ordering::Relaxed),
+            should_query,
+            "Profile {profile_id}, Keychain status {status:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn restore_distinguishes_unavailable_keychain_from_profile_and_session_errors() {
     const SESSION: &str = "profile:default:matrix-session";
