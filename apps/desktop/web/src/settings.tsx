@@ -14,7 +14,9 @@ export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
 export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions, active: boolean) {
-  const [list, setList] = useState<{ devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' | 'retrying' }>({ readStatus: 'checking' })
+  const [list, setList] = useState<{
+    devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' | 'retrying' | 'retry-succeeded'
+  }>({ readStatus: 'checking' })
   const loader = useRef<{ reading: boolean; deleting: boolean; version: number; refresh?: () => void; retry?: () => void }>({
     reading: false, deleting: false, version: 0,
   })
@@ -34,7 +36,12 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
       const version = state.version
       try {
         const devices = await bridge.listDevices()
-        if (open && version === state.version) setList({ devices: devices ?? [], readStatus: 'ready' })
+        if (open && version === state.version) {
+          setList((previous) => ({
+            devices: devices ?? [],
+            readStatus: previous.readStatus === 'retrying' || previous.readStatus === 'retry-succeeded' ? 'retry-succeeded' : 'ready',
+          }))
+        }
       } catch {
         if (open && version === state.version) {
           setList((previous) => ({ ...previous, readStatus: 'failed' }))
@@ -216,8 +223,11 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   const recoveryUnavailable = busy || account.backupState === 'enabling'
   const loadFailed = readStatus === 'failed'
   const retrying = readStatus === 'retrying'
-  const revokeUnavailable = busy || readStatus !== 'ready'
-  const deviceStatus = retrying ? '正在重试读取设备…' : feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
+  const retrySucceeded = readStatus === 'retry-succeeded'
+  const listReady = readStatus === 'ready' || retrySucceeded
+  const revokeUnavailable = busy || !listReady
+  const retryFeedback = retrying ? '正在重试读取设备…' : retrySucceeded ? '设备清单已更新。' : ''
+  const deviceStatus = retryFeedback || feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
 
   const trackDeviceAction = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return
@@ -261,9 +271,13 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
       <p className={deviceStatus ? 'dialog-note' : 'sr-only'} role="status">{deviceStatus}</p>
       <p role="alert" className={loadFailed ? 'field-error' : 'sr-only'}>{loadFailed ? '暂时无法读取设备。' : ''}</p>
       {loadFailed || retrying ? <div className="security-actions">
-        <Button ref={trackDeviceAction} aria-disabled={retrying} onClick={() => { if (!retrying) retry() }}>重试读取设备</Button>
+        <Button ref={trackDeviceAction} aria-disabled={retrying} onClick={() => {
+          if (retrying) return
+          setFeedback('')
+          retry()
+        }}>重试读取设备</Button>
       </div> :
-        readStatus === 'ready' && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+        listReady && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {!!devices?.length && <ul className="security-device-list">
         {devices.map((device) => {
           const current = device.isCurrent || device.deviceId === account.deviceId

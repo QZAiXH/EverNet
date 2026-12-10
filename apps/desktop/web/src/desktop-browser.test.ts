@@ -416,6 +416,53 @@ it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试�
   }, { controlDeviceReads: true })
 })
 
+it.each(['独立发起', '复用在途轮询'] as const)('320px 手动设备重试返回相同清单时播报成功（%s）', async (scenario) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const settings = await openDeviceSettings(page)
+    const group = settings.getByRole('region', { name: '设备' })
+    const status = group.getByRole('status')
+    const alert = group.getByRole('alert')
+    const retry = group.getByRole('button', { name: '重试读取设备' })
+    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    await finishDeviceRead(page, 'keep')
+    await expect.poll(() => revoke.isEnabled()).toBe(true)
+    const cached = await group.getByRole('list').innerText()
+    await settings.getByRole('tab', { name: '安全与设备' }).press('ArrowUp')
+    await page.clock.runFor(1)
+    await group.waitFor({ state: 'detached' })
+    await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    await settings.getByRole('tab', { name: '账号' }).press('ArrowDown')
+    await page.clock.runFor(1)
+    const originalStatus = await status.elementHandle()
+    await finishDeviceRead(page, 'fail')
+    await retry.waitFor()
+    expect(await alert.textContent()).toBe('暂时无法读取设备。')
+
+    if (scenario === '复用在途轮询') {
+      await startDevicePoll(page)
+      await expect.poll(() => page.evaluate(() => window.browserFixture.deviceReads)).toBe(3)
+    } else {
+      await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    }
+    await retry.press('Enter')
+    expect(await status.textContent()).toBe('正在重试读取设备…')
+    expect(await retry.isDisabled()).toBe(true)
+    await finishDeviceRead(page, 'keep')
+    await retry.waitFor({ state: 'detached' })
+    await expectFocus(group.getByRole('heading', { name: '设备', exact: true }))
+    expect(await page.evaluate(() => window.browserFixture.deviceReads)).toBe(3)
+    expect(await alert.textContent()).toBe('')
+    expect(await revoke.isEnabled()).toBe(true)
+    expect(await group.getByRole('list').innerText()).toBe(cached)
+    expect(await status.textContent()).toBe('设备清单已更新。')
+    expect(await status.evaluate((node, previous) => node === previous, originalStatus)).toBe(true)
+    expect(await status.evaluate((node) => {
+      const box = node.getBoundingClientRect()
+      return box.width > 1 && box.height > 1 && box.top >= 0 && box.bottom <= innerHeight
+    })).toBe(true)
+  }, { controlDeviceReads: true })
+})
+
 it.each(['light', 'dark'] as const)('320px %s 主题的手动设备重试播报进度和再次失败，禁用重复键盘激活', async (theme) => {
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     await page.emulateMedia({ colorScheme: theme })
@@ -479,6 +526,7 @@ it.each(['手动重试', '自动轮询', '移出设备分组'] as const)('320px 
     await finishDeviceRead(page, 'keep')
     await retry.waitFor({ state: 'detached' })
     await expectFocus(scenario === '移出设备分组' ? outside : group.getByRole('heading', { name: '设备' }))
+    if (scenario === '自动轮询') expect(await group.getByRole('status').textContent()).toBe('')
   }, { controlDeviceReads: true })
 })
 

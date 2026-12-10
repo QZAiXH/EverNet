@@ -743,6 +743,7 @@ describe('聊天工作区', () => {
       fireEvent.click(group.getByRole('button', { name: '重试读取设备' }))
       await group.findByText('新名称')
       expect(group.queryByText('刚登录的电脑')).toBeNull()
+      expect(group.getByRole('status').textContent).toBe('设备清单已更新。')
     }
     expect(group.queryByText('暂时无法读取设备。')).toBeNull()
   })
