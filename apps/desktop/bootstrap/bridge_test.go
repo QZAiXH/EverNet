@@ -774,6 +774,75 @@ func TestFreshHostSignOutRequiresConfirmedRestore(t *testing.T) {
 	}
 }
 
+func TestSignOutConfirmsSessionAfterLostAuthenticationReply(t *testing.T) {
+	for _, auth := range []struct {
+		method string
+		call   func(*BootstrapBridge) (Account, error)
+	}{
+		{"auth.login", func(bridge *BootstrapBridge) (Account, error) {
+			return bridge.SignIn("alice", "fixture-password")
+		}},
+		{"auth.register", func(bridge *BootstrapBridge) (Account, error) {
+			return bridge.SignUp("alice", "fixture-password", "Alice")
+		}},
+	} {
+		for _, outcome := range []struct {
+			name  string
+			saved bool
+		}{{"saved", true}, {"no-session", false}} {
+			t.Run(auth.method+"/"+outcome.name, func(t *testing.T) {
+				bridge := &BootstrapBridge{
+					logout:      logoutNeedsRestore,
+					homeserver:  Homeserver{DefaultURL: "https://matrix.example"},
+					diagnostics: summarize(healthyDiagnosis(), true),
+				}
+				var sessionSaved, loseRestoreReply bool
+				bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+					switch method {
+					case auth.method:
+						sessionSaved = outcome.saved
+						loseRestoreReply = true
+						return context.DeadlineExceeded
+					case "auth.restore_session":
+						if loseRestoreReply {
+							loseRestoreReply = false
+							return context.DeadlineExceeded
+						}
+						if sessionSaved {
+							return json.Unmarshal([]byte(`{"mxid":"@alice:matrix.example","deviceId":"A","sessionGeneration":1}`), result)
+						}
+						return json.Unmarshal([]byte(`null`), result)
+					case "auth.logout":
+						if !sessionSaved {
+							t.Fatal("logout RPC sent without a session")
+						}
+						sessionSaved = false
+						return json.Unmarshal([]byte(`{"loggedOut":true}`), result)
+					default:
+						t.Fatalf("unexpected test RPC %s", method)
+						return nil
+					}
+				})
+				if err := bridge.SignOut(); err != nil {
+					t.Fatalf("initial SignOut with no session = %v", err)
+				}
+				if _, err := auth.call(bridge); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("authentication with lost reply = %v", err)
+				}
+				if err := bridge.SignOut(); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("SignOut with unconfirmed session = %v, want deadline exceeded", err)
+				}
+				if err := bridge.SignOut(); err != nil || sessionSaved || bridge.GetSnapshot().Account != nil {
+					t.Fatalf("confirmed SignOut = %v, saved session = %t", err, sessionSaved)
+				}
+				if err := bridge.SignOut(); err != nil {
+					t.Fatalf("repeated SignOut = %v", err)
+				}
+			})
+		}
+	}
+}
+
 func healthyDiagnosis() core.Diagnosis {
 	return core.Diagnosis{
 		Rust: core.RustDiagnostic{Status: core.StatusHealthy},

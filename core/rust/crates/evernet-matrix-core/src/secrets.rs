@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub(crate) const KEYCHAIN_NOT_AVAILABLE: i32 = -25291;
+
 #[derive(Debug, Error)]
 pub enum SecretError {
     #[error("native secure storage is unsupported on this platform")]

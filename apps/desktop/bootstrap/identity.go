@@ -191,10 +191,14 @@ func (b *BootstrapBridge) authenticate(method, username, password, displayName, 
 	b.mu.Lock()
 	homeserver := b.effectiveHomeserverLocked()
 	ready = b.diagnostics.Readiness.connectionState() == "online" && b.account == nil
-	b.mu.Unlock()
 	if !ready || core.ValidateBootstrapURL(homeserver) != nil {
+		b.mu.Unlock()
 		return Account{}, errors.New("当前无法登录 Matrix 服务")
 	}
+	if b.logout == logoutIdle {
+		b.logout = logoutNeedsRestore
+	}
+	b.mu.Unlock()
 	params := map[string]string{"homeserverUrl": homeserver, "username": username, "password": password}
 	if method == "auth.register" {
 		params["displayName"], params["registrationToken"] = displayName, registrationToken

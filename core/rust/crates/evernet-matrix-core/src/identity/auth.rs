@@ -12,8 +12,9 @@ use matrix_sdk::{
 use super::*;
 use crate::{
     network::{controlled_http_client, parse_homeserver_url},
-    profile::ProfileMetadata,
-    secrets::MatrixSession,
+    profile::{ProfileError, ProfileMetadata},
+    secrets::{KEYCHAIN_NOT_AVAILABLE, MatrixSession, SecretError},
+    storage::StorageError,
 };
 
 pub(super) async fn probe(homeserver: &str) -> RpcResult {
@@ -221,7 +222,10 @@ impl MatrixService {
             self.resume_profile_cleanup(profile)?;
             return Ok(Value::Null);
         }
-        let Some(session) = profile.load_session(secrets).map_err(|_| STORAGE_ERROR)? else {
+        let Some(session) = profile
+            .load_session(secrets)
+            .map_err(restore_secret_error)?
+        else {
             return Ok(Value::Null);
         };
         let meta = profile
@@ -244,7 +248,12 @@ impl MatrixService {
         self.storage = Some(
             MatrixStorage::open(profile, &meta.homeserver_url, secrets)
                 .await
-                .map_err(|_| STORAGE_ERROR)?,
+                .map_err(|error| match error {
+                    StorageError::Profile(ProfileError::Secret(error)) => {
+                        restore_secret_error(error)
+                    }
+                    _ => STORAGE_ERROR,
+                })?,
         );
         let result = self.resume(sdk_session, meta.homeserver_url).await;
         if result.is_err()
@@ -358,6 +367,15 @@ impl MatrixService {
         }
         self.logout = LogoutState::Complete;
         Ok(profile)
+    }
+}
+
+fn restore_secret_error(error: SecretError) -> RpcError {
+    match error {
+        SecretError::UnsupportedPlatform | SecretError::Keychain(KEYCHAIN_NOT_AVAILABLE) => {
+            UNSUPPORTED_STORAGE
+        }
+        _ => STORAGE_ERROR,
     }
 }
 

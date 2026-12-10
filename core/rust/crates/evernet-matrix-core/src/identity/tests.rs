@@ -33,6 +33,93 @@ async fn restore_reports_unavailable_secure_storage_before_a_profile_error() {
 }
 
 #[tokio::test]
+async fn restore_distinguishes_unavailable_keychain_from_profile_and_session_errors() {
+    const SESSION: &str = "profile:default:matrix-session";
+    const DB_KEY: &str = "profile:default:db-key";
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::open(root.path(), "default").unwrap();
+    profile
+        .save_metadata(&crate::profile::ProfileMetadata {
+            profile_id: "default".into(),
+            homeserver_url: "http://127.0.0.1:1".into(),
+            mxid: USER.into(),
+            device_id: "A".into(),
+        })
+        .unwrap();
+    let saved = FailingSecretStore::default();
+    profile
+        .save_session(
+            &saved,
+            &crate::secrets::MatrixSession {
+                access_token: Zeroizing::new("access-fixture-A".into()),
+                refresh_token: None,
+                user_id: USER.into(),
+                device_id: "A".into(),
+            },
+        )
+        .unwrap();
+    drop(profile);
+
+    let unusable_data_dir = root.path().join("unusable");
+    std::fs::write(&unusable_data_dir, b"fixture").unwrap();
+    let invalid_session = MemorySecretStore::default();
+    invalid_session
+        .set_secret(SESSION, &Zeroizing::new(b"not a session".to_vec()))
+        .unwrap();
+    let (output, _events) = mpsc::channel(1);
+    for (name, data_dir, secrets, expected) in [
+        (
+            "session read",
+            root.path(),
+            Box::new(FailingSecretStore {
+                read_error: Some((SESSION, -25291)),
+                ..saved.clone()
+            }) as Box<dyn SecretStore>,
+            -32011,
+        ),
+        (
+            "database key read",
+            root.path(),
+            Box::new(FailingSecretStore {
+                read_error: Some((DB_KEY, -25291)),
+                ..saved.clone()
+            }),
+            -32011,
+        ),
+        (
+            "other Keychain error",
+            root.path(),
+            Box::new(FailingSecretStore {
+                read_error: Some((SESSION, -25308)),
+                ..saved
+            }),
+            -32003,
+        ),
+        (
+            "invalid saved session",
+            root.path(),
+            Box::new(invalid_session),
+            -32003,
+        ),
+        (
+            "unusable Profile directory",
+            &unusable_data_dir,
+            Box::new(MemorySecretStore::default()),
+            -32003,
+        ),
+    ] {
+        let mut service = MatrixService::new(
+            output.clone(),
+            "default".into(),
+            Some(data_dir.to_owned()),
+            Ok(secrets),
+        );
+        let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+        assert_eq!(restored["error"]["code"], expected, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_restore_keeps_the_device()
  {
     let server = MatrixFixture::start();
@@ -324,13 +411,19 @@ async fn offline_and_soft_logout_sync_keep_the_profile() {
 }
 
 #[derive(Clone, Default)]
-struct FailingDeleteStore {
+struct FailingSecretStore {
     inner: Arc<MemorySecretStore>,
+    read_error: Option<(&'static str, i32)>,
     failing: Arc<AtomicBool>,
 }
 
-impl SecretStore for FailingDeleteStore {
+impl SecretStore for FailingSecretStore {
     fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
+        if let Some((failed_account, code)) = self.read_error
+            && account == failed_account
+        {
+            return Err(SecretError::Keychain(code));
+        }
         self.inner.get_secret(account)
     }
 
@@ -340,7 +433,7 @@ impl SecretStore for FailingDeleteStore {
 
     fn delete_secret(&self, account: &str) -> Result<(), SecretError> {
         if self.failing.load(Ordering::Relaxed) {
-            return Err(SecretError::Keychain(-1));
+            return Err(SecretError::Keychain(-25291));
         }
         self.inner.delete_secret(account)
     }
@@ -359,7 +452,7 @@ async fn recovered_logout_cleanup_excludes_other_owners() {
 async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
     let server = MatrixFixture::start();
     let root = tempfile::tempdir().unwrap();
-    let secrets = FailingDeleteStore::default();
+    let secrets = FailingSecretStore::default();
     let (sender, mut events) = mpsc::channel(128);
     let open = || {
         MatrixService::new(
@@ -592,7 +685,7 @@ async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
     for restart in [false, true] {
         let server = MatrixFixture::start();
         let root = tempfile::tempdir().unwrap();
-        let secrets = FailingDeleteStore::default();
+        let secrets = FailingSecretStore::default();
         let (sender, mut events) = mpsc::channel(128);
         let open = || {
             MatrixService::new(
