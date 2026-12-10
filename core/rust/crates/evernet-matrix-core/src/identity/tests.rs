@@ -358,7 +358,7 @@ async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
     secrets.failing.store(true, Ordering::Relaxed);
     assert_eq!(
         rpc(&mut old, "auth.logout", Value::Null).await["error"]["code"],
-        STORAGE_ERROR.0
+        -32014
     );
     let ended = std::iter::from_fn(|| events.try_recv().ok())
         .map(|frame| serde_json::from_slice::<Value>(&frame).unwrap())
@@ -370,7 +370,13 @@ async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
         old = open();
         assert_eq!(
             rpc(&mut old, "auth.restore_session", Value::Null).await["error"]["code"],
-            STORAGE_ERROR.0
+            -32014
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            rpc(&mut old, "auth.logout", Value::Null).await["error"]["code"],
+            -32014
         );
     }
 
@@ -421,6 +427,83 @@ async fn permanent_revocation_cannot_wait_forever_for_a_full_output_queue() {
 #[tokio::test]
 async fn permanent_revocation_delivers_when_the_output_queue_drains() {
     revocation_under_output_pressure(true).await;
+}
+
+#[tokio::test]
+async fn active_logout_stops_a_batch_when_the_output_queue_stays_full() {
+    active_logout_under_output_pressure(false).await;
+}
+
+#[tokio::test]
+async fn active_logout_delivers_the_notification_and_batch_when_reading_resumes() {
+    active_logout_under_output_pressure(true).await;
+}
+
+async fn active_logout_under_output_pressure(resume_reading: bool) {
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let (sender, mut events) = mpsc::channel(16);
+    let mut service = MatrixService::new(
+        sender.clone(),
+        "first".to_owned(),
+        Some(root.path().to_owned()),
+        Ok(Box::new(MemorySecretStore::default())),
+    );
+    register_fixture_device(&mut service, server.address).await;
+    let status = rpc(&mut service, "session.status", Value::Null).await;
+    let generation = &status["result"]["sessionGeneration"];
+    while events.try_recv().is_ok() {}
+    while sender.try_send(Zeroizing::new(Vec::new())).is_ok() {}
+    assert_eq!(sender.capacity(), 0);
+    let next = if resume_reading {
+        json!({"jsonrpc":"2.0","id":2,"method":"session.status"})
+    } else {
+        json!({"jsonrpc":"2.0","id":2,"method":"auth.login","params":{
+            "homeserverUrl": format!("http://{}", server.address),
+            "username": "alice", "password": PASSWORD,
+        }})
+    };
+    let batch = Zeroizing::new(
+        serde_json::to_vec(&json!([{"jsonrpc":"2.0","id":1,"method":"auth.logout"}, next]))
+            .unwrap(),
+    );
+    let store = root.path().join("profiles/first/matrix-store");
+    let release_output = async {
+        if resume_reading {
+            while store.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(events.recv().await.unwrap().is_empty());
+        }
+    };
+    let dispatched = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(dispatch(&mut service, &batch), release_output).0
+    })
+    .await;
+    assert_eq!(server.state.lock().unwrap().logout_attempts, 1);
+    assert!(!store.exists());
+    let dispatched = dispatched.expect("auth.logout remained blocked on event enqueue");
+    if resume_reading {
+        let frame = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|frame| !frame.is_empty())
+            .expect("auth.logout lost the termination notification");
+        let event: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(event["method"], "event.session_changed");
+        assert_eq!(&event["params"]["sessionGeneration"], generation);
+        assert_eq!(event["params"]["loggedOut"], true);
+        assert_eq!(event["params"]["cleanupPending"], false);
+        assert_eq!(
+            dispatched.response.unwrap(),
+            json!([
+                {"jsonrpc":"2.0","id":1,"result":{"loggedOut":true}},
+                {"jsonrpc":"2.0","id":2,"result":null},
+            ])
+        );
+    } else {
+        assert!(dispatched.response.is_none());
+        assert_eq!(server.state.lock().unwrap().login_attempts, 0);
+    }
+    service.close().await.unwrap();
 }
 
 async fn revocation_under_output_pressure(resume_reading: bool) {
@@ -557,7 +640,7 @@ async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
             drop(service);
             service = open();
             let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
-            assert_eq!(restored["error"]["code"], STORAGE_ERROR.0);
+            assert_eq!(restored["error"]["code"], -32014);
             assert_eq!(
                 rpc(&mut service, "session.status", Value::Null).await["result"],
                 Value::Null

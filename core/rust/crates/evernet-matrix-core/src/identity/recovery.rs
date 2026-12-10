@@ -115,10 +115,10 @@ impl MatrixService {
             recovery.reset_key().await
         };
         if result.is_err() {
-            self.set_backup_error(true).await;
+            self.set_backup_error(true).await?;
         }
         let key = Zeroizing::new(result.map_err(|_| CRYPTO_ERROR)?);
-        self.set_backup_error(false).await;
+        self.set_backup_error(false).await?;
         self.reveal.issue(key).await
     }
 
@@ -131,7 +131,7 @@ impl MatrixService {
             .recover(&key)
             .await
             .map_err(|_| CRYPTO_ERROR)?;
-        self.set_backup_error(false).await;
+        self.set_backup_error(false).await?;
         Ok(self.status().await)
     }
 
@@ -189,25 +189,28 @@ impl MatrixService {
         let _ = encryption.request_user_identity(user).await;
         self.reveal.clear().await;
         if clear_old_recovery(client).await.is_err() {
-            self.set_backup_error(true).await;
+            self.set_backup_error(true).await?;
             return Err(CRYPTO_ERROR);
         }
-        self.set_backup_error(false).await;
+        self.set_backup_error(false).await?;
         Ok(self.status().await)
     }
 
-    async fn set_backup_error(&self, failed: bool) {
+    async fn set_backup_error(&self, failed: bool) -> Result<(), RpcError> {
         if let Some(account) = &self.account {
             account.backup_error.store(failed, Ordering::Relaxed);
             let current = self.status().await;
             self.events
-                .send(
+                .send_bounded(
                     "event.backup_state_changed",
                 json!({"backupState": current["backupState"], "sessionGeneration": account.session_generation}),
                 )
-                .await;
-            self.events.send("event.session_changed", current).await;
+                .await?;
+            self.events
+                .send_bounded("event.session_changed", current)
+                .await?;
         }
+        Ok(())
     }
 }
 

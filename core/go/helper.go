@@ -123,13 +123,15 @@ type helperRequest struct {
 }
 
 type helperReply struct {
-	Version string          `json:"jsonrpc"`
-	ID      uint64          `json:"id"`
-	Result  json.RawMessage `json:"result"`
-	Error   *struct {
-		Code    *int    `json:"code"`
-		Message *string `json:"message"`
-	} `json:"error"`
+	Version string            `json:"jsonrpc"`
+	ID      uint64            `json:"-"`
+	Result  json.RawMessage   `json:"result"`
+	Error   *helperReplyError `json:"-"`
+}
+
+type helperReplyError struct {
+	Code    *int    `json:"code"`
+	Message *string `json:"message"`
 }
 
 // StartHelper launches the supplied executable path with private standard streams.
@@ -479,9 +481,10 @@ func (h *Helper) readReplies(stdout *os.File) {
 		}
 		var envelope struct {
 			helperReply
-			RawID  json.RawMessage `json:"id"`
-			Method *string         `json:"method"`
-			Params json.RawMessage `json:"params"`
+			RawID    json.RawMessage `json:"id"`
+			Method   json.RawMessage `json:"method"`
+			Params   json.RawMessage `json:"params"`
+			RawError json.RawMessage `json:"error"`
 		}
 		if err != nil || len(frame) > maxIPCFrameBytes || json.Unmarshal(frame, &envelope) != nil || envelope.Version != "2.0" {
 			clear(frame)
@@ -491,14 +494,16 @@ func (h *Helper) readReplies(stdout *os.File) {
 		}
 		clear(frame)
 		reply := envelope.helperReply
-		if envelope.RawID == nil && envelope.Method != nil && strings.HasPrefix(*envelope.Method, "event.") &&
-			len(reply.Result) == 0 && reply.Error == nil {
-			h.queueNotification(HelperNotification{Method: *envelope.Method, Params: envelope.Params})
+		var method string
+		if envelope.RawID == nil && len(reply.Result) == 0 && envelope.RawError == nil &&
+			json.Unmarshal(envelope.Method, &method) == nil && strings.HasPrefix(method, "event.") {
+			h.queueNotification(HelperNotification{Method: method, Params: envelope.Params})
 			continue
 		}
 		if json.Unmarshal(envelope.RawID, &reply.ID) != nil || envelope.Method != nil || reply.ID == 0 ||
-			(len(reply.Result) == 0) == (reply.Error == nil) ||
-			(reply.Error != nil && (reply.Error.Code == nil || reply.Error.Message == nil)) {
+			(reply.Result == nil) == (envelope.RawError == nil) ||
+			(envelope.RawError != nil && (json.Unmarshal(envelope.RawError, &reply.Error) != nil ||
+				reply.Error == nil || reply.Error.Code == nil || reply.Error.Message == nil)) {
 			clear(reply.Result)
 			h.stop(ErrHelperProtocol)
 			h.kill()

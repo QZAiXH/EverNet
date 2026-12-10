@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{
-    Events, Frame, INVALID_PARAMS, OUTPUT_GRACE, RpcError, RpcResult,
+    Events, Frame, INVALID_PARAMS, OUTPUT_STALLED, RpcError, RpcResult,
     profile::Profile,
     secrets::{MacOsKeychainStore, SecretStore},
     session_runtime::SessionRuntime,
@@ -45,6 +45,7 @@ const SESSION_EXISTS: RpcError = (-32009, "Sign out before starting another Matr
 const UNSUPPORTED_STORAGE: RpcError = (-32011, "Native secure storage is unavailable");
 const REGISTRATION_TOKEN_REQUIRED: RpcError = (-32012, "Matrix registration token is required");
 const REGISTRATION_DISABLED: RpcError = (-32013, "Matrix registration is disabled");
+const LOGOUT_CLEANUP_PENDING: RpcError = (-32014, "Local logout cleanup is pending");
 const FIRST_DEVICE_KEY: &[u8] = b"evernet.first-device";
 
 pub struct MatrixService {
@@ -169,22 +170,16 @@ impl MatrixService {
         generation: Option<u64>,
     ) -> Result<(), SessionCleanupError> {
         let result = match generation {
-            Some(generation) if self.is_current_generation(generation) => {
-                let result = self.clean_logged_out_profile().await;
-                if tokio::time::timeout(OUTPUT_GRACE, self.announce_session_end(generation))
-                    .await
-                    .is_err()
-                {
-                    return Err(SessionCleanupError::OutputStalled);
-                }
-                result
-            }
+            Some(generation) if self.is_current_generation(generation) => self.end_session().await,
             None if matches!(self.logout, LogoutState::Pending(_)) => {
                 self.clean_logged_out_profile().await
             }
             _ => Ok(()),
         };
-        result.map_err(SessionCleanupError::Profile)
+        result.map_err(|error| match error {
+            OUTPUT_STALLED => SessionCleanupError::OutputStalled,
+            _ => SessionCleanupError::Profile(error),
+        })
     }
 
     fn is_current_generation(&self, generation: u64) -> bool {
@@ -227,7 +222,7 @@ impl MatrixService {
     }
 
     pub(crate) async fn call(&mut self, method: &str, params: &Value, empty: bool) -> RpcResult {
-        match method {
+        let result = match method {
             "auth.probe_homeserver" => auth::probe(required(params, "homeserverUrl", 8192)?).await,
             "auth.restore_session" if empty => self.restore().await,
             "auth.login" | "auth.register" => self.authenticate(method, params).await,
@@ -255,7 +250,16 @@ impl MatrixService {
             "recovery.recover_with_key" => self.recover(params).await,
             "recovery.reset_identity" => self.reset_identity(params).await,
             _ => Err(INVALID_PARAMS),
+        };
+        if empty
+            && matches!(method, "auth.restore_session" | "auth.logout")
+            && matches!(self.logout, LogoutState::Pending(_))
+            && result.is_err()
+            && result != Err(OUTPUT_STALLED)
+        {
+            return Err(LOGOUT_CLEANUP_PENDING);
         }
+        result
     }
 
     async fn activate(
@@ -284,8 +288,8 @@ impl MatrixService {
         self.install_verification_handler(&client, &mxid);
         let initial = account_status(&client, &account, online).await;
         self.events
-            .send("event.session_changed", initial.clone())
-            .await;
+            .send_bounded("event.session_changed", initial.clone())
+            .await?;
         self.runtime.spawn(
             generation,
             project_session(client.clone(), account, self.events.clone()),
@@ -362,7 +366,9 @@ impl MatrixService {
             .delete_devices(&devices, Some(auth))
             .await
             .map_err(auth::password_request_error)?;
-        self.events.send("event.devices_changed", json!({})).await;
+        self.events
+            .send_bounded("event.devices_changed", json!({}))
+            .await?;
         self.devices().await
     }
 }

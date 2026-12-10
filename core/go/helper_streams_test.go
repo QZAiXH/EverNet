@@ -129,6 +129,11 @@ func notificationsAndErrors() int {
 			case "notification_with_id":
 				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":0,"method":"event.verification_updated","params":{}}`)
 				continue
+			case "notification_with_null_error":
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{},"error":null}`)
+			case "result_with_null_error":
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{},"error":null}`+"\n", request.ID)
+				continue
 			case "error_without_message":
 				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004}}`+"\n", request.ID)
 				continue
@@ -324,7 +329,10 @@ func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
 }
 
 func TestHelperRejectsInvalidFramesWithFullNotificationQueue(t *testing.T) {
-	for _, frame := range []string{"notification_with_id", "error_without_message", "error_without_code", "error_with_null_code"} {
+	for _, frame := range []string{
+		"notification_with_id", "notification_with_null_error", "result_with_null_error",
+		"error_without_message", "error_without_code", "error_with_null_code",
+	} {
 		t.Run(frame, func(t *testing.T) {
 			helper := startNotificationFixture(t)
 			holdFirstNotification(t, helper)

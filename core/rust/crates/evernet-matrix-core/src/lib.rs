@@ -50,12 +50,14 @@ const METHODS: &[&str] = &[
 type RpcError = (i32, &'static str);
 type RpcResult = Result<Value, RpcError>;
 const INVALID_PARAMS: RpcError = (-32602, "Invalid params");
+const OUTPUT_STALLED: RpcError = (-32015, "IPC output stalled");
 pub type Frame = Zeroizing<Vec<u8>>;
 pub use identity::{MatrixService, SessionCleanupError};
 
 pub struct Dispatch {
     pub response: Option<Value>,
     pub shutdown: bool,
+    pub output_stalled: bool,
 }
 
 impl Dispatch {
@@ -63,6 +65,7 @@ impl Dispatch {
         Self {
             response: Some(error_response(&Value::Null, code, message)),
             shutdown: false,
+            output_stalled: false,
         }
     }
 }
@@ -139,11 +142,22 @@ struct Events(mpsc::Sender<Frame>);
 
 impl Events {
     async fn send(&self, method: &'static str, params: Value) {
+        let _ = self.enqueue(method, params).await;
+    }
+
+    async fn send_bounded(&self, method: &'static str, params: Value) -> Result<(), RpcError> {
+        tokio::time::timeout(OUTPUT_GRACE, self.enqueue(method, params))
+            .await
+            .map_err(|_| OUTPUT_STALLED)?
+    }
+
+    async fn enqueue(&self, method: &'static str, params: Value) -> Result<(), RpcError> {
         if let Some(frame) =
             encode_frame(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
         {
-            let _ = self.0.send(frame).await;
+            self.0.send(frame).await.map_err(|_| OUTPUT_STALLED)?;
         }
+        Ok(())
     }
 }
 
@@ -152,6 +166,7 @@ pub async fn dispatch(service: &mut MatrixService, input: &[u8]) -> Dispatch {
         return Dispatch {
             response: Some(invalid_frame()),
             shutdown: false,
+            output_stalled: false,
         };
     };
     let mut request = SensitiveJson(request);
@@ -168,6 +183,9 @@ pub async fn dispatch(service: &mut MatrixService, input: &[u8]) -> Dispatch {
     let mut overflow = false;
     for request in batch {
         let reply = dispatch_request(service, request).await;
+        if reply.output_stalled {
+            return reply;
+        }
         shutdown |= reply.shutdown;
         if let Some(response) = reply.response {
             let mut response = SensitiveJson(response);
@@ -201,6 +219,7 @@ pub async fn dispatch(service: &mut MatrixService, input: &[u8]) -> Dispatch {
             None
         },
         shutdown,
+        output_stalled: false,
     }
 }
 
@@ -255,6 +274,13 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
         }
         _ => (Err((-32601, "Method not found")), false),
     };
+    if result == Err(OUTPUT_STALLED) {
+        return Dispatch {
+            response: None,
+            shutdown: false,
+            output_stalled: true,
+        };
+    }
     let response = match (id, result) {
         (Some(id), Ok(result)) => {
             let mut response = json!({"jsonrpc": "2.0", "id": id});
@@ -268,7 +294,11 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
         }
         (None, Err(_)) => None,
     };
-    Dispatch { response, shutdown }
+    Dispatch {
+        response,
+        shutdown,
+        output_stalled: false,
+    }
 }
 
 #[cfg(test)]

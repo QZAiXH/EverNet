@@ -125,6 +125,7 @@ impl FixtureKeychain {
                 | "revoke-a"
                 | "revoke-b"
                 | "revoke-other"
+                | "logout-retry"
         ) {
             return Err("unknown fixture profile");
         }

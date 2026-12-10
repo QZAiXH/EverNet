@@ -109,7 +109,7 @@ impl MatrixService {
                 homeserver,
             )
             .await;
-        if result.is_err() {
+        if result.is_err() && result != Err(OUTPUT_STALLED) {
             if let Ok(storage) = self.storage() {
                 let client = storage.client();
                 if client.user_id().is_some() {
@@ -203,7 +203,7 @@ impl MatrixService {
                     Err(error) => {
                         let generation = account.session_generation;
                         let closed = self.close().await;
-                        self.announce_session_end(generation).await;
+                        self.announce_session_end(generation).await?;
                         closed?;
                         return Err(error);
                     }
@@ -215,7 +215,6 @@ impl MatrixService {
             self.clean_logged_out_profile().await?;
             return Ok(Value::Null);
         }
-        self.secrets()?;
         let profile = self.profile()?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             self.resume_profile_cleanup(profile)?;
@@ -248,7 +247,10 @@ impl MatrixService {
                 .map_err(|_| STORAGE_ERROR)?,
         );
         let result = self.resume(sdk_session, meta.homeserver_url).await;
-        if result.is_err() && !matches!(self.logout, LogoutState::Pending(_)) {
+        if result.is_err()
+            && result != Err(OUTPUT_STALLED)
+            && !matches!(self.logout, LogoutState::Pending(_))
+        {
             self.release_storage().await?;
         }
         result
@@ -304,14 +306,14 @@ impl MatrixService {
             .map(|account| account.session_generation);
         let result = self.clean_logged_out_profile().await;
         if let Some(generation) = generation {
-            self.announce_session_end(generation).await;
+            self.announce_session_end(generation).await?;
         }
         result
     }
 
-    pub(super) async fn announce_session_end(&self, generation: u64) {
+    async fn announce_session_end(&self, generation: u64) -> Result<(), RpcError> {
         self.events
-            .send(
+            .send_bounded(
                 "event.session_changed",
                 json!({
                     "sessionGeneration": generation,
@@ -319,7 +321,7 @@ impl MatrixService {
                     "cleanupPending": matches!(self.logout, LogoutState::Pending(_)),
                 }),
             )
-            .await;
+            .await
     }
 
     pub(super) async fn clean_logged_out_profile(&mut self) -> Result<(), RpcError> {

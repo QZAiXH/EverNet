@@ -613,9 +613,12 @@ func driver() (status int) {
 	defer cleanup()
 	switch os.Args[1] {
 	case "open":
-		profiles = []string{"a", "b", "c", "revoke-a", "revoke-b", "revoke-other"}
+		profiles = []string{"a", "b", "c", "revoke-a", "revoke-b", "revoke-other", logoutProfile}
+		s.logoutCleanup()
 		s.offlineRevocation()
 		s.open()
+	case "logout-fresh-host":
+		s.freshLogoutHost()
 	case "token":
 		profiles = []string{"token"}
 		var token string
@@ -635,5 +638,8 @@ func driver() (status int) {
 }
 
 func main() {
+	if len(os.Args) == 1 && os.Getenv("EVERNET_VERIFY_LOGOUT_RELAY") == "1" {
+		os.Exit(logoutRelay())
+	}
 	os.Exit(driver())
 }

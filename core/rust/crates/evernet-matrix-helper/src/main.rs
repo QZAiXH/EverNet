@@ -193,6 +193,9 @@ async fn serve(
             reply = dispatch(service, &frame) => reply,
             end = input_done.wait_for(Option::is_some) => return end.ok().and_then(|value| *value).unwrap_or(false),
         };
+        if reply.output_stalled {
+            return input_done.borrow().unwrap_or(false);
+        }
         if reply.shutdown {
             shutting_down.store(true, Ordering::Release);
             log("shutdown");

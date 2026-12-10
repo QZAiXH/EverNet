@@ -14,6 +14,20 @@ import (
 
 const identityTimeout = 60 * time.Second
 
+type logoutState uint8
+
+const (
+	logoutIdle logoutState = iota
+	logoutNeedsRestore
+	logoutCleanupPending
+)
+
+const (
+	matrixRequestFailed        = -32001
+	matrixAuthenticationFailed = -32004
+	matrixLogoutCleanupPending = -32014
+)
+
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
 
 type matrixCaller interface {
@@ -197,6 +211,7 @@ func (b *BootstrapBridge) authenticate(method, username, password, displayName, 
 	if !b.setAccountLocked(&account) {
 		return Account{}, errMatrixSessionEnded
 	}
+	b.logout = logoutIdle
 	return account.Account, nil
 }
 
@@ -208,7 +223,15 @@ func (b *BootstrapBridge) SignOut() error {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	active := b.account != nil || b.logoutPending
+	needsRestore := b.logout == logoutNeedsRestore
+	b.mu.Unlock()
+	if needsRestore {
+		if err := b.restoreSession(); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	active := b.account != nil || b.logout != logoutIdle
 	b.mu.Unlock()
 	if !active {
 		return nil
@@ -216,18 +239,43 @@ func (b *BootstrapBridge) SignOut() error {
 	var result struct {
 		LoggedOut bool `json:"loggedOut"`
 	}
-	if err := b.callMatrix("auth.logout", nil, &result); err != nil {
-		return err
-	}
-	if !result.LoggedOut {
-		return core.ErrHelperProtocol
+	err := b.callMatrix("auth.logout", nil, &result)
+	if err == nil && !result.LoggedOut {
+		err = core.ErrHelperProtocol
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var rpc *core.HelperRPCError
+	switch {
+	case err == nil:
+		b.logout = logoutIdle
+	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
+		b.logout = logoutCleanupPending
+	case rpc != nil && (rpc.Code == matrixRequestFailed || rpc.Code == matrixAuthenticationFailed):
+		return err
+	default:
+		b.logout = logoutNeedsRestore
+		return err
+	}
 	b.endedGeneration = max(b.endedGeneration, b.generation)
-	b.logoutPending = false
 	b.setAccountLocked(nil)
-	return nil
+	return err
+}
+
+func (b *BootstrapBridge) restoreSession() error {
+	var account *matrixAccount
+	err := b.callMatrix("auth.restore_session", nil, &account)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var rpc *core.HelperRPCError
+	if errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending {
+		b.logout = logoutCleanupPending
+		b.endedGeneration = max(b.endedGeneration, b.generation)
+		b.setAccountLocked(nil)
+	} else if err == nil && b.setAccountLocked(account) {
+		b.logout = logoutIdle
+	}
+	return err
 }
 
 func (b *BootstrapBridge) ListDevices() ([]DeviceInfo, error) {
@@ -372,7 +420,6 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	} else {
 		b.account = &account.Account
 		b.generation = account.Generation
-		b.logoutPending = false
 	}
 	return true
 }
@@ -386,8 +433,7 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 	if event.Method == "event.session_changed" {
 		var state struct {
 			matrixAccount
-			LoggedOut      bool `json:"loggedOut"`
-			CleanupPending bool `json:"cleanupPending"`
+			LoggedOut bool `json:"loggedOut"`
 		}
 		if json.Unmarshal(event.Params, &state) != nil {
 			return
@@ -396,7 +442,9 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 			if state.Generation > b.endedGeneration {
 				b.endedGeneration = state.Generation
 				if b.generation <= state.Generation {
-					b.logoutPending = state.CleanupPending
+					if b.logout == logoutIdle {
+						b.logout = logoutNeedsRestore
+					}
 					if b.generation == state.Generation {
 						b.setAccountLocked(nil)
 					}
