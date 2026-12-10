@@ -17,6 +17,22 @@ const PASSWORD: &str = "fixture-matrix-password";
 const TOKEN: &str = "fixture-registration-token";
 
 #[tokio::test]
+async fn restore_reports_unavailable_secure_storage_before_a_profile_error() {
+    let root = tempfile::tempdir().unwrap();
+    let unusable_data_dir = root.path().join("unusable");
+    std::fs::write(&unusable_data_dir, b"fixture").unwrap();
+    let (output, _events) = mpsc::channel(1);
+    let mut service = MatrixService::new(
+        output,
+        "default".to_owned(),
+        Some(unusable_data_dir),
+        Err(UNSUPPORTED_STORAGE),
+    );
+    let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    assert_eq!(restored["error"]["code"], -32011);
+}
+
+#[tokio::test]
 async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_restore_keeps_the_device()
  {
     let server = MatrixFixture::start();

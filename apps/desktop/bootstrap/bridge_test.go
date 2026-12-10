@@ -711,6 +711,69 @@ func TestSignOutRetriesCleanupWithoutNotifications(t *testing.T) {
 	}
 }
 
+func TestFreshHostSignOutRequiresConfirmedRestore(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		restoreError error
+	}{
+		{name: "profile-lock", restoreError: &core.HelperRPCError{Code: -32003}},
+		{name: "lost-reply", restoreError: core.ErrHelperExited},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			bridge := &BootstrapBridge{ctx: ctx, recheck: make(chan struct{}, 1)}
+			bridge.diagnostics.Checking = true
+			pending := &core.HelperRPCError{Code: -32014}
+			var profileAvailable, cleanupAvailable atomic.Bool
+			var logoutCalls int
+			helper := &matrixFixtureHelper{matrixFixture: func(method string, _ any, result any) error {
+				switch method {
+				case "auth.restore_session":
+					if profileAvailable.Load() {
+						return pending
+					}
+					return scenario.restoreError
+				case "auth.logout":
+					logoutCalls++
+					if cleanupAvailable.Load() {
+						return json.Unmarshal([]byte(`{"loggedOut":true}`), result)
+					}
+					return pending
+				default:
+					return fmt.Errorf("unexpected test RPC %s", method)
+				}
+			}}
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				bridge.run(ctx, func() managedHelper { return helper }, func(managedHelper) core.Diagnosis {
+					return healthyDiagnosis()
+				})
+			}()
+			if snapshot := awaitProbe(t, bridge); snapshot.Account != nil {
+				t.Fatal("unconfirmed restore projected an account")
+			}
+			for range 2 {
+				if err := bridge.SignOut(); !errors.Is(err, scenario.restoreError) || logoutCalls != 0 {
+					t.Fatalf("unconfirmed SignOut = %v, logout RPCs = %d", err, logoutCalls)
+				}
+			}
+			profileAvailable.Store(true)
+			if err := bridge.SignOut(); !errors.Is(err, pending) || logoutCalls != 1 {
+				t.Fatalf("SignOut after confirming pending cleanup = %v, logout RPCs = %d", err, logoutCalls)
+			}
+			cleanupAvailable.Store(true)
+			if err := bridge.SignOut(); err != nil || logoutCalls != 2 {
+				t.Fatalf("SignOut after cleanup became available = %v, logout RPCs = %d", err, logoutCalls)
+			}
+			if err := bridge.SignOut(); err != nil || logoutCalls != 2 {
+				t.Fatalf("repeated SignOut = %v, logout RPCs = %d", err, logoutCalls)
+			}
+		})
+	}
+}
+
 func healthyDiagnosis() core.Diagnosis {
 	return core.Diagnosis{
 		Rust: core.RustDiagnostic{Status: core.StatusHealthy},

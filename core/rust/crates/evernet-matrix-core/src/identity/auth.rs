@@ -215,12 +215,12 @@ impl MatrixService {
             self.clean_logged_out_profile().await?;
             return Ok(Value::Null);
         }
+        let secrets = self.secrets()?;
         let profile = self.profile()?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             self.resume_profile_cleanup(profile)?;
             return Ok(Value::Null);
         }
-        let secrets = self.secrets()?;
         let Some(session) = profile.load_session(secrets).map_err(|_| STORAGE_ERROR)? else {
             return Ok(Value::Null);
         };

@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	logoutProfile = "logout-retry"
-	pendingCode   = -32014
+	logoutProfile      = "logout-retry"
+	pendingCode        = -32014
+	profileErrorCode   = -32003
+	lockedSignal       = "logout-fresh-host-observed-profile-lock"
+	ownerStoppedSignal = "logout-original-helper-reaped"
 )
 
 func (s *suite) startLogoutHost(helper string, stderr io.Writer) (*bootstrap.BootstrapBridge, func()) {
@@ -45,6 +48,18 @@ func (s *suite) awaitLogoutProbe(bridge *bootstrap.BootstrapBridge) bootstrap.Sn
 func hasRPCCode(err error, code int) bool {
 	var rpc *core.HelperRPCError
 	return errors.As(err, &rpc) && rpc.Code == code
+}
+
+func (s *suite) awaitLogoutSignal(name string) {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		_, err := os.Stat(filepath.Join(s.root, name))
+		if err == nil {
+			return
+		}
+		check(errors.Is(err, os.ErrNotExist) && time.Now().Before(deadline), "logout fixture signal missing: "+name)
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func (s *suite) logoutCleanup() {
@@ -106,21 +121,36 @@ func (s *suite) logoutCleanup() {
 	credentials = s.probe("credentials", fields{"profiles": []string{logoutProfile}})
 	blockCleanup()
 	s.reject(target, "auth.logout", nil, pendingCode)
-	check(target.helper.Close() != nil && target.helper.Reaped(), "original cleanup Helper did not exit with a pending error")
 	_, err = os.Stat(marker)
-	must(err, "durable logout marker did not survive Helper exit")
+	must(err, "original Helper did not persist the pending logout marker")
 	s.revoked(credentials.AccessTokens[0])
 
 	fresh := exec.CommandContext(s.ctx, executable, "logout-fresh-host")
 	fresh.Stderr = s.captureStderr()
-	must(fresh.Run(), "fresh desktop process did not retry durable logout cleanup")
+	must(fresh.Start(), "start fresh desktop process while original Helper owns the Profile")
+	defer func() {
+		if fresh.ProcessState == nil {
+			_ = fresh.Process.Kill()
+			_ = fresh.Wait()
+		}
+	}()
+	s.awaitLogoutSignal(lockedSignal)
+	check(target.helper.Close() != nil && target.helper.Reaped(), "original cleanup Helper did not exit with a pending error")
+	_, err = os.Stat(marker)
+	must(err, "durable logout marker did not survive Helper exit")
+	must(os.WriteFile(filepath.Join(s.root, ownerStoppedSignal), nil, 0600), "signal original helper exit")
+	must(fresh.Wait(), "fresh desktop process did not retry durable logout cleanup")
 	s.assertCleared(target)
 	s.report["logoutCleanupRetry"] = fields{
-		"lostTerminationNotification": true, "replacementRestoreReportedPending": true,
-		"freshHostProcess": true, "failedSignOutRetriesPerHost": 2,
-		"remoteSessionsRevoked": true, "localCleanupConfirmed": true,
+		"lostTerminationNotification":       true,
+		"replacementRestoreReportedPending": true,
+		"freshHostProcess":                  true,
+		"failedSignOutRetriesPerHost":       2,
+		"freshHostRetriedProfileLock":       true,
+		"remoteSessionsRevoked":             true,
+		"localCleanupConfirmed":             true,
 	}
-	passed("a fresh desktop process retried durable cleanup and confirmed success")
+	passed("fresh desktop retried logout after the original Helper released its lock")
 }
 
 func (s *suite) freshLogoutHost() {
@@ -128,6 +158,11 @@ func (s *suite) freshLogoutHost() {
 	defer stop()
 	snapshot := s.awaitLogoutProbe(bridge)
 	check(snapshot.LocalCore == core.StatusHealthy && snapshot.Account == nil, "fresh host restored a logged-out account")
+	for range 2 {
+		check(hasRPCCode(bridge.SignOut(), profileErrorCode), "fresh host SignOut succeeded without access to the locked Profile")
+	}
+	must(os.WriteFile(filepath.Join(s.root, lockedSignal), nil, 0600), "signal fresh host observed the Profile lock")
+	s.awaitLogoutSignal(ownerStoppedSignal)
 	for range 2 {
 		check(hasRPCCode(bridge.SignOut(), pendingCode), "fresh host SignOut did not retry incomplete cleanup")
 	}

@@ -225,14 +225,17 @@ func (b *BootstrapBridge) SignOut() error {
 	b.mu.Lock()
 	needsRestore := b.logout == logoutNeedsRestore
 	b.mu.Unlock()
+	var restoreErr error
 	if needsRestore {
-		if err := b.restoreSession(); err != nil {
-			return err
-		}
+		restoreErr = b.restoreSession()
 	}
 	b.mu.Lock()
 	active := b.account != nil || b.logout != logoutIdle
+	cleanupPending := b.logout == logoutCleanupPending
 	b.mu.Unlock()
+	if restoreErr != nil && !cleanupPending {
+		return restoreErr
+	}
 	if !active {
 		return nil
 	}
@@ -268,12 +271,17 @@ func (b *BootstrapBridge) restoreSession() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var rpc *core.HelperRPCError
-	if errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending {
+	switch {
+	case err == nil:
+		if b.setAccountLocked(account) {
+			b.logout = logoutIdle
+		}
+	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
 		b.logout = logoutCleanupPending
 		b.endedGeneration = max(b.endedGeneration, b.generation)
 		b.setAccountLocked(nil)
-	} else if err == nil && b.setAccountLocked(account) {
-		b.logout = logoutIdle
+	default:
+		b.logout = logoutNeedsRestore
 	}
 	return err
 }

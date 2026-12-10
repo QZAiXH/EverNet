@@ -89,6 +89,7 @@ func StartWithHelperOptions(ctx context.Context, helperPath string, options core
 	bridge := &BootstrapBridge{
 		ctx:         ctx,
 		diagnostics: summarize(core.Diagnosis{}, valid),
+		logout:      logoutNeedsRestore,
 		recheck:     make(chan struct{}, 1),
 	}
 	bridge.diagnostics.Checking = valid
@@ -151,9 +152,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 		if helper == nil {
 			b.mu.Lock()
-			if b.logout != logoutIdle {
-				b.logout = logoutNeedsRestore
-			}
+			b.logout = logoutNeedsRestore
 			b.setAccountLocked(nil)
 			b.endedGeneration = 0
 			b.mu.Unlock()
