@@ -66,6 +66,8 @@ def command(label, args, *, env=None, cwd=ROOT, data=None, visible=False, driver
 
 class Stack:
     def __init__(self, project, deploy, image, directory):
+        if image and not re.fullmatch(r"(?:[^@\s]+:v0\.2\.0@)?sha256:[a-f0-9]{64}", image):
+            raise RuntimeError("Expected a local image ID or a v0.2.0 control-plane release digest")
         self.args = [
             "docker", "compose", "--env-file", "/dev/null", "-p", project,
             "-f", str(deploy / "docker-compose.yml"),
@@ -91,6 +93,7 @@ rc_login:
         }), encoding="utf-8")
         self.args.extend(("-f", str(override)))
         self.env = docker_environment(directory)
+        self.image = image
         self.local_image = image if image and image.startswith("sha256:") else None
         if image:
             self.env["EVERNET_CONTROL_PLANE_IMAGE"] = image
@@ -111,6 +114,21 @@ rc_login:
     def up(self, *args):
         pull = ("--pull", "never") if self.local_image else ()
         self.call("up", "-d", "--wait", "--wait-timeout", "120", *pull, *args)
+
+    def start(self):
+        self.check_local_image()
+        self.up("postgres", "synapse")
+        synapse = self.endpoint("synapse", "8008")
+        postgres = self.call("exec", "-T", "postgres", "psql", "-U", "postgres",
+                             "-Atqc", "SHOW server_version").split()[0]
+        if postgres != "19.0":
+            raise RuntimeError("Unexpected PostgreSQL server version")
+        self.env["EVERNET_DEFAULT_HOMESERVER_URL"] = synapse
+        if not self.image:
+            self.build()
+        self.up("--no-build", "control-plane")
+        self.check_running_image()
+        return self.endpoint("control-plane", "8080"), synapse, postgres
 
     def check_local_image(self):
         if self.local_image:
@@ -202,6 +220,26 @@ def docker_environment(directory):
     return env
 
 
+def prepare_helper(project, directory, *, driver_logs=False):
+    rust = ROOT / "core/rust"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", rust / "target")).resolve() / "verify-s1"
+    env = child_environment()
+    env.update(CARGO_TARGET_DIR=str(target))
+    command("Helper build", ["cargo", "build", "--locked", "-p", "evernet-matrix-helper",
+                             "--features", "verify-s1"],
+            cwd=rust, env=env, visible=driver_logs)
+    helper = Path(directory) / "evernet-matrix-helper"
+    shutil.copy2(target / "debug/evernet-matrix-helper", helper)
+    env.update(
+        EVERNET_VERIFY_ROOT=directory, EVERNET_VERIFY_RUN=project,
+        EVERNET_VERIFY_HELPER=str(helper), EVERNET_VERIFY_KEYCHAIN_PASSWORD=secrets.token_hex(32),
+    )
+    for mode in ("keychain-preflight", "keychain-reopen"):
+        command("Native Keychain preflight", [str(helper), mode], env=env, driver=driver_logs,
+                stderr_path=(Path(directory) / f"{mode}.stderr") if driver_logs else None, timeout=15)
+    return env
+
+
 def run():
     if platform.system() != "Darwin":
         raise RuntimeError("verify-s1 requires macOS Keychain")
@@ -209,8 +247,6 @@ def run():
         raise RuntimeError("verify-s1 requires all scenarios; unset EVERNET_VERIFY_KEYCHAIN_ONLY")
     project = "evernet-s1-" + uuid.uuid4().hex
     report = Path(os.environ.get("EVERNET_VERIFY_S1_REPORT", str(Path(tempfile.gettempdir()) / f"{project}.json")))
-    rust = ROOT / "core/rust"
-    target = Path(os.environ.get("CARGO_TARGET_DIR", rust / "target")).resolve() / "verify-s1"
     server = Path(os.environ.get("EVERNET_SERVER_DIR", ROOT.parent / "EverNet-server")).resolve()
     endpoints = [os.environ.get(name) for name in (
         "EVERNET_VERIFY_CONTROL_URL", "EVERNET_VERIFY_OPEN_URL", "EVERNET_VERIFY_TOKEN_URL",
@@ -221,21 +257,8 @@ def run():
     ):
         raise RuntimeError("External mode requires three loopback fixture URLs and a synthetic registration token")
     with tempfile.TemporaryDirectory(prefix=project + "-") as directory:
-        env = child_environment()
-        env.update(CARGO_TARGET_DIR=str(target))
         print("verify-s1: building Helper and verification drivers", flush=True)
-        command("Helper build", ["cargo", "build", "--locked", "-p", "evernet-matrix-helper",
-                                 "--features", "verify-s1"],
-                cwd=rust, env=env, visible=True)
-        helper = Path(directory) / "evernet-matrix-helper"
-        shutil.copy2(target / "debug/evernet-matrix-helper", helper)
-        env.update(
-            EVERNET_VERIFY_ROOT=directory, EVERNET_VERIFY_RUN=project,
-            EVERNET_VERIFY_HELPER=str(helper), EVERNET_VERIFY_KEYCHAIN_PASSWORD=secrets.token_hex(32),
-        )
-        for mode in ("keychain-preflight", "keychain-reopen"):
-            command("Native Keychain preflight", [str(helper), mode], env=env, driver=True,
-                    stderr_path=Path(directory) / f"{mode}.stderr", timeout=15)
+        env = prepare_helper(project, directory, driver_logs=True)
         print("verify-s1 passed: native Keychain interaction disabled and scoped reopen verified", flush=True)
         driver = str(Path(directory) / "verify-s1")
         command("Go driver build", ["go", "build", "-o", driver, "./tools/verify-s1"],
@@ -249,23 +272,9 @@ def run():
             else:
                 print("verify-s1: starting isolated PostgreSQL, Synapse and control plane", flush=True)
                 image = os.environ.get("EVERNET_CONTROL_PLANE_IMAGE")
-                if image and not re.fullmatch(r"(?:[^@\s]+:v0\.2\.0@)?sha256:[a-f0-9]{64}", image):
-                    raise RuntimeError("Expected a local image ID or a v0.2.0 control-plane release digest")
                 stack = Stack(project, server / "deploy", image, Path(directory))
-                stack.check_local_image()
                 own_stack = True
-                stack.up("postgres", "synapse")
-                synapse = stack.endpoint("synapse", "8008")
-                postgres = stack.call("exec", "-T", "postgres", "psql", "-U", "postgres",
-                                      "-Atqc", "SHOW server_version").split()[0]
-                if postgres != "19.0":
-                    raise RuntimeError("Unexpected PostgreSQL server version")
-                stack.env["EVERNET_DEFAULT_HOMESERVER_URL"] = synapse
-                if not image:
-                    stack.build()
-                stack.up("--no-build", "control-plane")
-                stack.check_running_image()
-                control = stack.endpoint("control-plane", "8080")
+                control, synapse, postgres = stack.start()
             env.update(EVERNET_VERIFY_CONTROL_URL=control, EVERNET_VERIFY_HOMESERVER=synapse)
             result = command("Open Synapse verification", [driver, "open"], env=env,
                              driver=True, timeout=420, data="")

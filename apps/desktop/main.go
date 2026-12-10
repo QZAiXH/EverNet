@@ -20,13 +20,27 @@ var fallback embed.FS
 const frontendURL = "mygo://localhost/"
 const frontendCSP = "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
 
+var launchDesktop = run
+
 func main() {
-	if err := run(); err != nil {
+	if err := launchDesktop(); err != nil {
 		log.Fatal(err)
 	}
 }
 
+func desktopWindowOptions() mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title: "EverNet", URL: frontendURL, Width: 1280, Height: 800,
+		MinWidth: 320, MinHeight: 480,
+		BackgroundColor: "light-dark(#F4F3EE, #131A19)",
+	}
+}
+
 func run() error {
+	return runWindow(desktopWindowOptions(), nil)
+}
+
+func runWindow(options mygo.WindowOptions, onReady func(*mygo.Page)) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -48,11 +62,7 @@ func run() error {
 	// MyGo v0.11.1 supplies its own mygo:window chrome controls when creating a page.
 	mygo.Bind(bridge)
 	mygo.App.WhenReady(func() {
-		window := mygo.NewWindow(mygo.WindowOptions{
-			Title: "EverNet", URL: frontendURL, Width: 1280, Height: 800,
-			MinWidth: 320, MinHeight: 480,
-			BackgroundColor: "light-dark(#F4F3EE, #131A19)",
-		})
+		window := mygo.NewWindow(options)
 		page := window.Page()
 		page.OnWillNavigate(func(event *mygo.NavigateEvent) {
 			if event.URL != frontendURL {
@@ -60,6 +70,9 @@ func run() error {
 			}
 		})
 		page.SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+		if onReady != nil {
+			onReady(page)
+		}
 	})
 	return mygo.App.Run()
 }

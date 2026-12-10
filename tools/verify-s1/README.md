@@ -27,3 +27,9 @@
 扫描覆盖正常 `system.shutdown` 与真实 Helper `SIGKILL` 后的非空 SQLCipher 文件、存在的旁文件、临时原生钥匙串和原始 Helper stderr，以及加密导出和脱敏诊断产物。样本覆盖合成密码、恢复密钥、会话令牌、数据库密钥、交叉签名和备份秘密、Megolm 会话密钥及消息正文。报告只保留计数。
 
 短于 16 字节的注册令牌在 token 模式的原始 stderr 中按具体 JSON 凭据字段匹配，并使用阳性对照。短字符串作为任意二进制子串会误报，因此该令牌的证据范围为结构化诊断字段。
+
+## 桌面双设备联调
+
+在 macOS 执行 `make verify-s1-desktop`。它沿用上述本地 Compose 镜像、`EVERNET_SERVER_DIR` 和临时原生钥匙串配置，构建真实 React 应用、Go 桌面宿主与 Rust Helper。两个隐藏的 MyGo WebView 各用一个 Profile 和独立的临时网页存储，通过现有界面完成首台设备设置、双设备重启、SAS、恢复密钥验证与设备注销及退出。
+
+用 `EVERNET_VERIFY_S1_DESKTOP_REPORT` 指定 JSON 报告路径。报告仅包含五个场景的布尔值，失败时返回非零。终端只输出脱敏阶段名。桌面驱动由 `verify_s1_desktop` 构建标签启用，进程间通过私有继承套接字通信。

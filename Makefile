@@ -101,6 +101,9 @@ test:
 	GOWORK=off go run ./tools/junitmerge -check -out "$(JUNIT_XML)" "$$@" || status=1; \
 	exit "$$status"
 
-.PHONY: verify-s1
+.PHONY: verify-s1 verify-s1-desktop
 verify-s1:
 	@python3 tools/verify-s1/run.py
+
+verify-s1-desktop:
+	@python3 -B tools/verify-s1/desktop.py
