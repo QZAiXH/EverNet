@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -277,6 +278,56 @@ func TestBridgeProjectsMatrixSessionAndPreservesItWhenLogoutFails(t *testing.T) 
 
 type matrixFixture func(string, any, any) error
 
+func TestSignOutRetriesAfterSessionEndNotification(t *testing.T) {
+	source := new(core.Helper)
+	bridge := &BootstrapBridge{}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@alice:example.test", DeviceID: "D"}, Generation: 1})
+	cleanupError := &core.HelperRPCError{Code: -32003}
+	var logoutCalls int
+	var fixture matrixFixture
+	fixture = func(method string, _ any, result any) error {
+		if method != "auth.logout" {
+			t.Fatalf("unexpected RPC %s", method)
+		}
+		logoutCalls++
+		if logoutCalls == 1 {
+			bridge.matrix = source
+			bridge.handleNotification(source, core.HelperNotification{
+				Method: "event.session_changed",
+				Params: json.RawMessage(`{"sessionGeneration":1,"loggedOut":true,"cleanupPending":true}`),
+			})
+			bridge.matrix = fixture
+			return cleanupError
+		}
+		return json.Unmarshal([]byte(`{"loggedOut":true}`), result)
+	}
+	bridge.matrix = fixture
+	if err := bridge.SignOut(); !errors.Is(err, cleanupError) || bridge.GetSnapshot().Account != nil {
+		t.Fatalf("cleanup failure = %v, account = %+v", err, bridge.GetSnapshot().Account)
+	}
+	if err := bridge.SignOut(); err != nil || logoutCalls != 2 {
+		t.Fatalf("retry = %v, logout calls = %d, want 2", err, logoutCalls)
+	}
+	if err := bridge.SignOut(); err != nil || logoutCalls != 2 {
+		t.Fatalf("completed sign-out = %v, logout calls = %d, want 2", err, logoutCalls)
+	}
+}
+
+func TestVerificationBurstFixtureProjectsToTheActiveSession(t *testing.T) {
+	params, err := os.ReadFile("../../../core/go/testdata/verification-updated.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := new(core.Helper)
+	bridge := &BootstrapBridge{matrix: source}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@alice:example.test", DeviceID: "D"}, Generation: 1})
+	bridge.handleNotification(source, core.HelperNotification{Method: "event.verification_updated", Params: params})
+	state := bridge.GetSnapshot().ActiveVerification
+	if state == nil || state.FlowID != "test-flow" || state.Stage != "requested" {
+		t.Fatalf("burst fixture projected to %+v, want requested test-flow", state)
+	}
+}
+
 func TestRevocationProjectionRejectsStaleAccounts(t *testing.T) {
 	current, previous := new(core.Helper), new(core.Helper)
 	bridge := &BootstrapBridge{matrix: current}
@@ -459,6 +510,94 @@ func TestBridgeRetainsUnreapedHelperAcrossRetries(t *testing.T) {
 	bridge.Retry()
 	if snapshot := awaitProbe(t, bridge); snapshot.HelperUnreaped || snapshot.ConnectionState != "online" || starts.Load() != 2 {
 		t.Fatalf("reaped snapshot = %+v, starts = %d", snapshot, starts.Load())
+	}
+}
+
+type matrixFixtureHelper struct {
+	fixtureHelper
+	matrixFixture
+}
+
+func TestBridgeRetainsPendingLogoutAcrossHelperReplacement(t *testing.T) {
+	for _, confirmedBy := range []string{"restore", "logout"} {
+		t.Run(confirmedBy, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			bridge := &BootstrapBridge{
+				ctx: ctx, diagnostics: summarize(core.Diagnosis{}, true), recheck: make(chan struct{}, 1),
+			}
+			bridge.diagnostics.Checking = true
+			source := new(core.Helper)
+			bridge.matrix = source
+			bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@alice:example.test", DeviceID: "D"}, Generation: 1})
+			bridge.handleNotification(source, core.HelperNotification{
+				Method: "event.session_changed",
+				Params: json.RawMessage(`{"sessionGeneration":1,"loggedOut":true,"cleanupPending":true}`),
+			})
+
+			previous := &fixtureHelper{closeErr: core.ErrHelperReap}
+			cleanupError := &core.HelperRPCError{Code: -32003}
+			var cleanupAvailable atomic.Bool
+			var logoutCalls int
+			replacement := &matrixFixtureHelper{matrixFixture: func(method string, _ any, result any) error {
+				switch method {
+				case "auth.restore_session":
+					if cleanupAvailable.Load() {
+						return json.Unmarshal([]byte(`null`), result)
+					}
+					return cleanupError
+				case "auth.logout":
+					logoutCalls++
+					if cleanupAvailable.Load() {
+						return json.Unmarshal([]byte(`{"loggedOut":true}`), result)
+					}
+					return cleanupError
+				default:
+					return fmt.Errorf("unexpected test RPC %s", method)
+				}
+			}}
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				bridge.run(ctx, func() managedHelper {
+					if previous.Reaped() {
+						return replacement
+					}
+					return previous
+				}, func(helper managedHelper) core.Diagnosis {
+					report := healthyDiagnosis()
+					if helper != replacement {
+						report.Rust.Status = core.StatusError
+					}
+					return report
+				})
+			}()
+			if snapshot := awaitProbe(t, bridge); !snapshot.HelperUnreaped {
+				t.Fatal("original Helper was not awaiting reap")
+			}
+			previous.reaped.Store(true)
+			bridge.Retry()
+			if snapshot := awaitProbe(t, bridge); snapshot.HelperUnreaped || snapshot.LocalCore != core.StatusHealthy || snapshot.Account != nil {
+				t.Fatalf("replacement snapshot = %+v", snapshot)
+			}
+			if err := bridge.SignOut(); !errors.Is(err, cleanupError) || logoutCalls != 1 {
+				t.Fatalf("retry while replacement restore failed = %v, logout RPCs = %d, want storage error and 1 RPC", err, logoutCalls)
+			}
+			cleanupAvailable.Store(true)
+			wantCalls := 1
+			if confirmedBy == "restore" {
+				bridge.Retry()
+				awaitProbe(t, bridge)
+			} else {
+				if err := bridge.SignOut(); err != nil {
+					t.Fatal(err)
+				}
+				wantCalls++
+			}
+			if err := bridge.SignOut(); err != nil || logoutCalls != wantCalls {
+				t.Fatalf("confirmed cleanup = %v, logout RPCs = %d, want %d", err, logoutCalls, wantCalls)
+			}
+		})
 	}
 }
 

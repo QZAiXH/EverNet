@@ -127,7 +127,7 @@ type helperReply struct {
 	ID      uint64          `json:"id"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code    int     `json:"code"`
+		Code    *int    `json:"code"`
 		Message *string `json:"message"`
 	} `json:"error"`
 }
@@ -426,9 +426,9 @@ func (h *Helper) call(ctx context.Context, method string, params, result any, wr
 	}
 	if reply.Error != nil {
 		if method == pingMethod || method == capabilityMethod || method == shutdownMethod {
-			return fmt.Errorf("%w: JSON-RPC error %d", ErrHelperProtocol, reply.Error.Code)
+			return fmt.Errorf("%w: JSON-RPC error %d", ErrHelperProtocol, *reply.Error.Code)
 		}
-		return &HelperRPCError{Code: reply.Error.Code}
+		return &HelperRPCError{Code: *reply.Error.Code}
 	}
 	defer clear(reply.Result)
 	if result != nil && json.Unmarshal(reply.Result, result) != nil {
@@ -497,7 +497,8 @@ func (h *Helper) readReplies(stdout *os.File) {
 			continue
 		}
 		if json.Unmarshal(envelope.RawID, &reply.ID) != nil || envelope.Method != nil || reply.ID == 0 ||
-			(len(reply.Result) == 0) == (reply.Error == nil) || (reply.Error != nil && reply.Error.Message == nil) {
+			(len(reply.Result) == 0) == (reply.Error == nil) ||
+			(reply.Error != nil && (reply.Error.Code == nil || reply.Error.Message == nil)) {
 			clear(reply.Result)
 			h.stop(ErrHelperProtocol)
 			h.kill()

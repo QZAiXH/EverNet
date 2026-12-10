@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,6 +17,7 @@ pub mod storage;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const IPC_PROTOCOL_VERSION: &str = "0.2.0";
 pub const MAX_FRAME_BYTES: u64 = 256 * 1024;
+pub const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 const PING: &str = "system.ping";
 const CAPABILITIES: &str = "system.capabilities";
 const SHUTDOWN: &str = "system.shutdown";
@@ -50,7 +51,7 @@ type RpcError = (i32, &'static str);
 type RpcResult = Result<Value, RpcError>;
 const INVALID_PARAMS: RpcError = (-32602, "Invalid params");
 pub type Frame = Zeroizing<Vec<u8>>;
-pub use identity::MatrixService;
+pub use identity::{MatrixService, SessionCleanupError};
 
 pub struct Dispatch {
     pub response: Option<Value>,

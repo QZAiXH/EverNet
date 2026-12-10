@@ -6,7 +6,8 @@ mod parent_watch;
 mod verify_s1;
 
 use evernet_matrix_core::{
-    Frame, MAX_FRAME_BYTES, MatrixService, dispatch, encode_response, invalid_frame,
+    Frame, MAX_FRAME_BYTES, MatrixService, OUTPUT_GRACE, SessionCleanupError, dispatch,
+    encode_response, invalid_frame,
 };
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -15,12 +16,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
-const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 const MAX_PENDING_FRAMES: usize = 16;
 
 fn main() -> ExitCode {
@@ -166,8 +165,12 @@ async fn serve(
         let frame = tokio::select! {
             biased;
             generation = service.wait_for_session_cleanup() => {
-                if service.handle_session_cleanup(generation).await.is_err() {
-                    log("profile_cleanup_failed");
+                match service.handle_session_cleanup(generation).await {
+                    Ok(()) => {}
+                    Err(SessionCleanupError::Profile(_)) => log("profile_cleanup_failed"),
+                    Err(SessionCleanupError::OutputStalled) => {
+                        return input_done.borrow().unwrap_or(false);
+                    }
                 }
                 continue;
             }

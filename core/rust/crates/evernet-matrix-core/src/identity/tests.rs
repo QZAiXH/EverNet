@@ -331,6 +331,164 @@ impl SecretStore for FailingDeleteStore {
 }
 
 #[tokio::test]
+async fn active_logout_cleanup_excludes_other_owners() {
+    pending_cleanup_excludes_other_owners(false).await;
+}
+
+#[tokio::test]
+async fn recovered_logout_cleanup_excludes_other_owners() {
+    pending_cleanup_excludes_other_owners(true).await;
+}
+
+async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let secrets = FailingDeleteStore::default();
+    let (sender, mut events) = mpsc::channel(128);
+    let open = || {
+        MatrixService::new(
+            sender.clone(),
+            "first".to_owned(),
+            Some(root.path().to_owned()),
+            Ok(Box::new(secrets.clone())),
+        )
+    };
+    let mut old = open();
+    register_fixture_device(&mut old, server.address).await;
+    secrets.failing.store(true, Ordering::Relaxed);
+    assert_eq!(
+        rpc(&mut old, "auth.logout", Value::Null).await["error"]["code"],
+        STORAGE_ERROR.0
+    );
+    let ended = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|frame| serde_json::from_slice::<Value>(&frame).unwrap())
+        .find(|event| event["params"]["loggedOut"] == true)
+        .unwrap();
+    assert_eq!(ended["params"]["cleanupPending"], true);
+    if recover_marker {
+        drop(old);
+        old = open();
+        assert_eq!(
+            rpc(&mut old, "auth.restore_session", Value::Null).await["error"]["code"],
+            STORAGE_ERROR.0
+        );
+    }
+
+    secrets.failing.store(false, Ordering::Relaxed);
+    let mut next = open();
+    let credentials = json!({
+        "homeserverUrl": format!("http://{}", server.address),
+        "username": "alice",
+        "password": PASSWORD,
+    });
+    let attempted = rpc(&mut next, "auth.login", credentials.clone()).await;
+    if attempted["result"]["deviceId"] == "B" {
+        next.close().await.unwrap();
+        let _ = rpc(&mut old, "auth.logout", Value::Null).await;
+        let reopened = rpc(&mut next, "auth.restore_session", Value::Null).await;
+        assert_eq!(
+            reopened["result"]["deviceId"], "B",
+            "old owner erased the new session (recover_marker={recover_marker})"
+        );
+    }
+    assert_eq!(attempted["error"]["code"], STORAGE_ERROR.0);
+    assert_eq!(
+        rpc(&mut old, "auth.logout", Value::Null).await["result"]["loggedOut"],
+        true
+    );
+    assert_eq!(server.state.lock().unwrap().logout_attempts, 1);
+    assert_eq!(
+        rpc(&mut next, "auth.login", credentials).await["result"]["deviceId"],
+        "B"
+    );
+    next.close().await.unwrap();
+    assert_eq!(
+        rpc(&mut old, "auth.logout", Value::Null).await["result"]["loggedOut"],
+        true
+    );
+    assert_eq!(
+        rpc(&mut next, "auth.restore_session", Value::Null).await["result"]["deviceId"],
+        "B"
+    );
+    next.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_revocation_cannot_wait_forever_for_a_full_output_queue() {
+    revocation_under_output_pressure(false).await;
+}
+
+#[tokio::test]
+async fn permanent_revocation_delivers_when_the_output_queue_drains() {
+    revocation_under_output_pressure(true).await;
+}
+
+async fn revocation_under_output_pressure(resume_reading: bool) {
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let (sender, mut events) = mpsc::channel(16);
+    let mut service = MatrixService::new(
+        sender.clone(),
+        "first".to_owned(),
+        Some(root.path().to_owned()),
+        Ok(Box::new(MemorySecretStore::default())),
+    );
+    register_fixture_device(&mut service, server.address).await;
+    service.close().await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.whoami_disconnected = true;
+        state.sync_rejection = Some((
+            "401 Unauthorized",
+            json!({"errcode":"M_UNKNOWN_TOKEN","error":"revoked"}),
+        ));
+    }
+    let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    let generation = restored["result"]["sessionGeneration"].as_u64().unwrap();
+    let rejected =
+        tokio::time::timeout(Duration::from_secs(10), service.wait_for_session_cleanup())
+            .await
+            .unwrap();
+    assert_eq!(rejected, Some(generation));
+    while events.try_recv().is_ok() {}
+    while sender.try_send(Zeroizing::new(Vec::new())).is_ok() {}
+    assert_eq!(sender.capacity(), 0);
+
+    let store = root.path().join("profiles/first/matrix-store");
+    let release_output = async {
+        if resume_reading {
+            while store.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(events.recv().await.unwrap().is_empty());
+        }
+    };
+    let cleanup = tokio::time::timeout(Duration::from_secs(2), async {
+        let (cleanup, ()) = tokio::join!(service.handle_session_cleanup(rejected), release_output);
+        cleanup
+    })
+    .await;
+    assert!(
+        !store.exists(),
+        "revocation did not reach the event enqueue after cleaning the Profile"
+    );
+    let cleanup = cleanup.expect("revocation remained blocked on event enqueue");
+    if resume_reading {
+        cleanup.unwrap();
+        let frame = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|frame| !frame.is_empty())
+            .expect("revocation notification was lost under backpressure");
+        let event: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(event["method"], "event.session_changed");
+        assert_eq!(event["params"]["sessionGeneration"], generation);
+        assert_eq!(event["params"]["loggedOut"], true);
+    } else {
+        assert_eq!(cleanup, Err(SessionCleanupError::OutputStalled));
+    }
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
     for restart in [false, true] {
         let server = MatrixFixture::start();
@@ -367,7 +525,7 @@ async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
         assert_eq!(rejected, Some(generation));
         assert_eq!(
             service.handle_session_cleanup(rejected).await,
-            Err(STORAGE_ERROR)
+            Err(SessionCleanupError::Profile(STORAGE_ERROR))
         );
         let ended = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -381,17 +539,22 @@ async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
         .unwrap();
         assert_eq!(ended["method"], "event.session_changed");
         assert_eq!(ended["params"]["sessionGeneration"], generation);
+        assert_eq!(ended["params"]["cleanupPending"], true);
         assert_eq!(
             rpc(&mut service, "session.status", Value::Null).await["result"],
             Value::Null
         );
-        let profile = service.profile().unwrap();
-        assert!(profile.logout_pending().unwrap());
-        assert!(profile.load_session(&secrets).unwrap().is_some());
-        drop(profile);
+        assert!(root.path().join("profiles/first/.logout-pending").is_file());
+        assert!(
+            secrets
+                .get_secret("profile:first:matrix-session")
+                .unwrap()
+                .is_some()
+        );
 
         if restart {
             assert_eq!(service.close().await, Err(STORAGE_ERROR));
+            drop(service);
             service = open();
             let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
             assert_eq!(restored["error"]["code"], STORAGE_ERROR.0);

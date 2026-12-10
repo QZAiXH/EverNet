@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,9 @@ import (
 
 	core "github.com/QZAiXH/EverNet/core/go"
 )
+
+//go:embed testdata/verification-updated.json
+var verificationUpdateFixture []byte
 
 // Use the test executable as a pipe fault fixture. The lifecycle and diagnostic
 // integration tests start the real Rust helper from Cargo's compiler artifact.
@@ -128,6 +132,12 @@ func notificationsAndErrors() int {
 			case "error_without_message":
 				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004}}`+"\n", request.ID)
 				continue
+			case "error_without_code", "error_with_null_code", "error_with_zero_code":
+				code := map[string]string{
+					"error_without_code": "", "error_with_null_code": `"code":null,`, "error_with_zero_code": `"code":0,`,
+				}[request.Params["burst"]]
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{%s"message":"fixture"}}`+"\n", request.ID, code)
+				continue
 			default:
 				return 1
 			}
@@ -144,8 +154,16 @@ func notificationsAndErrors() int {
 }
 
 func writeVerificationBurst(first, last int) {
+	var params map[string]any
+	if err := json.Unmarshal(verificationUpdateFixture, &params); err != nil {
+		panic(err)
+	}
+	encoder := json.NewEncoder(os.Stdout)
 	for sequence := first; sequence <= last; sequence++ {
-		fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","stage":"requested","sequence":%d}}`+"\n", sequence)
+		params["sequence"] = sequence
+		if err := encoder.Encode(map[string]any{"jsonrpc": "2.0", "method": "event.verification_updated", "params": params}); err != nil {
+			return
+		}
 	}
 }
 
@@ -210,9 +228,17 @@ func nextNotification(t *testing.T, deadline <-chan time.Time, events <-chan cor
 func expectVerificationNotification(t *testing.T, deadline <-chan time.Time, events <-chan core.HelperNotification, sequence int) {
 	t.Helper()
 	event := nextNotification(t, deadline, events)
-	params := struct{ Sequence int }{Sequence: -1}
+	params := struct {
+		Sequence          int
+		SessionGeneration uint64
+		FlowID            string
+		Stage             string
+	}{Sequence: -1}
 	if err := json.Unmarshal(event.Params, &params); err != nil || event.Method != "event.verification_updated" || params.Sequence != sequence {
 		t.Fatalf("notification = %s sequence %d (%v), want verification sequence %d", event.Method, params.Sequence, err, sequence)
+	}
+	if params.SessionGeneration != 1 || params.FlowID != "test-flow" || params.Stage != "requested" {
+		t.Fatalf("verification notification cannot project to the fixture session: %s", event.Params)
 	}
 }
 
@@ -298,7 +324,7 @@ func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
 }
 
 func TestHelperRejectsInvalidFramesWithFullNotificationQueue(t *testing.T) {
-	for _, frame := range []string{"notification_with_id", "error_without_message"} {
+	for _, frame := range []string{"notification_with_id", "error_without_message", "error_without_code", "error_with_null_code"} {
 		t.Run(frame, func(t *testing.T) {
 			helper := startNotificationFixture(t)
 			holdFirstNotification(t, helper)
@@ -309,6 +335,18 @@ func TestHelperRejectsInvalidFramesWithFullNotificationQueue(t *testing.T) {
 			}
 			waitForExit(t, helper, core.ErrHelperProtocol)
 		})
+	}
+}
+
+func TestHelperAcceptsExplicitZeroErrorCode(t *testing.T) {
+	helper := startNotificationFixture(t)
+	err := helper.Call(t.Context(), "verification.request_self", map[string]string{"burst": "error_with_zero_code"}, nil)
+	var business *core.HelperRPCError
+	if !errors.As(err, &business) || business.Code != 0 {
+		t.Fatalf("explicit zero error code returned %v, want business error 0", err)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

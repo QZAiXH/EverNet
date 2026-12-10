@@ -208,7 +208,7 @@ func (b *BootstrapBridge) SignOut() error {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	active := b.account != nil
+	active := b.account != nil || b.logoutPending
 	b.mu.Unlock()
 	if !active {
 		return nil
@@ -224,6 +224,8 @@ func (b *BootstrapBridge) SignOut() error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.endedGeneration = max(b.endedGeneration, b.generation)
+	b.logoutPending = false
 	b.setAccountLocked(nil)
 	return nil
 }
@@ -370,6 +372,7 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	} else {
 		b.account = &account.Account
 		b.generation = account.Generation
+		b.logoutPending = false
 	}
 	return true
 }
@@ -383,15 +386,21 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 	if event.Method == "event.session_changed" {
 		var state struct {
 			matrixAccount
-			LoggedOut bool `json:"loggedOut"`
+			LoggedOut      bool `json:"loggedOut"`
+			CleanupPending bool `json:"cleanupPending"`
 		}
 		if json.Unmarshal(event.Params, &state) != nil {
 			return
 		}
-		if state.LoggedOut && state.Generation != 0 {
-			b.endedGeneration = max(b.endedGeneration, state.Generation)
-			if b.generation == state.Generation {
-				b.setAccountLocked(nil)
+		if state.LoggedOut {
+			if state.Generation > b.endedGeneration {
+				b.endedGeneration = state.Generation
+				if b.generation <= state.Generation {
+					b.logoutPending = state.CleanupPending
+					if b.generation == state.Generation {
+						b.setAccountLocked(nil)
+					}
+				}
 			}
 		} else if b.account != nil && state.Generation == b.generation &&
 			state.DeviceID == b.account.DeviceID && state.MXID == b.account.MXID {

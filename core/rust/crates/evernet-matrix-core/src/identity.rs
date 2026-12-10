@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{
-    Events, Frame, INVALID_PARAMS, RpcError, RpcResult,
+    Events, Frame, INVALID_PARAMS, OUTPUT_GRACE, RpcError, RpcResult,
     profile::Profile,
     secrets::{MacOsKeychainStore, SecretStore},
     session_runtime::SessionRuntime,
@@ -59,6 +59,13 @@ pub struct MatrixService {
     verification: verification::Flows,
     revocations: (mpsc::UnboundedSender<u64>, mpsc::UnboundedReceiver<u64>),
     logout: LogoutState,
+    cleanup_profile: Option<Profile>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionCleanupError {
+    Profile(RpcError),
+    OutputStalled,
 }
 
 enum LogoutState {
@@ -127,6 +134,7 @@ impl MatrixService {
             verification: verification::Flows::default(),
             revocations: mpsc::unbounded_channel(),
             logout: LogoutState::Idle,
+            cleanup_profile: None,
         }
     }
 
@@ -159,14 +167,24 @@ impl MatrixService {
     pub async fn handle_session_cleanup(
         &mut self,
         generation: Option<u64>,
-    ) -> Result<(), RpcError> {
-        match generation {
-            Some(generation) if self.is_current_generation(generation) => self.end_session().await,
+    ) -> Result<(), SessionCleanupError> {
+        let result = match generation {
+            Some(generation) if self.is_current_generation(generation) => {
+                let result = self.clean_logged_out_profile().await;
+                if tokio::time::timeout(OUTPUT_GRACE, self.announce_session_end(generation))
+                    .await
+                    .is_err()
+                {
+                    return Err(SessionCleanupError::OutputStalled);
+                }
+                result
+            }
             None if matches!(self.logout, LogoutState::Pending(_)) => {
                 self.clean_logged_out_profile().await
             }
             _ => Ok(()),
-        }
+        };
+        result.map_err(SessionCleanupError::Profile)
     }
 
     fn is_current_generation(&self, generation: u64) -> bool {
@@ -176,15 +194,15 @@ impl MatrixService {
     }
 
     async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
-        if let Some(storage) = self.storage.take() {
+        if let Some(storage) = self.storage.as_ref() {
             storage
                 .client()
                 .encryption()
                 .wait_for_e2ee_initialization_tasks()
                 .await;
-            return storage.close().await.map(Some).map_err(|_| STORAGE_ERROR);
+            storage.pause().await.map_err(|_| STORAGE_ERROR)?;
         }
-        Ok(None)
+        Ok(self.storage.take().map(MatrixStorage::into_profile))
     }
 
     fn profile(&self) -> Result<Profile, RpcError> {

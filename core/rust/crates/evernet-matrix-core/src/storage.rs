@@ -159,10 +159,18 @@ impl MatrixStorage {
     }
 
     pub async fn close(self) -> Result<Profile, StorageError> {
+        self.pause().await?;
+        Ok(self.into_profile())
+    }
+
+    pub(crate) async fn pause(&self) -> Result<(), StorageError> {
         self.client
             .pause()
             .await
-            .map_err(|_| StorageError::CloseEncryptedStore)?;
+            .map_err(|_| StorageError::CloseEncryptedStore)
+    }
+
+    pub(crate) fn into_profile(self) -> Profile {
         let Self {
             client,
             base_client,
@@ -172,7 +180,7 @@ impl MatrixStorage {
         drop(client);
         drop(base_client);
         drop(key_registration);
-        Ok(profile)
+        profile
     }
 }
 

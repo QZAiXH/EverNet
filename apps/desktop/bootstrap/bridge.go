@@ -30,6 +30,7 @@ type BootstrapBridge struct {
 	account         *Account
 	generation      uint64
 	endedGeneration uint64
+	logoutPending   bool
 	homeserver      Homeserver
 	verification    *VerificationState
 	promptDismissed bool
@@ -186,6 +187,9 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 				var account *matrixAccount
 				if b.callMatrix("auth.restore_session", nil, &account) == nil {
 					b.mu.Lock()
+					if account == nil {
+						b.logoutPending = false
+					}
 					b.setAccountLocked(account)
 					b.mu.Unlock()
 					restored = true
