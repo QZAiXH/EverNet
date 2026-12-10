@@ -16,11 +16,16 @@ use std::os::unix::{
 
 use matrix_sdk::{
     Client, EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
-    SqliteStoreConfig,
-    config::RequestConfig,
+    SqliteStoreConfig, ThreadingSupport,
+    config::{RequestConfig, StoreConfig},
+    cross_process_lock::CrossProcessLockConfig,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
 };
+use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 use matrix_sdk_crypto::CollectStrategy;
+use matrix_sdk_sqlite::{
+    SqliteCryptoStore, SqliteEventCacheStore, SqliteMediaStore, SqliteStateStore,
+};
 use rusqlite::{Connection, OptionalExtension, auto_extension, ffi};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -73,6 +78,7 @@ pub fn sqlcipher_version() -> Result<String, StorageError> {
 
 pub struct MatrixStorage {
     client: Client,
+    base_client: BaseClient,
     key_registration: RegisteredKey,
     profile: Profile,
 }
@@ -94,8 +100,28 @@ impl MatrixStorage {
         for name in DATABASE_FILES {
             prepare_database(&directory.join(name))?;
         }
+        let config = SqliteStoreConfig::new(&directory);
+        let (state, event_cache, media, crypto) = tokio::try_join!(
+            SqliteStateStore::open_with_config(&config),
+            SqliteEventCacheStore::open_with_config(&config),
+            SqliteMediaStore::open_with_config(&config),
+            SqliteCryptoStore::open_with_config(&config),
+        )
+        .map_err(|_| StorageError::OpenEncryptedStore)?;
+        let stores = StoreConfig::new(CrossProcessLockConfig::multi_process("main"))
+            .state_store(state)
+            .event_cache_store(event_cache)
+            .media_store(media)
+            .crypto_store(crypto);
+        let mut base_client = BaseClient::new(
+            stores,
+            ThreadingSupport::Disabled,
+            DmRoomDefinition::MatrixSpec,
+        );
+        base_client.room_key_recipient_strategy = CollectStrategy::OnlyTrustedDevices;
         let client = Client::builder()
             .homeserver_url(homeserver)
+            .base_client(base_client.clone())
             .http_client(http_client)
             .disable_well_known_lookup(true)
             .respect_login_well_known(false)
@@ -108,17 +134,13 @@ impl MatrixStorage {
                 backup_download_strategy: BackupDownloadStrategy::OneShot,
                 ..Default::default()
             })
-            .with_room_key_recipient_strategy(CollectStrategy::OnlyTrustedDevices)
             .with_event_cache(false)
-            .sqlite_store_with_config_and_cache_path(
-                SqliteStoreConfig::new(&directory),
-                None::<&Path>,
-            )
             .build()
             .await
             .map_err(|_| StorageError::OpenEncryptedStore)?;
         Ok(Self {
             client,
+            base_client,
             key_registration,
             profile,
         })
@@ -126,6 +148,10 @@ impl MatrixStorage {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    pub(crate) async fn olm_machine(&self) -> Option<matrix_sdk_crypto::OlmMachine> {
+        self.base_client.olm_machine().await.clone()
     }
 
     pub fn profile(&self) -> &Profile {
@@ -139,10 +165,12 @@ impl MatrixStorage {
             .map_err(|_| StorageError::CloseEncryptedStore)?;
         let Self {
             client,
+            base_client,
             key_registration,
             profile,
         } = self;
         drop(client);
+        drop(base_client);
         drop(key_registration);
         Ok(profile)
     }

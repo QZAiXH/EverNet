@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,12 +40,14 @@ type account struct {
 	RecoveryState     string `json:"recoveryState"`
 	First             bool   `json:"isFirstDevice"`
 	CrossSigningReady bool   `json:"crossSigningReady"`
+	BackupState       string `json:"backupState"`
 }
 
 type device struct {
 	name   string
 	helper *core.Helper
 	events chan verification
+	stderr *bytes.Buffer
 }
 
 type verification struct {
@@ -58,14 +61,16 @@ type verification struct {
 }
 
 type suite struct {
-	ctx     context.Context
-	root    string
-	run     string
-	matrix  string
-	control string
-	http    *http.Client
-	report  fields
-	samples [][]byte
+	ctx                    context.Context
+	root                   string
+	run                    string
+	matrix                 string
+	control                string
+	http                   *http.Client
+	report                 fields
+	samples                [][]byte
+	shortRegistrationToken *regexp.Regexp
+	stderr                 []*bytes.Buffer
 }
 
 func check(ok bool, label string) {
@@ -89,13 +94,19 @@ func (s *suite) remember(secret string) {
 	s.samples = append(s.samples, []byte(secret))
 }
 
+func (s *suite) captureStderr() *bytes.Buffer {
+	stderr := new(bytes.Buffer)
+	s.stderr = append(s.stderr, stderr)
+	return stderr
+}
+
 func (s *suite) probe(mode string, input fields, evidence ...string) probeResult {
 	data, err := json.Marshal(input)
 	must(err, "encode private SDK probe input")
 	cmd := exec.CommandContext(s.ctx, os.Getenv("EVERNET_VERIFY_HELPER"), mode)
 	cmd.Stdin = bytes.NewReader(data)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := s.captureStderr()
+	cmd.Stderr = stderr
 	output, err := cmd.Output()
 	if err != nil {
 		for _, line := range strings.Split(stderr.String(), "\n") {
@@ -141,11 +152,12 @@ func (s *suite) profileEnvironment(name string) {
 
 func (s *suite) helper(name string) *device {
 	s.profileEnvironment(name)
+	stderr := s.captureStderr()
 	helper, err := core.StartHelper(s.ctx, os.Getenv("EVERNET_VERIFY_HELPER"), core.HelperOptions{
-		RequestTimeout: 25 * time.Second, ShutdownTimeout: 8 * time.Second,
+		RequestTimeout: 25 * time.Second, ShutdownTimeout: 8 * time.Second, FixtureStderr: stderr,
 	})
 	must(err, "start real Matrix Helper")
-	d := &device{name: name, helper: helper, events: make(chan verification, 64)}
+	d := &device{name: name, helper: helper, events: make(chan verification, 64), stderr: stderr}
 	helper.OnNotification(func(event core.HelperNotification) {
 		if event.Method == "event.verification_updated" {
 			var state verification
@@ -256,8 +268,21 @@ func (s *suite) awaitVerified(d *device) {
 }
 
 func (s *suite) matrixRequest(method, path, token string) (int, fields) {
-	request, err := http.NewRequestWithContext(s.ctx, method, s.matrix+path, nil)
+	return s.matrixJSON(method, path, token, nil)
+}
+
+func (s *suite) matrixJSON(method, path, token string, payload fields) (int, fields) {
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		must(err, "encode loopback Matrix verification request")
+		bodyReader = bytes.NewReader(raw)
+	}
+	request, err := http.NewRequestWithContext(s.ctx, method, s.matrix+path, bodyReader)
 	must(err, "create loopback Matrix verification request")
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -272,6 +297,58 @@ func (s *suite) matrixRequest(method, path, token string) (int, fields) {
 func (s *suite) revoked(token string) {
 	code, body := s.matrixRequest("GET", "/_matrix/client/v3/account/whoami", token)
 	check(code == http.StatusUnauthorized && body["errcode"] == "M_UNKNOWN_TOKEN", "old access token remains usable")
+}
+
+func (s *suite) assertDevices(token string, expected ...string) {
+	code, body := s.matrixRequest("GET", "/_matrix/client/v3/devices", token)
+	devices, ok := body["devices"].([]any)
+	check(code == http.StatusOK && ok, "list devices after password reauthentication")
+	actual := make([]string, 0, len(devices))
+	for _, value := range devices {
+		device, ok := value.(map[string]any)
+		check(ok, "invalid device response after password reauthentication")
+		id, ok := device["device_id"].(string)
+		check(ok, "missing device identifier after password reauthentication")
+		actual = append(actual, id)
+	}
+	slices.Sort(actual)
+	slices.Sort(expected)
+	check(slices.Equal(actual, expected), "unexpected device after password reauthentication")
+}
+
+func (s *suite) cachedDeletion() {
+	a, b := s.helper("cache-a"), s.helper("cache-b")
+	defer a.helper.Close()
+	defer b.helper.Close()
+	user, password, wrong := strings.ToLower("s1_"+rand.Text()), rand.Text(), rand.Text()
+	s.remember(password)
+	s.remember(wrong)
+	aID := s.authenticate(a, "register", user, password, "")
+	bID := s.authenticate(b, "login", user, password, "")
+	credentials := s.probe("credentials", fields{"profiles": []string{"cache-a", "cache-b"}})
+	aToken, bToken := credentials.AccessTokens[0], credentials.AccessTokens[1]
+	const deleteEndpoint = "/_matrix/client/v3/delete_devices"
+	empty := fields{"devices": []string{}}
+	code, _ := s.matrixJSON("POST", deleteEndpoint, aToken, empty)
+	check(code == http.StatusOK, "Synapse fixture did not skip cached UIAA")
+	empty["auth"] = fields{
+		"type": "m.login.password", "password": wrong,
+		"identifier": fields{"type": "m.id.user", "user": aID.MXID},
+	}
+	code, _ = s.matrixJSON("POST", deleteEndpoint, aToken, empty)
+	check(code == http.StatusOK, "Synapse cached UIAA did not ignore the wrong password")
+	for _, candidate := range []string{wrong, password} {
+		s.reject(a, "devices.delete", fields{"deviceId": bID.DeviceID, "password": candidate}, -32005)
+	}
+	code, _ = s.matrixRequest("GET", "/_matrix/client/v3/account/whoami", bToken)
+	check(code == http.StatusOK, "cached UIAA refusal revoked the fixture device")
+	s.assertDevices(aToken, aID.DeviceID, bID.DeviceID)
+	s.report["cachedDeviceDeletion"] = fields{
+		"sessionTimeout": "10m", "emptyWithoutAuthStatus": http.StatusOK,
+		"emptyWithWrongPasswordStatus": http.StatusOK,
+		"refusedBothPasswords":         true, "targetStillAuthenticated": true, "deviceSetPreserved": true,
+	}
+	passed("cached UIAA failed closed and preserved the synthetic target")
 }
 
 func (s *suite) registration(d *device, mode string) {
@@ -332,10 +409,14 @@ func (s *suite) token(token string) {
 	defer d.helper.Close()
 	s.registration(d, "token")
 	user, password := "s1_"+rand.Text(), rand.Text()
+	s.remember(password)
+	s.rememberRegistrationToken(token)
 	user = strings.ToLower(user)
 	params := fields{"homeserverUrl": s.matrix, "username": user, "password": password}
 	s.reject(d, "auth.register", params, -32012)
-	params["registrationToken"] = rand.Text()
+	wrongToken := rand.Text()
+	params["registrationToken"] = wrongToken
+	s.remember(wrongToken)
 	s.reject(d, "auth.register", params, -32004)
 	id := s.authenticate(d, "register", user, password, token)
 	check(id.First && id.CrossSigningReady, "token registration did not bootstrap a new identity")
@@ -346,6 +427,7 @@ func (s *suite) token(token string) {
 	s.report["tokenRegistration"] = fields{
 		"stages":     []string{"m.login.registration_token", "m.login.dummy"},
 		"registered": id.First, "missingRejected": true, "wrongRejected": true, "replayRejected": true,
+		"shortTokenContextualScan": s.shortRegistrationToken != nil,
 	}
 	passed("token UIAA registration and token replay rejection")
 }
@@ -394,8 +476,18 @@ func (s *suite) open() {
 	a = s.helper("a")
 	s.restore(a, aID)
 	s.awaitVerified(a)
+	c := s.helper("c")
+	defer func() { _ = c.helper.Close() }()
+	cID := s.authenticate(c, "login", user, password, "")
+	check(cID.MXID == aID.MXID && cID.DeviceID != aID.DeviceID && cID.DeviceID != bID.DeviceID &&
+		cID.VerificationState == "unverified" && cID.BackupState == "disabled",
+		"C must start unverified with a fresh device and no backup")
 	var ticket struct{ RevealToken string }
 	s.call(a, "recovery.setup", nil, &ticket)
+	var current account
+	s.call(c, "session.status", nil, &current)
+	check(current.BackupState == "incomplete", "C did not refresh the backup created by A")
+	s.report["remoteBackupRefresh"] = fields{"initiallyDisabled": true, "remoteBackupIncomplete": true}
 	s.remember(ticket.RevealToken)
 	claim := fields{"revealToken": ticket.RevealToken}
 	var recovery struct{ RecoveryKey string }
@@ -410,11 +502,6 @@ func (s *suite) open() {
 	a, b = s.helper("a"), s.helper("b")
 	s.restore(a, aID)
 	s.restore(b, bID)
-	c := s.helper("c")
-	defer func() { _ = c.helper.Close() }()
-	cID := s.authenticate(c, "login", user, password, "")
-	check(cID.MXID == aID.MXID && cID.DeviceID != aID.DeviceID && cID.DeviceID != bID.DeviceID &&
-		cID.VerificationState == "unverified", "C must start unverified with a fresh device")
 	s.reject(c, "recovery.recover_with_key", fields{"recoveryKey": wrong}, -32006)
 	s.call(c, "recovery.recover_with_key", fields{"recoveryKey": recovery.RecoveryKey}, nil)
 	s.awaitVerified(c)
@@ -433,7 +520,7 @@ func (s *suite) open() {
 	s.restore(a, aID)
 	s.restore(b, bID)
 	s.report["persistence"] = fields{"normalCloseRestoredOriginalDevice": true, "sigkillRestoredOriginalDevice": true, "independentKeychainServices": 2}
-	s.reset(a, c, aID, user, password, wrong, aToken, recovery.RecoveryKey)
+	s.reset(a, c, aID, bID, user, password, wrong, aToken, recovery.RecoveryKey)
 	passed("identity reset invalidated old recovery material")
 
 	s.reject(a, "devices.delete", fields{"deviceId": aID.DeviceID, "password": password}, -32602)
@@ -441,22 +528,27 @@ func (s *suite) open() {
 	s.reject(a, "devices.delete", remove, -32004)
 	code, _ := s.matrixRequest("GET", "/_matrix/client/v3/account/whoami", bToken)
 	check(code == http.StatusOK, "incorrect UIAA password revoked B")
+	s.assertDevices(aToken, aID.DeviceID, bID.DeviceID)
 	remove["password"] = password
 	s.call(a, "devices.delete", remove, nil)
 	s.revoked(bToken)
+	s.assertDevices(aToken, aID.DeviceID)
 	must(b.helper.Close(), "close remotely revoked B")
 	b = s.helper("b")
 	var restored json.RawMessage
 	s.call(b, "auth.restore_session", nil, &restored)
 	check(string(restored) == "null", "remotely revoked B restored a session")
 	s.assertCleared(b)
+	code, _ = s.matrixRequest("POST", "/_matrix/client/v3/logout", aToken)
+	check(code == http.StatusOK, "remote logout did not complete before simulating a lost reply")
 	s.logout(a, aToken)
-	s.report["deviceDeletion"] = fields{"selfRejected": true, "wrongPasswordRejected": true, "remoteRevocation": true, "revokedRestoreClearedStoreAndKeychain": true}
-	s.report["logout"] = fields{"remoteRevocation": true, "localStoresAndKeychainCleared": true}
+	s.report["deviceDeletion"] = fields{"selfRejected": true, "wrongPasswordRejected": true, "remoteRevocation": true,
+		"revokedRestoreClearedStoreAndKeychain": true, "deviceSetExact": true}
+	s.report["logout"] = fields{"remoteRevocation": true, "localStoresAndKeychainCleared": true, "lostReplyRetry": true}
 	passed("device revocation and native profile cleanup")
 }
 
-func (s *suite) reset(a, c *device, id account, user, password, wrong, token, oldKey string) {
+func (s *suite) reset(a, c *device, id, other account, user, password, wrong, token, oldKey string) {
 	const backup = "/_matrix/client/v3/room_keys/version"
 	accountData := "/_matrix/client/v3/user/" + id.MXID + "/account_data/m.secret_storage.default_key"
 	code, oldStorage := s.matrixRequest("GET", accountData, token)
@@ -468,6 +560,7 @@ func (s *suite) reset(a, c *device, id account, user, password, wrong, token, ol
 	code, retained := s.matrixRequest("GET", backup, token)
 	check(code == http.StatusOK && retained["version"] == version, "wrong reset password changed backup")
 	s.call(a, "recovery.reset_identity", fields{"password": password}, nil)
+	s.assertDevices(token, id.DeviceID, other.DeviceID)
 	code, disabled := s.matrixRequest("GET", accountData, token)
 	check(code == http.StatusOK && disabled["key"] == nil, "old Secret Storage key reference remains active")
 	code, deleted := s.matrixRequest("GET", backup+"/"+version, token)
@@ -505,13 +598,19 @@ func driver() (status int) {
 	}
 	check(len(os.Args) == 2 && strings.HasPrefix(s.run, "evernet-s1-") && filepath.IsAbs(s.root) &&
 		strings.HasPrefix(s.matrix, "http://127.0.0.1:"), "isolated launcher configuration missing")
+	s.remember(os.Getenv("EVERNET_VERIFY_KEYCHAIN_PASSWORD"))
 	var profiles []string
-	defer func() {
+	cleanup := func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		s.ctx = cleanup
-		s.probe("cleanup", fields{"profiles": profiles})
-	}()
+		if len(profiles) > 0 {
+			cleanupProfiles := profiles
+			profiles = nil
+			s.probe("cleanup", fields{"profiles": cleanupProfiles})
+		}
+	}
+	defer cleanup()
 	switch os.Args[1] {
 	case "open":
 		profiles = []string{"a", "b", "c"}
@@ -522,9 +621,14 @@ func driver() (status int) {
 		must(json.NewDecoder(io.LimitReader(os.Stdin, 8192)).Decode(&token), "read private registration token")
 		check(token != "", "missing registration token")
 		s.token(token)
+	case "cached":
+		profiles = []string{"cache-a", "cache-b"}
+		s.cachedDeletion()
 	default:
 		panic(failure("unknown verification scenario"))
 	}
+	cleanup()
+	s.report[os.Args[1]+"RawDiagnostics"] = s.scanStderr()
 	must(json.NewEncoder(os.Stdout).Encode(s.report), "encode sanitized evidence")
 	return
 }

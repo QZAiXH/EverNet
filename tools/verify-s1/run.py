@@ -37,26 +37,31 @@ def interrupted(_signal, _frame):
     raise KeyboardInterrupt()
 
 
-def command(label, args, *, env=None, cwd=ROOT, data=None, visible=False, driver=False, timeout=600):
+def command(label, args, *, env=None, cwd=ROOT, data=None, visible=False, driver=False, stderr_path=None,
+            timeout=600):
     try:
         result = subprocess.run(
-            args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
+            args, cwd=cwd, env=env, input=data.encode() if data is not None else None, timeout=timeout,
             stdout=None if visible else subprocess.PIPE, stderr=None if visible else subprocess.PIPE,
             **({"stdin": subprocess.DEVNULL} if data is None else {}),
         )
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError(f"{label}: command could not complete") from None
+    if stderr_path is not None:
+        with os.fdopen(os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw:
+            raw.write(result.stderr)
     if driver:
-        for line in result.stderr.splitlines():
+        lines = result.stderr.decode(errors="replace").splitlines()
+        for line in lines:
             if re.fullmatch(r"verify-s1 passed: [A-Za-z0-9 /_-]{1,100}", line):
                 print(line, flush=True)
     if result.returncode:
         if driver:
-            for line in reversed(result.stderr.splitlines()):
+            for line in reversed(lines):
                 if re.fullmatch(r"verify-s1 driver: [A-Za-z0-9_.(): -]{1,180}", line):
                     raise RuntimeError(line)
         raise RuntimeError(f"{label}: exit {result.returncode}")
-    return result.stdout
+    return result.stdout.decode() if result.stdout is not None else None
 
 
 class Stack:
@@ -67,6 +72,24 @@ class Stack:
         ]
         if image:
             self.args.extend(("-f", str(deploy / "docker-compose.release.yml")))
+        self.config = directory / "homeserver.yaml"
+        self.config.write_bytes((deploy / "synapse/homeserver.yaml").read_bytes() + b"""
+rc_login:
+  address:
+    per_second: 0.003
+    burst_count: 12
+  account:
+    per_second: 0.003
+    burst_count: 12
+""")
+        override = directory / "compose.verify-s1.json"
+        override.write_text(json.dumps({
+            "services": {"synapse": {"volumes": [{
+                "type": "bind", "source": str(self.config),
+                "target": "/etc/evernet/synapse/homeserver.yaml", "read_only": True,
+            }]}},
+        }), encoding="utf-8")
+        self.args.extend(("-f", str(override)))
         self.env = docker_environment(directory)
         self.local_image = image if image and image.startswith("sha256:") else None
         if image:
@@ -131,7 +154,7 @@ class Stack:
             "nonce": nonce, "username": username, "password": password, "admin": True, "mac": digest,
         })
         result = request(base, "/_synapse/admin/v1/registration_tokens/new",
-                         {"uses_allowed": 1}, admin["access_token"])
+                         {"uses_allowed": 1, "token": secrets.token_hex(3)}, admin["access_token"])
         if not result["token"] or result["uses_allowed"] != 1:
             raise RuntimeError("Synapse failed to issue a single-use registration token")
         return result["token"]
@@ -182,10 +205,12 @@ def docker_environment(directory):
 def run():
     if platform.system() != "Darwin":
         raise RuntimeError("verify-s1 requires macOS Keychain")
+    if os.environ.get("EVERNET_VERIFY_KEYCHAIN_ONLY") == "1":
+        raise RuntimeError("verify-s1 requires all scenarios; unset EVERNET_VERIFY_KEYCHAIN_ONLY")
     project = "evernet-s1-" + uuid.uuid4().hex
     report = Path(os.environ.get("EVERNET_VERIFY_S1_REPORT", str(Path(tempfile.gettempdir()) / f"{project}.json")))
     rust = ROOT / "core/rust"
-    target = Path(os.environ.get("CARGO_TARGET_DIR", rust / "target")).resolve()
+    target = Path(os.environ.get("CARGO_TARGET_DIR", rust / "target")).resolve() / "verify-s1"
     server = Path(os.environ.get("EVERNET_SERVER_DIR", ROOT.parent / "EverNet-server")).resolve()
     endpoints = [os.environ.get(name) for name in (
         "EVERNET_VERIFY_CONTROL_URL", "EVERNET_VERIFY_OPEN_URL", "EVERNET_VERIFY_TOKEN_URL",
@@ -195,7 +220,6 @@ def run():
         or not os.environ.get("EVERNET_VERIFY_REGISTRATION_TOKEN")
     ):
         raise RuntimeError("External mode requires three loopback fixture URLs and a synthetic registration token")
-    keychain_only = os.environ.get("EVERNET_VERIFY_KEYCHAIN_ONLY") == "1"
     with tempfile.TemporaryDirectory(prefix=project + "-") as directory:
         env = child_environment()
         env.update(CARGO_TARGET_DIR=str(target))
@@ -210,10 +234,9 @@ def run():
             EVERNET_VERIFY_HELPER=str(helper), EVERNET_VERIFY_KEYCHAIN_PASSWORD=secrets.token_hex(32),
         )
         for mode in ("keychain-preflight", "keychain-reopen"):
-            command("Native Keychain preflight", [str(helper), mode], env=env, driver=True, timeout=15)
+            command("Native Keychain preflight", [str(helper), mode], env=env, driver=True,
+                    stderr_path=Path(directory) / f"{mode}.stderr", timeout=15)
         print("verify-s1 passed: native Keychain interaction disabled and scoped reopen verified", flush=True)
-        if keychain_only:
-            return
         driver = str(Path(directory) / "verify-s1")
         command("Go driver build", ["go", "build", "-o", driver, "./tools/verify-s1"],
                 env={**child_environment(), "GOWORK": "off"}, visible=True)
@@ -264,6 +287,14 @@ def run():
             env["EVERNET_VERIFY_HOMESERVER"] = token_url
             evidence.update(json.loads(command("Token Synapse verification", [driver, "token"], env=env,
                                               driver=True, timeout=90, data=json.dumps(token))))
+            if stack:
+                with stack.config.open("ab") as config:
+                    config.write(b"\nui_auth:\n  session_timeout: 10m\n")
+                stack.env["SYNAPSE_REGISTRATION_MODE"] = "open"
+                stack.up("--force-recreate", "--no-deps", "synapse")
+                env["EVERNET_VERIFY_HOMESERVER"] = stack.endpoint("synapse", "8008")
+                evidence.update(json.loads(command("Cached Synapse UIAA verification", [driver, "cached"],
+                                                  env=env, driver=True, timeout=90, data="")))
         finally:
             if own_stack:
                 stack.call("down", "--volumes", "--remove-orphans")

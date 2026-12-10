@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 )
 
@@ -35,7 +36,11 @@ func (h *Helper) Logs() []HelperLog {
 
 func (h *Helper) readLogs(stderr *os.File) {
 	defer stderr.Close()
-	reader := bufio.NewReaderSize(stderr, 4096)
+	var source io.Reader = stderr
+	if h.options.FixtureStderr != nil {
+		source = io.TeeReader(stderr, h.options.FixtureStderr)
+	}
+	reader := bufio.NewReaderSize(source, 4096)
 	discarding := false
 	for {
 		line, err := reader.ReadSlice('\n')

@@ -70,6 +70,8 @@ struct AccountIdentity {
     session_generation: u64,
     #[serde(skip)]
     backup_error: AtomicBool,
+    #[serde(skip)]
+    needs_validation: AtomicBool,
 }
 
 impl MatrixService {
@@ -198,6 +200,7 @@ impl MatrixService {
         display_name: String,
         homeserver_url: String,
         is_first_device: bool,
+        online: bool,
     ) -> RpcResult {
         let client = self.storage()?.client().clone();
         let meta = client.session_meta().ok_or(NO_SESSION)?;
@@ -211,10 +214,11 @@ impl MatrixService {
             is_first_device,
             session_generation: generation,
             backup_error: AtomicBool::new(false),
+            needs_validation: AtomicBool::new(!online),
         });
         self.account = Some(account.clone());
         self.install_verification_handler(&client, &mxid);
-        let initial = account_status(&client, &account).await;
+        let initial = account_status(&client, &account, online).await;
         self.events
             .send("event.session_changed", initial.clone())
             .await;
@@ -233,10 +237,7 @@ impl MatrixService {
             let _ = client
                 .sync_with_result_callback(SyncSettings::default(), |result| async move {
                     if result.as_ref().is_err_and(|error| {
-                        matches!(
-                            error.client_api_error_kind(),
-                            Some(matrix_sdk::ruma::api::error::ErrorKind::UnknownToken(_))
-                        )
+                        auth::token_rejection(error.as_client_api_error()).is_some()
                     }) {
                         return Ok(LoopCtrl::Break);
                     }
@@ -249,7 +250,7 @@ impl MatrixService {
 
     async fn status(&self) -> Value {
         match (self.client(), &self.account) {
-            (Ok(client), Some(account)) => account_status(client, account).await,
+            (Ok(client), Some(account)) => account_status(client, account, true).await,
             _ => Value::Null,
         }
     }
@@ -285,24 +286,12 @@ impl MatrixService {
         if device == meta.device_id {
             return Err(INVALID_PARAMS);
         }
-        let preflight = client
-            .delete_devices(&[], None)
-            .await
-            .err()
-            .ok_or(UNSUPPORTED_AUTH)?;
-        let challenge = preflight.as_uiaa_response().ok_or(MATRIX_ERROR)?;
-        password_auth(client, challenge, &password)?;
+        let auth = auth::device_deletion_auth(client, &password).await?;
         let devices = [device];
-        let error = client
-            .delete_devices(&devices, None)
-            .await
-            .err()
-            .ok_or(UNSUPPORTED_AUTH)?;
-        let challenge = error.as_uiaa_response().ok_or(MATRIX_ERROR)?;
         client
-            .delete_devices(&devices, Some(password_auth(client, challenge, &password)?))
+            .delete_devices(&devices, Some(auth))
             .await
-            .map_err(|_| AUTH_ERROR)?;
+            .map_err(auth::password_request_error)?;
         self.events.send("event.devices_changed", json!({})).await;
         self.devices().await
     }
@@ -330,7 +319,7 @@ async fn project_session(client: Client, account: Arc<AccountIdentity>, events: 
         if device_update {
             events.send("event.devices_changed", json!({})).await;
         }
-        let current = account_status(&client, &account).await;
+        let current = account_status(&client, &account, true).await;
         if latest["backupState"] != current["backupState"] {
             events
                 .send(
@@ -346,7 +335,7 @@ async fn project_session(client: Client, account: Arc<AccountIdentity>, events: 
     }
 }
 
-async fn account_status(client: &Client, account: &AccountIdentity) -> Value {
+async fn account_status(client: &Client, account: &AccountIdentity, fetch_backup: bool) -> Value {
     let encryption = client.encryption();
     let recovery = encryption.recovery().state();
     let backups = encryption.backups();
@@ -359,11 +348,12 @@ async fn account_status(client: &Client, account: &AccountIdentity) -> Value {
             | BackupState::Resuming
             | BackupState::Downloading => "enabling",
             BackupState::Enabled => "enabled",
-            BackupState::Unknown => match backups.exists_on_server().await {
+            BackupState::Unknown if fetch_backup => match backups.fetch_exists_on_server().await {
                 Ok(true) => "incomplete",
                 Ok(false) => "disabled",
                 Err(_) => "error",
             },
+            BackupState::Unknown => "error",
             _ => "disabled",
         }
     };
@@ -418,18 +408,33 @@ fn password_auth(
     challenge: &uiaa::UiaaInfo,
     password: &str,
 ) -> Result<uiaa::AuthData, RpcError> {
-    if !challenge
-        .flows
-        .iter()
-        .any(|flow| flow.stages == [uiaa::AuthType::Password])
+    if challenge.completed.contains(&uiaa::AuthType::Password)
+        || challenge.auth_error.is_some()
+        || !challenge
+            .flows
+            .iter()
+            .any(|flow| flow.stages == [uiaa::AuthType::Password])
     {
         return Err(UNSUPPORTED_AUTH);
     }
+    let session = challenge
+        .session
+        .as_deref()
+        .filter(|session| !session.is_empty())
+        .ok_or(UNSUPPORTED_AUTH)?;
+    direct_password_auth(client, password, Some(session))
+}
+
+fn direct_password_auth(
+    client: &Client,
+    password: &str,
+    session: Option<&str>,
+) -> Result<uiaa::AuthData, RpcError> {
     let user = client.user_id().ok_or(NO_SESSION)?;
     let mut auth = uiaa::Password::new(
         uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_string())),
         password.to_owned(),
     );
-    auth.session = Some(challenge.session.clone().ok_or(UNSUPPORTED_AUTH)?);
+    auth.session = session.map(str::to_owned);
     Ok(uiaa::AuthData::Password(auth))
 }

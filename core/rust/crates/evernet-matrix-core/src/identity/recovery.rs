@@ -1,8 +1,12 @@
 use std::sync::atomic::Ordering;
 
 use matrix_sdk::{
-    encryption::{CrossSigningResetAuthType, VerificationState},
-    ruma::{events::GlobalAccountDataEventType, serde::Raw},
+    encryption::VerificationState,
+    ruma::{
+        api::{client::keys::upload_signing_keys, error::ErrorKind},
+        events::GlobalAccountDataEventType,
+        serde::Raw,
+    },
 };
 use tokio::{
     sync::{Mutex, Notify},
@@ -23,23 +27,29 @@ struct RevealState {
 }
 
 struct Reveal {
-    token: String,
+    token: Zeroizing<String>,
     key: Zeroizing<String>,
     expires: Instant,
 }
 
 impl OneTimeRecoverySlot {
     async fn issue(&self, key: Zeroizing<String>) -> RpcResult {
-        let mut random = [0; 32];
-        getrandom::fill(&mut random).map_err(|_| CRYPTO_ERROR)?;
-        let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        use std::fmt::Write;
+
+        let mut random = Zeroizing::new([0; 32]);
+        getrandom::fill(random.as_mut()).map_err(|_| CRYPTO_ERROR)?;
+        let mut token = Zeroizing::new(String::with_capacity(64));
+        for byte in random.iter() {
+            write!(token, "{byte:02x}").map_err(|_| CRYPTO_ERROR)?;
+        }
+        let response = json!({"revealToken": token.as_str()});
         *self.0.ticket.lock().await = Some(Reveal {
-            token: token.clone(),
+            token,
             key,
             expires: Instant::now() + REVEAL_LIFETIME,
         });
         self.0.wake.notify_one();
-        Ok(json!({"revealToken": token}))
+        Ok(response)
     }
 
     pub(super) async fn claim(&self, token: &str) -> RpcResult {
@@ -50,7 +60,10 @@ impl OneTimeRecoverySlot {
         {
             ticket.take();
         }
-        if ticket.as_ref().is_none_or(|reveal| reveal.token != token) {
+        if ticket
+            .as_ref()
+            .is_none_or(|reveal| reveal.token.as_str() != token)
+        {
             return Err(REVEAL_ERROR);
         }
         let reveal = ticket.take().ok_or(REVEAL_ERROR)?;
@@ -135,25 +148,45 @@ impl MatrixService {
         {
             return Err(CRYPTO_ERROR);
         }
-        let password_handle = encryption
-            .reset_cross_signing()
+        let mut probe = upload_signing_keys::v3::Request::new();
+        probe.master_key = Some(Raw::from_json_string("{}".into()).map_err(|_| CRYPTO_ERROR)?);
+        let challenge = client
+            .send(probe.clone())
             .await
-            .map_err(|_| CRYPTO_ERROR)?
+            .err()
             .ok_or(UNSUPPORTED_AUTH)?;
-        let auth = match password_handle.auth_type() {
-            CrossSigningResetAuthType::Uiaa(challenge) => {
-                password_auth(client, challenge.auth_info(), &password)
-            }
-            _ => Err(UNSUPPORTED_AUTH),
-        };
-        let auth = match auth {
-            Ok(auth) => auth,
-            Err(error) => {
-                password_handle.cancel().await;
-                return Err(error);
-            }
-        };
-        password_handle.auth(auth).await.map_err(|_| AUTH_ERROR)?;
+        probe.auth = Some(password_auth(
+            client,
+            auth::password_challenge(&challenge)?,
+            &password,
+        )?);
+        match client.send(probe).await {
+            Err(error)
+                if matches!(error.client_api_error_kind(), Some(ErrorKind::InvalidParam)) => {}
+            Err(error) => return Err(auth::password_request_error(error)),
+            Ok(_) => return Err(UNSUPPORTED_AUTH),
+        }
+        let olm = self.storage()?.olm_machine().await.ok_or(CRYPTO_ERROR)?;
+        let reset = olm.reset_cross_signing().await.map_err(|_| CRYPTO_ERROR)?;
+        let mut request: upload_signing_keys::v3::Request = reset.upload_signing_keys_req().into();
+        request.auth = Some(direct_password_auth(client, &password, None)?);
+        client
+            .send(request)
+            .await
+            .map_err(auth::password_request_error)?;
+        client
+            .send(reset.commit().await.map_err(|_| CRYPTO_ERROR)?)
+            .await
+            .map_err(|_| CRYPTO_ERROR)?;
+        if let Some((transaction, request)) =
+            olm.upload_device_keys().await.map_err(|_| CRYPTO_ERROR)?
+        {
+            let response = client.send(request).await.map_err(|_| CRYPTO_ERROR)?;
+            olm.mark_request_as_sent(&transaction, &response)
+                .await
+                .map_err(|_| CRYPTO_ERROR)?;
+        }
+        let _ = encryption.request_user_identity(user).await;
         self.reveal.clear().await;
         if clear_old_recovery(client).await.is_err() {
             self.set_backup_error(true).await;

@@ -1,6 +1,6 @@
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::{
-    Client, SessionMeta,
+    Client, HttpError, SessionMeta,
     authentication::{SessionTokens, matrix::MatrixSession as SdkSession},
     config::{RequestConfig, SyncSettings},
     ruma::{
@@ -33,8 +33,9 @@ pub(super) async fn probe(homeserver: &str) -> RpcResult {
     client.server_versions().await.map_err(|_| MATRIX_ERROR)?;
     let mut request = register::v3::Request::new();
     request.inhibit_login = true;
+    request.auth = Some(uiaa::AuthData::fallback_acknowledgement(String::new()));
     let (mode, stages) = match client.send(request).await {
-        Ok(_) => ("open", Vec::new()),
+        Ok(_) => return Err(UNSUPPORTED_AUTH),
         Err(error) => match error.as_uiaa_response() {
             Some(challenge) => {
                 let stages = challenge
@@ -177,12 +178,33 @@ impl MatrixService {
             .profile()
             .save_session(self.secrets()?, &session)
             .map_err(|_| STORAGE_ERROR)?;
-        self.activate(display_name, homeserver.to_owned(), first)
+        self.activate(display_name, homeserver.to_owned(), first, true)
             .await
     }
 
     pub(super) async fn restore(&mut self) -> RpcResult {
-        if self.account.is_some() {
+        if let Some(account) = &self.account {
+            if account.needs_validation.load(Ordering::Relaxed) {
+                match check_session(self.client()?).await {
+                    Ok(SessionCheck::Verified) => {
+                        account.needs_validation.store(false, Ordering::Relaxed);
+                    }
+                    Ok(SessionCheck::Unavailable) => {
+                        return Ok(account_status(self.client()?, account, false).await);
+                    }
+                    Ok(SessionCheck::Revoked) => {
+                        self.pending_logout = true;
+                        self.clean_logged_out_profile().await?;
+                        self.events.send("event.session_changed", Value::Null).await;
+                        return Ok(Value::Null);
+                    }
+                    Err(error) => {
+                        self.close().await?;
+                        self.events.send("event.session_changed", Value::Null).await;
+                        return Err(error);
+                    }
+                }
+            }
             return Ok(self.status().await);
         }
         if self.pending_logout {
@@ -229,23 +251,15 @@ impl MatrixService {
             .restore_session(sdk_session)
             .await
             .map_err(|_| STORAGE_ERROR)?;
-        match client.whoami().await {
-            Ok(user)
-                if Some(user.user_id.as_ref()) == client.user_id()
-                    && user.device_id.as_deref() == client.device_id() => {}
-            Err(error)
-                if matches!(
-                    error.client_api_error_kind(),
-                    Some(ErrorKind::UnknownToken(_))
-                ) =>
-            {
+        let online = match check_session(client).await? {
+            SessionCheck::Verified => true,
+            SessionCheck::Unavailable => false,
+            SessionCheck::Revoked => {
                 self.pending_logout = true;
                 self.clean_logged_out_profile().await?;
                 return Ok(Value::Null);
             }
-            Ok(_) => return Err(AUTH_ERROR),
-            Err(_) => {}
-        }
+        };
         let first = client
             .state_store()
             .get_custom_value(FIRST_DEVICE_KEY)
@@ -253,13 +267,21 @@ impl MatrixService {
             .map_err(|_| STORAGE_ERROR)?
             .as_deref()
             == Some(&[1]);
-        let display_name = current_display_name(client).await;
-        self.activate(display_name, homeserver, first).await
+        let display_name = if online {
+            current_display_name(client).await
+        } else {
+            client
+                .user_id()
+                .ok_or(STORAGE_ERROR)?
+                .localpart()
+                .to_owned()
+        };
+        self.activate(display_name, homeserver, first, online).await
     }
 
     pub(super) async fn logout(&mut self) -> RpcResult {
         if !self.pending_logout {
-            self.client()?.logout().await.map_err(|_| MATRIX_ERROR)?;
+            logout_remote(self.client()?).await?;
             self.pending_logout = true;
         }
         self.clean_logged_out_profile().await?;
@@ -280,6 +302,103 @@ impl MatrixService {
         self.pending_logout = false;
         stopped
     }
+}
+
+async fn logout_remote(client: &Client) -> Result<(), RpcError> {
+    match client.logout().await {
+        Ok(()) => Ok(()),
+        Err(error) => match token_rejection(error.as_client_api_error()) {
+            Some(false) => Ok(()),
+            Some(true) => Err(AUTH_ERROR),
+            None => Err(MATRIX_ERROR),
+        },
+    }
+}
+
+pub(super) fn token_rejection(
+    response: Option<&matrix_sdk::ruma::api::error::Error>,
+) -> Option<bool> {
+    let response = response?;
+    if response.status_code == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(ErrorKind::UnknownToken(data)) = response.error_kind()
+    {
+        return Some(data.soft_logout);
+    }
+    None
+}
+
+pub(super) fn password_request_error(error: HttpError) -> RpcError {
+    if error.as_uiaa_response().is_some()
+        || matches!(error.client_api_error_kind(), Some(ErrorKind::Forbidden))
+    {
+        AUTH_ERROR
+    } else {
+        MATRIX_ERROR
+    }
+}
+
+pub(super) fn password_challenge(error: &HttpError) -> Result<&uiaa::UiaaInfo, RpcError> {
+    match error.as_uiaa_response() {
+        Some(challenge) => Ok(challenge),
+        None if temporarily_unavailable(error) => Err(MATRIX_ERROR),
+        None => Err(UNSUPPORTED_AUTH),
+    }
+}
+
+pub(super) async fn device_deletion_auth(
+    client: &Client,
+    password: &str,
+) -> Result<uiaa::AuthData, RpcError> {
+    let probe = client
+        .delete_devices(&[], None)
+        .await
+        .err()
+        .ok_or(UNSUPPORTED_AUTH)?;
+    let auth = password_auth(client, password_challenge(&probe)?, password)?;
+    client
+        .delete_devices(&[], Some(auth))
+        .await
+        .map_err(password_request_error)?;
+
+    let fresh_probe = client
+        .delete_devices(&[], None)
+        .await
+        .err()
+        .ok_or(UNSUPPORTED_AUTH)?;
+    password_auth(client, password_challenge(&fresh_probe)?, password)?;
+    direct_password_auth(client, password, None)
+}
+
+enum SessionCheck {
+    Verified,
+    Unavailable,
+    Revoked,
+}
+
+async fn check_session(client: &Client) -> Result<SessionCheck, RpcError> {
+    match client.whoami().await {
+        Ok(user)
+            if Some(user.user_id.as_ref()) == client.user_id()
+                && user.device_id.as_deref() == client.device_id() =>
+        {
+            Ok(SessionCheck::Verified)
+        }
+        Ok(_) => Err(AUTH_ERROR),
+        Err(error) => match token_rejection(error.as_client_api_error()) {
+            Some(true) => Err(AUTH_ERROR),
+            Some(false) => Ok(SessionCheck::Revoked),
+            None if temporarily_unavailable(&error) => Ok(SessionCheck::Unavailable),
+            None => Err(MATRIX_ERROR),
+        },
+    }
+}
+
+fn temporarily_unavailable(error: &HttpError) -> bool {
+    error
+        .as_client_api_error()
+        .is_some_and(|response| response.status_code.is_server_error())
+        || matches!(error, HttpError::Reqwest(cause) if cause.is_connect()
+            || cause.is_timeout() || cause.is_body() || cause.is_request() && !cause.is_redirect())
 }
 
 async fn current_display_name(client: &Client) -> String {
@@ -329,11 +448,12 @@ fn registration_flow(challenge: &uiaa::UiaaInfo, has_token: bool) -> Option<&uia
         .flows
         .iter()
         .filter(|flow| {
-            flow.stages.iter().all(|stage| match stage {
-                uiaa::AuthType::Dummy => true,
-                uiaa::AuthType::RegistrationToken => has_token,
-                _ => false,
-            })
+            !flow.stages.is_empty()
+                && flow.stages.iter().all(|stage| match stage {
+                    uiaa::AuthType::Dummy => true,
+                    uiaa::AuthType::RegistrationToken => has_token,
+                    _ => false,
+                })
         })
         .min_by_key(|flow| {
             (

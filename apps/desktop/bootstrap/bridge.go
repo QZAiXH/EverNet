@@ -76,6 +76,12 @@ type managedHelper interface {
 // Start starts the probe loop. The returned stop function waits for helper cleanup
 // and is kept by the native host, outside the bound method set.
 func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
+	return StartWithHelperOptions(ctx, helperPath, core.HelperOptions{
+		RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
+	})
+}
+
+func StartWithHelperOptions(ctx context.Context, helperPath string, options core.HelperOptions) (*BootstrapBridge, func()) {
 	endpoint, valid := controlPlaneURL(os.LookupEnv)
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := &BootstrapBridge{
@@ -89,9 +95,7 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 		defer close(done)
 		if valid {
 			bridge.run(ctx, func() managedHelper {
-				helper, err := core.StartHelper(ctx, helperPath, core.HelperOptions{
-					RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
-				})
+				helper, err := core.StartHelper(ctx, helperPath, options)
 				if err != nil {
 					return nil
 				}

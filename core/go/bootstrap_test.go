@@ -12,8 +12,9 @@ import (
 
 func TestBootstrapURLAllowsHTTPSAndExactLoopback(t *testing.T) {
 	for _, raw := range []string{
-		"https://example.com", "https://example.com:443/control", "https://[2001:db8::1]/control",
+		"https://example.com", "https://example.com:443/control", "https://[2001:db8::1]/control", "https://192.0.2.1",
 		"http://127.0.0.1:8080/control", "http://LOCALHOST/control",
+		"HTTPS://XN--BCHER-KVA.example/%E4%B8%AD", "https://xn--fa-hia.example.",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			if err := core.ValidateBootstrapURL(raw); err != nil {
@@ -31,6 +32,8 @@ func TestBootstrapURLRejectsUnsafeOrMalformedEndpoints(t *testing.T) {
 		"https://example.com/\x00", "https://example.com/%0a", " https://example.com", "https://example.com:",
 		"https://example.com:65536", "https://example.com:0", "https://-host.example", "https://example..com",
 		"https://[name]/x", "https://2001:db8::1/x", "https://[fe80::1%25en0]/x",
+		"https://matrix.123", "https://192.0.2.01", "https://0x7f000001", "https://192.0.2.1.",
+		"https://xn--9.example", "https://xn--a.example", "https://xn--ab-j1t.example",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			if err := core.ValidateBootstrapURL(raw); !errors.Is(err, core.ErrInvalidBootstrapURL) {

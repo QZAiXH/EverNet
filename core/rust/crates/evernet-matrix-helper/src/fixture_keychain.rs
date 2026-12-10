@@ -115,7 +115,7 @@ impl FixtureKeychain {
     }
 
     fn service(&self, profile: &str) -> Result<String, &'static str> {
-        if !matches!(profile, "a" | "b" | "c" | "token") {
+        if !matches!(profile, "a" | "b" | "c" | "token" | "cache-a" | "cache-b") {
             return Err("unknown fixture profile");
         }
         Ok(format!("com.evernet.verify.{}.{profile}", self.run))

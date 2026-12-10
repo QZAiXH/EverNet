@@ -16,3 +16,9 @@
 - `MatrixStorage` 在 SDK 打开前将 4 个绝对数据库文件路径绑定给当前 Profile 的 Keychain 密钥。`rusqlite::auto_extension::init_auto_extension` 捕获回调 panic。连接初始化先核验 `cipher_version`，调用 `sqlite3_key`，设置 `secure_delete=ON` 和 `temp_store=MEMORY`，再读取 schema。SDK 文件名无匹配路径时拒绝打开。首次打开与新连接使用同一路径，包括 SDK `Client::resume()` 重新创建连接池。初始化回调先设置锁等待，以覆盖 rusqlite 在回调返回后才设置默认 busy timeout 的窗口。
 - `sdk_store_is_encrypted_and_reopens_with_the_profile_key` 使用实际 SDK SQLite store 写入状态标记，验证两 Profile 隔离、4 个非空数据库无 SQLite 明文文件头、当前文件和 WAL 中标记为 0、错钥和无匹配密钥拒绝打开。该测试还实际执行 SDK `pause()` / `resume()` 并验证正确密钥仍可读回。
 - 会话先取消并等待 `SessionRuntime` 的任务，再调用 `MatrixStorage::close()`。关闭等待 SDK 释放连接，随后清除连接注册中的密钥，并交还仍持锁的 `Profile` 供登出清理。
+
+## 操作级密码 UIAA
+
+- `matrix-sdk/src/encryption/mod.rs:1682` 的重置入口会先上传待替换的交叉签名公钥，再返回可带密码的句柄。Helper 通过 `matrix-sdk-crypto/src/machine/mod.rs` 的 `OlmMachine::reset_cross_signing` 和 `UncommittedCrossSigningReset::commit` 控制同一 `OlmMachine` 的提交顺序。实际替换请求始终携带密码。四个 SQLite store 沿用 SDK builder 的构造方式。为共享 `OlmMachine` 使用 `matrix-sdk/src/client/builder/mod.rs:544` 的 `base_client` 注入点。该入口被 SDK 标为测试用，升级 SDK 时须复核。
+- 探测删除时，空设备数组在通过 UIAA 后仍不会删除设备。探测重置时，Synapse `v1.167.0` 先为不同的公钥请求密码，再拒绝缺少 `user_id`、`usage` 和 `keys` 的无效主密钥。用探测会话完成探测请求，再向实际请求提交密码并开启独立 UIAA 会话。实际请求与探测的参数不同，须保留各自的会话边界。
+- Synapse `v1.167.0` 的 `validate_user_via_ui_auth` 在允许复用且令牌刚校验过时会忽略 `auth`。删除设备允许复用，已初始化的交叉签名重置禁止复用。严格密码部署须配置 `ui_auth.session_timeout: 0`。正超时由验真使用合成账号和空设备数组复现。

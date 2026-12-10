@@ -19,6 +19,7 @@ import (
 
 const (
 	maxIPCFrameBytes = 256 * 1024
+	maxNotifications = 128
 	ipcVersion       = "0.2.0"
 	pingMethod       = "system.ping"
 	capabilityMethod = "system.capabilities"
@@ -39,6 +40,8 @@ var (
 type HelperOptions struct {
 	RequestTimeout  time.Duration
 	ShutdownTimeout time.Duration
+	// FixtureStderr captures unsanitized diagnostic bytes for isolated tests.
+	FixtureStderr io.Writer
 }
 
 type PingResult struct {
@@ -86,27 +89,28 @@ type Helper struct {
 	stderr  *os.File
 	options HelperOptions
 
-	outbox         chan helperRequest
-	stopped        chan struct{} // Published with the first terminal IPC error.
-	done           chan struct{} // Closed after Wait and all pipe workers finish.
-	abandon        chan struct{} // Cancels any probes still pending after the drain deadline.
-	stopErr        error         // Published by stopped.
-	waitErr        error         // Published by done.
-	closeErr       error         // Published by closeOnce.
-	stopOnce       sync.Once
-	killOnce       sync.Once
-	closeOnce      sync.Once
-	processMu      sync.Mutex
-	waiting        bool // Group signaling is disabled before the only reaper enters cmd.Wait.
-	exited         bool
-	mu             sync.Mutex
-	closing        bool
-	drained        chan struct{} // Set at Close and closed when pending becomes empty.
-	id             uint64        // Largest allocated request ID, guarded by mu.
-	pending        map[uint64]chan helperReply
-	logs           helperLogRing
-	notifications  chan HelperNotification
-	onNotification func(HelperNotification)
+	outbox           chan helperRequest
+	stopped          chan struct{} // Published with the first terminal IPC error.
+	done             chan struct{} // Closed after Wait and all pipe workers finish.
+	abandon          chan struct{} // Cancels any probes still pending after the drain deadline.
+	stopErr          error         // Published by stopped.
+	waitErr          error         // Published by done.
+	closeErr         error         // Published by closeOnce.
+	stopOnce         sync.Once
+	killOnce         sync.Once
+	closeOnce        sync.Once
+	processMu        sync.Mutex
+	waiting          bool // Group signaling is disabled before the only reaper enters cmd.Wait.
+	exited           bool
+	mu               sync.Mutex
+	closing          bool
+	drained          chan struct{} // Set at Close and closed when pending becomes empty.
+	id               uint64        // Largest allocated request ID, guarded by mu.
+	pending          map[uint64]chan helperReply
+	logs             helperLogRing
+	notifications    []HelperNotification
+	notificationWake chan struct{}
+	onNotification   func(HelperNotification)
 }
 
 type helperRequest struct {
@@ -178,7 +182,7 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 		process: cmd.Process, stdin: parentEnds[0], stdout: parentEnds[1], stderr: parentEnds[2], options: opts,
 		outbox: make(chan helperRequest), stopped: make(chan struct{}), done: make(chan struct{}),
 		abandon: make(chan struct{}), pending: make(map[uint64]chan helperReply),
-		notifications: make(chan HelperNotification, 32),
+		notificationWake: make(chan struct{}, 1),
 	}
 	go h.deliverNotifications()
 	var workers sync.WaitGroup
@@ -270,13 +274,18 @@ func (h *Helper) OnNotification(handler func(HelperNotification)) {
 func (h *Helper) deliverNotifications() {
 	for {
 		select {
-		case <-h.done:
+		case <-h.stopped:
 			return
-		case notification, open := <-h.notifications:
-			if !open {
-				return
-			}
+		case <-h.notificationWake:
+		}
+		for {
 			h.mu.Lock()
+			if h.closing || len(h.notifications) == 0 {
+				h.mu.Unlock()
+				break
+			}
+			notification := h.notifications[0]
+			h.notifications = slices.Delete(h.notifications, 0, 1)
 			handler := h.onNotification
 			h.mu.Unlock()
 			if handler != nil {
@@ -284,6 +293,45 @@ func (h *Helper) deliverNotifications() {
 			}
 		}
 	}
+}
+
+func replaceableNotification(method string) bool {
+	switch method {
+	case "event.session_changed", "event.devices_changed", "event.backup_state_changed":
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Helper) queueNotification(notification HelperNotification) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing || h.onNotification == nil {
+		return true
+	}
+	select {
+	case <-h.stopped:
+		return true
+	default:
+	}
+	if replaceableNotification(notification.Method) {
+		index := slices.IndexFunc(h.notifications, func(pending HelperNotification) bool {
+			return pending.Method == notification.Method
+		})
+		if index >= 0 {
+			h.notifications = slices.Delete(h.notifications, index, index+1)
+		}
+	}
+	if len(h.notifications) == maxNotifications {
+		return false
+	}
+	h.notifications = append(h.notifications, notification)
+	select {
+	case h.notificationWake <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (h *Helper) call(ctx context.Context, method string, params, result any, written chan<- struct{}) error {
@@ -404,9 +452,6 @@ func (h *Helper) writeRequests() {
 
 func (h *Helper) readReplies(stdout *os.File) {
 	defer stdout.Close()
-	if h.notifications != nil {
-		defer close(h.notifications)
-	}
 	reader := bufio.NewReaderSize(stdout, maxIPCFrameBytes+1)
 	for {
 		frame, err := reader.ReadSlice('\n')
@@ -430,11 +475,12 @@ func (h *Helper) readReplies(stdout *os.File) {
 		reply := envelope.helperReply
 		if envelope.RawID == nil && envelope.Method != nil && strings.HasPrefix(*envelope.Method, "event.") &&
 			len(reply.Result) == 0 && reply.Error == nil {
-			select {
-			case h.notifications <- HelperNotification{Method: *envelope.Method, Params: envelope.Params}:
-				continue
-			default:
+			if !h.queueNotification(HelperNotification{Method: *envelope.Method, Params: envelope.Params}) {
+				h.stop(ErrHelperProtocol)
+				h.kill()
+				return
 			}
+			continue
 		}
 		if json.Unmarshal(envelope.RawID, &reply.ID) != nil || envelope.Method != nil || reply.ID == 0 ||
 			(len(reply.Result) == 0) == (reply.Error == nil) || (reply.Error != nil && reply.Error.Message == nil) {
@@ -465,8 +511,11 @@ func (h *Helper) readReplies(stdout *os.File) {
 
 func (h *Helper) stop(err error) {
 	h.stopOnce.Do(func() {
+		h.mu.Lock()
+		h.notifications = nil
 		h.stopErr = err
 		close(h.stopped)
+		h.mu.Unlock()
 	})
 }
 
@@ -510,6 +559,7 @@ func (h *Helper) closeReaders() {
 func (h *Helper) drainRequests() {
 	h.mu.Lock()
 	h.closing = true
+	h.notifications = nil
 	if len(h.pending) == 0 {
 		h.mu.Unlock()
 		return

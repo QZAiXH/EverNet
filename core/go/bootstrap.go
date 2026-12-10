@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 const maxBootstrapURLBytes = 8 * 1024
@@ -20,6 +22,8 @@ const maxBootstrapURLBytes = 8 * 1024
 var ErrInvalidBootstrapURL = errors.New("invalid bootstrap URL")
 
 var ErrMissingDefaultHomeserver = errors.New("missing default homeserver")
+
+var bootstrapIDNA = idna.New(idna.MapForLookup(), idna.CheckHyphens(false), idna.BidiRule())
 
 // ValidateBootstrapURL accepts HTTPS or an explicit HTTP loopback endpoint.
 func ValidateBootstrapURL(raw string) error {
@@ -66,11 +70,11 @@ func validAuthority(endpoint *url.URL) bool {
 		return err == nil && addr.Is6() && addr.Zone() == ""
 	}
 	// DNS names use ASCII labels, including the ASCII form of internationalized names.
-	host = strings.TrimSuffix(host, ".")
-	if len(host) == 0 || len(host) > 253 {
+	dns := strings.TrimSuffix(host, ".")
+	if len(dns) == 0 || len(dns) > 253 {
 		return false
 	}
-	for label := range strings.SplitSeq(host, ".") {
+	for label := range strings.SplitSeq(dns, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
@@ -80,7 +84,15 @@ func validAuthority(endpoint *url.URL) bool {
 			}
 		}
 	}
-	return true
+	last := strings.ToLower(dns[strings.LastIndexByte(dns, '.')+1:])
+	decimal := strings.Trim(last, "0123456789") == ""
+	hexadecimal := strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == ""
+	if decimal || hexadecimal {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is4()
+	}
+	canonical, err := bootstrapIDNA.ToASCII(dns)
+	return err == nil && strings.EqualFold(canonical, dns)
 }
 
 // LoadBootstrapURL reads and validates the saved URL. A missing file means unconfigured.

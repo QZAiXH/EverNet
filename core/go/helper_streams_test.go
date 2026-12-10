@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,7 +99,19 @@ func notificationsAndErrors() int {
 			if request.Params["password"] != "fixture-password" {
 				return 1
 			}
-			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","stage":"ready"}}`)
+			count := 80
+			if request.Params["burst"] == "overflow" {
+				count = 512
+			}
+			if request.Params["burst"] == "mixed" {
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":{"sequence":0}}`)
+				for sequence := 1; sequence <= 512; sequence++ {
+					fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":{"sequence":%d}}`+"\n", sequence)
+				}
+			}
+			for sequence := range count {
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","sequence":%d}}`+"\n", sequence)
+			}
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004,"message":"fixture-password"}}`+"\n", request.ID)
 		case "session.status":
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":null}`+"\n", request.ID)
@@ -108,6 +121,62 @@ func notificationsAndErrors() int {
 		}
 	}
 	return 1
+}
+
+func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
+	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "go-fixture-service")
+	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, burst := range []string{"close", "overflow"} {
+		t.Run(burst, func(t *testing.T) {
+			helper := startRustHelper(t, binary, core.HelperOptions{ShutdownTimeout: time.Second})
+			started, released, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			defer close(released)
+			unexpected := make(chan struct{}, 1)
+			helper.OnNotification(func(event core.HelperNotification) {
+				var params struct{ Sequence int }
+				if json.Unmarshal(event.Params, &params) == nil && params.Sequence == 0 {
+					close(started)
+					<-released
+					close(returned)
+				} else {
+					select {
+					case unexpected <- struct{}{}:
+					default:
+					}
+				}
+			})
+			err := helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password", "burst": burst}, nil)
+			if burst == "overflow" && !errors.Is(err, core.ErrHelperProtocol) {
+				t.Fatalf("notification overflow returned %v", err)
+			}
+			if burst == "overflow" {
+				_ = helper.Close()
+				return
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("first callback did not start")
+			}
+			if err := helper.Close(); err != nil {
+				t.Fatal(err)
+			}
+			released <- struct{}{}
+			<-returned
+			select {
+			case <-unexpected:
+				t.Fatal("queued notification ran after Close")
+			case <-time.After(50 * time.Millisecond):
+			}
+		})
+	}
 }
 
 func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T) {
@@ -121,29 +190,96 @@ func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T
 		t.Fatal(err)
 	}
 	helper := startRustHelper(t, binary, core.HelperOptions{})
-	observed := make(chan error, 1)
+	observed := make(chan error, 80)
+	sequence := 0
 	helper.OnNotification(func(event core.HelperNotification) {
-		if event.Method != "event.verification_updated" || !strings.Contains(string(event.Params), `"flowId":"test-flow"`) {
+		var params struct {
+			FlowID   string `json:"flowId"`
+			Sequence int    `json:"sequence"`
+		}
+		if event.Method != "event.verification_updated" || json.Unmarshal(event.Params, &params) != nil ||
+			params.FlowID != "test-flow" || params.Sequence != sequence {
 			observed <- errors.New("unexpected verification notification")
 			return
 		}
-		observed <- helper.Call(t.Context(), "session.status", nil, nil)
+		sequence++
+		if sequence == 1 {
+			observed <- helper.Call(t.Context(), "session.status", nil, nil)
+		} else {
+			observed <- nil
+		}
 	})
 	err = helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password"}, nil)
 	var rpc *core.HelperRPCError
 	if !errors.As(err, &rpc) || rpc.Code != -32004 || strings.Contains(err.Error(), "fixture-password") {
 		t.Fatal("business error code or redaction was lost")
 	}
-	select {
-	case callbackErr := <-observed:
-		if callbackErr != nil {
-			t.Fatal(callbackErr)
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for range 80 {
+		select {
+		case callbackErr := <-observed:
+			if callbackErr != nil {
+				t.Fatal(callbackErr)
+			}
+		case <-timeout.C:
+			t.Fatal("notification burst was not delivered")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("notification callback did not finish")
 	}
 	if err := helper.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHelperCoalescesStatusAndPreservesVerificationOrder(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
+	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "go-fixture-service")
+	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{})
+	release := make(chan struct{})
+	events := make(chan core.HelperNotification, 82)
+	first := sync.OnceFunc(func() { <-release })
+	helper.OnNotification(func(event core.HelperNotification) {
+		first()
+		events <- event
+	})
+	err = helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password", "burst": "mixed"}, nil)
+	close(release)
+	var rpc *core.HelperRPCError
+	if !errors.As(err, &rpc) || rpc.Code != -32004 {
+		t.Fatalf("status traffic blocked the response: %v", err)
+	}
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	lastStatus, nextVerification := -1, 0
+	for nextVerification < 80 {
+		select {
+		case event := <-events:
+			var params struct{ Sequence int }
+			if err := json.Unmarshal(event.Params, &params); err != nil {
+				t.Fatal(err)
+			}
+			switch event.Method {
+			case "event.session_changed":
+				lastStatus = params.Sequence
+			case "event.verification_updated":
+				if params.Sequence != nextVerification {
+					t.Fatalf("verification sequence %d, want %d", params.Sequence, nextVerification)
+				}
+				nextVerification++
+			}
+		case <-timeout.C:
+			t.Fatal("missing verification notifications")
+		}
+	}
+	if lastStatus != 512 {
+		t.Fatalf("last delivered status was %d, want 512", lastStatus)
 	}
 }
 
@@ -308,7 +444,10 @@ func TestHelperDrainsAndRedactsStderrWithoutBlockingRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	helper := startRustHelper(t, binary, core.HelperOptions{RequestTimeout: 4 * time.Second, ShutdownTimeout: 3 * time.Second})
+	var raw bytes.Buffer
+	helper := startRustHelper(t, binary, core.HelperOptions{
+		RequestTimeout: 4 * time.Second, ShutdownTimeout: 3 * time.Second, FixtureStderr: &raw,
+	})
 	if ping, err := helper.Ping(t.Context()); err != nil || !ping.Pong {
 		t.Fatalf("ping = %+v, %v", ping, err)
 	}
@@ -321,6 +460,9 @@ func TestHelperDrainsAndRedactsStderrWithoutBlockingRPC(t *testing.T) {
 	}
 	if data, err := json.Marshal(logs); err != nil || strings.Contains(string(data), "secret-token") {
 		t.Fatalf("logs leaked original input: %s, %v", data, err)
+	}
+	if count := bytes.Count(raw.Bytes(), []byte("secret-token")); count != 64+16*1024+1 {
+		t.Fatalf("raw stderr captured %d of the fixture markers", count)
 	}
 }
 

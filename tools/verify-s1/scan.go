@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +23,19 @@ type diskScan struct {
 	Databases     int `json:"nonemptySqlcipherDatabases"`
 	Sidecars      int `json:"nonemptySidecars"`
 	PlaintextHits int `json:"plaintextHits"`
+}
+
+func (s *suite) rememberRegistrationToken(token string) {
+	check(token != "", "missing synthetic registration token")
+	if len(token) >= 16 {
+		s.remember(token)
+		return
+	}
+	encoded, err := json.Marshal(token)
+	must(err, "encode short registration scan sample")
+	s.shortRegistrationToken = regexp.MustCompile(`"(?:registrationToken|registration_token|token)"\s*:\s*` + regexp.QuoteMeta(string(encoded)))
+	control := append([]byte(`{"registrationToken": `), encoded...)
+	check(s.shortRegistrationToken.Match(control), "short registration token scan positive control failed")
 }
 
 func needles(samples [][]byte) [][]byte {
@@ -50,6 +64,15 @@ func countHits(data []byte, patterns [][]byte) int {
 	return hits
 }
 
+func (result *diskScan) add(raw []byte, patterns [][]byte) {
+	if len(raw) == 0 {
+		return
+	}
+	result.Files++
+	result.Bytes += len(raw)
+	result.PlaintextHits += countHits(raw, patterns)
+}
+
 func scanTree(root string, patterns [][]byte) (diskScan, error) {
 	var result diskScan
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -63,9 +86,7 @@ func scanTree(root string, patterns [][]byte) (diskScan, error) {
 		if err != nil || len(raw) == 0 {
 			return err
 		}
-		result.Files++
-		result.Bytes += len(raw)
-		result.PlaintextHits += countHits(raw, patterns)
+		result.add(raw, patterns)
 		switch {
 		case strings.HasSuffix(path, ".sqlite3"):
 			if len(raw) < 4096 || bytes.HasPrefix(raw, []byte("SQLite format 3\x00")) {
@@ -81,10 +102,55 @@ func scanTree(root string, patterns [][]byte) (diskScan, error) {
 	return result, err
 }
 
+func (s *suite) scanStderr() diskScan {
+	patterns := needles(s.samples)
+	var result diskScan
+	for _, stream := range s.stderr {
+		s.scanDiagnosticBytes(&result, stream.Bytes(), patterns)
+	}
+	for _, name := range []string{"keychain-preflight.stderr", "keychain-reopen.stderr"} {
+		raw, err := os.ReadFile(filepath.Join(s.root, name))
+		must(err, "read raw preflight stderr")
+		s.scanDiagnosticBytes(&result, raw, patterns)
+	}
+	check(result.Files > 0 && result.PlaintextHits == 0, "raw stderr scan failed")
+	return result
+}
+
+func (s *suite) scanDiagnosticBytes(result *diskScan, raw []byte, patterns [][]byte) {
+	result.add(raw, patterns)
+	if s.shortRegistrationToken != nil {
+		result.PlaintextHits += len(s.shortRegistrationToken.FindAllIndex(raw, -1))
+	}
+}
+
+func (s *suite) scanKeychains(patterns [][]byte) diskScan {
+	var result diskScan
+	for _, name := range []string{"fixture.keychain", "control.keychain"} {
+		before := result.Files
+		for _, suffix := range []string{"", "-db"} {
+			path := filepath.Join(s.root, name+suffix)
+			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			check(err == nil && info.Mode().IsRegular(), "unexpected temporary native Keychain path")
+			raw, err := os.ReadFile(path)
+			must(err, "read temporary native Keychain")
+			result.add(raw, patterns)
+		}
+		check(result.Files > before, "missing nonempty temporary native Keychain")
+	}
+	check(result.PlaintextHits == 0, "temporary native Keychain contained sensitive plaintext")
+	return result
+}
+
 func (s *suite) bridgeDiagnostics(id account) bootstrap.Diagnostics {
 	s.profileEnvironment("a")
 	must(os.Setenv("EVERNET_CONTROL_PLANE_URL", s.control), "set isolated desktop control plane")
-	bridge, stop := bootstrap.Start(s.ctx, os.Getenv("EVERNET_VERIFY_HELPER"))
+	bridge, stop := bootstrap.StartWithHelperOptions(s.ctx, os.Getenv("EVERNET_VERIFY_HELPER"), core.HelperOptions{
+		ShutdownTimeout: 3 * time.Second, FixtureStderr: s.captureStderr(),
+	})
 	defer stop()
 	timeout := time.NewTimer(15 * time.Second)
 	defer timeout.Stop()
@@ -119,12 +185,20 @@ func (s *suite) exitEvidence(a, b *device, aID, bID account) {
 		shutdownLogged = shutdownLogged || log.Event == "shutdown"
 	}
 	check(shutdownLogged && a.helper.Reaped(), "normal Helper shutdown was not observed")
+	normalKeychains := s.scanKeychains(patterns)
 	desktop := s.bridgeDiagnostics(aID)
 	process, err := os.FindProcess(b.helper.PID())
 	must(err, "find the live Helper process")
 	must(process.Kill(), "deliver SIGKILL to the real Helper")
 	check(errors.Is(b.helper.Wait(s.ctx), core.ErrHelperExited) && b.helper.Reaped(),
 		"SIGKILL did not terminate and reap the Helper")
+	killedKeychains := s.scanKeychains(patterns)
+	var normalStderr, killedStderr diskScan
+	normalStderr.add(a.stderr.Bytes(), patterns)
+	killedStderr.add(b.stderr.Bytes(), patterns)
+	check(normalStderr.Files == 1 && killedStderr.Files == 1 &&
+		normalStderr.PlaintextHits == 0 && killedStderr.PlaintextHits == 0,
+		"exit raw Helper stderr scan failed")
 
 	diagnostics := filepath.Join(s.root, "diagnostics")
 	must(os.Mkdir(diagnostics, 0700), "create private diagnostics artifact directory")
@@ -146,7 +220,9 @@ func (s *suite) exitEvidence(a, b *device, aID, bID account) {
 	check(err == nil && diagnosticScan.Files == 3 && diagnosticScan.PlaintextHits == 0,
 		"diagnostics scan detected sensitive plaintext or missing artifacts")
 	output := fields{"diagnostics": diagnosticScan, "sampleValues": len(s.samples),
-		"sampleRepresentations": len(patterns), "positiveControl": true}
+		"sampleRepresentations": len(patterns), "positiveControl": true,
+		"normalShutdownKeychains": normalKeychains, "sigkillKeychains": killedKeychains,
+		"normalShutdownRawStderr": normalStderr, "sigkillRawStderr": killedStderr}
 	for exit, d := range map[string]*device{"normalShutdown": a, "sigkill": b} {
 		result, err := scanTree(filepath.Join(s.root, d.name), patterns)
 		check(err == nil && result.Databases >= 2 && result.PlaintextHits == 0,

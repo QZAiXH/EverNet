@@ -1,4 +1,4 @@
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Url, redirect::Policy};
@@ -13,20 +13,32 @@ pub enum NetworkError {
 }
 
 pub fn validate_homeserver_url(raw: &str) -> Result<(), NetworkError> {
-    validate_components(raw).map(|_| ())
+    parse_homeserver_url(raw).map(|_| ())
 }
 
 pub(crate) fn parse_homeserver_url(raw: &str) -> Result<Url, NetworkError> {
-    let (scheme, authority, path) = validate_components(raw)?;
-    if path.contains('\\') {
+    let (scheme, authority, host, path) = validate_components(raw)?;
+    let url = if path.contains('\\') {
         let escaped_path = path.replace('\\', "%5C");
-        return Url::parse(&format!("{scheme}://{authority}/{escaped_path}"))
-            .map_err(|_| NetworkError::InvalidHomeserverUrl);
+        Url::parse(&format!("{scheme}://{authority}/{escaped_path}"))
+    } else {
+        Url::parse(raw)
     }
-    Url::parse(raw).map_err(|_| NetworkError::InvalidHomeserverUrl)
+    .map_err(|_| NetworkError::InvalidHomeserverUrl)?;
+    if host.split('.').any(|label| {
+        label
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+    }) && url
+        .host_str()
+        .is_none_or(|canonical| !canonical.eq_ignore_ascii_case(host))
+    {
+        return Err(NetworkError::InvalidHomeserverUrl);
+    }
+    Ok(url)
 }
 
-fn validate_components(raw: &str) -> Result<(&str, &str, &str), NetworkError> {
+fn validate_components(raw: &str) -> Result<(&str, &str, &str, &str), NetworkError> {
     let invalid = NetworkError::InvalidHomeserverUrl;
     if raw.len() > 8 * 1024
         || raw.contains(['?', '#'])
@@ -61,7 +73,7 @@ fn validate_components(raw: &str) -> Result<(&str, &str, &str), NetworkError> {
         return Err(invalid);
     }
 
-    Ok((scheme, authority, path))
+    Ok((scheme, authority, host, path))
 }
 
 fn authority_host(authority: &str) -> Option<&str> {
@@ -91,6 +103,14 @@ fn authority_host(authority: &str) -> Option<&str> {
             })
         {
             return None;
+        }
+        let last = dns.rsplit('.').next()?.to_ascii_lowercase();
+        let decimal = last.bytes().all(|byte| byte.is_ascii_digit());
+        let hexadecimal = last
+            .strip_prefix("0x")
+            .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if decimal || hexadecimal {
+            host.parse::<Ipv4Addr>().ok()?;
         }
         (host, port)
     };
@@ -140,9 +160,12 @@ mod tests {
             "https://example.com",
             "https://example.com:443/control",
             "https://[2001:db8::1]/control",
+            "https://192.0.2.1",
             "http://127.0.0.1:8080/control",
             "http://LOCALHOST/control",
             "HTTPS://xn--bcher-kva.example/%E4%B8%AD",
+            "HTTPS://XN--BCHER-KVA.example/%E4%B8%AD",
+            "https://xn--fa-hia.example.",
         ] {
             assert!(validate_homeserver_url(valid).is_ok(), "{valid:?}");
         }
@@ -180,6 +203,13 @@ mod tests {
             "https://example.com/%xx",
             "https://example.com/%ff",
             "https://example.com\\another",
+            "https://matrix.123",
+            "https://192.0.2.01",
+            "https://0x7f000001",
+            "https://192.0.2.1.",
+            "https://xn--9.example",
+            "https://xn--a.example",
+            "https://xn--ab-j1t.example",
         ] {
             assert!(validate_homeserver_url(invalid).is_err(), "{invalid:?}");
         }

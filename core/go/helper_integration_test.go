@@ -94,8 +94,10 @@ func TestGoRustSubprocess(t *testing.T) {
 				fmt.Fprint(writer, `{"versions":["v1.16"]}`)
 			case "/_matrix/client/v3/register":
 				var body map[string]any
-				if request.Method != http.MethodPost || json.NewDecoder(request.Body).Decode(&body) != nil ||
-					body["inhibit_login"] != true || body["password"] != nil || body["auth"] != nil {
+				decodeErr := json.NewDecoder(request.Body).Decode(&body)
+				auth, _ := body["auth"].(map[string]any)
+				if request.Method != http.MethodPost || decodeErr != nil || body["inhibit_login"] != true ||
+					body["password"] != nil || body["username"] != nil || len(auth) != 1 || auth["session"] != "" {
 					t.Error("unexpected registration probe body")
 				}
 				writer.WriteHeader(http.StatusUnauthorized)

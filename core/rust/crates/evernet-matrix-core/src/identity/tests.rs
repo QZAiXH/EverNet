@@ -35,6 +35,14 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
             "uiaaStages": [["m.login.registration_token", "m.login.dummy"]],
         })
     );
+    server.state.lock().unwrap().accept_incomplete_probe = true;
+    let probe = rpc(
+        &mut first,
+        "auth.probe_homeserver",
+        json!({"homeserverUrl": homeserver}),
+    )
+    .await;
+    assert_eq!(probe["error"]["code"], UNSUPPORTED_AUTH.0);
     let mut credentials = json!({
         "username": "alice", "password": PASSWORD, "homeserverUrl": homeserver,
     });
@@ -60,21 +68,70 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
     assert_eq!(new_account["deviceId"], "B", "{login}");
     assert_eq!(new_account["isFirstDevice"], false);
     assert_eq!(new_account["verificationState"], "unverified");
+    assert_eq!(new_account["backupState"], "disabled");
     {
-        let state = server.state.lock().unwrap();
+        let mut state = server.state.lock().unwrap();
         assert_eq!(
             state.registrations,
-            ["", "", "", "m.login.registration_token", "m.login.dummy"]
+            [
+                "probe",
+                "probe",
+                "",
+                "",
+                "m.login.registration_token",
+                "m.login.dummy",
+            ]
         );
         assert_eq!(state.signing_uploads, 1);
         assert_eq!(state.signing_keys, first_keys);
+        state.backup = Some(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": {"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+            "version": "1", "etag": "empty", "count": 0,
+        }));
     }
+    assert_eq!(
+        rpc(&mut second, "session.status", Value::Null).await["result"]["backupState"],
+        "incomplete"
+    );
 
     first.close().await.unwrap();
+    server.state.lock().unwrap().whoami_unavailable = true;
+    let unavailable = rpc(&mut first, "auth.restore_session", Value::Null).await;
+    assert_eq!(unavailable["result"]["deviceId"], "A", "{unavailable}");
+    assert!(root.path().join("profiles/first/matrix-store").is_dir());
+    server.state.lock().unwrap().whoami_unavailable = false;
     let restored = rpc(&mut first, "auth.restore_session", Value::Null).await;
     assert_eq!(restored["result"]["deviceId"], "A", "{restored}");
     assert_eq!(restored["result"]["isFirstDevice"], true);
     assert!(root.path().join("profiles/first/matrix-store").is_dir());
+    assert!(rpc(&mut first, "devices.list", Value::Null).await["result"].is_array());
+    first.close().await.unwrap();
+    server.state.lock().unwrap().whoami_disconnected = true;
+    assert_eq!(
+        rpc(&mut first, "auth.restore_session", Value::Null).await["result"]["deviceId"],
+        "A"
+    );
+    server.state.lock().unwrap().whoami_disconnected = false;
+    server.state.lock().unwrap().soft_logout = true;
+    assert_eq!(
+        rpc(&mut first, "auth.restore_session", Value::Null).await["error"]["code"],
+        AUTH_ERROR.0
+    );
+    assert!(root.path().join("profiles/first/matrix-store").is_dir());
+    assert!(
+        first
+            .profile()
+            .unwrap()
+            .load_session(first.secrets().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    server.state.lock().unwrap().soft_logout = false;
+    assert_eq!(
+        rpc(&mut first, "auth.restore_session", Value::Null).await["result"]["deviceId"],
+        "A"
+    );
 
     assert_eq!(
         rpc(
@@ -95,6 +152,37 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
         AUTH_ERROR.0
     );
     assert!(server.state.lock().unwrap().deleted_devices.is_empty());
+    server.state.lock().unwrap().skip_delete_uiaa = true;
+    assert_eq!(
+        rpc(
+            &mut first,
+            "devices.delete",
+            json!({"deviceId": "B", "password": PASSWORD})
+        )
+        .await["error"]["code"],
+        UNSUPPORTED_AUTH.0
+    );
+    assert!(server.state.lock().unwrap().deleted_devices.is_empty());
+    {
+        let mut state = server.state.lock().unwrap();
+        state.skip_delete_uiaa = false;
+        state.cache_delete_uiaa = true;
+    }
+    assert_eq!(
+        rpc(
+            &mut first,
+            "devices.delete",
+            json!({"deviceId": "B", "password": PASSWORD})
+        )
+        .await["error"]["code"],
+        UNSUPPORTED_AUTH.0
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(state.target_deletion_auth.is_empty());
+        state.skip_delete_uiaa = false;
+        state.cache_delete_uiaa = false;
+    }
     let devices = rpc(
         &mut first,
         "devices.delete",
@@ -103,6 +191,13 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
     .await;
     assert_eq!(devices["result"].as_array().unwrap().len(), 1, "{devices}");
     assert_eq!(devices["result"][0]["deviceId"], "A");
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.deleted_devices, ["B"]);
+        assert_eq!(state.target_deletion_auth, ["m.login.password"]);
+        assert_eq!(state.login_attempts, 1);
+        assert_eq!(state.logout_attempts, 0);
+    }
 
     server.state.lock().unwrap().reject_logout = true;
     assert_eq!(
@@ -113,7 +208,15 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
         rpc(&mut first, "session.status", Value::Null).await["result"]["deviceId"],
         "A"
     );
+    server.state.lock().unwrap().soft_logout = true;
+    assert_eq!(
+        rpc(&mut first, "auth.logout", Value::Null).await["error"]["code"],
+        AUTH_ERROR.0
+    );
+    assert!(root.path().join("profiles/first/matrix-store").is_dir());
+    server.state.lock().unwrap().soft_logout = false;
     server.state.lock().unwrap().reject_logout = false;
+    server.state.lock().unwrap().revoked_logout = true;
     assert_eq!(
         rpc(&mut first, "auth.logout", Value::Null).await["result"]["loggedOut"],
         true
@@ -280,6 +383,41 @@ async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endp
         "{recovered}"
     );
     let original_identity = server.state.lock().unwrap().signing_keys.clone();
+    for challenge in [
+        json!({"flows":[{"stages":["m.login.sso"]}], "params":{}, "session":"sso"}),
+        json!({"flows":[{"stages":["m.login.password"]}], "params":{}}),
+        json!({"flows":[{"stages":["m.login.password"]}], "params":{}, "session":"done",
+               "completed":["m.login.password"]}),
+    ] {
+        server.state.lock().unwrap().password_challenge_override = Some(challenge);
+        for (method, params) in [
+            (
+                "devices.delete",
+                json!({"deviceId": "B", "password": PASSWORD}),
+            ),
+            ("recovery.reset_identity", json!({"password": PASSWORD})),
+        ] {
+            assert_eq!(
+                rpc(&mut first, method, params).await["error"]["code"],
+                UNSUPPORTED_AUTH.0
+            );
+        }
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        state.password_challenge_override = None;
+        assert!(state.target_deletion_auth.is_empty());
+        assert_eq!(state.signing_keys, original_identity);
+    }
+    server.state.lock().unwrap().skip_signing_uiaa = true;
+    let reset = rpc(
+        &mut first,
+        "recovery.reset_identity",
+        json!({"password": PASSWORD}),
+    )
+    .await;
+    assert_eq!(reset["error"]["code"], UNSUPPORTED_AUTH.0);
+    server.state.lock().unwrap().skip_signing_uiaa = false;
     let reset = rpc(
         &mut first,
         "recovery.reset_identity",
@@ -290,6 +428,7 @@ async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endp
     {
         let state = server.state.lock().unwrap();
         assert_eq!(state.signing_keys, original_identity);
+        assert_eq!(state.signing_uploads, 1);
         assert!(state.backup.is_some());
         assert!(state.account_data["m.secret_storage.default_key"]["key"].is_string());
     }
@@ -306,6 +445,9 @@ async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endp
             state.signing_keys["master_key"],
             original_identity["master_key"]
         );
+        assert_eq!(state.signing_uploads, 2);
+        assert_eq!(state.login_attempts, 1);
+        assert_eq!(state.logout_attempts, 0);
         assert!(state.backup.is_none());
         assert_eq!(
             state.account_data["m.secret_storage.default_key"],
@@ -395,6 +537,18 @@ struct FixtureState {
     sync_generation: u64,
     deleted_devices: Vec<String>,
     reject_logout: bool,
+    revoked_logout: bool,
+    skip_signing_uiaa: bool,
+    skip_delete_uiaa: bool,
+    cache_delete_uiaa: bool,
+    target_deletion_auth: Vec<String>,
+    login_attempts: usize,
+    logout_attempts: usize,
+    accept_incomplete_probe: bool,
+    whoami_unavailable: bool,
+    whoami_disconnected: bool,
+    soft_logout: bool,
+    password_challenge_override: Option<Value>,
 }
 
 struct MatrixFixture {
@@ -477,7 +631,11 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
     if path.ends_with("/sync") {
         thread::sleep(Duration::from_millis(25));
     }
-    let (status, data) = response(method, path, device, body, &mut state.lock().unwrap());
+    let mut state = state.lock().unwrap();
+    if path.ends_with("/account/whoami") && state.whoami_disconnected {
+        return;
+    }
+    let (status, data) = response(method, path, device, body, &mut state);
     let data = data.to_string();
     let _ = write!(
         stream,
@@ -502,7 +660,10 @@ fn response(
             "params": {},
         })
     };
-    let password_challenge = || json!({"session": "passwd-session", "flows":[{"stages":["m.login.password"]}], "params":{}});
+    let challenge_override = state.password_challenge_override.clone();
+    let password_challenge = || {
+        challenge_override.clone().unwrap_or_else(|| json!({"session": "passwd-session", "flows":[{"stages":["m.login.password"]}], "params":{}}))
+    };
     let not_found = || {
         (
             "404 Not Found",
@@ -516,9 +677,26 @@ fn response(
         )
     };
     let path = path.strip_prefix("/_matrix/client/v3").unwrap_or(path);
+    if path == "/login" && method == "POST" {
+        state.login_attempts += 1;
+    }
+    if path == "/logout" {
+        state.logout_attempts += 1;
+    }
+    let password_ok = body["auth"]["type"] == "m.login.password"
+        && body["auth"]["identifier"] == json!({"type": "m.id.user", "user": USER})
+        && body["auth"]["password"] == PASSWORD;
     match (method, path) {
         ("GET", "/_matrix/client/versions") => ("200 OK", json!({"versions": ["v1.16"]})),
         ("POST", "/register") => {
+            if body["auth"] == json!({"session": ""}) {
+                assert!(body.get("username").is_none() && body.get("password").is_none());
+                state.registrations.push("probe".to_owned());
+                if state.accept_incomplete_probe {
+                    return ("200 OK", json!({"user_id": USER}));
+                }
+                return ("401 Unauthorized", registration(&[]));
+            }
             let stage = body["auth"]["type"].as_str().unwrap_or_default();
             state.registrations.push(stage.to_owned());
             match stage {
@@ -538,8 +716,28 @@ fn response(
                 _ => denied(),
             }
         }
-        ("POST", "/login") if body["password"] == PASSWORD => ("200 OK", session("B")),
+        ("POST", "/login") if body["password"] == PASSWORD => {
+            if body.get("device_id").is_some() {
+                let mut altered = session("unexpected");
+                altered["well_known"] = json!({"m.homeserver":{"base_url":"http://127.0.0.1:1"}});
+                ("200 OK", altered)
+            } else {
+                ("200 OK", session("B"))
+            }
+        }
+        ("GET", "/account/whoami") | ("POST", "/logout") if state.soft_logout => (
+            "401 Unauthorized",
+            json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired","soft_logout":true}),
+        ),
+        ("GET", "/account/whoami") if state.whoami_unavailable => (
+            "503 Service Unavailable",
+            json!({"errcode":"M_UNKNOWN","error":"fixture unavailable"}),
+        ),
         ("GET", "/account/whoami") => ("200 OK", json!({"user_id": USER, "device_id":device})),
+        ("POST", "/logout") if state.revoked_logout => (
+            "401 Unauthorized",
+            json!({"errcode":"M_UNKNOWN_TOKEN","error":"revoked"}),
+        ),
         ("POST", "/logout") if !state.reject_logout => ("200 OK", json!({})),
         ("POST", "/logout") => denied(),
         ("GET", "/devices") => {
@@ -555,24 +753,32 @@ fn response(
                 .collect::<Vec<_>>();
             ("200 OK", json!({"devices": devices}))
         }
-        ("POST", "/delete_devices") if body.get("auth").is_none() => {
-            ("401 Unauthorized", password_challenge())
-        }
-        ("POST", "/delete_devices")
-            if body["auth"]["password"] == PASSWORD
-                && body["auth"]["session"] == "passwd-session"
-                && body["auth"]["type"] == "m.login.password" =>
-        {
-            state.deleted_devices.extend(
-                body["devices"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|device| device.as_str().unwrap().to_owned()),
-            );
+        ("POST", "/delete_devices") => {
+            let devices = body["devices"].as_array().unwrap();
+            if !devices.is_empty() {
+                state
+                    .target_deletion_auth
+                    .push(body["auth"]["type"].as_str().unwrap_or_default().to_owned());
+            }
+            if !state.skip_delete_uiaa {
+                if body.get("auth").is_none() {
+                    return ("401 Unauthorized", password_challenge());
+                }
+                let session_matches = if devices.is_empty() {
+                    body["auth"]["session"] == "passwd-session"
+                } else {
+                    body["auth"]["session"].is_null()
+                };
+                if !password_ok || !session_matches {
+                    return denied();
+                }
+                state.skip_delete_uiaa = state.cache_delete_uiaa;
+            }
+            state
+                .deleted_devices
+                .extend(devices.iter().map(|id| id.as_str().unwrap().to_owned()));
             ("200 OK", json!({}))
         }
-        ("POST", "/delete_devices") => denied(),
         ("GET", _) if path.ends_with("/displayname") => ("200 OK", json!({"displayname": "Alice"})),
         ("POST", "/keys/query") => {
             let mut output = json!({"device_keys": {USER: state.device_keys}, "failures":{}});
@@ -593,9 +799,15 @@ fn response(
             )
         }
         ("POST", "/keys/device_signing/upload") => {
+            let probe = body["master_key"] == json!({});
+            let session_matches = if probe {
+                body["auth"]["session"] == "passwd-session"
+            } else {
+                body["auth"]["session"].is_null()
+            };
             if state.signing_uploads > 0
-                && (body["auth"]["password"] != PASSWORD
-                    || body["auth"]["session"] != "passwd-session")
+                && !state.skip_signing_uiaa
+                && (!password_ok || !session_matches)
             {
                 let mut challenge = password_challenge();
                 if body.get("auth").is_some() {
@@ -603,6 +815,12 @@ fn response(
                     challenge["error"] = json!("incorrect fixture password");
                 }
                 return ("401 Unauthorized", challenge);
+            }
+            if probe {
+                return (
+                    "400 Bad Request",
+                    json!({"errcode":"M_INVALID_PARAM","error":"invalid master key"}),
+                );
             }
             state.signing_uploads += 1;
             state.signing_keys = body;
