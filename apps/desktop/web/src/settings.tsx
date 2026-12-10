@@ -14,7 +14,7 @@ export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
 export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions, active: boolean) {
-  const [list, setList] = useState<{ devices?: DeviceInfo[]; loadFailed: boolean }>({ loadFailed: false })
+  const [list, setList] = useState<{ devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' }>({ readStatus: 'checking' })
   const loader = useRef<{ reading: boolean; deleting: boolean; version: number; refresh?: () => void }>({
     reading: false, deleting: false, version: 0,
   })
@@ -34,10 +34,10 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
       const version = state.version
       try {
         const devices = await bridge.listDevices()
-        if (open && version === state.version) setList({ devices: devices ?? [], loadFailed: false })
+        if (open && version === state.version) setList({ devices: devices ?? [], readStatus: 'ready' })
       } catch {
         if (open && version === state.version) {
-          setList((previous) => previous.devices ? previous : { loadFailed: true })
+          setList((previous) => ({ ...previous, readStatus: 'failed' }))
         }
       } finally {
         state.reading = false
@@ -53,6 +53,7 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
       void read()
     }
     state.refresh = refresh
+    setList((previous) => ({ ...previous, readStatus: 'checking' }))
     refresh()
     return () => {
       open = false
@@ -78,7 +79,7 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
       state.version++
       try {
         const devices = await bridge.deleteDevice(deviceId, password)
-        setList({ devices: devices ?? [], loadFailed: false })
+        setList({ devices: devices ?? [], readStatus: 'ready' })
       } finally {
         state.deleting = false
         refresh()
@@ -202,14 +203,43 @@ const backupCopy = {
 function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   account: Account; busy: boolean; deviceList: ReturnType<typeof useDeviceList>; openRecovery(mode: RecoveryKeyMode): void
 }) {
-  const { devices, loadFailed, refresh, remove } = deviceList
+  const { devices, readStatus, refresh, remove } = deviceList
   const [selected, setSelected] = useState<DeviceInfo>()
   const [feedback, setFeedback] = useState('')
   const deviceHeading = useRef<HTMLHeadingElement>(null)
+  const revokeTrigger = useRef<HTMLButtonElement>(null)
+  const detachedAction = useRef<HTMLButtonElement>(null)
   const backupHeading = useId()
   const deviceHeadingId = useId()
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
   const recoveryUnavailable = busy || account.backupState === 'enabling'
+  const loadFailed = readStatus === 'failed'
+  const revokeUnavailable = busy || readStatus !== 'ready'
+  const deviceStatus = feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
+
+  const trackDeviceAction = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return
+    return () => {
+      if (button.ownerDocument.activeElement === button) detachedAction.current = button
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const action = detachedAction.current
+    detachedAction.current = null
+    if (selected) return
+    const trigger = revokeTrigger.current
+    if (trigger) {
+      revokeTrigger.current = null
+      if (trigger.isConnected) {
+        if (trigger.ownerDocument.activeElement !== trigger) trigger.focus()
+      } else {
+        deviceHeading.current?.focus()
+      }
+    } else if (action && !action.isConnected && action.ownerDocument.activeElement === action.ownerDocument.body) {
+      deviceHeading.current?.focus()
+    }
+  })
 
   return <div className="security-settings">
     <section className="security-steps" aria-labelledby={backupHeading}>
@@ -226,12 +256,10 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
     </section>
     <section className="security-steps" aria-labelledby={deviceHeadingId}>
       <h3 id={deviceHeadingId} tabIndex={-1} ref={deviceHeading}>设备</h3>
-      <p className={feedback || (!devices && !loadFailed) ? 'dialog-note' : 'sr-only'} role="status">
-        {feedback || (!devices && !loadFailed ? '正在读取设备…' : '')}
-      </p>
+      <p className={deviceStatus ? 'dialog-note' : 'sr-only'} role="status">{deviceStatus}</p>
       <p role="alert" className={loadFailed ? 'field-error' : 'sr-only'}>{loadFailed ? '暂时无法读取设备。' : ''}</p>
-      {loadFailed ? <div className="security-actions"><Button onClick={refresh}>重试读取设备</Button></div> :
-        devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+      {loadFailed ? <div className="security-actions"><Button ref={trackDeviceAction} onClick={refresh}>重试读取设备</Button></div> :
+        readStatus === 'ready' && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {!!devices?.length && <ul className="security-device-list">
         {devices.map((device) => {
           const current = device.isCurrent || device.deviceId === account.deviceId
@@ -243,9 +271,10 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
               <span className="dialog-note">{current ? '当前设备 · ' : ''}{(current ? account.verificationState === 'verified' : device.verified) ? '已验证' : '未验证'}</span>
             </div>
             {current ? <span className="dialog-note">在账号栏退出</span> :
-              <Button variant="danger" aria-disabled={busy} aria-label={`注销设备 ${name}（${device.deviceId}）`}
+              <Button ref={trackDeviceAction} variant="danger" aria-disabled={revokeUnavailable} aria-label={`注销设备 ${name}（${device.deviceId}）`}
                 onClick={(event) => {
-                  if (busy) return
+                  if (revokeUnavailable) return
+                  revokeTrigger.current = event.currentTarget
                   event.currentTarget.focus()
                   setSelected(device)
                   setFeedback('')
@@ -260,7 +289,6 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {
         await remove(selected.deviceId, password)
         setFeedback('设备已注销。')
-        requestAnimationFrame(() => deviceHeading.current?.focus({ preventScroll: true }))
       }} />}
   </div>
 }

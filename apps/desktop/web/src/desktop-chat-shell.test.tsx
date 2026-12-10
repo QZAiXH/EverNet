@@ -580,6 +580,46 @@ describe('聊天工作区', () => {
     expect(bridge.listDevices).toHaveBeenCalledTimes(5)
   }, 22_000)
 
+  it('重进安全栏时保留旧清单，读取成功后才恢复注销入口', async () => {
+    const bridge = mockBridge({ account })
+    const oldDevice = { deviceId: 'B', displayName: '旧电脑', isCurrent: false, verified: true, lastSeenTs: null }
+    const newDevice = { ...oldDevice, deviceId: 'C', displayName: '新电脑' }
+    let failRead!: () => void
+    let finishRetry!: (devices: DeviceInfo[]) => void
+    bridge.listDevices.mockResolvedValueOnce([oldDevice])
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        failRead = () => reject(new Error('synthetic list failure'))
+      }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve }))
+
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    const selectTab = (name: string) => fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0 })
+    selectTab('安全与设备')
+    await screen.findByText('旧电脑')
+    selectTab('通用')
+    selectTab('安全与设备')
+    expect(failRead).toBeTypeOf('function')
+    const oldAction = screen.getByRole('button', { name: '注销设备 旧电脑（B）' })
+    fireEvent.click(oldAction)
+    expect(screen.queryByRole('dialog', { name: '注销其他设备' })).toBeNull()
+    await act(async () => failRead())
+    const group = within(screen.getByRole('region', { name: '设备' }))
+    expect(group.getByRole('alert').textContent).toBe('暂时无法读取设备。')
+    expect(group.getByText('旧电脑')).toBeTruthy()
+    fireEvent.click(oldAction)
+    expect(screen.queryByRole('dialog', { name: '注销其他设备' })).toBeNull()
+
+    fireEvent.click(group.getByRole('button', { name: '重试读取设备' }))
+    expect(finishRetry).toBeTypeOf('function')
+    await act(async () => finishRetry([newDevice]))
+    expect(group.queryByText('暂时无法读取设备。')).toBeNull()
+    expect(group.queryByText('旧电脑')).toBeNull()
+    expect(group.queryByRole('button', { name: '重试读取设备' })).toBeNull()
+    fireEvent.click(group.getByRole('button', { name: '注销设备 新电脑（C）' }))
+    expect(await screen.findByRole('dialog', { name: '注销其他设备' })).toBeTruthy()
+  })
+
   it.each(['失败', '更新'] as const)('注销使用完整回包，随后设备重查%s', async (outcome) => {
     const current = { ...ready, account, devicesRevision: 0 }
     const bridge = mockBridge(current)
@@ -593,6 +633,7 @@ describe('聊天工作区', () => {
       .mockImplementationOnce(() => new Promise((resolve, reject) => {
         finishList = (result) => result === '失败' ? reject(new Error('synthetic list failure')) : resolve([first, newer])
       }))
+      .mockResolvedValueOnce([first, newer])
     bridge.deleteDevice.mockImplementation(async () => {
       bridge.getSnapshot.mockImplementationOnce(() => new Promise((resolve) => { finishProjection = resolve }))
       return [first, third]
@@ -610,9 +651,16 @@ describe('聊天工作区', () => {
     await act(async () => finishProjection(current))
     expect(screen.queryByText('将注销的电脑')).toBeNull()
     expect(screen.getByText(outcome === '失败' ? '刚登录的电脑' : '新名称')).toBeTruthy()
-    expect(screen.queryByText('暂时无法读取设备。')).toBeNull()
     expect(screen.queryByText('正在读取设备…')).toBeNull()
     expect(screen.getByText('设备已注销。')).toBeTruthy()
+    const group = within(screen.getByRole('region', { name: '设备' }))
+    if (outcome === '失败') {
+      expect(group.getByRole('alert').textContent).toBe('暂时无法读取设备。')
+      fireEvent.click(group.getByRole('button', { name: '重试读取设备' }))
+      await group.findByText('新名称')
+      expect(group.queryByText('刚登录的电脑')).toBeNull()
+    }
+    expect(group.queryByText('暂时无法读取设备。')).toBeNull()
   })
 
   it('首设备可以稍后设置，宿主收起提示后仍可从安全与设备设置密钥', async () => {

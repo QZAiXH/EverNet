@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { chromium } from 'playwright-core'
 import type { Browser, Locator, Page, ViewportSize } from 'playwright-core'
 import { afterAll, beforeAll, expect, it } from 'vitest'
-import type { Account, Readiness, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, DeviceInfo, Readiness, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { preferenceKey } from './theme'
 
@@ -25,6 +25,8 @@ declare global {
       setBackupState(value: Account['backupState']): void
       verificationCalls: string[]
       deletedDevices: string[]
+      holdNextDeviceRead: boolean
+      finishDeviceRead?: (result: 'keep' | 'remove' | 'fail') => void
       recoveryClaims: number
       signInCalls: number
       signUpCalls: number
@@ -140,7 +142,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
-  holdProbe?: boolean
+  holdProbe?: boolean; controlDeviceReads?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -148,7 +150,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe }) => {
+    if (options.controlDeviceReads) {
+      await page.clock.install({ time: 0 })
+      await page.clock.pauseAt(60_000)
+    }
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -188,6 +194,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         },
         verificationCalls: [],
         deletedDevices: [],
+        holdNextDeviceRead: Boolean(controlDeviceReads),
         recoveryClaims: 0,
         signInCalls: 0,
         signUpCalls: 0,
@@ -274,6 +281,17 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 window.browserFixture.recoveryClaims++
                 return 'synthetic-browser-recovery-key'
               case 'BootstrapBridge.ListDevices':
+                if (window.browserFixture.holdNextDeviceRead) {
+                  window.browserFixture.holdNextDeviceRead = false
+                  return new Promise<DeviceInfo[]>((resolve, reject) => {
+                    window.browserFixture.finishDeviceRead = (result) => {
+                      delete window.browserFixture.finishDeviceRead
+                      if (result === 'remove') devices = devices.filter((device) => device.isCurrent)
+                      if (result === 'fail') reject(new Error('Synthetic device read failure'))
+                      else resolve(devices.slice())
+                    }
+                  })
+                }
                 return devices.slice()
               case 'BootstrapBridge.RecoverWithKey':
                 throw new Error('Fixture recovery key rejected')
@@ -294,7 +312,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
-      holdProbe: options.holdProbe,
+      holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -340,6 +358,125 @@ async function expectClosed(dialog: Locator, trigger: Locator) {
   await dialog.waitFor({ state: 'detached' })
   await expectFocus(trigger)
 }
+
+async function openDeviceSettings(page: Page) {
+  await page.getByRole('button', { name: '设置' }).press('Enter')
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  await settings.getByRole('tab', { name: '通用' }).press('ArrowDown')
+  await page.clock.runFor(1)
+  await expectFocus(settings.getByRole('tab', { name: '账号' }))
+  await settings.getByRole('tab', { name: '账号' }).press('ArrowDown')
+  await page.clock.runFor(1)
+  await expectFocus(settings.getByRole('tab', { name: '安全与设备' }))
+  return settings
+}
+
+async function finishDeviceRead(page: Page, result: 'keep' | 'remove' | 'fail') {
+  await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.finishDeviceRead))).toBe(true)
+  await page.evaluate((outcome) => window.browserFixture.finishDeviceRead!(outcome), result)
+}
+
+async function startDevicePoll(page: Page) {
+  await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+  await page.clock.runFor(5000)
+}
+
+it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试后才允许注销', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const settings = await openDeviceSettings(page)
+    await finishDeviceRead(page, 'keep')
+    const group = settings.getByRole('region', { name: '设备' })
+    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    await revoke.waitFor()
+    await settings.getByRole('tab', { name: '安全与设备' }).press('ArrowUp')
+    await page.clock.runFor(1)
+    await group.waitFor({ state: 'detached' })
+    await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    await settings.getByRole('tab', { name: '账号' }).press('ArrowDown')
+    await page.clock.runFor(1)
+    await finishDeviceRead(page, 'fail')
+    await group.getByRole('alert').filter({ hasText: '暂时无法读取设备。' }).waitFor()
+    expect(await revoke.getAttribute('aria-disabled')).toBe('true')
+    await revoke.press('Enter')
+    const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
+    expect(await confirmation.count()).toBe(0)
+    await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    await group.getByRole('button', { name: '重试读取设备' }).press('Enter')
+    await finishDeviceRead(page, 'keep')
+    await expectFocus(group.getByRole('heading', { name: '设备' }))
+    await revoke.press('Enter')
+    await confirmation.waitFor()
+  }, { controlDeviceReads: true })
+})
+
+it.each(['手动重试', '自动轮询', '移出设备分组'] as const)('320px 设备读取恢复时处理重试焦点：%s', async (scenario) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const settings = await openDeviceSettings(page)
+    const group = settings.getByRole('region', { name: '设备' })
+    await finishDeviceRead(page, 'fail')
+    await group.getByRole('alert').filter({ hasText: '暂时无法读取设备。' }).waitFor()
+    const retry = group.getByRole('button', { name: '重试读取设备' })
+    await retry.focus()
+    await expectFocus(retry)
+    if (scenario === '自动轮询') {
+      await startDevicePoll(page)
+    } else {
+      await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+      await page.keyboard.press('Enter')
+    }
+    await expectFocus(retry)
+    const outside = settings.getByRole('button', { name: '设置恢复密钥' })
+    if (scenario === '移出设备分组') {
+      await page.keyboard.press('Shift+Tab')
+      await expectFocus(outside)
+    }
+    await finishDeviceRead(page, 'keep')
+    await retry.waitFor({ state: 'detached' })
+    await expectFocus(scenario === '移出设备分组' ? outside : group.getByRole('heading', { name: '设备' }))
+  }, { controlDeviceReads: true })
+})
+
+it('320px 定时刷新移除聚焦的设备操作后聚焦设备分组', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const settings = await openDeviceSettings(page)
+    await finishDeviceRead(page, 'keep')
+    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    await revoke.focus()
+    await expectFocus(revoke)
+    await startDevicePoll(page)
+    await finishDeviceRead(page, 'remove')
+    await revoke.waitFor({ state: 'detached' })
+    await expectFocus(settings.getByRole('heading', { name: '设备', exact: true }))
+  }, { controlDeviceReads: true })
+})
+
+it.each([
+  ['取消', 'keep'], ['取消', 'remove'], ['Escape', 'keep'], ['Escape', 'remove'],
+] as const)('320px 注销对话框经 %s 关闭后归还焦点（%s）', async (dismiss, outcome) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    const settings = await openDeviceSettings(page)
+    await finishDeviceRead(page, 'keep')
+    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    await revoke.press('Enter')
+    const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
+    const cancel = confirmation.getByRole('button', { name: '取消', exact: true })
+    await expectFocus(cancel)
+    if (dismiss === 'Escape') {
+      await page.keyboard.press('Tab')
+      await page.keyboard.press('Enter')
+    }
+    const active = await confirmation.evaluate((element) => element.contains(document.activeElement))
+    expect(active).toBe(true)
+    await startDevicePoll(page)
+    await finishDeviceRead(page, outcome)
+    if (outcome === 'remove') await settings.locator('[data-device-id="OTHER"]').waitFor({ state: 'detached' })
+    expect(await confirmation.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    if (dismiss === 'Escape') await page.keyboard.press('Escape')
+    else await page.keyboard.press('Enter')
+    await expectClosed(confirmation, outcome === 'keep' ? revoke : settings.getByRole('heading', { name: '设备', exact: true }))
+    expect(await settings.evaluate((element) => element.matches(':modal'))).toBe(true)
+  }, { controlDeviceReads: true })
+})
 
 async function clickBackdrop(page: Page, dialog: Locator) {
   const point = { x: 5, y: 5 }
