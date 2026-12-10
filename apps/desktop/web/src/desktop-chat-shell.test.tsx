@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, BootstrapBridge, DeviceInfo, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { App } from './app'
+import { AuthScreen } from './auth'
 import { readTheme } from './theme'
 
 const recommended = 'https://matrix.example'
@@ -238,6 +239,71 @@ describe('独立登录页', () => {
     expect(token.value).toBe('')
     expect(JSON.stringify(localStorage)).not.toMatch(/fixture-password|fixture-join-token/)
     expect(screen.queryByRole('navigation')).toBeNull()
+  })
+
+  it('宿主拒绝令牌注册后清空凭据，并向两项输入关联同一原因', async () => {
+    const bridge = mockBridge({ homeserver: { ...ready.homeserver, registrationMode: 'token' } })
+    let rejectRegistration!: () => void
+    bridge.signUpWithToken.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectRegistration = () => reject(new Error('fixture-password fixture-join-token'))
+    }))
+    render(<App bridge={bridge} />)
+    await screen.findByText('服务已就绪')
+    click('创建新账号')
+    const password = screen.getByLabelText<HTMLInputElement>('密码')
+    const token = screen.getByLabelText<HTMLInputElement>('注册令牌')
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'user' } })
+    fireEvent.change(password, { target: { value: 'fixture-password' } })
+    fireEvent.change(token, { target: { value: 'fixture-join-token' } })
+    click('创建并登录')
+    expect(password.value).toBe('')
+    expect(token.value).toBe('')
+    await act(async () => rejectRegistration())
+    const reason = screen.getByText(/^暂时无法创建账号/)
+    expect(reason.textContent).not.toMatch(/fixture-password|fixture-join-token/)
+    expect(reason.id).toBeTruthy()
+    expect(password.getAttribute('aria-describedby')).toBe(reason.id)
+    expect(token.getAttribute('aria-describedby')).toBe(reason.id)
+    expect(document.activeElement).toBe(password)
+    expect(JSON.stringify(localStorage)).not.toMatch(/fixture-password|fixture-join-token/)
+
+    click('创建并登录')
+    expect(password.getAttribute('aria-invalid')).toBe('true')
+    expect(token.getAttribute('aria-invalid')).toBe('true')
+    expect(document.getElementById(password.getAttribute('aria-describedby')!)?.textContent).toBe('请输入密码')
+    expect(document.getElementById(token.getAttribute('aria-describedby')!)?.textContent).toBe('请输入注册令牌')
+    expect(bridge.signUpWithToken).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['更换用户名', '切到登录', '更换服务', '卸载表单'] as const)('旧注册回包不影响当前焦点：%s', async (scenario) => {
+    let rejectRegistration!: () => void
+    const props = {
+      connection: 'online' as const, invalidConfig: false, serverConfigInvalid: false, sessionReady: true, busy: false,
+      homeserver: { ...ready.homeserver, registrationMode: 'token' as const },
+      switchTheme: vi.fn(), retry: vi.fn(), probeRegistration: vi.fn(), changeHomeserver: vi.fn(),
+      authenticate: vi.fn(() => new Promise<void>((_, reject) => {
+        rejectRegistration = () => reject(new Error('synthetic registration failure'))
+      })),
+    }
+    const renderAuth = render(<AuthScreen {...props} />)
+    click('创建新账号')
+    const username = screen.getByLabelText('用户名')
+    fireEvent.change(username, { target: { value: 'original-user' } })
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'fixture-password' } })
+    fireEvent.change(screen.getByLabelText('注册令牌'), { target: { value: 'fixture-join-token' } })
+    click('创建并登录')
+    expect(props.authenticate).toHaveBeenCalledTimes(1)
+    if (scenario === '更换用户名') fireEvent.change(username, { target: { value: 'next-user' } })
+    if (scenario === '切到登录') click('已有账号？去登录')
+    if (scenario === '更换服务') {
+      renderAuth.rerender(<AuthScreen {...props} homeserver={{ ...props.homeserver, effectiveUrl: 'https://other.example' }} />)
+    }
+    if (scenario === '卸载表单') renderAuth.rerender(<button>新的界面</button>)
+    const current = scenario === '卸载表单' ? screen.getByRole('button', { name: '新的界面' }) : screen.getByLabelText('用户名')
+    current.focus()
+    await act(async () => rejectRegistration())
+    expect(screen.queryByText(/^暂时无法创建账号/)).toBeNull()
+    expect(document.activeElement).toBe(current)
   })
 
   it('在保存自选服务后探测当前目标，失败或关闭注册时隐藏凭据字段', async () => {
@@ -585,10 +651,14 @@ describe('聊天工作区', () => {
     const oldDevice = { deviceId: 'B', displayName: '旧电脑', isCurrent: false, verified: true, lastSeenTs: null }
     const newDevice = { ...oldDevice, deviceId: 'C', displayName: '新电脑' }
     let failRead!: () => void
+    let failRetry!: () => void
     let finishRetry!: (devices: DeviceInfo[]) => void
     bridge.listDevices.mockResolvedValueOnce([oldDevice])
       .mockImplementationOnce(() => new Promise((_, reject) => {
         failRead = () => reject(new Error('synthetic list failure'))
+      }))
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        failRetry = () => reject(new Error('synthetic retry failure'))
       }))
       .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve }))
 
@@ -610,7 +680,21 @@ describe('聊天工作区', () => {
     fireEvent.click(oldAction)
     expect(screen.queryByRole('dialog', { name: '注销其他设备' })).toBeNull()
 
-    fireEvent.click(group.getByRole('button', { name: '重试读取设备' }))
+    const retry = group.getByRole('button', { name: '重试读取设备' })
+    retry.focus()
+    fireEvent.click(retry)
+    expect(group.getByRole('status').textContent).toBe('正在重试读取设备…')
+    expect(group.getByRole('alert').textContent).toBe('')
+    expect(retry.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(retry)
+    fireEvent.click(retry)
+    await act(async () => failRetry())
+    expect(bridge.listDevices).toHaveBeenCalledTimes(3)
+    expect(group.getByRole('status').textContent).toBe('')
+    expect(group.getByRole('alert').textContent).toBe('暂时无法读取设备。')
+    expect(retry.getAttribute('aria-disabled')).toBe('false')
+    expect(document.activeElement).toBe(retry)
+    fireEvent.click(retry)
     expect(finishRetry).toBeTypeOf('function')
     await act(async () => finishRetry([newDevice]))
     expect(group.queryByText('暂时无法读取设备。')).toBeNull()

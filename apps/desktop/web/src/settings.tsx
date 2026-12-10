@@ -14,8 +14,8 @@ export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
 export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions, active: boolean) {
-  const [list, setList] = useState<{ devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' }>({ readStatus: 'checking' })
-  const loader = useRef<{ reading: boolean; deleting: boolean; version: number; refresh?: () => void }>({
+  const [list, setList] = useState<{ devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' | 'retrying' }>({ readStatus: 'checking' })
+  const loader = useRef<{ reading: boolean; deleting: boolean; version: number; refresh?: () => void; retry?: () => void }>({
     reading: false, deleting: false, version: 0,
   })
   const lastRevision = useRef(devicesRevision)
@@ -53,12 +53,17 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
       void read()
     }
     state.refresh = refresh
+    state.retry = () => {
+      setList((previous) => ({ ...previous, readStatus: 'retrying' }))
+      if (!state.reading) refresh()
+    }
     setList((previous) => ({ ...previous, readStatus: 'checking' }))
     refresh()
     return () => {
       open = false
       clearTimeout(timer)
       state.refresh = undefined
+      state.retry = undefined
     }
   }, [active, bridge])
 
@@ -67,10 +72,6 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
     lastRevision.current = devicesRevision
     loader.current.refresh?.()
   }, [devicesRevision])
-
-  function refresh() {
-    loader.current.refresh?.()
-  }
 
   async function remove(deviceId: string, password: string) {
     await run(async () => {
@@ -82,12 +83,12 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
         setList({ devices: devices ?? [], readStatus: 'ready' })
       } finally {
         state.deleting = false
-        refresh()
+        state.refresh?.()
       }
     })
   }
 
-  return { ...list, refresh, remove }
+  return { ...list, retry: () => loader.current.retry?.(), remove }
 }
 
 export function Settings({ account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
@@ -203,7 +204,7 @@ const backupCopy = {
 function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   account: Account; busy: boolean; deviceList: ReturnType<typeof useDeviceList>; openRecovery(mode: RecoveryKeyMode): void
 }) {
-  const { devices, readStatus, refresh, remove } = deviceList
+  const { devices, readStatus, retry, remove } = deviceList
   const [selected, setSelected] = useState<DeviceInfo>()
   const [feedback, setFeedback] = useState('')
   const deviceHeading = useRef<HTMLHeadingElement>(null)
@@ -214,8 +215,9 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
   const recoveryUnavailable = busy || account.backupState === 'enabling'
   const loadFailed = readStatus === 'failed'
+  const retrying = readStatus === 'retrying'
   const revokeUnavailable = busy || readStatus !== 'ready'
-  const deviceStatus = feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
+  const deviceStatus = retrying ? '正在重试读取设备…' : feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
 
   const trackDeviceAction = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return
@@ -258,7 +260,9 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
       <h3 id={deviceHeadingId} tabIndex={-1} ref={deviceHeading}>设备</h3>
       <p className={deviceStatus ? 'dialog-note' : 'sr-only'} role="status">{deviceStatus}</p>
       <p role="alert" className={loadFailed ? 'field-error' : 'sr-only'}>{loadFailed ? '暂时无法读取设备。' : ''}</p>
-      {loadFailed ? <div className="security-actions"><Button ref={trackDeviceAction} onClick={refresh}>重试读取设备</Button></div> :
+      {loadFailed || retrying ? <div className="security-actions">
+        <Button ref={trackDeviceAction} aria-disabled={retrying} onClick={() => { if (!retrying) retry() }}>重试读取设备</Button>
+      </div> :
         readStatus === 'ready' && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {!!devices?.length && <ul className="security-device-list">
         {devices.map((device) => {

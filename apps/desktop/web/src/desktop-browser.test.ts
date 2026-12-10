@@ -25,12 +25,14 @@ declare global {
       setBackupState(value: Account['backupState']): void
       verificationCalls: string[]
       deletedDevices: string[]
+      deviceReads: number
       holdNextDeviceRead: boolean
       finishDeviceRead?: (result: 'keep' | 'remove' | 'fail') => void
       recoveryClaims: number
       signInCalls: number
       signUpCalls: number
       tokenSignUpCalls: number
+      rejectTokenSignUp?: () => void
       probes: string[]
       finishProbe?: () => void
       retryCalls: number
@@ -142,7 +144,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
-  holdProbe?: boolean; controlDeviceReads?: boolean
+  holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -154,7 +156,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -194,6 +196,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         },
         verificationCalls: [],
         deletedDevices: [],
+        deviceReads: 0,
         holdNextDeviceRead: Boolean(controlDeviceReads),
         recoveryClaims: 0,
         signInCalls: 0,
@@ -244,6 +247,9 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 if (args.join('|') !== `${snapshot.homeserver.effectiveUrl}|browser-fixture|fixture-password|browser-fixture|fixture-token`) {
                   throw new Error('Unexpected token registration input')
                 }
+                if (holdTokenSignUp) await new Promise<never>((_, reject) => {
+                  window.browserFixture.rejectTokenSignUp = () => reject(new Error('fixture-password fixture-token'))
+                })
                 snapshot.account = { ...account, verificationState: 'unverified' }
                 return snapshot.account
               case 'BootstrapBridge.GetSanitizedDiagnostics':
@@ -281,6 +287,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 window.browserFixture.recoveryClaims++
                 return 'synthetic-browser-recovery-key'
               case 'BootstrapBridge.ListDevices':
+                window.browserFixture.deviceReads++
                 if (window.browserFixture.holdNextDeviceRead) {
                   window.browserFixture.holdNextDeviceRead = false
                   return new Promise<DeviceInfo[]>((resolve, reject) => {
@@ -312,7 +319,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
-      holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads,
+      holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -406,6 +413,45 @@ it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试�
     await expectFocus(group.getByRole('heading', { name: '设备' }))
     await revoke.press('Enter')
     await confirmation.waitFor()
+  }, { controlDeviceReads: true })
+})
+
+it.each(['light', 'dark'] as const)('320px %s 主题的手动设备重试播报进度和再次失败，禁用重复键盘激活', async (theme) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.emulateMedia({ colorScheme: theme })
+    const settings = await openDeviceSettings(page)
+    const group = settings.getByRole('region', { name: '设备' })
+    const status = group.getByRole('status')
+    const alert = group.getByRole('alert')
+    const retry = group.getByRole('button', { name: '重试读取设备' })
+    await finishDeviceRead(page, 'fail')
+    await retry.focus()
+    expect(await alert.textContent()).toBe('暂时无法读取设备。')
+    await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    await page.keyboard.press('Space')
+    await expect.poll(() => page.evaluate(() => window.browserFixture.deviceReads)).toBe(2)
+    await expectFocus(retry)
+    expect.soft(await status.textContent()).toBe('正在重试读取设备…')
+    expect.soft(await alert.textContent()).toBe('')
+    expect.soft(await retry.isDisabled()).toBe(true)
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Space')
+    await finishDeviceRead(page, 'fail')
+    await page.clock.runFor(20)
+    expect(await page.evaluate(() => window.browserFixture.deviceReads)).toBe(2)
+    expect(await status.textContent()).toBe('')
+    expect(await alert.textContent()).toBe('暂时无法读取设备。')
+    expect(await retry.isEnabled()).toBe(true)
+    await expectFocus(retry)
+    await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
+    await page.keyboard.press('Enter')
+    await finishDeviceRead(page, 'keep')
+    await expectFocus(group.getByRole('heading', { name: '设备' }))
+    expect(await retry.count()).toBe(0)
+    expect(await alert.textContent()).toBe('')
+    expect(await group.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await page.keyboard.press('Tab')
+    await expectFocus(group.getByRole('button', { name: /注销设备.*OTHER/ }))
   }, { controlDeviceReads: true })
 })
 
@@ -637,6 +683,34 @@ it('320px 登录页在默认服务异常时可保存自选，按当前探测显�
     expect(await page.getByLabel('注册令牌').count()).toBe(0)
     expect(await page.getByRole('navigation', { name: '空间导航' }).count()).toBe(0)
   }, { loggedOut: true, missingDefault: true, readiness: { service: 'error', serverConfigInvalid: true }, recoverOnRetry: true })
+})
+
+it('320px 键盘提交令牌注册，宿主拒绝后恢复密码焦点与凭据描述', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.getByRole('button', { name: '创建新账号' }).press('Enter')
+    await page.getByLabel('用户名').fill('browser-fixture')
+    const password = page.getByLabel('密码', { exact: true })
+    const token = page.getByLabel('注册令牌')
+    await password.fill('fixture-password')
+    await token.fill('fixture-token')
+    await page.keyboard.press('Tab')
+    await expectFocus(page.getByRole('button', { name: '创建并登录' }))
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.rejectTokenSignUp))).toBe(true)
+    expect(await password.inputValue()).toBe('')
+    expect(await token.inputValue()).toBe('')
+    await page.evaluate(() => window.browserFixture.rejectTokenSignUp!())
+    const reason = page.getByText(/^暂时无法创建账号/)
+    await reason.waitFor()
+    expect(await password.getAttribute('aria-describedby')).toBeTruthy()
+    expect(await password.getAttribute('aria-describedby')).toBe(await reason.getAttribute('id'))
+    expect(await token.getAttribute('aria-describedby')).toBe(await reason.getAttribute('id'))
+    expect(await reason.textContent()).toContain('重新输入密码和注册令牌')
+    await expectFocus(password)
+    await page.keyboard.press('Tab')
+    await expectFocus(token)
+    expect(await page.evaluate(() => document.body.textContent + JSON.stringify(localStorage))).not.toMatch(/fixture-password|fixture-token/)
+  }, { loggedOut: true, registrationMode: 'token', holdTokenSignUp: true })
 })
 
 it('Chromium 恢复期间保持门禁，设备验证通过后挂载工作区，会话撤销后卸载', async () => {

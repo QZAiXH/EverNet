@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, Ref } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
 import type { Account, ConnectionState, Homeserver, VerificationState } from '@evernet/shared-ts'
@@ -132,8 +132,18 @@ function AuthForm({ mode, canSubmit, homeserver, authenticate, usernameInput }: 
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState('')
   const [pending, setPending] = useState(false)
+  const formRef = useRef<HTMLFormElement>(null)
+  const accountRevision = useRef(0)
   const submitting = useRef(false)
+  const failureId = useId()
+  const credentialDescription = mode === 'token' && failure ? failureId : undefined
   const signup = mode !== 'login'
+
+  useLayoutEffect(() => {
+    if (!credentialDescription || !formRef.current) return
+    const credentials = formRef.current.querySelectorAll<HTMLInputElement>('input[type="password"]')
+    Array.from(credentials).find((input) => input.name === 'token' ? !input.value.trim() : !input.value)?.focus()
+  }, [credentialDescription])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -157,33 +167,43 @@ function AuthForm({ mode, canSubmit, homeserver, authenticate, usernameInput }: 
       return
     }
     for (const input of form.querySelectorAll<HTMLInputElement>('input[type="password"]')) input.value = ''
+    const submittedAccount = accountRevision.current
     submitting.current = true
     setPending(true)
     try {
       await authenticate(mode, username, password, displayName, token, homeserver)
     } catch {
-      setFailure(signup ? '暂时无法创建账号，请检查填写的信息后重试。' : '暂时无法登录，请检查填写的信息后重试。')
+      if (formRef.current !== form) return
+      if (mode === 'token') {
+        if (submittedAccount !== accountRevision.current) return
+        setFailure('暂时无法创建账号，请检查填写的信息，重新输入密码和注册令牌后重试。')
+      } else {
+        setFailure(signup ? '暂时无法创建账号，请检查填写的信息后重试。' : '暂时无法登录，请检查填写的信息后重试。')
+      }
     } finally {
       submitting.current = false
-      setPending(false)
+      if (formRef.current === form) setPending(false)
     }
   }
 
   function clearError(name: string) {
+    if (name === 'username') accountRevision.current++
     setErrors((previous) => ({ ...previous, [name]: '' }))
     setFailure('')
   }
 
-  return <form aria-labelledby="welcome-heading" method="post" noValidate onSubmit={submit} onKeyDown={submitOnEnter}>
-    <p className={failure ? 'inline-alert' : 'sr-only'} aria-live="polite">{failure}</p>
+  return <form ref={formRef} aria-labelledby="welcome-heading" method="post" noValidate onSubmit={submit} onKeyDown={submitOnEnter}>
+    <p id={failureId} className={failure ? 'inline-alert' : 'sr-only'} aria-live="polite">{failure}</p>
     <div data-slot="field-group">
       <Field ref={usernameInput} label="用户名" name="username" autoComplete="username" placeholder="输入你的用户名"
         required maxLength={64} autoCapitalize="none" autoCorrect="off" spellCheck={false} error={errors.username} onChange={() => clearError('username')} />
       {signup && <Field label="显示名称（选填）" name="displayName" autoComplete="name" placeholder="输入显示名称" maxLength={64} />}
       <Field label="密码" name="password" type="password" autoComplete={signup ? 'new-password' : 'current-password'}
-        placeholder="输入密码" required maxLength={1024} error={errors.password} onChange={() => clearError('password')} />
+        placeholder="输入密码" required maxLength={1024} error={errors.password}
+        aria-describedby={credentialDescription} onChange={() => clearError('password')} />
       {mode === 'token' && <Field label="注册令牌" name="token" type="password" autoComplete="off" required maxLength={4096}
-        autoCapitalize="none" autoCorrect="off" spellCheck={false} error={errors.token} onChange={() => clearError('token')} />}
+        autoCapitalize="none" autoCorrect="off" spellCheck={false} error={errors.token}
+        aria-describedby={credentialDescription} onChange={() => clearError('token')} />}
     </div>
     <Button type="submit" variant="primary" aria-disabled={!canSubmit || pending}>
       {pending ? (signup ? '正在创建账号…' : '正在登录…') : signup ? '创建并登录' : '登录'}
