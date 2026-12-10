@@ -209,6 +209,28 @@ impl Profile {
         store.delete_secret(&self.session_account())
     }
 
+    pub(crate) fn logout_pending(&self) -> io::Result<bool> {
+        match self.directory.join(".logout-pending").symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn mark_logout_pending(&self) -> io::Result<()> {
+        if !self.logout_pending()? {
+            let pending = NamedTempFile::new_in(&self.directory)?;
+            pending.as_file().sync_all()?;
+            pending
+                .persist(self.directory.join(".logout-pending"))
+                .map_err(|error| error.error)?;
+        }
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+
     pub(crate) fn clear(&self, store: &dyn SecretStore) -> Result<(), ProfileError> {
         match fs::remove_dir_all(self.store_directory()) {
             Ok(()) => {}
@@ -217,11 +239,16 @@ impl Profile {
         }
         store.delete_secret(&format!("profile:{}:db-key", self.id))?;
         self.delete_session(store)?;
-        match fs::remove_file(self.directory.join("profile-meta.json")) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+        for name in ["profile-meta.json", ".logout-pending"] {
+            match fs::remove_file(self.directory.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
     }
 
     fn session_account(&self) -> String {

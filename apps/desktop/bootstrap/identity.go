@@ -14,6 +14,8 @@ import (
 
 const identityTimeout = 60 * time.Second
 
+var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
+
 type matrixCaller interface {
 	Call(context.Context, string, any, any) error
 }
@@ -192,7 +194,9 @@ func (b *BootstrapBridge) authenticate(method, username, password, displayName, 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.setAccountLocked(&account)
+	if !b.setAccountLocked(&account) {
+		return Account{}, errMatrixSessionEnded
+	}
 	return account.Account, nil
 }
 
@@ -259,12 +263,18 @@ func (b *BootstrapBridge) CancelVerification(flowID string) (VerificationState, 
 func (b *BootstrapBridge) updateVerification(method string, params any) (VerificationState, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
+	b.mu.Lock()
+	generation := b.generation
+	b.mu.Unlock()
 	var state VerificationState
 	if err := b.callMatrix(method, params, &state); err != nil {
 		return VerificationState{}, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.account == nil || b.generation != generation {
+		return VerificationState{}, errMatrixSessionEnded
+	}
 	b.setVerificationLocked(state)
 	return state, nil
 }
@@ -323,7 +333,9 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.setAccountLocked(&account)
+	if !b.setAccountLocked(&account) {
+		return Account{}, errMatrixSessionEnded
+	}
 	account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 	return account.Account, nil
 }
@@ -343,7 +355,10 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	return matrix.Call(ctx, method, params, result)
 }
 
-func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) {
+func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
+	if account != nil && b.endedGeneration != 0 && account.Generation <= b.endedGeneration {
+		return false
+	}
 	if account == nil || b.account == nil || b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID {
 		b.promptDismissed = false
 		b.verification = nil
@@ -356,21 +371,38 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) {
 		b.account = &account.Account
 		b.generation = account.Generation
 	}
+	return true
 }
 
 func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.HelperNotification) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.matrix != source || b.account == nil {
+	if b.matrix != source {
+		return
+	}
+	if event.Method == "event.session_changed" {
+		var state struct {
+			matrixAccount
+			LoggedOut bool `json:"loggedOut"`
+		}
+		if json.Unmarshal(event.Params, &state) != nil {
+			return
+		}
+		if state.LoggedOut && state.Generation != 0 {
+			b.endedGeneration = max(b.endedGeneration, state.Generation)
+			if b.generation == state.Generation {
+				b.setAccountLocked(nil)
+			}
+		} else if b.account != nil && state.Generation == b.generation &&
+			state.DeviceID == b.account.DeviceID && state.MXID == b.account.MXID {
+			b.setAccountLocked(&state.matrixAccount)
+		}
+		return
+	}
+	if b.account == nil {
 		return
 	}
 	switch event.Method {
-	case "event.session_changed":
-		var account matrixAccount
-		if json.Unmarshal(event.Params, &account) == nil && account.Generation == b.generation &&
-			account.DeviceID == b.account.DeviceID && account.MXID == b.account.MXID {
-			b.setAccountLocked(&account)
-		}
 	case "event.verification_updated":
 		var state struct {
 			VerificationState

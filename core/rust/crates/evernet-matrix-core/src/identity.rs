@@ -22,6 +22,7 @@ use matrix_sdk::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -56,7 +57,14 @@ pub struct MatrixService {
     runtime: SessionRuntime,
     reveal: recovery::OneTimeRecoverySlot,
     verification: verification::Flows,
-    pending_logout: bool,
+    revocations: (mpsc::UnboundedSender<u64>, mpsc::UnboundedReceiver<u64>),
+    logout: LogoutState,
+}
+
+enum LogoutState {
+    Idle,
+    Pending(Instant),
+    Complete,
 }
 
 #[derive(Serialize)]
@@ -117,17 +125,54 @@ impl MatrixService {
             runtime: SessionRuntime::default(),
             reveal: recovery::OneTimeRecoverySlot::default(),
             verification: verification::Flows::default(),
-            pending_logout: false,
+            revocations: mpsc::unbounded_channel(),
+            logout: LogoutState::Idle,
         }
     }
 
     pub async fn close(&mut self) -> Result<(), (i32, &'static str)> {
-        self.reveal.clear().await;
         let stopped = self.runtime.shutdown().await.map_err(|_| CRYPTO_ERROR);
+        while let Ok(generation) = self.revocations.1.try_recv() {
+            if self.is_current_generation(generation) {
+                return stopped.and(self.clean_logged_out_profile().await);
+            }
+        }
+        if matches!(self.logout, LogoutState::Pending(_)) {
+            return stopped.and(self.clean_logged_out_profile().await);
+        }
+        self.reveal.clear().await;
         self.verification.clear().await;
         self.account = None;
         let closed = self.release_storage().await.map(|_| ());
         stopped.and(closed)
+    }
+
+    pub async fn wait_for_session_cleanup(&mut self) -> Option<u64> {
+        if let LogoutState::Pending(retry_at) = self.logout {
+            tokio::time::sleep_until(retry_at).await;
+            None
+        } else {
+            self.revocations.1.recv().await
+        }
+    }
+
+    pub async fn handle_session_cleanup(
+        &mut self,
+        generation: Option<u64>,
+    ) -> Result<(), RpcError> {
+        match generation {
+            Some(generation) if self.is_current_generation(generation) => self.end_session().await,
+            None if matches!(self.logout, LogoutState::Pending(_)) => {
+                self.clean_logged_out_profile().await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.session_generation == generation)
     }
 
     async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
@@ -206,6 +251,7 @@ impl MatrixService {
         let meta = client.session_meta().ok_or(NO_SESSION)?;
         let mxid = meta.user_id.clone();
         let generation = self.runtime.start().await.map_err(|_| CRYPTO_ERROR)?;
+        self.logout = LogoutState::Idle;
         let account = Arc::new(AccountIdentity {
             mxid: mxid.to_string(),
             device_id: meta.device_id.to_string(),
@@ -233,15 +279,21 @@ impl MatrixService {
                 .project(self.events.clone(), generation),
         );
         self.runtime.spawn(generation, self.reveal.clone().expire());
+        let revoked = self.revocations.0.clone();
         self.runtime.spawn(generation, async move {
             let _ = client
-                .sync_with_result_callback(SyncSettings::default(), |result| async move {
-                    if result.as_ref().is_err_and(|error| {
-                        auth::token_rejection(error.as_client_api_error()).is_some()
-                    }) {
-                        return Ok(LoopCtrl::Break);
+                .sync_with_result_callback(SyncSettings::default(), |result| {
+                    let rejected = result
+                        .err()
+                        .and_then(|error| auth::token_rejection(error.as_client_api_error()));
+                    if rejected == Some(false) {
+                        let _ = revoked.send(generation);
                     }
-                    Ok(LoopCtrl::Continue)
+                    std::future::ready(Ok(if rejected.is_some() {
+                        LoopCtrl::Break
+                    } else {
+                        LoopCtrl::Continue
+                    }))
                 })
                 .await;
         });

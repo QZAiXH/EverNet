@@ -162,7 +162,20 @@ async fn serve(
     output: &mpsc::Sender<Frame>,
     shutting_down: &AtomicBool,
 ) -> bool {
-    while let Some(frame) = frames.recv().await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            generation = service.wait_for_session_cleanup() => {
+                if service.handle_session_cleanup(generation).await.is_err() {
+                    log("profile_cleanup_failed");
+                }
+                continue;
+            }
+            frame = frames.recv() => frame,
+        };
+        let Some(frame) = frame else {
+            return input_done.borrow().unwrap_or(false);
+        };
         if frame.len() as u64 > MAX_FRAME_BYTES || frame.last() != Some(&b'\n') {
             if timeout(OUTPUT_GRACE, output.send(encode_response(invalid_frame())))
                 .await
@@ -192,7 +205,6 @@ async fn serve(
             return true;
         }
     }
-    input_done.borrow().unwrap_or(false)
 }
 
 // Normal Rust shutdown flushes global stdout. When its lock is held by a

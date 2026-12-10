@@ -63,7 +63,7 @@ pub(super) async fn probe(homeserver: &str) -> RpcResult {
 
 impl MatrixService {
     pub(super) async fn authenticate(&mut self, method: &str, params: &Value) -> RpcResult {
-        if self.storage.is_some() || self.pending_logout {
+        if self.storage.is_some() || matches!(self.logout, LogoutState::Pending(_)) {
             return Err(SESSION_EXISTS);
         }
         let homeserver = required(params, "homeserverUrl", 8192)?;
@@ -73,8 +73,13 @@ impl MatrixService {
         let display_name = optional(params, "displayName", 512)?;
         let registration_token =
             Zeroizing::new(optional(params, "registrationToken", 4096)?.to_owned());
-        let secrets = self.secrets()?;
+        let secrets = self.secrets.as_deref().map_err(|error| *error)?;
         let profile = self.profile()?;
+        if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
+            self.logout = LogoutState::Pending(Instant::now());
+            profile.clear(secrets).map_err(|_| STORAGE_ERROR)?;
+            self.logout = LogoutState::Complete;
+        }
         if profile
             .load_session(secrets)
             .map_err(|_| STORAGE_ERROR)?
@@ -193,26 +198,32 @@ impl MatrixService {
                         return Ok(account_status(self.client()?, account, false).await);
                     }
                     Ok(SessionCheck::Revoked) => {
-                        self.pending_logout = true;
-                        self.clean_logged_out_profile().await?;
-                        self.events.send("event.session_changed", Value::Null).await;
+                        self.end_session().await?;
                         return Ok(Value::Null);
                     }
                     Err(error) => {
-                        self.close().await?;
-                        self.events.send("event.session_changed", Value::Null).await;
+                        let generation = account.session_generation;
+                        let closed = self.close().await;
+                        self.announce_session_end(generation).await;
+                        closed?;
                         return Err(error);
                     }
                 }
             }
             return Ok(self.status().await);
         }
-        if self.pending_logout {
+        if matches!(self.logout, LogoutState::Pending(_)) {
             self.clean_logged_out_profile().await?;
             return Ok(Value::Null);
         }
-        let secrets = self.secrets()?;
+        let secrets = self.secrets.as_deref().map_err(|error| *error)?;
         let profile = self.profile()?;
+        if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
+            self.logout = LogoutState::Pending(Instant::now());
+            profile.clear(secrets).map_err(|_| STORAGE_ERROR)?;
+            self.logout = LogoutState::Complete;
+            return Ok(Value::Null);
+        }
         let Some(session) = profile.load_session(secrets).map_err(|_| STORAGE_ERROR)? else {
             return Ok(Value::Null);
         };
@@ -255,7 +266,6 @@ impl MatrixService {
             SessionCheck::Verified => true,
             SessionCheck::Unavailable => false,
             SessionCheck::Revoked => {
-                self.pending_logout = true;
                 self.clean_logged_out_profile().await?;
                 return Ok(Value::Null);
             }
@@ -280,26 +290,55 @@ impl MatrixService {
     }
 
     pub(super) async fn logout(&mut self) -> RpcResult {
-        if !self.pending_logout {
-            logout_remote(self.client()?).await?;
-            self.pending_logout = true;
+        match self.logout {
+            LogoutState::Idle => logout_remote(self.client()?).await?,
+            LogoutState::Pending(_) => {}
+            LogoutState::Complete => return Ok(json!({"loggedOut": true})),
         }
-        self.clean_logged_out_profile().await?;
-        self.events.send("event.session_changed", Value::Null).await;
+        self.end_session().await?;
         Ok(json!({"loggedOut": true}))
     }
 
-    async fn clean_logged_out_profile(&mut self) -> Result<(), RpcError> {
+    pub(super) async fn end_session(&mut self) -> Result<(), RpcError> {
+        let generation = self
+            .account
+            .as_ref()
+            .map(|account| account.session_generation);
+        let result = self.clean_logged_out_profile().await;
+        if let Some(generation) = generation {
+            self.announce_session_end(generation).await;
+        }
+        result
+    }
+
+    async fn announce_session_end(&self, generation: u64) {
+        self.events
+            .send(
+                "event.session_changed",
+                json!({"sessionGeneration": generation, "loggedOut": true}),
+            )
+            .await;
+    }
+
+    pub(super) async fn clean_logged_out_profile(&mut self) -> Result<(), RpcError> {
+        self.logout = LogoutState::Pending(Instant::now() + Duration::from_secs(1));
+        self.account = None;
+        let marked = self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.profile().mark_logout_pending().is_ok());
         self.reveal.clear().await;
         let stopped = self.runtime.shutdown().await.map_err(|_| CRYPTO_ERROR);
         self.verification.clear().await;
-        self.account = None;
         let profile = match self.release_storage().await? {
             Some(profile) => profile,
             None => self.profile()?,
         };
+        if !marked {
+            profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
+        }
         profile.clear(self.secrets()?).map_err(|_| STORAGE_ERROR)?;
-        self.pending_logout = false;
+        self.logout = LogoutState::Complete;
         stopped
     }
 }

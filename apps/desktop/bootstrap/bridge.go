@@ -29,6 +29,7 @@ type BootstrapBridge struct {
 	diagnostics     DiagnosticSummary
 	account         *Account
 	generation      uint64
+	endedGeneration uint64
 	homeserver      Homeserver
 	verification    *VerificationState
 	promptDismissed bool
@@ -148,6 +149,10 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			helper, closing = nil, false
 		}
 		if helper == nil {
+			b.mu.Lock()
+			b.setAccountLocked(nil)
+			b.endedGeneration = 0
+			b.mu.Unlock()
 			helper = start()
 			restored = false
 			if native, ok := helper.(*core.Helper); ok {

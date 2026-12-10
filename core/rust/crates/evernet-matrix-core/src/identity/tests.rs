@@ -7,7 +7,10 @@ use std::{
 };
 
 use super::*;
-use crate::{dispatch, secrets::MemorySecretStore};
+use crate::{
+    dispatch,
+    secrets::{MemorySecretStore, SecretError},
+};
 
 const USER: &str = "@alice:example.test";
 const PASSWORD: &str = "fixture-matrix-password";
@@ -238,6 +241,220 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
     );
     assert!(root.path().join("profiles/second/matrix-store").is_dir());
     second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_and_soft_logout_sync_keep_the_profile() {
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, _events) = session(root.path().to_owned(), "first");
+    register_fixture_device(&mut service, server.address).await;
+    service.close().await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.whoami_disconnected = true;
+        state.sync_disconnected = true;
+    }
+    let initial = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    assert_eq!(initial["result"]["deviceId"], "A");
+    for mode in ["disconnected", "wrong_status", "soft_logout"] {
+        {
+            let mut state = server.state.lock().unwrap();
+            state.sync_disconnected = mode == "disconnected";
+            state.sync_rejection = match mode {
+                "wrong_status" => Some((
+                    "403 Forbidden",
+                    json!({"errcode":"M_UNKNOWN_TOKEN","error":"fixture non-401"}),
+                )),
+                "soft_logout" => Some((
+                    "401 Unauthorized",
+                    json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired","soft_logout":true}),
+                )),
+                _ => None,
+            };
+            state.rejected_syncs = 0;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while server.state.lock().unwrap().rejected_syncs == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no sync request in {mode} mode"));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                service.wait_for_session_cleanup()
+            )
+            .await
+            .is_err(),
+            "{mode} scheduled persistent cleanup"
+        );
+        assert_eq!(
+            rpc(&mut service, "session.status", Value::Null).await["result"]["deviceId"],
+            "A"
+        );
+        assert!(root.path().join("profiles/first/matrix-store").is_dir());
+    }
+    service.close().await.unwrap();
+    let profile = service.profile().unwrap();
+    assert!(!profile.logout_pending().unwrap());
+    assert!(
+        profile
+            .load_session(service.secrets().unwrap())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[derive(Clone, Default)]
+struct FailingDeleteStore {
+    inner: Arc<MemorySecretStore>,
+    failing: Arc<AtomicBool>,
+}
+
+impl SecretStore for FailingDeleteStore {
+    fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
+        self.inner.get_secret(account)
+    }
+
+    fn set_secret(&self, account: &str, value: &Zeroizing<Vec<u8>>) -> Result<(), SecretError> {
+        self.inner.set_secret(account, value)
+    }
+
+    fn delete_secret(&self, account: &str) -> Result<(), SecretError> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(SecretError::Keychain(-1));
+        }
+        self.inner.delete_secret(account)
+    }
+}
+
+#[tokio::test]
+async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
+    for restart in [false, true] {
+        let server = MatrixFixture::start();
+        let root = tempfile::tempdir().unwrap();
+        let secrets = FailingDeleteStore::default();
+        let (sender, mut events) = mpsc::channel(128);
+        let open = || {
+            MatrixService::new(
+                sender.clone(),
+                "first".to_owned(),
+                Some(root.path().to_owned()),
+                Ok(Box::new(secrets.clone())),
+            )
+        };
+        let mut service = open();
+        register_fixture_device(&mut service, server.address).await;
+        service.close().await.unwrap();
+        {
+            let mut state = server.state.lock().unwrap();
+            state.whoami_disconnected = true;
+            state.sync_rejection = Some((
+                "401 Unauthorized",
+                json!({"errcode":"M_UNKNOWN_TOKEN","error":"revoked"}),
+            ));
+        }
+        let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+        assert_eq!(restored["result"]["deviceId"], "A");
+        let generation = restored["result"]["sessionGeneration"].as_u64().unwrap();
+        secrets.failing.store(true, Ordering::Relaxed);
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(10), service.wait_for_session_cleanup())
+                .await
+                .unwrap();
+        assert_eq!(rejected, Some(generation));
+        assert_eq!(
+            service.handle_session_cleanup(rejected).await,
+            Err(STORAGE_ERROR)
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event: Value = serde_json::from_slice(&events.recv().await.unwrap()).unwrap();
+                if event["params"]["loggedOut"] == true {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended["method"], "event.session_changed");
+        assert_eq!(ended["params"]["sessionGeneration"], generation);
+        assert_eq!(
+            rpc(&mut service, "session.status", Value::Null).await["result"],
+            Value::Null
+        );
+        let profile = service.profile().unwrap();
+        assert!(profile.logout_pending().unwrap());
+        assert!(profile.load_session(&secrets).unwrap().is_some());
+        drop(profile);
+
+        if restart {
+            assert_eq!(service.close().await, Err(STORAGE_ERROR));
+            service = open();
+            let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+            assert_eq!(restored["error"]["code"], STORAGE_ERROR.0);
+            assert_eq!(
+                rpc(&mut service, "session.status", Value::Null).await["result"],
+                Value::Null
+            );
+        }
+        secrets.failing.store(false, Ordering::Relaxed);
+        let retry =
+            tokio::time::timeout(Duration::from_secs(3), service.wait_for_session_cleanup())
+                .await
+                .unwrap();
+        assert_eq!(retry, None);
+        service.handle_session_cleanup(retry).await.unwrap();
+        let profile = service.profile().unwrap();
+        assert!(!profile.logout_pending().unwrap());
+        assert!(!profile.store_directory().exists());
+        assert!(profile.load_metadata().unwrap().is_none());
+        assert!(profile.load_session(&secrets).unwrap().is_none());
+        assert!(
+            secrets
+                .get_secret("profile:first:db-key")
+                .unwrap()
+                .is_none()
+        );
+        drop(profile);
+
+        if !restart {
+            assert_eq!(
+                rpc(&mut service, "auth.logout", Value::Null).await["result"]["loggedOut"],
+                true
+            );
+            assert_eq!(server.state.lock().unwrap().logout_attempts, 0);
+            server.state.lock().unwrap().sync_rejection = None;
+            let logged_in = rpc(
+                &mut service,
+                "auth.login",
+                json!({"homeserverUrl":format!("http://{}", server.address),"username":"alice","password":PASSWORD}),
+            )
+            .await;
+            assert_eq!(logged_in["result"]["deviceId"], "B");
+            service
+                .handle_session_cleanup(Some(generation))
+                .await
+                .unwrap();
+            assert_eq!(
+                rpc(&mut service, "session.status", Value::Null).await["result"]["deviceId"],
+                "B"
+            );
+        }
+        service.close().await.unwrap();
+    }
+}
+
+async fn register_fixture_device(service: &mut MatrixService, address: SocketAddr) {
+    let result = rpc(
+        service,
+        "auth.register",
+        json!({"homeserverUrl":format!("http://{address}"),"username":"alice","password":PASSWORD,"registrationToken":TOKEN}),
+    )
+    .await;
+    assert_eq!(result["result"]["deviceId"], "A", "{result}");
 }
 
 #[tokio::test]
@@ -548,6 +765,9 @@ struct FixtureState {
     whoami_unavailable: bool,
     whoami_disconnected: bool,
     soft_logout: bool,
+    sync_disconnected: bool,
+    sync_rejection: Option<(&'static str, Value)>,
+    rejected_syncs: usize,
     password_challenge_override: Option<Value>,
 }
 
@@ -633,6 +853,10 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
     }
     let mut state = state.lock().unwrap();
     if path.ends_with("/account/whoami") && state.whoami_disconnected {
+        return;
+    }
+    if path.ends_with("/sync") && state.sync_disconnected {
+        state.rejected_syncs += 1;
         return;
     }
     let (status, data) = response(method, path, device, body, &mut state);
@@ -886,6 +1110,10 @@ fn response(
         ("DELETE", "/room_keys/version/1") => {
             state.backup = None;
             ("200 OK", json!({}))
+        }
+        ("GET", "/sync") if state.sync_rejection.is_some() => {
+            state.rejected_syncs += 1;
+            state.sync_rejection.clone().unwrap()
         }
         ("GET", "/sync") => {
             state.sync_generation += 1;

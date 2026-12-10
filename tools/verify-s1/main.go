@@ -382,7 +382,7 @@ func (s *suite) logout(d *device, token string) {
 }
 
 func (s *suite) assertCleared(d *device) {
-	for _, name := range []string{"matrix-store", "profile-meta.json"} {
+	for _, name := range []string{"matrix-store", "profile-meta.json", ".logout-pending"} {
 		_, err := os.Stat(filepath.Join(s.root, d.name, "profiles", d.name, name))
 		check(os.IsNotExist(err), d.name+" left a local profile artifact after revocation")
 	}
@@ -613,7 +613,8 @@ func driver() (status int) {
 	defer cleanup()
 	switch os.Args[1] {
 	case "open":
-		profiles = []string{"a", "b", "c"}
+		profiles = []string{"a", "b", "c", "revoke-a", "revoke-b", "revoke-other"}
+		s.offlineRevocation()
 		s.open()
 	case "token":
 		profiles = []string{"token"}

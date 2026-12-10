@@ -277,6 +277,56 @@ func TestBridgeProjectsMatrixSessionAndPreservesItWhenLogoutFails(t *testing.T) 
 
 type matrixFixture func(string, any, any) error
 
+func TestRevocationProjectionRejectsStaleAccounts(t *testing.T) {
+	current, previous := new(core.Helper), new(core.Helper)
+	bridge := &BootstrapBridge{matrix: current}
+	account := func(generation uint64) *matrixAccount {
+		return &matrixAccount{
+			Account:    Account{MXID: "@alice:example.test", DeviceID: "D", NeedsRecoveryPrompt: true},
+			Generation: generation,
+		}
+	}
+	deliver := func(source *core.Helper, method string, params any) {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bridge.handleNotification(source, core.HelperNotification{Method: method, Params: raw})
+	}
+	end := func(source *core.Helper, generation uint64) {
+		deliver(source, "event.session_changed", map[string]any{"sessionGeneration": generation, "loggedOut": true})
+	}
+	assertSignedOut := func() {
+		t.Helper()
+		if snapshot := bridge.GetSnapshot(); snapshot.Account != nil || snapshot.ActiveVerification != nil {
+			t.Fatalf("signed-out snapshot retained session state: %+v", snapshot)
+		}
+	}
+
+	end(current, 1)
+	bridge.setAccountLocked(account(1))
+	assertSignedOut()
+
+	bridge.setAccountLocked(account(2))
+	end(previous, 2)
+	end(current, 1)
+	deliver(current, "event.verification_updated", map[string]any{"sessionGeneration": 2, "flowId": "flow", "stage": "ready"})
+	if snapshot := bridge.GetSnapshot(); snapshot.Account == nil || snapshot.ActiveVerification == nil {
+		t.Fatal("old Helper or generation cleared the active session")
+	}
+	end(current, 2)
+	deliver(current, "event.session_changed", account(2))
+	deliver(current, "event.backup_state_changed", map[string]any{"sessionGeneration": 2, "backupState": "enabled"})
+	deliver(current, "event.verification_updated", map[string]any{"sessionGeneration": 2, "flowId": "flow", "stage": "done"})
+	bridge.setAccountLocked(account(2))
+	assertSignedOut()
+
+	bridge.setAccountLocked(account(3))
+	if snapshot := bridge.GetSnapshot(); snapshot.Account == nil || !snapshot.Account.NeedsRecoveryPrompt {
+		t.Fatal("new login did not establish a fresh account projection")
+	}
+}
+
 func (fixture matrixFixture) Call(_ context.Context, method string, params, result any) error {
 	return fixture(method, params, result)
 }
