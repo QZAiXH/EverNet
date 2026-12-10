@@ -99,23 +99,43 @@ func notificationsAndErrors() int {
 			if request.Params["password"] != "fixture-password" {
 				return 1
 			}
-			count := 80
-			if request.Params["burst"] == "overflow" {
-				count = 512
-			}
 			if request.Params["burst"] == "mixed" {
 				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":{"sequence":0}}`)
 				for sequence := 1; sequence <= 512; sequence++ {
 					fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":{"sequence":%d}}`+"\n", sequence)
 				}
 			}
-			for sequence := range count {
-				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","sequence":%d}}`+"\n", sequence)
-			}
+			writeVerificationBurst(0, 79)
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004,"message":"fixture-password"}}`+"\n", request.ID)
+		case "verification.request_self":
+			switch request.Params["burst"] {
+			case "start":
+				writeVerificationBurst(0, 0)
+			case "backlog":
+				writeVerificationBurst(1, 129)
+			case "overflow":
+				writeVerificationBurst(1, 512)
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":{"sessionGeneration":1}}`)
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.backup_state_changed","params":{"backupState":"enabling","sessionGeneration":1}}`)
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.devices_changed","params":{}}`)
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.backup_state_changed","params":{"backupState":"enabled","sessionGeneration":1}}`)
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"event.session_changed","params":null}`)
+			case "resume":
+				writeVerificationBurst(513, 513)
+			case "notification_with_id":
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":0,"method":"event.verification_updated","params":{}}`)
+				continue
+			case "error_without_message":
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32004}}`+"\n", request.ID)
+				continue
+			default:
+				return 1
+			}
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{}}`+"\n", request.ID)
 		case "session.status":
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":null}`+"\n", request.ID)
 		case "system.shutdown":
+			writeVerificationBurst(900, 900)
 			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%d,"result":{"shutdown":true}}`+"\n", request.ID)
 			return 0
 		}
@@ -123,7 +143,14 @@ func notificationsAndErrors() int {
 	return 1
 }
 
-func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
+func writeVerificationBurst(first, last int) {
+	for sequence := first; sequence <= last; sequence++ {
+		fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"event.verification_updated","params":{"flowId":"test-flow","stage":"requested","sequence":%d}}`+"\n", sequence)
+	}
+}
+
+func startNotificationFixture(t *testing.T) *core.Helper {
+	t.Helper()
 	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
@@ -133,63 +160,160 @@ func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, burst := range []string{"close", "overflow"} {
-		t.Run(burst, func(t *testing.T) {
-			helper := startRustHelper(t, binary, core.HelperOptions{ShutdownTimeout: time.Second})
-			started, released, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			defer close(released)
-			unexpected := make(chan struct{}, 1)
-			helper.OnNotification(func(event core.HelperNotification) {
-				var params struct{ Sequence int }
-				if json.Unmarshal(event.Params, &params) == nil && params.Sequence == 0 {
-					close(started)
-					<-released
-					close(returned)
-				} else {
-					select {
-					case unexpected <- struct{}{}:
-					default:
-					}
-				}
-			})
-			err := helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password", "burst": burst}, nil)
-			if burst == "overflow" && !errors.Is(err, core.ErrHelperProtocol) {
-				t.Fatalf("notification overflow returned %v", err)
+	return startRustHelper(t, binary, core.HelperOptions{})
+}
+
+func sendNotificationBurst(t *testing.T, helper *core.Helper, burst string) {
+	t.Helper()
+	if err := helper.Call(t.Context(), "verification.request_self", map[string]string{"burst": burst}, nil); err != nil {
+		t.Fatalf("RPC after %s notification burst = %v", burst, err)
+	}
+}
+
+func holdFirstNotification(t *testing.T, helper *core.Helper) (<-chan core.HelperNotification, func()) {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	events := make(chan core.HelperNotification, 1)
+	first := sync.OnceFunc(func() {
+		close(started)
+		<-release
+	})
+	helper.OnNotification(func(event core.HelperNotification) {
+		first()
+		select {
+		case events <- event:
+		case <-t.Context().Done():
+		}
+	})
+	sendNotificationBurst(t, helper, "start")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first notification callback did not start")
+	}
+	return events, unblock
+}
+
+func nextNotification(t *testing.T, deadline <-chan time.Time, events <-chan core.HelperNotification) core.HelperNotification {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-deadline:
+		t.Fatal("timed out waiting for a notification")
+		return core.HelperNotification{}
+	}
+}
+
+func expectVerificationNotification(t *testing.T, deadline <-chan time.Time, events <-chan core.HelperNotification, sequence int) {
+	t.Helper()
+	event := nextNotification(t, deadline, events)
+	params := struct{ Sequence int }{Sequence: -1}
+	if err := json.Unmarshal(event.Params, &params); err != nil || event.Method != "event.verification_updated" || params.Sequence != sequence {
+		t.Fatalf("notification = %s sequence %d (%v), want verification sequence %d", event.Method, params.Sequence, err, sequence)
+	}
+}
+
+func TestHelperPreservesVerificationBacklogWhileRPCContinues(t *testing.T) {
+	helper := startNotificationFixture(t)
+	events, release := holdFirstNotification(t, helper)
+	sendNotificationBurst(t, helper, "backlog")
+	if err := helper.Call(t.Context(), "session.status", nil, nil); err != nil {
+		t.Fatalf("session.status while the callback was blocked = %v", err)
+	}
+	release()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for sequence := 0; sequence <= 129; sequence++ {
+		expectVerificationNotification(t, deadline.C, events, sequence)
+	}
+	if dropped := helper.DroppedNotifications(); dropped != 0 {
+		t.Fatalf("dropped %d notifications within the backlog limit", dropped)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHelperDropsOverflowAndKeepsLatestStatus(t *testing.T) {
+	helper := startNotificationFixture(t)
+	events, release := holdFirstNotification(t, helper)
+	sendNotificationBurst(t, helper, "overflow")
+	if dropped := helper.DroppedNotifications(); dropped != 256 {
+		t.Fatalf("dropped %d notifications, want 256", dropped)
+	}
+	if err := helper.Call(t.Context(), "session.status", nil, nil); err != nil {
+		t.Fatalf("session.status while the queue was full = %v", err)
+	}
+	release()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for sequence := 0; sequence <= 256; sequence++ {
+		expectVerificationNotification(t, deadline.C, events, sequence)
+	}
+	for _, want := range []struct{ method, params string }{
+		{"event.devices_changed", `{}`},
+		{"event.backup_state_changed", `{"backupState":"enabled","sessionGeneration":1}`},
+		{"event.session_changed", `null`},
+	} {
+		event := nextNotification(t, deadline.C, events)
+		if event.Method != want.method || string(event.Params) != want.params {
+			t.Fatalf("notification = %s %s, want %s %s", event.Method, event.Params, want.method, want.params)
+		}
+	}
+	sendNotificationBurst(t, helper, "resume")
+	expectVerificationNotification(t, deadline.C, events, 513)
+	if dropped := helper.DroppedNotifications(); dropped != 256 {
+		t.Fatalf("dropped count after resuming = %d, want 256", dropped)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHelperStopsDispatchingQueuedNotificationsOnClose(t *testing.T) {
+	helper := startNotificationFixture(t)
+	events, release := holdFirstNotification(t, helper)
+	sendNotificationBurst(t, helper, "backlog")
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !helper.Reaped() {
+		t.Fatal("Close returned before reaping the Helper")
+	}
+	release()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	expectVerificationNotification(t, deadline.C, events, 0)
+	select {
+	case event := <-events:
+		t.Fatalf("notification ran after Close: %s %s", event.Method, event.Params)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestHelperRejectsInvalidFramesWithFullNotificationQueue(t *testing.T) {
+	for _, frame := range []string{"notification_with_id", "error_without_message"} {
+		t.Run(frame, func(t *testing.T) {
+			helper := startNotificationFixture(t)
+			holdFirstNotification(t, helper)
+			sendNotificationBurst(t, helper, "overflow")
+			err := helper.Call(t.Context(), "verification.request_self", map[string]string{"burst": frame}, nil)
+			if !errors.Is(err, core.ErrHelperProtocol) {
+				t.Fatalf("invalid frame returned %v, want ErrHelperProtocol", err)
 			}
-			if burst == "overflow" {
-				_ = helper.Close()
-				return
-			}
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("first callback did not start")
-			}
-			if err := helper.Close(); err != nil {
-				t.Fatal(err)
-			}
-			released <- struct{}{}
-			<-returned
-			select {
-			case <-unexpected:
-				t.Fatal("queued notification ran after Close")
-			case <-time.After(50 * time.Millisecond):
-			}
+			waitForExit(t, helper, core.ErrHelperProtocol)
 		})
 	}
 }
 
 func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T) {
-	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
-	t.Setenv("GORACE", "atexit_sleep_ms=0")
-	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
-	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "go-fixture-service")
-	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	helper := startRustHelper(t, binary, core.HelperOptions{})
+	helper := startNotificationFixture(t)
 	observed := make(chan error, 80)
 	sequence := 0
 	helper.OnNotification(func(event core.HelperNotification) {
@@ -209,7 +333,7 @@ func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T
 			observed <- nil
 		}
 	})
-	err = helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password"}, nil)
+	err := helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password"}, nil)
 	var rpc *core.HelperRPCError
 	if !errors.As(err, &rpc) || rpc.Code != -32004 || strings.Contains(err.Error(), "fixture-password") {
 		t.Fatal("business error code or redaction was lost")
@@ -232,16 +356,7 @@ func TestHelperNotificationCallbackCanCallRPCWhileResponsesContinue(t *testing.T
 }
 
 func TestHelperCoalescesStatusAndPreservesVerificationOrder(t *testing.T) {
-	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "notifications_and_errors")
-	t.Setenv("GORACE", "atexit_sleep_ms=0")
-	t.Setenv("EVERNET_PROFILE_ID", "go-fixture-profile")
-	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "go-fixture-service")
-	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	helper := startRustHelper(t, binary, core.HelperOptions{})
+	helper := startNotificationFixture(t)
 	release := make(chan struct{})
 	events := make(chan core.HelperNotification, 82)
 	first := sync.OnceFunc(func() { <-release })
@@ -249,7 +364,7 @@ func TestHelperCoalescesStatusAndPreservesVerificationOrder(t *testing.T) {
 		first()
 		events <- event
 	})
-	err = helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password", "burst": "mixed"}, nil)
+	err := helper.Call(t.Context(), "auth.login", map[string]string{"password": "fixture-password", "burst": "mixed"}, nil)
 	close(release)
 	var rpc *core.HelperRPCError
 	if !errors.As(err, &rpc) || rpc.Code != -32004 {

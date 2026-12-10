@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	maxIPCFrameBytes = 256 * 1024
-	maxNotifications = 128
-	ipcVersion       = "0.2.0"
-	pingMethod       = "system.ping"
-	capabilityMethod = "system.capabilities"
-	shutdownMethod   = "system.shutdown"
+	maxIPCFrameBytes        = 256 * 1024
+	maxOrderedNotifications = 256
+	ipcVersion              = "0.2.0"
+	pingMethod              = "system.ping"
+	capabilityMethod        = "system.capabilities"
+	shutdownMethod          = "system.shutdown"
 )
 
 var (
@@ -109,6 +109,8 @@ type Helper struct {
 	pending          map[uint64]chan helperReply
 	logs             helperLogRing
 	notifications    []HelperNotification
+	pendingOrdered   int
+	droppedOrdered   uint64
 	notificationWake chan struct{}
 	onNotification   func(HelperNotification)
 }
@@ -265,10 +267,21 @@ func (h *Helper) Call(ctx context.Context, method string, params any, result any
 	return h.call(ctx, method, params, result, nil)
 }
 
+// OnNotification registers a serial callback that may make RPC calls.
+// The queue keeps the latest pending session, device and backup state per method.
+// Other notifications are delivered in order, with up to 256 waiting behind the
+// callback. Further arrivals of those notifications are dropped while full.
 func (h *Helper) OnNotification(handler func(HelperNotification)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onNotification = handler
+}
+
+// DroppedNotifications reports notifications discarded because the queue was full.
+func (h *Helper) DroppedNotifications() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.droppedOrdered
 }
 
 func (h *Helper) deliverNotifications() {
@@ -286,6 +299,9 @@ func (h *Helper) deliverNotifications() {
 			}
 			notification := h.notifications[0]
 			h.notifications = slices.Delete(h.notifications, 0, 1)
+			if !replaceableNotification(notification.Method) {
+				h.pendingOrdered--
+			}
 			handler := h.onNotification
 			h.mu.Unlock()
 			if handler != nil {
@@ -304,15 +320,15 @@ func replaceableNotification(method string) bool {
 	}
 }
 
-func (h *Helper) queueNotification(notification HelperNotification) bool {
+func (h *Helper) queueNotification(notification HelperNotification) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closing || h.onNotification == nil {
-		return true
+		return
 	}
 	select {
 	case <-h.stopped:
-		return true
+		return
 	default:
 	}
 	if replaceableNotification(notification.Method) {
@@ -322,16 +338,18 @@ func (h *Helper) queueNotification(notification HelperNotification) bool {
 		if index >= 0 {
 			h.notifications = slices.Delete(h.notifications, index, index+1)
 		}
-	}
-	if len(h.notifications) == maxNotifications {
-		return false
+	} else {
+		if h.pendingOrdered == maxOrderedNotifications {
+			h.droppedOrdered++
+			return
+		}
+		h.pendingOrdered++
 	}
 	h.notifications = append(h.notifications, notification)
 	select {
 	case h.notificationWake <- struct{}{}:
 	default:
 	}
-	return true
 }
 
 func (h *Helper) call(ctx context.Context, method string, params, result any, written chan<- struct{}) error {
@@ -475,11 +493,7 @@ func (h *Helper) readReplies(stdout *os.File) {
 		reply := envelope.helperReply
 		if envelope.RawID == nil && envelope.Method != nil && strings.HasPrefix(*envelope.Method, "event.") &&
 			len(reply.Result) == 0 && reply.Error == nil {
-			if !h.queueNotification(HelperNotification{Method: *envelope.Method, Params: envelope.Params}) {
-				h.stop(ErrHelperProtocol)
-				h.kill()
-				return
-			}
+			h.queueNotification(HelperNotification{Method: *envelope.Method, Params: envelope.Params})
 			continue
 		}
 		if json.Unmarshal(envelope.RawID, &reply.ID) != nil || envelope.Method != nil || reply.ID == 0 ||
@@ -513,6 +527,7 @@ func (h *Helper) stop(err error) {
 	h.stopOnce.Do(func() {
 		h.mu.Lock()
 		h.notifications = nil
+		h.pendingOrdered = 0
 		h.stopErr = err
 		close(h.stopped)
 		h.mu.Unlock()
@@ -560,6 +575,7 @@ func (h *Helper) drainRequests() {
 	h.mu.Lock()
 	h.closing = true
 	h.notifications = nil
+	h.pendingOrdered = 0
 	if len(h.pending) == 0 {
 		h.mu.Unlock()
 		return
