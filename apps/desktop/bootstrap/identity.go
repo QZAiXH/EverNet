@@ -29,6 +29,7 @@ const (
 )
 
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
+var errHomeserverChanged = errors.New("Matrix 服务地址已变更，请确认后重试")
 
 type matrixCaller interface {
 	Call(context.Context, string, any, any) error
@@ -153,10 +154,23 @@ func (b *BootstrapBridge) clearHomeserverProbeLocked() {
 }
 
 func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
+	return b.probeHomeserver(nil)
+}
+
+func (b *BootstrapBridge) ProbeHomeserverFor(homeserver string) (Snapshot, error) {
+	return b.probeHomeserver(&homeserver)
+}
+
+func (b *BootstrapBridge) probeHomeserver(intended *string) (Snapshot, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	homeserver := b.effectiveHomeserverLocked()
+	if intended != nil && *intended != homeserver {
+		snapshot := b.snapshotLocked()
+		b.mu.Unlock()
+		return snapshot, errHomeserverChanged
+	}
 	b.clearHomeserverProbeLocked()
 	b.mu.Unlock()
 	if core.ValidateBootstrapURL(homeserver) != nil {
@@ -182,7 +196,11 @@ func (b *BootstrapBridge) ProbeHomeserver() (Snapshot, error) {
 }
 
 func (b *BootstrapBridge) SignIn(username, password string) (Account, error) {
-	return b.authenticate("auth.login", username, password, "", "")
+	return b.authenticate(nil, "auth.login", username, password, "", "")
+}
+
+func (b *BootstrapBridge) SignInForHomeserver(homeserver, username, password string) (Account, error) {
+	return b.authenticate(&homeserver, "auth.login", username, password, "", "")
 }
 
 func (b *BootstrapBridge) SignUp(username, password, displayName string) (Account, error) {
@@ -190,10 +208,14 @@ func (b *BootstrapBridge) SignUp(username, password, displayName string) (Accoun
 }
 
 func (b *BootstrapBridge) SignUpWithToken(username, password, displayName, registrationToken string) (Account, error) {
-	return b.authenticate("auth.register", username, password, displayName, registrationToken)
+	return b.authenticate(nil, "auth.register", username, password, displayName, registrationToken)
 }
 
-func (b *BootstrapBridge) authenticate(method, username, password, displayName, registrationToken string) (Account, error) {
+func (b *BootstrapBridge) SignUpForHomeserver(homeserver, username, password, displayName, registrationToken string) (Account, error) {
+	return b.authenticate(&homeserver, "auth.register", username, password, displayName, registrationToken)
+}
+
+func (b *BootstrapBridge) authenticate(intended *string, method, username, password, displayName, registrationToken string) (Account, error) {
 	username, displayName = strings.TrimSpace(username), strings.TrimSpace(displayName)
 	if displayName == "" {
 		displayName = username
@@ -211,6 +233,10 @@ func (b *BootstrapBridge) authenticate(method, username, password, displayName, 
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	homeserver := b.effectiveHomeserverLocked()
+	if intended != nil && *intended != homeserver {
+		b.mu.Unlock()
+		return Account{}, errHomeserverChanged
+	}
 	ready = b.diagnostics.Readiness.connectionState() == "online" && b.account == nil
 	if !ready || core.ValidateBootstrapURL(homeserver) != nil {
 		b.mu.Unlock()
@@ -398,7 +424,7 @@ func recoveryRevealCall[Result any](b *BootstrapBridge, method string, params an
 	defer b.operations.Unlock()
 	var zero Result
 	b.mu.Lock()
-	generation := b.generation
+	revision := b.sessionRevision
 	verified := b.account != nil && b.account.VerificationState == "verified" && b.logout == logoutIdle
 	b.mu.Unlock()
 	if !verified {
@@ -410,7 +436,7 @@ func recoveryRevealCall[Result any](b *BootstrapBridge, method string, params an
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.generation != generation || b.account == nil || b.account.VerificationState != "verified" || b.logout != logoutIdle {
+	if b.sessionRevision != revision || b.account == nil || b.account.VerificationState != "verified" || b.logout != logoutIdle {
 		return zero, errMatrixSessionEnded
 	}
 	return result, nil
@@ -445,12 +471,19 @@ func bridgeCall[Result any](b *BootstrapBridge, method string, params any) (Resu
 func (b *BootstrapBridge) updateAccount(method string, params any) (Account, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
+	b.mu.Lock()
+	revision := b.sessionRevision
+	b.mu.Unlock()
 	var account matrixAccount
 	if err := b.callMatrix(method, params, &account); err != nil {
 		return Account{}, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.sessionRevision != revision && (b.account == nil || b.generation != account.Generation ||
+		b.account.VerificationState != account.VerificationState) {
+		return Account{}, errMatrixSessionEnded
+	}
 	if !b.setAccountLocked(&account) {
 		return Account{}, errMatrixSessionEnded
 	}
@@ -480,8 +513,15 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	previousURL := b.effectiveHomeserverLocked()
 	newSession := account != nil && (b.account == nil || b.generation != account.Generation ||
 		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID)
+	trustChanged := account != nil && !newSession && b.account.VerificationState != account.VerificationState
+	if newSession || trustChanged || (account == nil && b.account != nil) {
+		b.sessionRevision++
+	}
 	if account == nil || newSession {
 		b.promptDismissed = false
+		b.verification = nil
+	}
+	if trustChanged && account.VerificationState != "verified" && b.verification != nil && b.verification.Stage == "done" {
 		b.verification = nil
 	}
 	if account == nil {
@@ -536,6 +576,8 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 		return
 	}
 	switch event.Method {
+	case "event.devices_changed":
+		b.devicesRevision++
 	case "event.verification_updated":
 		var state struct {
 			VerificationState

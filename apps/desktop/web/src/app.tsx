@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { clientVersion, connectionState, measuredLatency } from '@evernet/shared-ts'
 import type { BootstrapBridge, Diagnostics, Preferences, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { AuthScreen, SessionGate } from './auth'
+import { isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
 import { Workspace } from './workspace'
@@ -26,57 +27,106 @@ async function readSnapshot(bridge: BootstrapBridge): Promise<Snapshot | null> {
 
 function sessionKey(snapshot: Snapshot | null | undefined) {
   const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
-  return account ? JSON.stringify([snapshot?.sessionGeneration, account.homeserverUrl, account.mxid, account.deviceId]) : ''
+  return account ? JSON.stringify([snapshot?.sessionRevision, snapshot?.sessionGeneration, account.homeserverUrl, account.mxid, account.deviceId]) : ''
 }
+
+type SnapshotMonitor = (next: Snapshot | null, polling: boolean) => boolean
 
 function useBootstrap(bridge: BootstrapBridge) {
   const [projection, setProjection] = useState<{ bridge: BootstrapBridge; snapshot: Snapshot | null }>()
-  const sequence = useRef(0)
-  const mutation = useRef(false)
+  const current = useRef<typeof projection>(undefined)
+  const epoch = useRef(0)
+  const readSequence = useRef(0)
+  const appliedRead = useRef(0)
+  const sessionRevision = useRef(0)
+  const mutation = useRef<{ monitor?: SnapshotMonitor } | undefined>(undefined)
   const [busy, setBusy] = useState(false)
+
+  const publish = useCallback((snapshot: Snapshot | null, polling: boolean) => {
+    if (snapshot?.sessionRevision !== undefined) {
+      if (snapshot.sessionRevision < sessionRevision.current) return
+      sessionRevision.current = snapshot.sessionRevision
+    }
+    if (mutation.current?.monitor?.(snapshot, polling)) {
+      mutation.current = undefined
+      epoch.current++
+      setBusy(false)
+    }
+    current.current = { bridge, snapshot }
+    setProjection(current.current)
+  }, [bridge])
+
+  const refresh = useCallback(async (polling: boolean) => {
+    const version = epoch.current
+    const request = ++readSequence.current
+    const snapshot = await readSnapshot(bridge)
+    if (version === epoch.current && request > appliedRead.current) {
+      appliedRead.current = request
+      publish(snapshot, polling)
+    }
+    return current.current?.snapshot
+  }, [bridge, publish])
 
   useEffect(() => {
     let inFlight: number | undefined
-    async function refresh() {
-      if (mutation.current || inFlight === sequence.current) return
-      const request = ++sequence.current
-      inFlight = request
-      const snapshot = await readSnapshot(bridge)
-      if (inFlight === request) inFlight = undefined
-      if (request === sequence.current) setProjection({ bridge, snapshot })
+    async function poll() {
+      if ((mutation.current && !mutation.current.monitor) || inFlight === epoch.current) return
+      const version = epoch.current
+      inFlight = version
+      await refresh(true)
+      if (inFlight === version) inFlight = undefined
     }
+    current.current = undefined
+    sessionRevision.current = 0
     setBusy(false)
-    void refresh()
-    const timer = setInterval(() => void refresh(), 1000)
+    void poll()
+    const timer = setInterval(() => void poll(), 1000)
     return () => {
       clearInterval(timer)
-      sequence.current++
-      mutation.current = false
+      epoch.current++
+      mutation.current = undefined
     }
-  }, [bridge])
+  }, [refresh])
 
-  const change = useCallback(async (operation: (publish: (snapshot: Snapshot | null) => void) => Promise<void>) => {
+  const change = useCallback(async (
+    operation: (publish: (snapshot: Snapshot | null) => void, isCurrent: () => boolean) => Promise<void>,
+    { watchedFlow, completesOnSessionChange = false }: { watchedFlow?: string; completesOnSessionChange?: boolean } = {},
+  ) => {
     if (mutation.current) throw new Error('请等待当前操作完成')
-    const request = ++sequence.current
-    mutation.current = true
+    epoch.current++
+    const starting = current.current?.snapshot
+    const accountKey = sessionKey(starting)
+    const monitor: SnapshotMonitor | undefined = accountKey ? (next, polling) => {
+      if (sessionKey(next) !== accountKey || next?.account?.verificationState !== starting?.account?.verificationState) return true
+      const flow = next?.activeVerification
+      return polling && watchedFlow !== undefined && (flow?.flowId !== watchedFlow || !isActiveVerification(flow))
+    } : undefined
+    const request = { monitor }
+    mutation.current = request
+    const isCurrent = () => mutation.current === request
     setBusy(true)
     try {
       await operation((snapshot) => {
-        if (request === sequence.current) setProjection({ bridge, snapshot })
-      })
+        if (!isCurrent()) return
+        epoch.current++
+        publish(snapshot, false)
+      }, isCurrent)
+      if (!isCurrent()) throw new Error('当前设备或验证状态已变更')
+    } catch (error) {
+      if (isCurrent() || !completesOnSessionChange) throw error
     } finally {
-      if (request === sequence.current) {
-        mutation.current = false
+      if (isCurrent()) {
+        mutation.current = undefined
         setBusy(false)
       }
     }
-  }, [bridge])
+  }, [publish])
 
-  return { snapshot: projection?.bridge === bridge ? projection.snapshot : undefined, change, busy }
+  return { snapshot: projection?.bridge === bridge ? projection.snapshot : undefined, change, refresh, busy }
 }
 
 export function App({ bridge, data }: { bridge: BootstrapBridge; data?: WorkspaceData }) {
-  const { snapshot, change, busy } = useBootstrap(bridge)
+  const { snapshot, change, refresh, busy } = useBootstrap(bridge)
   const [preferences, setPreferences] = useState(readPreferences)
   const readiness = snapshot ?? unavailable
   const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
@@ -101,8 +151,8 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
     } catch { /* Window preferences still apply. */ }
   }, [preferences])
 
-  const probeRegistration = useCallback(() => change(async (publish) => {
-    try { publish(await bridge.probeHomeserver()) } catch { publish(await readSnapshot(bridge)) }
+  const probeRegistration = useCallback((homeserver: string) => change(async (publish) => {
+    try { publish(await bridge.probeHomeserver(homeserver)) } catch { publish(await readSnapshot(bridge)) }
   }), [bridge, change])
 
   function retry() {
@@ -113,11 +163,15 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
   }
 
   async function signOut() {
-    await change(async (publish) => {
-      await bridge.signOut()
+    await change(async (publish, isCurrent) => {
+      try { await bridge.signOut() } catch (error) {
+        if (isCurrent()) await refresh(true)
+        throw error
+      }
+      if (!isCurrent()) return
       publish(null)
-      publish(await readSnapshot(bridge))
-    })
+      await refresh(false)
+    }, { completesOnSessionChange: true })
   }
 
   function switchTheme() {
@@ -136,30 +190,28 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
     changeHomeserver={(url) => change(async (publish) => {
       publish(await (url ? bridge.setCustomHomeserver(url) : bridge.clearCustomHomeserver()))
     })}
-    authenticate={(mode, username, password, displayName, token) => change(async (publish) => {
-      switch (mode) {
-        case 'login': await bridge.signIn(username, password); break
-        case 'open': await bridge.signUp(username, password, displayName); break
-        case 'token': await bridge.signUpWithToken(username, password, displayName, token); break
+    authenticate={(mode, username, password, displayName, token, homeserver) => change(async (publish) => {
+      try {
+        switch (mode) {
+          case 'login': await bridge.signIn(username, password, homeserver); break
+          case 'open': await bridge.signUp(username, password, displayName, homeserver); break
+          case 'token': await bridge.signUpWithToken(username, password, displayName, token, homeserver); break
+        }
+      } finally {
+        publish(await readSnapshot(bridge))
       }
-      publish(await readSnapshot(bridge))
     })} />
 
   const accountKey = sessionKey(snapshot)
   const security: SecurityActions = {
-    bridge, busy,
-    run: (operation) => change(async (publish) => {
-      try { await operation() } finally { publish(await readSnapshot(bridge)) }
-    }),
+    bridge, busy, devicesRevision: snapshot?.devicesRevision,
+    run: (operation, watchedFlow) => change(async (_, isCurrent) => {
+      try { await operation() } finally { if (isCurrent()) await refresh(false) }
+    }, { watchedFlow }),
   }
   async function verifyKeySession() {
-    let current = false
-    await change(async (publish) => {
-      const latest = await readSnapshot(bridge)
-      publish(latest)
-      current = sessionKey(latest) === accountKey && latest?.account?.verificationState === 'verified'
-    })
-    return current
+    const latest = await refresh(true)
+    return sessionKey(latest) === accountKey && latest?.account?.verificationState === 'verified'
   }
   if (account.verificationState !== 'verified') {
     return <SessionGate key={accountKey} account={account} security={security} flow={snapshot?.activeVerification}

@@ -138,6 +138,7 @@ afterAll(async () => {
 async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Promise<void>, options: {
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
+  registrationMode?: Snapshot['homeserver']['registrationMode']
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -145,7 +146,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -163,7 +164,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         service: offline ? 'degraded' : 'healthy', latencyMillis: 8,
         account: loggedOut ? null : account, sessionState: sessionState ?? 'ready', activeVerification: null,
         homeserver: { defaultUrl, effectiveUrl: defaultUrl, customUrl: '', displayName: '',
-          accountRecoveryGuidance: '', registrationMode: 'open' },
+          accountRecoveryGuidance: '', registrationMode: registrationMode ?? 'open' },
         ...readiness,
       }
       function changeServer(customUrl: string) {
@@ -214,21 +215,23 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 return changeServer(args[0]!)
               case 'BootstrapBridge.ClearCustomHomeserver':
                 return changeServer('')
-              case 'BootstrapBridge.ProbeHomeserver':
+              case 'BootstrapBridge.ProbeHomeserverFor':
+                if (args[0] !== snapshot.homeserver.effectiveUrl) throw new Error('Probe target changed')
                 window.browserFixture.probes.push(snapshot.homeserver.effectiveUrl)
                 snapshot.homeserver = { ...snapshot.homeserver, registrationMode: snapshot.homeserver.customUrl ? 'token' : 'open' }
                 return { ...snapshot }
-              case 'BootstrapBridge.SignIn':
+              case 'BootstrapBridge.SignInForHomeserver':
                 window.browserFixture.signInCalls += 1
-                if (args[0] !== 'browser-fixture' || args[1] !== 's0a-test-only') throw new Error('Unexpected sign-in input')
+                if (args.join('|') !== `${snapshot.homeserver.effectiveUrl}|browser-fixture|s0a-test-only`) throw new Error('Unexpected sign-in input')
                 snapshot.account = account
                 return snapshot.account
-              case 'BootstrapBridge.SignUp':
-                window.browserFixture.signUpCalls += 1
-                throw new Error('Unexpected sign-up call')
-              case 'BootstrapBridge.SignUpWithToken':
+              case 'BootstrapBridge.SignUpForHomeserver':
+                if (!args[4]) {
+                  window.browserFixture.signUpCalls += 1
+                  throw new Error('Unexpected sign-up call')
+                }
                 window.browserFixture.tokenSignUpCalls += 1
-                if (args.join('|') !== 'browser-fixture|fixture-password|browser-fixture|fixture-token') {
+                if (args.join('|') !== `${snapshot.homeserver.effectiveUrl}|browser-fixture|fixture-password|browser-fixture|fixture-token`) {
                   throw new Error('Unexpected token registration input')
                 }
                 snapshot.account = { ...account, verificationState: 'unverified' }
@@ -269,6 +272,8 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 return 'synthetic-browser-recovery-key'
               case 'BootstrapBridge.ListDevices':
                 return devices.slice()
+              case 'BootstrapBridge.RecoverWithKey':
+                throw new Error('Fixture recovery key rejected')
               case 'BootstrapBridge.DeleteDevice':
                 if (args[0] !== 'OTHER') throw new Error('Wrong device selection')
                 if (args[1] !== 'synthetic-browser-password') throw new Error('Fixture password rejected')
@@ -285,7 +290,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       offline: options.offline, loggedOut: options.loggedOut,
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
-      firstDevice: options.firstDevice,
+      firstDevice: options.firstDevice, registrationMode: options.registrationMode,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -504,11 +509,16 @@ it('Chromium 恢复期间保持门禁，设备验证通过后挂载工作区，�
     expect(await workspace.count()).toBe(0)
     await page.evaluate(() => window.browserFixture.setSession('ready', 'verified'))
     await workspace.waitFor()
+    await page.evaluate(() => window.browserFixture.setSession('unavailable'))
+    const login = page.getByRole('button', { name: '登录', exact: true })
+    await login.waitFor()
+    expect(await login.isDisabled()).toBe(true)
+    expect(await workspace.count()).toBe(0)
     await page.evaluate(() => window.browserFixture.setSession('ready'))
-    await page.getByRole('heading', { name: '欢迎使用 EverNet' }).waitFor()
+    await expect.poll(() => login.isEnabled(), { timeout: 2200 }).toBe(true)
     expect(await workspace.count()).toBe(0)
   }, { sessionState: 'restoring' })
-})
+}, 8_000)
 
 it('Chromium 在两个应用页面完成发起、接受和双端 SAS 比对，等待宿主解锁', async () => {
   await withDesktop({ width: 1000, height: 760 }, async (first) => {
@@ -558,6 +568,8 @@ it('Chromium 在两个应用页面完成发起、接受和双端 SAS 比对，�
 
 it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定设备的 UIAA 注销', async () => {
   await withDesktop({ width: 320, height: 640 }, async (page) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
+    await page.evaluate(() => navigator.clipboard.writeText('clipboard-sentinel'))
     const setup = page.getByRole('button', { name: '立即设置' })
     await setup.press('Enter')
     const reveal = page.getByRole('dialog', { name: '设置恢复密钥' })
@@ -567,6 +579,12 @@ it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定�
     await expectFocus(reveal.getByRole('button', { name: '取消', exact: true }))
     await reveal.getByRole('button', { name: '生成恢复密钥' }).press('Enter')
     const saved = reveal.getByRole('button', { name: '我已保存' })
+    const key = reveal.getByRole('textbox', { name: '本次恢复密钥' })
+    await expectFocus(key)
+    expect(await key.evaluate((node: HTMLTextAreaElement) =>
+      node.readOnly && node.value.slice(node.selectionStart, node.selectionEnd) === 'synthetic-browser-recovery-key')).toBe(true)
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('clipboard-sentinel')
+    await page.keyboard.press('Tab')
     await expectFocus(saved)
     expect(await page.evaluate(() => window.browserFixture.recoveryClaims)).toBe(1)
     expect(await reveal.locator('[data-recovery-key-value]').count()).toBe(1)
@@ -604,6 +622,10 @@ it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定�
     await password.fill('synthetic-wrong-password')
     await password.press('Enter')
     await confirmation.getByRole('alert').filter({ hasText: '无法注销该设备' }).waitFor()
+    await expectFocus(password)
+    expect(await password.getAttribute('aria-invalid')).toBe('true')
+    expect(await password.evaluate((input) =>
+      document.getElementById(input.getAttribute('aria-describedby') ?? '')?.textContent)).toContain('无法注销该设备')
     expect(await password.inputValue()).toBe('')
     expect(await page.evaluate(() => window.browserFixture.deletedDevices)).toEqual([])
     await confirmation.getByRole('button', { name: '取消', exact: true }).press('Escape')
@@ -626,6 +648,76 @@ it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定�
     expect(savedPreferences.includes('synthetic-')).toBe(false)
   }, { firstDevice: true })
 }, 16_000)
+
+it('Chromium 注册表单切换和重试时跟随键盘焦点', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.getByRole('button', { name: '创建新账号' }).press('Enter')
+    await expectFocus(page.getByRole('heading', { name: '创建 EverNet 账号' }))
+    await page.getByRole('button', { name: '重试注册探测' }).press('Enter')
+    const username = page.getByLabel('用户名')
+    await expectFocus(username)
+    await page.keyboard.press('Tab')
+    await expectFocus(page.getByLabel('显示名称（选填）'))
+    await page.getByRole('button', { name: '已有账号？去登录' }).press('Enter')
+    await expectFocus(username)
+    await page.getByRole('button', { name: '创建新账号' }).press('Enter')
+    await expectFocus(username)
+  }, { loggedOut: true, registrationMode: 'disabled' })
+})
+
+it('Chromium 对端 SAS 变更只接管被移除控件的焦点', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.evaluate(() => {
+      window.browserFixture.setSession('ready', 'unverified')
+      window.browserFixture.setVerification({ flowId: 'remote', stage: 'keys_exchanged', decimals: [1234, 2345, 3456] })
+    })
+    const cancel = page.getByRole('button', { name: '取消验证' })
+    await cancel.focus()
+    await expectFocus(cancel)
+    await page.evaluate(() => window.browserFixture.setVerification({ flowId: 'remote', stage: 'cancelled' }))
+    const status = page.getByRole('status').filter({ hasText: '验证已取消或过期' })
+    await status.waitFor()
+    await expectFocus(status)
+    await page.keyboard.press('Tab')
+    await expectFocus(page.getByRole('button', { name: '重新发起验证' }))
+    const theme = page.getByRole('button', { name: '切换深浅色' })
+    await theme.focus()
+    await page.evaluate(() => window.browserFixture.setVerification({ flowId: 'incoming', stage: 'requested' }))
+    await page.getByRole('button', { name: '接受验证' }).waitFor()
+    await expectFocus(theme)
+  })
+}, 8_000)
+
+it.each(['light', 'dark'])('Chromium %s 主题恢复凭据边界和异步错误可辨识', async (theme) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
+    const toggle = page.getByRole('button', { name: '切换深浅色' })
+    if (await page.locator('html').getAttribute('data-theme') !== theme) await toggle.click()
+    expect(await page.locator('html').getAttribute('data-theme')).toBe(theme)
+    await page.getByRole('button', { name: '使用恢复密钥' }).click()
+    const dialog = page.getByRole('dialog', { name: '使用恢复密钥' })
+    const field = dialog.getByLabel('恢复密钥', { exact: true })
+    await dialog.getByRole('button', { name: '取消', exact: true }).focus()
+    const contrast = await field.evaluate((node) => {
+      const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3)
+        .map((channel) => Number(channel) / 255)
+        .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0)
+      const border = luminance(getComputedStyle(node).borderTopColor)
+      const panel = luminance(getComputedStyle(node.closest('dialog')!).backgroundColor)
+      return (Math.max(border, panel) + 0.05) / (Math.min(border, panel) + 0.05)
+    })
+    expect(contrast).toBeGreaterThanOrEqual(3)
+    await field.fill('synthetic-wrong-key')
+    await dialog.getByRole('button', { name: '验证恢复密钥' }).press('Enter')
+    await dialog.getByRole('alert').filter({ hasText: '无法用这把密钥恢复' }).waitFor()
+    await expectFocus(field)
+    expect(await field.getAttribute('aria-invalid')).toBe('true')
+    expect(await field.evaluate((node) =>
+      document.getElementById(node.getAttribute('aria-describedby') ?? '')?.textContent)).toContain('无法用这把密钥恢复')
+    expect(await field.inputValue()).toBe('')
+  })
+})
 
 it('Chromium 的中文合成确认和 229 回车保留草稿，普通回车提交', async () => {
   await withDesktop({ width: 1080, height: 720 }, async (page) => {

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode, Ref } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
 import type { Account, ConnectionState, Homeserver, VerificationState } from '@evernet/shared-ts'
 import { writeClipboard } from './connection-banner'
@@ -9,16 +9,16 @@ import { SecurityCredentialDialog } from './recovery'
 import { Button, configurationErrorCopy, Field, MountainMark, Status, submitOnEnter } from './ui'
 
 type AuthMode = 'login' | 'open' | 'token'
-type Authenticate = (mode: AuthMode, username: string, password: string, displayName: string, token: string) => Promise<void>
+type Authenticate = (mode: AuthMode, username: string, password: string, displayName: string, token: string, homeserver: string) => Promise<void>
 
-function WelcomeScreen({ state, title, switchTheme, children }: {
-  state: string; title: string; switchTheme(): void; children: ReactNode
+function WelcomeScreen({ state, title, switchTheme, children, heading }: {
+  state: string; title: string; switchTheme(): void; children: ReactNode; heading?: Ref<HTMLHeadingElement>
 }) {
   return <main className="welcome-stage" data-auth={state}>
     <Button className="welcome-theme" onClick={switchTheme}>切换深浅色</Button>
     <section className="welcome-card" aria-labelledby="welcome-heading">
       <div className="welcome-head">
-        <div className="welcome-brand"><MountainMark /><h1 id="welcome-heading">{title}</h1></div>
+        <div className="welcome-brand"><MountainMark /><h1 id="welcome-heading" ref={heading} tabIndex={heading ? -1 : undefined}>{title}</h1></div>
       </div>
       {children}
     </section>
@@ -29,7 +29,7 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
   retry, probeRegistration, changeHomeserver, authenticate }: {
   connection: ConnectionState; invalidConfig: boolean; serverConfigInvalid: boolean; switchTheme(): void
   homeserver?: Homeserver; sessionReady: boolean; busy: boolean
-  retry(): void; probeRegistration(): Promise<void>; changeHomeserver(url: string): Promise<void>
+  retry(): void; probeRegistration(homeserver: string): Promise<void>; changeHomeserver(url: string): Promise<void>
   authenticate: Authenticate
 }) {
   const [signup, setSignup] = useState(false)
@@ -37,20 +37,25 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
   const probePending = useRef(false)
   const attemptedTarget = useRef<string | undefined>(undefined)
   const usernameInput = useRef<HTMLInputElement>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const focusMode = useRef(false)
   const focusUsername = useRef(false)
   const retryButton = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return
     return () => {
       if (document.activeElement !== button) return
-      if (usernameInput.current) usernameInput.current.focus({ preventScroll: true })
-      else focusUsername.current = true
+      if (usernameInput.current) usernameInput.current.focus()
+      else {
+        focusUsername.current = true
+        heading.current?.focus()
+      }
     }
   }, [])
   const registerUsername = useCallback((input: HTMLInputElement | null) => {
     usernameInput.current = input
     if (input && focusUsername.current) {
       focusUsername.current = false
-      input.focus({ preventScroll: true })
+      if (document.activeElement === heading.current || document.activeElement === document.body) input.focus()
     }
   }, [])
   const target = homeserver?.effectiveUrl
@@ -61,16 +66,16 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
     connectionCopy[connection].loginError || (!sessionReady ? '暂时无法确认账号状态，请重试。' : '')
 
   const checkRegistration = useCallback(async () => {
-    if (probePending.current) return
+    if (!target || probePending.current) return
     probePending.current = true
     setProbing(true)
-    try { await probeRegistration() } catch {
+    try { await probeRegistration(target) } catch {
       attemptedTarget.current = undefined
     } finally {
       probePending.current = false
       setProbing(false)
     }
-  }, [probeRegistration])
+  }, [probeRegistration, target])
 
   useEffect(() => {
     if (attemptedTarget.current !== target) attemptedTarget.current = undefined
@@ -85,7 +90,14 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
     mode === 'token' ? '当前服务需要注册令牌。' :
     mode === 'open' ? '当前服务开放注册。' : '暂时无法确认当前服务的注册方式。'
 
-  return <WelcomeScreen state="logged-out" title={signup ? '创建 EverNet 账号' : '欢迎使用 EverNet'} switchTheme={switchTheme}>
+  useLayoutEffect(() => {
+    if (!focusMode.current) return
+    focusMode.current = false
+    const target = usernameInput.current ?? heading.current
+    target?.focus()
+  }, [signup])
+
+  return <WelcomeScreen state="logged-out" title={signup ? '创建 EverNet 账号' : '欢迎使用 EverNet'} switchTheme={switchTheme} heading={heading}>
     <div className="welcome-alert">
       <span role="alert" className={blocking ? 'inline-alert' : 'sr-only'}>
         <span>{blocking}</span>
@@ -94,16 +106,18 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
     </div>
     {signup && canUseService && <div className="welcome-actions">
       <p role="status">{registrationMessage}</p>
-      {!allowsRegistration && <Button variant="link" disabled={busy} onClick={() => void checkRegistration()}>重试注册探测</Button>}
+      {!allowsRegistration && <Button ref={retryButton} variant="link" aria-disabled={busy || probing}
+        onClick={() => { if (!busy) void checkRegistration() }}>重试注册探测</Button>}
     </div>}
     {(!signup || (!invalidConfig && !serverConfigInvalid && target && allowsRegistration && !probing)) && <AuthForm
       key={JSON.stringify([target, signup, signup ? mode : 'login'])}
       mode={signup && allowsRegistration ? mode : 'login'} canSubmit={canUseService && !busy}
-      authenticate={authenticate} usernameInput={registerUsername} />}
+      homeserver={target} authenticate={authenticate} usernameInput={registerUsername} />}
     <footer className="welcome-foot">
       <span role="status"><Status state={connection} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} /></span>
       <Button variant="link" disabled={busy} onClick={() => {
         attemptedTarget.current = undefined
+        focusMode.current = true
         setSignup(!signup)
       }}>{signup ? '已有账号？去登录' : '创建新账号'}</Button>
     </footer>
@@ -112,8 +126,8 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
   </WelcomeScreen>
 }
 
-function AuthForm({ mode, canSubmit, authenticate, usernameInput }: {
-  mode: AuthMode; canSubmit: boolean; authenticate: Authenticate; usernameInput(input: HTMLInputElement | null): void
+function AuthForm({ mode, canSubmit, homeserver, authenticate, usernameInput }: {
+  mode: AuthMode; canSubmit: boolean; homeserver?: string; authenticate: Authenticate; usernameInput(input: HTMLInputElement | null): void
 }) {
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [failure, setFailure] = useState('')
@@ -123,7 +137,7 @@ function AuthForm({ mode, canSubmit, authenticate, usernameInput }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canSubmit || submitting.current) return
+    if (!canSubmit || !homeserver || submitting.current) return
     const form = event.currentTarget
     const data = new FormData(form)
     const username = String(data.get('username') ?? '').trim()
@@ -146,7 +160,7 @@ function AuthForm({ mode, canSubmit, authenticate, usernameInput }: {
     submitting.current = true
     setPending(true)
     try {
-      await authenticate(mode, username, password, displayName, token)
+      await authenticate(mode, username, password, displayName, token, homeserver)
     } catch {
       setFailure(signup ? '暂时无法创建账号，请检查填写的信息后重试。' : '暂时无法登录，请检查填写的信息后重试。')
     } finally {

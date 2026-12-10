@@ -18,9 +18,11 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
   const [key, setKey] = useState('')
   const [error, setError] = useState('')
   const finish = useRef<HTMLButtonElement>(null)
+  const keyField = useRef<HTMLTextAreaElement>(null)
 
   useLayoutEffect(() => {
-    if (phase === 'shown' || phase === 'unavailable') finish.current?.focus({ preventScroll: true })
+    if (phase === 'shown') keyField.current?.focus()
+    if (phase === 'unavailable') finish.current?.focus()
   }, [phase])
 
   useLayoutEffect(() => () => { pending.current = { ticket: '', key: '' } }, [])
@@ -72,8 +74,9 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
     <div className="security-dialog-body" ref={body} data-recovery-key-step={phase}>
       {phase === 'shown' ? <>
         <p>请把密钥保存在你能安全取用的地方。关闭后，这把密钥将无法再次查看。</p>
-        <code className="recovery-key-value" data-recovery-key-value>{key}</code>
-        <div className="security-actions"><Button ref={finish} variant="primary" onClick={close}>我已保存</Button></div>
+        <textarea ref={keyField} className="recovery-key-value" data-recovery-key-value aria-label="本次恢复密钥"
+          value={key} readOnly rows={3} spellCheck={false} onFocus={(event) => event.currentTarget.select()} />
+        <div className="security-actions"><Button variant="primary" onClick={close}>我已保存</Button></div>
       </> : phase === 'unavailable' ? <div className="security-actions">
         <Button ref={finish} onClick={close}>关闭</Button>
       </div> : <>
@@ -98,15 +101,14 @@ export function SecurityCredentialDialog({ action, title, description, continueL
   const [confirmed, setConfirmed] = useState(!continueLabel)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
-  const [missing, setMissing] = useState(false)
   const field = useRef<HTMLInputElement>(null)
   const locked = useRef(false)
   const recovery = action === 'recover'
   const label = recovery ? '恢复密钥' : 'Matrix 密码'
 
   useLayoutEffect(() => {
-    if (confirmed) field.current?.focus({ preventScroll: true })
-  }, [confirmed])
+    if (confirmed) field.current?.focus()
+  }, [confirmed, error])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -114,7 +116,7 @@ export function SecurityCredentialDialog({ action, title, description, continueL
     if (locked.current || !input) return
     const value = recovery ? input.value.trim() : input.value
     if (!value) {
-      setMissing(true)
+      setError(`请输入${label}`)
       input.focus()
       return
     }
@@ -128,7 +130,6 @@ export function SecurityCredentialDialog({ action, title, description, continueL
     } catch {
       if (input.closest('dialog')?.open) {
         setError(failureCopy)
-        input.focus()
       }
     } finally {
       locked.current = false
@@ -142,7 +143,7 @@ export function SecurityCredentialDialog({ action, title, description, continueL
       {confirmed ? <form data-security-form={action} data-slot="field-group" noValidate onKeyDown={submitOnEnter} onSubmit={submit}>
         <Field ref={field} data-initial-focus label={label} name={recovery ? 'recoveryKey' : 'password'} type="password"
           autoComplete={recovery ? 'off' : 'current-password'} spellCheck={false} autoCapitalize="none" autoCorrect="off"
-          required readOnly={pending} error={missing ? `请输入${label}` : undefined} onInput={() => setMissing(false)} />
+          required readOnly={pending} error={error} announceError onInput={() => setError('')} />
         <div className="security-actions">
           <Button onClick={onClose}>取消</Button>
           <Button type="submit" variant={recovery ? 'primary' : 'danger'} aria-disabled={pending}>{submitLabel}</Button>
@@ -152,7 +153,6 @@ export function SecurityCredentialDialog({ action, title, description, continueL
         <Button variant="danger" onClick={() => setConfirmed(true)}>{continueLabel}</Button>
       </div>}
       <p className={pending ? 'dialog-note' : 'sr-only'} role="status">{pending ? '正在处理…' : ''}</p>
-      <p className={error ? 'field-error' : 'sr-only'} role="alert">{error || (missing ? `请输入${label}` : '')}</p>
     </div>
   </Dialog>
 }

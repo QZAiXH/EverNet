@@ -4,8 +4,8 @@ import type { Account, BootstrapBridge, DeviceInfo, Diagnostics, RecoveryRevealT
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
 
 type Method = 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
-  'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserver' |
-  'SignIn' | 'SignUp' | 'SignUpWithToken' | 'SignOut' |
+  'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
+  'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
   'MismatchSasVerification' | 'CancelVerification' | 'DismissFirstDeviceRecoveryPrompt' |
   'SetupRecoveryKey' | 'ResetRecoveryKey' | 'ClaimOneTimeRecoveryKey' | 'RecoverWithKey' |
@@ -22,11 +22,12 @@ export const desktopBridge: BootstrapBridge = {
   getSanitizedDiagnostics: () => call<Diagnostics>('GetSanitizedDiagnostics'),
   setCustomHomeserver: (url) => call<Snapshot>('SetCustomHomeserver', url),
   clearCustomHomeserver: () => call<Snapshot>('ClearCustomHomeserver'),
-  probeHomeserver: () => call<Snapshot>('ProbeHomeserver'),
-  signIn: (username, password) => call<Account>('SignIn', username, password),
-  signUp: (username, password, displayName) => call<Account>('SignUp', username, password, displayName),
-  signUpWithToken: (username, password, displayName, token) =>
-    call<Account>('SignUpWithToken', username, password, displayName, token),
+  probeHomeserver: (homeserver) => call<Snapshot>('ProbeHomeserverFor', homeserver),
+  signIn: (username, password, homeserver) => call<Account>('SignInForHomeserver', homeserver, username, password),
+  signUp: (username, password, displayName, homeserver) =>
+    call<Account>('SignUpForHomeserver', homeserver, username, password, displayName, ''),
+  signUpWithToken: (username, password, displayName, token, homeserver) =>
+    call<Account>('SignUpForHomeserver', homeserver, username, password, displayName, token),
   signOut: () => call<void>('SignOut'),
   requestSelfVerification: () => call<VerificationState>('RequestSelfVerification'),
   acceptVerification: (flowId) => call<VerificationState>('AcceptVerification', flowId),

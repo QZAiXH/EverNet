@@ -40,12 +40,15 @@ export function MountainMark() {
   </svg>
 }
 
-export function Field({ label, error, ...props }: ComponentProps<'input'> & { label: string; error?: string }) {
+export function Field({ label, error, announceError, ...props }: ComponentProps<'input'> & {
+  label: string; error?: string; announceError?: boolean
+}) {
   const id = useId()
   return <div data-slot="field" data-invalid={Boolean(error)}>
     <label htmlFor={id}>{label}</label>
     <input {...props} id={id} aria-invalid={Boolean(error)} aria-describedby={error ? `${id}-error` : undefined} />
-    {error && <span id={`${id}-error`} className="field-error">{error}</span>}
+    {(error || announceError) && <span id={`${id}-error`} role={announceError ? 'alert' : undefined}
+      className={error ? 'field-error' : 'sr-only'}>{error}</span>}
   </div>
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
 import type { SecurityActions } from './device-verification'
@@ -125,30 +125,34 @@ const backupCopy = {
 function SecuritySettings({ account, security, openRecovery }: {
   account: Account; security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void
 }) {
-  const { bridge, run, busy } = security
+  const { bridge, run, busy, devicesRevision } = security
   const [devices, setDevices] = useState<DeviceInfo[]>()
   const [loadFailed, setLoadFailed] = useState(false)
   const [reload, setReload] = useState(0)
   const [selected, setSelected] = useState<DeviceInfo>()
   const [feedback, setFeedback] = useState('')
+  const listRequest = useRef(0)
   const deviceHeading = useRef<HTMLHeadingElement>(null)
   const backupHeading = useId()
   const deviceHeadingId = useId()
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
   const recoveryUnavailable = busy || account.backupState === 'enabling'
 
-  useEffect(() => {
-    let active = true
+  useLayoutEffect(() => {
+    const request = ++listRequest.current
     void (async () => {
       try {
         const result = await bridge.listDevices()
-        if (active) setDevices(result ?? [])
+        if (listRequest.current === request) {
+          setDevices(result ?? [])
+          setLoadFailed(false)
+        }
       } catch {
-        if (active) setLoadFailed(true)
+        if (listRequest.current === request) setLoadFailed(true)
       }
     })()
-    return () => { active = false }
-  }, [bridge, reload])
+    return () => { listRequest.current++ }
+  }, [bridge, devicesRevision, reload])
 
   return <div className="security-settings">
     <section className="security-steps" aria-labelledby={backupHeading}>
@@ -199,11 +203,11 @@ function SecuritySettings({ account, security, openRecovery }: {
       description={<>将注销设备 <strong>{selected.displayName || selected.deviceId}</strong>（{selected.deviceId}）。该设备需要重新登录。</>}
       submitLabel="确认注销设备" failureCopy="无法注销该设备，请检查 Matrix 密码后重试。"
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {
-        await run(async () => {
-          const remaining = await bridge.deleteDevice(selected.deviceId, password)
-          setDevices(remaining ?? [])
-          setFeedback('设备已注销。')
-        })
+        await run(() => bridge.deleteDevice(selected.deviceId, password))
+        listRequest.current++
+        setDevices((previous) => previous?.filter((device) => device.deviceId !== selected.deviceId))
+        setReload((value) => value + 1)
+        setFeedback('设备已注销。')
         requestAnimationFrame(() => deviceHeading.current?.focus({ preventScroll: true }))
       }} />}
   </div>

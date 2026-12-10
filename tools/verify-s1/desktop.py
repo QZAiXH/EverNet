@@ -24,6 +24,8 @@ SCENARIOS = (
     "device_revocation_and_signout",
 )
 LOGIN = '[data-auth="logged-out"]'
+LOGIN_FORM = f'{LOGIN} form[aria-labelledby="welcome-heading"]'
+LOGIN_READY = f'{LOGIN} button[type="submit"]:not(:disabled):not([aria-disabled="true"])'
 GATE = '[data-auth="verification-required"]'
 WORKSPACE = '[data-auth="logged-in"]'
 SETTINGS = "dialog.settings-dialog[open]"
@@ -127,8 +129,13 @@ class WebView:
         self.wait(phase, """Boolean($(args[0])?.getClientRects().length) &&
             (args[0] === args[1] || !$(args[1]))""", selector, WORKSPACE)
 
+    def login_ready(self, phase, *, expected=True):
+        self.wait(phase, """Boolean($(args[0])?.getClientRects().length) && !$(args[2]) &&
+            Boolean($(args[1])?.getClientRects().length && $(args[1]).textContent.trim() === '登录') === args[3]""",
+                  LOGIN_FORM, LOGIN_READY, WORKSPACE, expected)
+
     def authenticate(self, username, password, *, register=False):
-        self.auth_state("auth_login_screen", LOGIN)
+        self.login_ready("auth_login_screen")
         if register:
             self.click("auth_open_registration", f"{LOGIN} button", "创建新账号")
             self.shown("auth_open_form", f'{LOGIN} input[name="displayName"]')
@@ -191,7 +198,7 @@ def first_device(view, username, password):
     view.auth_state("first_device_workspace", WORKSPACE)
     view.click("first_device_recovery_prompt", '[aria-label="首次设置恢复密钥"] button', "立即设置")
     view.click("first_device_generate_key", f"{SECURITY_DIALOG} button", "生成恢复密钥")
-    key = view.wait("first_device_key_shown", "$(args[0])?.textContent.trim()", f"{SECURITY_DIALOG} {KEY}")
+    key = view.wait("first_device_key_shown", "$(args[0])?.value", f"{SECURITY_DIALOG} {KEY}")
     view.click("first_device_key_saved", f"{SECURITY_DIALOG} button", "我已保存")
     view.wait("first_device_key_cleared", "!$(args[0]) && !$(args[1])", KEY, SECURITY_DIALOG)
     view.settings("安全与设备")
@@ -225,7 +232,7 @@ def sign_out(view):
     view.click("signout_open", f'{SETTINGS} [role="tab"]', "账号")
     view.click("signout_request", f"{SETTINGS} button", "退出登录")
     view.click("signout_confirm", f"{SETTINGS} button", "确认退出")
-    view.auth_state("signout_login_screen", LOGIN)
+    view.login_ready("signout_login_screen")
 
 
 def scenarios(start, passed):
@@ -278,16 +285,21 @@ def scenarios(start, passed):
     first.click("revoke_submit", f"{SECURITY_DIALOG} button", "确认注销设备")
     first.wait("revoke_device_removed", "!$(args[0]) && !$(args[1])", device_row(recovery_id), SECURITY_DIALOG)
     require(first.current_device() == first_id, "revoke_first_device_retained")
-    second.auth_state("revoke_second_login_screen", LOGIN)
+    second.login_ready("revoke_second_login_screen")
     second.close()
     second = start("b")
-    second.auth_state("revoke_second_restart_login_screen", LOGIN)
+    second.login_ready("revoke_second_restart_login_screen")
     sign_out(first)
     first.close()
     first = start("a")
-    first.auth_state("signout_first_restart_login_screen", LOGIN)
+    first.login_ready("signout_first_restart_login_screen")
     first.close()
     second.close()
+
+    unavailable = start("unavailable", EVERNET_CONTROL_PLANE_URL="invalid")
+    unavailable.shown("unavailable_login_disabled", f'{LOGIN_FORM} button[aria-disabled="true"]')
+    unavailable.login_ready("unavailable_is_not_a_ready_login", expected=False)
+    unavailable.close()
     passed("device_revocation_and_signout")
 
 
@@ -334,8 +346,8 @@ def run_desktop():
                 control, _, _ = stack.start()
                 env.update(EVERNET_CONTROL_PLANE_URL=control, EVERNET_DESKTOP_DEV="0", MYGO_GENERATE="")
                 with ExitStack() as views:
-                    def start(profile):
-                        view = WebView(executable, env, profile)
+                    def start(profile, **overrides):
+                        view = WebView(executable, {**env, **overrides}, profile)
                         views.callback(view.close)
                         return view
 

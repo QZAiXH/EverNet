@@ -29,6 +29,8 @@ type BootstrapBridge struct {
 	diagnostics     DiagnosticSummary
 	account         *Account
 	generation      uint64
+	sessionRevision uint64
+	devicesRevision uint64
 	endedGeneration uint64
 	logout          logoutState
 	restoring       bool
@@ -54,6 +56,8 @@ type Snapshot struct {
 	Account            *Account           `json:"account"`
 	SessionState       string             `json:"sessionState"`
 	SessionGeneration  uint64             `json:"sessionGeneration,omitempty"`
+	SessionRevision    uint64             `json:"sessionRevision"`
+	DevicesRevision    uint64             `json:"devicesRevision"`
 	Homeserver         Homeserver         `json:"homeserver"`
 	ActiveVerification *VerificationState `json:"activeVerification"`
 }
@@ -292,7 +296,8 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 	} else {
 		homeserver.UIAAStages = cloneStages(homeserver.UIAAStages)
 	}
-	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver, SessionState: "ready"}
+	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver, SessionState: "ready",
+		SessionRevision: b.sessionRevision, DevicesRevision: b.devicesRevision}
 	if b.restoring {
 		snapshot.SessionState = "restoring"
 		return snapshot

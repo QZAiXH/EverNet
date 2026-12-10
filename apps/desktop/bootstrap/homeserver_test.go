@@ -204,3 +204,58 @@ func TestHomeserverProbeInvalidatesPriorResult(t *testing.T) {
 		t.Fatalf("late probe was attributed to the new target: %+v", snapshot.Homeserver)
 	}
 }
+
+func TestPinnedHomeserverRejectsStaleForms(t *testing.T) {
+	const first = "https://first.example"
+	const second = "https://second.example"
+	bridge := &BootstrapBridge{
+		diagnostics: summarize(healthyDiagnosis(), true),
+		homeserver:  Homeserver{DefaultURL: first},
+	}
+	var methods []string
+	bridge.matrix = matrixFixture(func(method string, params, result any) error {
+		methods = append(methods, method)
+		if target := params.(map[string]string)["homeserverUrl"]; target != second {
+			t.Errorf("sent a request to %q, want %q", target, second)
+		}
+		if method == "auth.probe_homeserver" {
+			return json.Unmarshal([]byte(`{"registrationMode":"token"}`), result)
+		}
+		return json.Unmarshal([]byte(`{"mxid":"@user:second.example","deviceId":"D","homeserverUrl":"https://second.example","sessionGeneration":1}`), result)
+	})
+	pinned, ok := any(bridge).(interface {
+		ProbeHomeserverFor(string) (Snapshot, error)
+		SignInForHomeserver(string, string, string) (Account, error)
+		SignUpForHomeserver(string, string, string, string, string) (Account, error)
+	})
+	if !ok {
+		t.Fatal("host does not accept the form's intended homeserver")
+	}
+	bridge.updateBootstrap(&v1.GetBootstrapResponse{DefaultHomeserverUrl: second})
+	if _, err := pinned.ProbeHomeserverFor(first); err == nil {
+		t.Fatal("stale probe was accepted")
+	}
+	if _, err := pinned.SignInForHomeserver(first, "user", "synthetic-password"); err == nil {
+		t.Fatal("stale login was accepted")
+	}
+	for _, token := range []string{"", "synthetic-token"} {
+		if _, err := pinned.SignUpForHomeserver(first, "user", "synthetic-password", "User", token); err == nil {
+			t.Fatal("stale registration was accepted")
+		}
+	}
+	if len(methods) != 0 || bridge.GetSnapshot().SessionState != "ready" {
+		t.Fatalf("stale forms made RPCs or altered the session: %v", methods)
+	}
+	if snapshot, err := pinned.ProbeHomeserverFor(second); err != nil || snapshot.Homeserver.RegistrationMode != "token" {
+		t.Fatalf("current registration mode: %q, %v", snapshot.Homeserver.RegistrationMode, err)
+	}
+	if _, err := pinned.ProbeHomeserverFor(first); err == nil || bridge.GetSnapshot().Homeserver.RegistrationMode != "token" {
+		t.Fatal("stale probe disrupted the current registration mode")
+	}
+	if _, err := pinned.SignUpForHomeserver(second, "user", "synthetic-password", "User", "synthetic-token"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(methods, ",") != "auth.probe_homeserver,auth.register" {
+		t.Fatalf("unexpected RPCs: %v", methods)
+	}
+}

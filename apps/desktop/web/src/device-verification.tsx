@@ -5,7 +5,8 @@ import { Button } from './ui'
 export interface SecurityActions {
   bridge: BootstrapBridge
   busy: boolean
-  run(operation: () => Promise<unknown>): Promise<void>
+  devicesRevision?: number
+  run(operation: () => Promise<unknown>, watchedFlow?: string): Promise<void>
 }
 
 const stageCopy: Record<string, string> = {
@@ -34,38 +35,39 @@ export function DeviceVerification({ flow, security, surface }: {
   const [dismissed, setDismissed] = useState<string>()
   const [failure, setFailure] = useState<{ flowId?: string; stage?: string; text: string }>()
   const [mismatch, setMismatch] = useState<string>()
-  const [pending, setPending] = useState(false)
-  const locked = useRef(false)
-  const moveFocus = useRef(false)
+  const [pending, setPending] = useState<string>()
+  const locked = useRef<{ key: string } | undefined>(undefined)
+  const focused = useRef<HTMLElement>(null)
   const status = useRef<HTMLParagraphElement>(null)
   const heading = useId()
   const flowId = flow?.flowId
   const stage = flow?.stage
   const active = isActiveVerification(flow)
+  const flowKey = JSON.stringify([flowId, active])
   const error = failure?.flowId === flowId && failure?.stage === stage ? failure?.text : undefined
 
   useLayoutEffect(() => {
-    if (moveFocus.current) {
-      moveFocus.current = false
-      status.current?.focus({ preventScroll: true })
-    }
-  }, [flowId, stage])
+    if (!focused.current || focused.current.isConnected) return
+    focused.current = null
+    if (document.activeElement === document.body) status.current?.focus()
+  })
 
   async function act(operation: () => Promise<unknown>, failureCopy: string, isMismatch = false) {
-    if (locked.current || busy) return
-    locked.current = true
-    moveFocus.current = true
-    setPending(true)
+    if (locked.current?.key === flowKey || busy) return
+    const request = { key: flowKey }
+    locked.current = request
+    setPending(flowKey)
     setFailure(undefined)
     try {
-      await run(operation)
-      if (isMismatch) setMismatch(flowId)
+      await run(operation, active ? flowId : undefined)
+      if (locked.current === request && isMismatch) setMismatch(flowId)
     } catch {
-      moveFocus.current = false
-      setFailure({ flowId, stage, text: failureCopy })
+      if (locked.current === request) setFailure({ flowId, stage, text: failureCopy })
     } finally {
-      locked.current = false
-      setPending(false)
+      if (locked.current === request) {
+        locked.current = undefined
+        setPending(undefined)
+      }
     }
   }
 
@@ -73,9 +75,10 @@ export function DeviceVerification({ flow, security, surface }: {
   const emojis = flow?.emojis ?? []
   const decimals = flow?.decimals ?? []
   const comparing = stage === 'keys_exchanged' && (emojis.length > 0 || decimals.length > 0)
-  const disabled = busy || pending
+  const working = pending === flowKey
+  const disabled = busy || working
   let message = stage ? stageCopy[stage] ?? stageCopy.error : '请在同一账号下打开另一台已验证设备。'
-  if (stage === 'done' && surface === 'gate') message = '比对已完成，正在等待设备状态更新…'
+  if (stage === 'done' && surface === 'gate') message = '此设备仍需验证。可以重新发起验证。'
   if (stage === 'keys_exchanged' && !comparing) message = '没有收到可比对的表情或数字，请取消后重试。'
   if (stage === 'cancelled' && mismatch === flowId) message = '已因比对结果不一致而取消验证。'
   const request = () => void act(bridge.requestSelfVerification, '暂时无法发送请求。确认另一台设备在线后重试。')
@@ -84,7 +87,7 @@ export function DeviceVerification({ flow, security, surface }: {
   return <section className={surface === 'workspace' ? 'security-notice' : 'security-steps'} aria-labelledby={heading}
     data-verification-stage={stage ?? 'idle'}>
     <h2 id={heading}>用另一台设备验证</h2>
-    <p ref={status} tabIndex={-1} role="status">{pending ? '正在提交验证操作…' : message}</p>
+    <p ref={status} tabIndex={-1} role="status">{working ? '正在提交验证操作…' : message}</p>
     {comparing && <div className="sas-values">
       {emojis.length > 0 && <ol className="sas-emojis" aria-label="比对表情">
         {emojis.map(({ symbol, description }, index) => <li key={index}>
@@ -95,8 +98,9 @@ export function DeviceVerification({ flow, security, surface }: {
         {decimals.map((number, index) => <li key={index}>{number}</li>)}
       </ol>}
     </div>}
-    <div className="security-actions">
-      {surface === 'gate' && !active && stage !== 'done' &&
+    <div className="security-actions" onFocusCapture={(event) => { focused.current = event.target }}
+      onBlurCapture={(event) => { if (event.relatedTarget) focused.current = null }}>
+      {surface === 'gate' && !active &&
         <Button variant="primary" aria-disabled={disabled} onClick={request}>{flow ? '重新发起验证' : '请求设备验证'}</Button>}
       {flowId && stage === 'requested' && <Button variant="primary" aria-disabled={disabled}
         onClick={() => void act(() => bridge.acceptVerification(flowId), failedStep)}>接受验证</Button>}

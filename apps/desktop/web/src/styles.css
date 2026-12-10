@@ -260,6 +260,9 @@
   background: var(--canvas);
   color: var(--ink);
 }
+[data-slot="field"] input[type="password"], [data-slot="field"] input[autocomplete="username"] {
+  border-color: var(--muted);
+}
 [data-slot="field"] input[aria-invalid="true"] { border-color: var(--error); }
 @supports selector(:user-invalid) {
   [data-slot="field"][data-invalid="true"] input:user-invalid { border-color: var(--error); }
@@ -557,7 +560,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .security-device-list li div { display: grid; min-inline-size: 0; overflow-wrap: anywhere; }
 .security-dialog-body { padding: 14px; overflow-wrap: anywhere; }
 .security-dialog-body .security-actions { justify-content: flex-end; }
-.recovery-key-value { display: block; padding: 10px; user-select: text; }
+.recovery-key-value { display: block; inline-size: 100%; padding: 10px; resize: none; user-select: text; font-family: ui-monospace, monospace; }
 [data-slot="switch"] { position: relative; flex: none; width: 36px; height: 22px; border-radius: 999px; border: 1px solid var(--muted); background: var(--subtle); }
 [data-slot="switch"][aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
 [data-slot="switch-thumb"] { display: block; width: 14px; height: 14px; border-radius: 50%; margin-inline-start: 3px; background: var(--muted); }

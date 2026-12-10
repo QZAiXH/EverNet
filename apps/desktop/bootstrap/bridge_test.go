@@ -438,6 +438,53 @@ func TestRevocationProjectionRejectsStaleAccounts(t *testing.T) {
 	}
 }
 
+func TestTrustDowngradeRejectsInFlightRecoveryAndClearsDoneFlow(t *testing.T) {
+	bridge := &BootstrapBridge{}
+	verified := matrixAccount{Account: Account{
+		MXID: "@alice:example.test", DeviceID: "D", VerificationState: "verified",
+	}, Generation: 1}
+	bridge.setAccountLocked(&verified)
+	bridge.setVerificationLocked(VerificationState{FlowID: "previous", Stage: "done"})
+	before := bridge.GetSnapshot()
+	bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+		if method != "recovery.reset_identity" {
+			t.Fatalf("unexpected RPC: %s", method)
+		}
+		downgraded := verified
+		downgraded.VerificationState = "unverified"
+		bridge.mu.Lock()
+		bridge.setAccountLocked(&downgraded)
+		bridge.mu.Unlock()
+		*result.(*matrixAccount) = verified
+		return nil
+	})
+	if _, err := bridge.ResetCryptoIdentity("synthetic-password"); !errors.Is(err, errMatrixSessionEnded) {
+		t.Fatalf("stale recovery result: %v", err)
+	}
+	snapshot := bridge.GetSnapshot()
+	if snapshot.Account.VerificationState != "unverified" || snapshot.SessionRevision <= before.SessionRevision ||
+		snapshot.ActiveVerification != nil {
+		t.Fatalf("downgrade was not retained: %+v", snapshot)
+	}
+}
+
+func TestDevicesChangedProjectsRevisionForCurrentHelper(t *testing.T) {
+	current, previous := new(core.Helper), new(core.Helper)
+	bridge := &BootstrapBridge{matrix: current}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@alice:example.test", DeviceID: "D"}, Generation: 1})
+	before := bridge.GetSnapshot()
+	event := core.HelperNotification{Method: "event.devices_changed", Params: json.RawMessage(`{}`)}
+	bridge.handleNotification(previous, event)
+	if bridge.GetSnapshot().DevicesRevision != before.DevicesRevision {
+		t.Fatal("old Helper invalidated the current device list")
+	}
+	bridge.handleNotification(current, event)
+	if snapshot := bridge.GetSnapshot(); snapshot.DevicesRevision != before.DevicesRevision+1 ||
+		snapshot.SessionRevision != before.SessionRevision {
+		t.Fatal("current Helper did not invalidate just the device list")
+	}
+}
+
 func (fixture matrixFixture) Call(_ context.Context, method string, params, result any) error {
 	return fixture(method, params, result)
 }
@@ -451,9 +498,10 @@ func TestBoundMethods(t *testing.T) {
 	want := []string{
 		"AcceptVerification", "CancelVerification", "ClaimOneTimeRecoveryKey", "ClearCustomHomeserver",
 		"ConfirmSasVerification", "DeleteDevice", "DismissFirstDeviceRecoveryPrompt", "GetSanitizedDiagnostics",
-		"GetSnapshot", "ListDevices", "MismatchSasVerification", "ProbeHomeserver", "RecoverWithKey",
+		"GetSnapshot", "ListDevices", "MismatchSasVerification", "ProbeHomeserver", "ProbeHomeserverFor", "RecoverWithKey",
 		"RequestSelfVerification", "ResetCryptoIdentity", "ResetRecoveryKey", "Retry", "SetCustomHomeserver",
-		"SetupRecoveryKey", "SignIn", "SignOut", "SignUp", "SignUpWithToken", "StartSasVerification",
+		"SetupRecoveryKey", "SignIn", "SignInForHomeserver", "SignOut", "SignUp", "SignUpForHomeserver",
+		"SignUpWithToken", "StartSasVerification",
 	}
 	if !slices.Equal(methods, want) {
 		t.Fatalf("MyGo method set = %v, want %v", methods, want)

@@ -14,6 +14,8 @@ export interface Snapshot extends Diagnostics {
   account: Account | null
   sessionState: 'restoring' | 'ready' | 'unavailable'
   sessionGeneration?: number
+  sessionRevision?: number
+  devicesRevision?: number
   homeserver: Homeserver
   activeVerification: VerificationState | null
 }
@@ -82,10 +84,10 @@ export interface BootstrapBridge {
   getSanitizedDiagnostics(): Promise<Diagnostics>
   setCustomHomeserver(url: string): Promise<Snapshot>
   clearCustomHomeserver(): Promise<Snapshot>
-  probeHomeserver(): Promise<Snapshot>
-  signIn(username: string, password: string): Promise<Account>
-  signUp(username: string, password: string, displayName: string): Promise<Account>
-  signUpWithToken(username: string, password: string, displayName: string, token: string): Promise<Account>
+  probeHomeserver(homeserver: string): Promise<Snapshot>
+  signIn(username: string, password: string, homeserver: string): Promise<Account>
+  signUp(username: string, password: string, displayName: string, homeserver: string): Promise<Account>
+  signUpWithToken(username: string, password: string, displayName: string, token: string, homeserver: string): Promise<Account>
   signOut(): Promise<void>
   requestSelfVerification(): Promise<VerificationState>
   acceptVerification(flowId: string): Promise<VerificationState>
