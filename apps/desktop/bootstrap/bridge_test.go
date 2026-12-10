@@ -328,6 +328,22 @@ func TestVerificationBurstFixtureProjectsToTheActiveSession(t *testing.T) {
 	}
 }
 
+func TestSnapshotSequenceFollowsHostCaptureAcrossMethods(t *testing.T) {
+	source := new(core.Helper)
+	bridge := &BootstrapBridge{matrix: source}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@fixture:example.test", DeviceID: "A"}, Generation: 1})
+	bridge.setVerificationLocked(VerificationState{FlowID: "current", Stage: "requested"})
+	retry := bridge.Retry()
+	bridge.handleNotification(source, core.HelperNotification{Method: "event.verification_updated",
+		Params: json.RawMessage(`{"sessionGeneration":1,"flowId":"current","stage":"cancelled"}`)})
+	fresh := bridge.GetSnapshot()
+	if retry.SnapshotSequence == 0 || fresh.SnapshotSequence <= retry.SnapshotSequence ||
+		fresh.SessionRevision != retry.SessionRevision || retry.ActiveVerification.Stage != "requested" ||
+		fresh.ActiveVerification.Stage != "cancelled" {
+		t.Fatalf("unexpected captures: retry %+v, fresh %+v", retry.ActiveVerification, fresh.ActiveVerification)
+	}
+}
+
 func TestVerificationProjectionKeepsInitiatorAndCurrentFlow(t *testing.T) {
 	source := new(core.Helper)
 	bridge := &BootstrapBridge{matrix: source}
@@ -465,6 +481,110 @@ func TestTrustDowngradeRejectsInFlightRecoveryAndClearsDoneFlow(t *testing.T) {
 	if snapshot.Account.VerificationState != "unverified" || snapshot.SessionRevision <= before.SessionRevision ||
 		snapshot.ActiveVerification != nil {
 		t.Fatalf("downgrade was not retained: %+v", snapshot)
+	}
+}
+
+func TestVerificationReplyCannotRestoreFlowAfterTrustDowngrade(t *testing.T) {
+	for _, replyStage := range []string{"confirmed", "done"} {
+		t.Run(replyStage, func(t *testing.T) {
+			bridge := &BootstrapBridge{}
+			session := matrixAccount{Account: Account{
+				MXID: "@fixture:example.test", DeviceID: "A", VerificationState: "verified",
+			}, Generation: 1}
+			bridge.setAccountLocked(&session)
+			bridge.setVerificationLocked(VerificationState{FlowID: "old", Stage: "keys_exchanged"})
+			bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+				bridge.mu.Lock()
+				defer bridge.mu.Unlock()
+				bridge.setVerificationLocked(VerificationState{FlowID: "old", Stage: "done"})
+				downgraded := session
+				downgraded.VerificationState = "unverified"
+				bridge.setAccountLocked(&downgraded)
+				*result.(*VerificationState) = VerificationState{FlowID: "old", Stage: replyStage}
+				return nil
+			})
+
+			_, err := bridge.ConfirmSasVerification("old")
+			snapshot := bridge.GetSnapshot()
+			if err == nil || snapshot.ActiveVerification != nil || snapshot.Account.VerificationState != "unverified" {
+				t.Fatalf("late %s reply restored a flow after downgrade: %+v, error %v", replyStage, snapshot.ActiveVerification, err)
+			}
+		})
+	}
+}
+
+func TestVerificationReplyCannotReplaceNewerIncomingFlow(t *testing.T) {
+	bridge := &BootstrapBridge{}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@fixture:example.test", DeviceID: "A"}, Generation: 1})
+	bridge.setVerificationLocked(VerificationState{FlowID: "previous", Stage: "cancelled"})
+	bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.setVerificationLocked(VerificationState{FlowID: "incoming", Stage: "requested"})
+		*result.(*VerificationState) = VerificationState{FlowID: "older-request", Stage: "created"}
+		return nil
+	})
+
+	_, err := bridge.RequestSelfVerification()
+	if flow := bridge.GetSnapshot().ActiveVerification; err == nil || flow == nil || flow.FlowID != "incoming" {
+		t.Fatalf("late request replaced the incoming flow: %+v, error %v", flow, err)
+	}
+}
+
+func TestVerificationReplyKeepsTerminalFlow(t *testing.T) {
+	bridge := &BootstrapBridge{}
+	bridge.setAccountLocked(&matrixAccount{Account: Account{MXID: "@fixture:example.test", DeviceID: "A"}, Generation: 1})
+	bridge.setVerificationLocked(VerificationState{FlowID: "current", Stage: "keys_exchanged"})
+	bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.setVerificationLocked(VerificationState{FlowID: "current", Stage: "done"})
+		*result.(*VerificationState) = VerificationState{FlowID: "current", Stage: "cancelled"}
+		return nil
+	})
+
+	state, err := bridge.CancelVerification("current")
+	if err != nil || state.Stage != "done" || bridge.GetSnapshot().ActiveVerification.Stage != "done" {
+		t.Fatalf("late cancellation changed a completed flow: %+v, error %v", state, err)
+	}
+}
+
+func TestVerificationReplyAcceptsCompletionWithTrustUpgrade(t *testing.T) {
+	for _, notified := range []bool{false, true} {
+		testName := "reply_projects_done"
+		if notified {
+			testName = "notification_projects_done"
+		}
+		t.Run(testName, func(t *testing.T) {
+			bridge := &BootstrapBridge{}
+			session := matrixAccount{Account: Account{
+				MXID: "@fixture:example.test", DeviceID: "A", VerificationState: "unverified",
+			}, Generation: 1}
+			bridge.setAccountLocked(&session)
+			bridge.setVerificationLocked(VerificationState{FlowID: "current", Stage: "keys_exchanged", InitiatedHere: true})
+			bridge.matrix = matrixFixture(func(method string, _ any, result any) error {
+				bridge.mu.Lock()
+				defer bridge.mu.Unlock()
+				replyStage := "done"
+				if notified {
+					bridge.setVerificationLocked(VerificationState{FlowID: "current", Stage: "done"})
+					replyStage = "confirmed"
+				}
+				upgraded := session
+				upgraded.VerificationState = "verified"
+				bridge.setAccountLocked(&upgraded)
+				*result.(*VerificationState) = VerificationState{FlowID: "current", Stage: replyStage}
+				return nil
+			})
+
+			state, err := bridge.ConfirmSasVerification("current")
+			snapshot := bridge.GetSnapshot()
+			if err != nil || state.Stage != "done" || !state.InitiatedHere ||
+				snapshot.ActiveVerification == nil || snapshot.ActiveVerification.Stage != "done" ||
+				snapshot.Account.VerificationState != "verified" {
+				t.Fatalf("successful SAS completion was lost: %+v, error %v", state, err)
+			}
+		})
 	}
 }
 

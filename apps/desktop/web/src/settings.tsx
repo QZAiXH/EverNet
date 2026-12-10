@@ -8,15 +8,92 @@ import { Button, Dialog, Switch, Tabs } from './ui'
 import { gameConnectionHint } from './workspace-popovers'
 
 const themeOptions: Record<Theme, string> = { system: '跟随系统', dark: '深色', light: '浅色' }
+const deviceRefreshMillis = 5000
 
 export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
+export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions, active: boolean) {
+  const [list, setList] = useState<{ devices?: DeviceInfo[]; loadFailed: boolean }>({ loadFailed: false })
+  const loader = useRef<{ reading: boolean; deleting: boolean; version: number; refresh?: () => void }>({
+    reading: false, deleting: false, version: 0,
+  })
+  const lastRevision = useRef(devicesRevision)
+
+  useLayoutEffect(() => {
+    if (!active) return
+    const state = loader.current
+    let open = true
+    let queued = false
+    let timer: number | undefined
+
+    async function read() {
+      if (state.reading || state.deleting) return
+      state.reading = true
+      queued = false
+      const version = state.version
+      try {
+        const devices = await bridge.listDevices()
+        if (open && version === state.version) setList({ devices: devices ?? [], loadFailed: false })
+      } catch {
+        if (open && version === state.version) {
+          setList((previous) => previous.devices ? previous : { loadFailed: true })
+        }
+      } finally {
+        state.reading = false
+        if (!open) state.refresh?.()
+        else if (queued) void read()
+        else timer = window.setTimeout(refresh, deviceRefreshMillis)
+      }
+    }
+
+    function refresh() {
+      clearTimeout(timer)
+      queued = true
+      void read()
+    }
+    state.refresh = refresh
+    refresh()
+    return () => {
+      open = false
+      clearTimeout(timer)
+      state.refresh = undefined
+    }
+  }, [active, bridge])
+
+  useLayoutEffect(() => {
+    if (lastRevision.current === devicesRevision) return
+    lastRevision.current = devicesRevision
+    loader.current.refresh?.()
+  }, [devicesRevision])
+
+  function refresh() {
+    loader.current.refresh?.()
+  }
+
+  async function remove(deviceId: string, password: string) {
+    await run(async () => {
+      const state = loader.current
+      state.deleting = true
+      state.version++
+      try {
+        const devices = await bridge.deleteDevice(deviceId, password)
+        setList({ devices: devices ?? [], loadFailed: false })
+      } finally {
+        state.deleting = false
+        refresh()
+      }
+    })
+  }
+
+  return { ...list, refresh, remove }
+}
+
 export function Settings({ account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
-  signOutStatus, onSignOut, onCancelSignOut }: {
+  deviceList, signOutStatus, onSignOut, onCancelSignOut }: {
   account: Account; clientVersion: string; connection: ConnectionState; preferences: Preferences; onChange(value: Preferences): void
   onClose(): void; tab: SettingsTab; onTabChange(value: SettingsTab): void
-  security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void
+  security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void; deviceList: ReturnType<typeof useDeviceList>
   signOutStatus: SignOutStatus; onSignOut(): void; onCancelSignOut(): void
 }) {
   const [confirming, setConfirming] = useState(false)
@@ -97,7 +174,7 @@ export function Settings({ account, clientVersion, connection, preferences, onCh
             </div>}
       </Tabs.Content>
       <Tabs.Content className="settings-panel" value="security">
-        {tab === 'security' && <SecuritySettings account={account} security={security} openRecovery={openRecovery} />}
+        {tab === 'security' && <SecuritySettings account={account} busy={security.busy} deviceList={deviceList} openRecovery={openRecovery} />}
       </Tabs.Content>
       <Tabs.Content className="settings-panel" value="network">
         <h3>联机与传输</h3>
@@ -122,37 +199,17 @@ const backupCopy = {
   error: '备份异常',
 } satisfies Record<Account['backupState'], string>
 
-function SecuritySettings({ account, security, openRecovery }: {
-  account: Account; security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void
+function SecuritySettings({ account, busy, deviceList, openRecovery }: {
+  account: Account; busy: boolean; deviceList: ReturnType<typeof useDeviceList>; openRecovery(mode: RecoveryKeyMode): void
 }) {
-  const { bridge, run, busy, devicesRevision } = security
-  const [devices, setDevices] = useState<DeviceInfo[]>()
-  const [loadFailed, setLoadFailed] = useState(false)
-  const [reload, setReload] = useState(0)
+  const { devices, loadFailed, refresh, remove } = deviceList
   const [selected, setSelected] = useState<DeviceInfo>()
   const [feedback, setFeedback] = useState('')
-  const listRequest = useRef(0)
   const deviceHeading = useRef<HTMLHeadingElement>(null)
   const backupHeading = useId()
   const deviceHeadingId = useId()
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
   const recoveryUnavailable = busy || account.backupState === 'enabling'
-
-  useLayoutEffect(() => {
-    const request = ++listRequest.current
-    void (async () => {
-      try {
-        const result = await bridge.listDevices()
-        if (listRequest.current === request) {
-          setDevices(result ?? [])
-          setLoadFailed(false)
-        }
-      } catch {
-        if (listRequest.current === request) setLoadFailed(true)
-      }
-    })()
-    return () => { listRequest.current++ }
-  }, [bridge, devicesRevision, reload])
 
   return <div className="security-settings">
     <section className="security-steps" aria-labelledby={backupHeading}>
@@ -173,10 +230,8 @@ function SecuritySettings({ account, security, openRecovery }: {
         {feedback || (!devices && !loadFailed ? '正在读取设备…' : '')}
       </p>
       <p role="alert" className={loadFailed ? 'field-error' : 'sr-only'}>{loadFailed ? '暂时无法读取设备。' : ''}</p>
-      {loadFailed ? <div className="security-actions"><Button onClick={() => {
-        setLoadFailed(false)
-        setReload((value) => value + 1)
-      }}>重试读取设备</Button></div> : devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+      {loadFailed ? <div className="security-actions"><Button onClick={refresh}>重试读取设备</Button></div> :
+        devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {!!devices?.length && <ul className="security-device-list">
         {devices.map((device) => {
           const current = device.isCurrent || device.deviceId === account.deviceId
@@ -203,10 +258,7 @@ function SecuritySettings({ account, security, openRecovery }: {
       description={<>将注销设备 <strong>{selected.displayName || selected.deviceId}</strong>（{selected.deviceId}）。该设备需要重新登录。</>}
       submitLabel="确认注销设备" failureCopy="无法注销该设备，请检查 Matrix 密码后重试。"
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {
-        await run(() => bridge.deleteDevice(selected.deviceId, password))
-        listRequest.current++
-        setDevices((previous) => previous?.filter((device) => device.deviceId !== selected.deviceId))
-        setReload((value) => value + 1)
+        await remove(selected.deviceId, password)
         setFeedback('设备已注销。')
         requestAnimationFrame(() => deviceHeading.current?.focus({ preventScroll: true }))
       }} />}

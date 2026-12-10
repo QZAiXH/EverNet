@@ -260,7 +260,8 @@
   background: var(--canvas);
   color: var(--ink);
 }
-[data-slot="field"] input[type="password"], [data-slot="field"] input[autocomplete="username"] {
+[data-slot="field"] input[type="password"], [data-slot="field"] input[autocomplete="username"],
+[data-slot="field"] input[name="displayName"], [data-slot="field"] input[name="homeserverUrl"] {
   border-color: var(--muted);
 }
 [data-slot="field"] input[aria-invalid="true"] { border-color: var(--error); }

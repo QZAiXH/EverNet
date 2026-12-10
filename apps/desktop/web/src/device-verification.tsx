@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 import type { BootstrapBridge, VerificationState } from '@evernet/shared-ts'
 import { Button } from './ui'
 
@@ -28,8 +29,9 @@ export function isActiveVerification(flow?: VerificationState | null) {
   }
 }
 
-export function DeviceVerification({ flow, security, surface }: {
+export function DeviceVerification({ flow, security, surface, returnFocus }: {
   flow?: VerificationState | null; security: SecurityActions; surface: 'gate' | 'workspace'
+  returnFocus?: RefObject<HTMLElement | null>
 }) {
   const { bridge, run, busy } = security
   const [dismissed, setDismissed] = useState<string>()
@@ -49,7 +51,7 @@ export function DeviceVerification({ flow, security, surface }: {
   useLayoutEffect(() => {
     if (!focused.current || focused.current.isConnected) return
     focused.current = null
-    if (document.activeElement === document.body) status.current?.focus()
+    if (document.activeElement === document.body) (status.current ?? returnFocus?.current)?.focus()
   })
 
   async function act(operation: () => Promise<unknown>, failureCopy: string, isMismatch = false) {
@@ -115,7 +117,10 @@ export function DeviceVerification({ flow, security, surface }: {
       {flowId && active && <Button aria-disabled={disabled}
         onClick={() => void act(() => bridge.cancelVerification(flowId), '暂时无法取消，请重试。')}>取消验证</Button>}
       {surface === 'workspace' && !active &&
-        <Button variant="ghost" onClick={() => setDismissed(flowId)}>关闭验证提示</Button>}
+        <Button variant="ghost" onClick={() => {
+          returnFocus?.current?.focus()
+          setDismissed(flowId)
+        }}>关闭验证提示</Button>}
     </div>
     <p className={error ? 'field-error' : 'sr-only'} role="alert">{error}</p>
   </section>

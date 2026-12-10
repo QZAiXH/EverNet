@@ -289,7 +289,11 @@ describe('独立登录页', () => {
 
   it.each(['登录', '创建并登录'])('服务端配置异常时拦截%s，重试恢复后允许提交', async (action) => {
     const bridge = mockBridge({ service: 'error', serverConfigInvalid: true })
-    bridge.retry.mockResolvedValue({ ...ready, serverConfigInvalid: false })
+    const readHost = bridge.getSnapshot.getMockImplementation()!
+    bridge.retry.mockImplementation(async () => {
+      bridge.getSnapshot.mockImplementation(async () => ({ ...await readHost(), service: 'healthy', serverConfigInvalid: false }))
+      return bridge.getSnapshot()
+    })
     render(<App bridge={bridge} />)
     const alert = await screen.findByRole('alert')
     expect(within(alert).getByText('服务配置异常，请稍后重试', { exact: true })).toBeTruthy()
@@ -334,6 +338,7 @@ describe('独立登录页', () => {
     fireEvent.click(retry)
     const password = screen.getByLabelText('密码')
     password.focus()
+    bridge.getSnapshot.mockResolvedValue(ready)
     finishRetry(ready)
     await screen.findByText('服务已就绪')
     expect(screen.getByRole('alert').textContent).toBe('')
@@ -355,6 +360,7 @@ describe('独立登录页', () => {
     expect(address.disabled).toBe(true)
     fireEvent.submit(address.closest('form')!)
     expect(bridge.setCustomHomeserver).not.toHaveBeenCalled()
+    bridge.getSnapshot.mockResolvedValue(ready)
     await act(async () => finishRetry(ready))
     expect(address.disabled).toBe(false)
   })
@@ -368,6 +374,64 @@ describe('独立登录页', () => {
 })
 
 describe('聊天工作区', () => {
+  it.each(['revoked', 'stale', 'newer', 'reread'] as const)('显示密钥前按宿主快照确认同一会话：%s', async (outcome) => {
+    const first = { ...account, isFirstDevice: true, needsRecoveryPrompt: true }
+    const current = { ...ready, account: first, sessionRevision: 1 }
+    const bridge = mockBridge(current)
+    let finishCheck!: (snapshot: Snapshot) => void
+    let finishReread!: (snapshot: Snapshot) => void
+    bridge.setupRecoveryKey.mockResolvedValue({ revealToken: 'synthetic-ticket' })
+    bridge.claimOneTimeRecoveryKey.mockImplementation(async () => {
+      bridge.getSnapshot.mockImplementationOnce(() => new Promise((resolve) => { finishCheck = resolve }))
+      return 'synthetic-key'
+    })
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '立即设置' }))
+    await act(async () => click('生成恢复密钥'))
+    expect(finishCheck).toBeTypeOf('function')
+    const readsBeforeCheck = bridge.getSnapshot.mock.calls.length
+    bridge.getSnapshot.mockResolvedValueOnce({ ...current, snapshotSequence: 4 })
+    await waitFor(() => expect(bridge.getSnapshot).toHaveBeenCalledTimes(readsBeforeCheck + 1), { timeout: 2200 })
+    const checked = outcome === 'revoked' ? { ...ready, sessionRevision: 2, snapshotSequence: 6 } :
+      { ...current, snapshotSequence: outcome === 'newer' ? 5 : 3 }
+    if (outcome === 'stale' || outcome === 'reread') {
+      bridge.getSnapshot.mockImplementationOnce(() => new Promise((resolve) => { finishReread = resolve }))
+    }
+    await act(async () => finishCheck(checked))
+    if (outcome === 'stale' || outcome === 'reread') {
+      expect(finishReread).toBeTypeOf('function')
+      expect(screen.queryByLabelText('本次恢复密钥')).toBeNull()
+      if (outcome === 'stale') {
+        const readsBeforeReread = bridge.getSnapshot.mock.calls.length
+        bridge.getSnapshot.mockResolvedValueOnce({ ...current, snapshotSequence: 6 })
+        await waitFor(() => expect(bridge.getSnapshot).toHaveBeenCalledTimes(readsBeforeReread + 1), { timeout: 2200 })
+      }
+      await act(async () => finishReread({ ...current, snapshotSequence: 5 }))
+    }
+    expect(bridge.claimOneTimeRecoveryKey).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('navigation') !== null).toBe(outcome !== 'revoked')
+    expect(screen.queryByLabelText('本次恢复密钥') !== null).toBe(outcome === 'newer' || outcome === 'reread')
+    if (outcome === 'stale') {
+      expect(screen.getByText('无法显示本次密钥。关闭后可在安全与设备中轮换。')).toBeTruthy()
+    }
+  })
+
+  it('重试的迟到响应不能恢复同一会话已取消的 SAS', async () => {
+    const current = { ...ready, account, service: 'degraded', sessionRevision: 1,
+      activeVerification: { flowId: 'remote', stage: 'requested' } } as const
+    const bridge = mockBridge(current)
+    let finishRetry!: (snapshot: Snapshot) => void
+    bridge.retry.mockImplementation(() => new Promise((resolve) => { finishRetry = resolve }))
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '重试' }))
+    const cancelled = { ...current, activeVerification: { flowId: 'remote', stage: 'cancelled' } }
+    bridge.getSnapshot.mockResolvedValue(cancelled)
+    await screen.findByRole('button', { name: '关闭验证提示' }, { timeout: 2200 })
+    await act(async () => finishRetry(current))
+    expect(screen.getByRole('button', { name: '关闭验证提示' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '接受验证' })).toBeNull()
+  })
+
   it.each(['revoked', 'untrusted'] as const)('安全操作等待时立即应用 %s 并丢弃旧完成回包', async (state) => {
     const current = { ...ready, account, sessionGeneration: 1, sessionRevision: 1,
       activeVerification: { flowId: 'old', stage: 'requested' } }
@@ -458,7 +522,7 @@ describe('聊天工作区', () => {
       .mockResolvedValue([first, third])
     bridge.deleteDevice.mockImplementation(async () => {
       bridge.getSnapshot.mockResolvedValue({ ...current, devicesRevision: 3 })
-      return [first, second]
+      return [first]
     })
     render(<App bridge={bridge} />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
@@ -474,8 +538,81 @@ describe('聊天工作区', () => {
     await act(async () => click('确认注销设备'))
     await act(async () => staleList([first, second]))
     expect(screen.queryByText('旧电脑')).toBeNull()
-    expect(screen.getByText('新电脑')).toBeTruthy()
+    expect(await screen.findByText('新电脑')).toBeTruthy()
     expect(bridge.deleteDevice).toHaveBeenCalledExactlyOnceWith('B', 'synthetic-password')
+  })
+
+  it('安全栏无设备事件时也会更新，合并在途的设备事件，关闭后停止读取', async () => {
+    const current = { ...ready, account, devicesRevision: 0 }
+    const bridge = mockBridge(current)
+    const first = { deviceId: 'DEVICE', displayName: '当前电脑', isCurrent: true, verified: true, lastSeenTs: null }
+    const second = { ...first, deviceId: 'B', displayName: '新电脑', isCurrent: false }
+    let finishList!: (devices: DeviceInfo[]) => void
+    let finishClosedList!: (devices: DeviceInfo[]) => void
+    bridge.listDevices.mockResolvedValueOnce([first])
+      .mockImplementationOnce(() => new Promise((resolve) => { finishList = resolve }))
+      .mockResolvedValueOnce([first, second])
+      .mockImplementationOnce(() => new Promise((resolve) => { finishClosedList = resolve }))
+      .mockResolvedValue([first, second])
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
+    await screen.findByText('当前电脑')
+    expect(bridge.listDevices).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(finishList).toBeTypeOf('function'), { timeout: 6500 })
+    const readsBeforeEvent = bridge.getSnapshot.mock.calls.length
+    bridge.getSnapshot.mockResolvedValue({ ...current, devicesRevision: 1 })
+    await waitFor(() => expect(bridge.getSnapshot).toHaveBeenCalledTimes(readsBeforeEvent + 1), { timeout: 2200 })
+    expect(bridge.listDevices).toHaveBeenCalledTimes(2)
+    await act(async () => finishList([first]))
+    expect(bridge.listDevices).toHaveBeenCalledTimes(3)
+    expect(screen.getByText('新电脑')).toBeTruthy()
+    await waitFor(() => expect(finishClosedList).toBeTypeOf('function'), { timeout: 6500 })
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '通用' }), { button: 0 })
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
+    expect(bridge.listDevices).toHaveBeenCalledTimes(4)
+    expect(screen.getByText('新电脑')).toBeTruthy()
+    await act(async () => finishClosedList([first]))
+    expect(bridge.listDevices).toHaveBeenCalledTimes(5)
+    expect(screen.getByText('新电脑')).toBeTruthy()
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '通用' }), { button: 0 })
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 5200)))
+    expect(bridge.listDevices).toHaveBeenCalledTimes(5)
+  }, 22_000)
+
+  it.each(['失败', '更新'] as const)('注销使用完整回包，随后设备重查%s', async (outcome) => {
+    const current = { ...ready, account, devicesRevision: 0 }
+    const bridge = mockBridge(current)
+    const first = { deviceId: 'DEVICE', displayName: '当前电脑', isCurrent: true, verified: true, lastSeenTs: null }
+    const second = { ...first, deviceId: 'B', displayName: '将注销的电脑', isCurrent: false }
+    const third = { ...second, deviceId: 'C', displayName: '刚登录的电脑' }
+    const newer = { ...third, displayName: '新名称' }
+    let finishProjection!: (snapshot: Snapshot) => void
+    let finishList!: (result: '失败' | '更新') => void
+    bridge.listDevices.mockResolvedValueOnce([first, second])
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishList = (result) => result === '失败' ? reject(new Error('synthetic list failure')) : resolve([first, newer])
+      }))
+    bridge.deleteDevice.mockImplementation(async () => {
+      bridge.getSnapshot.mockImplementationOnce(() => new Promise((resolve) => { finishProjection = resolve }))
+      return [first, third]
+    })
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
+    fireEvent.click(await screen.findByRole('button', { name: '注销设备 将注销的电脑（B）' }))
+    click('继续注销')
+    fireEvent.input(screen.getByLabelText('Matrix 密码'), { target: { value: 'synthetic-password' } })
+    await act(async () => click('确认注销设备'))
+    expect(finishProjection).toBeTypeOf('function')
+    await waitFor(() => expect(finishList).toBeTypeOf('function'))
+    await act(async () => finishList(outcome))
+    await act(async () => finishProjection(current))
+    expect(screen.queryByText('将注销的电脑')).toBeNull()
+    expect(screen.getByText(outcome === '失败' ? '刚登录的电脑' : '新名称')).toBeTruthy()
+    expect(screen.queryByText('暂时无法读取设备。')).toBeNull()
+    expect(screen.queryByText('正在读取设备…')).toBeNull()
+    expect(screen.getByText('设备已注销。')).toBeTruthy()
   })
 
   it('首设备可以稍后设置，宿主收起提示后仍可从安全与设备设置密钥', async () => {

@@ -8,7 +8,7 @@ import { DeviceVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
 import { RecoveryKeyDialog } from './recovery'
 import type { RecoveryKeyMode } from './recovery'
-import { Settings } from './settings'
+import { Settings, useDeviceList } from './settings'
 import type { SettingsTab, SignOutStatus } from './settings'
 import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, submitOnEnter } from './ui'
 import { QuickJump, SpaceDialog } from './workspace-dialogs'
@@ -42,6 +42,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const unreadDescription = useId()
   const [modal, setModal] = useState<Modal | null>(null)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
+  const deviceList = useDeviceList(security, modal === 'settings' && settingsTab === 'security')
   const [signOutStatus, setSignOutStatus] = useState<SignOutStatus>('idle')
   const [recoveryDialog, setRecoveryDialog] = useState<RecoveryKeyMode | null>(null)
   const recoveryLock = useRef(false)
@@ -51,6 +52,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const signOutInFlight = useRef(false)
   const drafts = useRef(new Map<string, string>())
   const frame = useRef<HTMLDivElement>(null)
+  const chatHeading = useRef<HTMLHeadingElement>(null)
   const drawerToggle = useRef<HTMLButtonElement>(null)
   const sidebarToggle = useRef<HTMLButtonElement>(null)
   const sidebarClose = useRef<HTMLButtonElement>(null)
@@ -263,7 +265,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
             <Button ref={sidebarToggle} variant="icon" aria-label={sidebarOpen ? '收起会话栏' : '展开会话栏'}
               aria-controls={sidebarOpen ? 'conversation-sidebar' : undefined} aria-expanded={sidebarOpen}
               onClick={compact ? () => setCompactSidebar(true) : () => setCollapsed((value) => !value)}><PanelLeft aria-hidden /></Button>
-            <h1 className="truncate">{title}</h1>
+            <h1 className="truncate" ref={chatHeading} tabIndex={-1}>{title}</h1>
             <Button ref={drawerToggle} onClick={() => activeDrawer ? closeDrawer() : setDrawer('services')}
               aria-expanded={visibleDrawer !== null} aria-controls={visibleDrawer ? 'context-drawer' : undefined}>
               <PanelRight aria-hidden />{dm ? '联机与文件' : '空间信息'}
@@ -272,7 +274,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
             description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           <div className="workspace-security">
-            <DeviceVerification flow={flow} security={security} surface="workspace" />
+            <DeviceVerification flow={flow} security={security} surface="workspace" returnFocus={chatHeading} />
             {account.needsRecoveryPrompt && <section className="security-notice" aria-label="首次设置恢复密钥">
               <h2>设置恢复密钥</h2>
               <p>换设备或重装后，可用这把密钥恢复加密身份和已备份的消息。</p>
@@ -320,7 +322,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     </div>
     {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
-      signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
+      deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}
     {modal === 'space' && <SpaceDialog onClose={closeModal} />}
     {recoveryDialog && <RecoveryKeyDialog mode={recoveryDialog} security={security} verifySession={verifyKeySession}

@@ -15,6 +15,7 @@ export interface Snapshot extends Diagnostics {
   sessionState: 'restoring' | 'ready' | 'unavailable'
   sessionGeneration?: number
   sessionRevision?: number
+  snapshotSequence?: number
   devicesRevision?: number
   homeserver: Homeserver
   activeVerification: VerificationState | null

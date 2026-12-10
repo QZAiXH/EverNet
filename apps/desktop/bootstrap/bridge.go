@@ -30,6 +30,7 @@ type BootstrapBridge struct {
 	account         *Account
 	generation      uint64
 	sessionRevision uint64
+	snapshotSeq     uint64
 	devicesRevision uint64
 	endedGeneration uint64
 	logout          logoutState
@@ -57,6 +58,7 @@ type Snapshot struct {
 	SessionState       string             `json:"sessionState"`
 	SessionGeneration  uint64             `json:"sessionGeneration,omitempty"`
 	SessionRevision    uint64             `json:"sessionRevision"`
+	SnapshotSequence   uint64             `json:"snapshotSequence"`
 	DevicesRevision    uint64             `json:"devicesRevision"`
 	Homeserver         Homeserver         `json:"homeserver"`
 	ActiveVerification *VerificationState `json:"activeVerification"`
@@ -286,6 +288,7 @@ func summarize(report core.Diagnosis, valid bool) DiagnosticSummary {
 }
 
 func (b *BootstrapBridge) snapshotLocked() Snapshot {
+	b.snapshotSeq++
 	homeserver := b.homeserver
 	homeserver.EffectiveURL = b.effectiveHomeserverLocked()
 	if homeserver.DefaultURL == "" || homeserver.EffectiveURL != homeserver.DefaultURL {
@@ -297,7 +300,7 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 		homeserver.UIAAStages = cloneStages(homeserver.UIAAStages)
 	}
 	snapshot := Snapshot{Diagnostics: b.diagnosticsLocked(), Homeserver: homeserver, SessionState: "ready",
-		SessionRevision: b.sessionRevision, DevicesRevision: b.devicesRevision}
+		SessionRevision: b.sessionRevision, SnapshotSequence: b.snapshotSeq, DevicesRevision: b.devicesRevision}
 	if b.restoring {
 		snapshot.SessionState = "restoring"
 		return snapshot

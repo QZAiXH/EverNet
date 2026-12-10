@@ -30,6 +30,7 @@ const (
 
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
 var errHomeserverChanged = errors.New("Matrix 服务地址已变更，请确认后重试")
+var errVerificationChanged = errors.New("Matrix 验证流程已变更")
 
 type matrixCaller interface {
 	Call(context.Context, string, any, any) error
@@ -354,34 +355,40 @@ func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo,
 }
 
 func (b *BootstrapBridge) RequestSelfVerification() (VerificationState, error) {
-	return b.updateVerification("verification.request_self", nil)
+	return b.updateVerification("verification.request_self", "")
 }
 
 func (b *BootstrapBridge) AcceptVerification(flowID string) (VerificationState, error) {
-	return b.updateVerification("verification.accept", map[string]string{"flowId": flowID})
+	return b.updateVerification("verification.accept", flowID)
 }
 
 func (b *BootstrapBridge) StartSasVerification(flowID string) (VerificationState, error) {
-	return b.updateVerification("verification.start_sas", map[string]string{"flowId": flowID})
+	return b.updateVerification("verification.start_sas", flowID)
 }
 
 func (b *BootstrapBridge) ConfirmSasVerification(flowID string) (VerificationState, error) {
-	return b.updateVerification("verification.confirm_sas", map[string]string{"flowId": flowID})
+	return b.updateVerification("verification.confirm_sas", flowID)
 }
 
 func (b *BootstrapBridge) MismatchSasVerification(flowID string) (VerificationState, error) {
-	return b.updateVerification("verification.mismatch_sas", map[string]string{"flowId": flowID})
+	return b.updateVerification("verification.mismatch_sas", flowID)
 }
 
 func (b *BootstrapBridge) CancelVerification(flowID string) (VerificationState, error) {
-	return b.updateVerification("verification.cancel", map[string]string{"flowId": flowID})
+	return b.updateVerification("verification.cancel", flowID)
 }
 
-func (b *BootstrapBridge) updateVerification(method string, params any) (VerificationState, error) {
+func (b *BootstrapBridge) updateVerification(method, flowID string) (VerificationState, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
+	request := method == "verification.request_self"
+	var params any
+	if !request {
+		params = map[string]string{"flowId": flowID}
+	}
 	b.mu.Lock()
-	generation := b.generation
+	generation, revision := b.generation, b.sessionRevision
+	account, startingFlow := b.account, b.verification
 	b.mu.Unlock()
 	var state VerificationState
 	if err := b.callMatrix(method, params, &state); err != nil {
@@ -389,10 +396,28 @@ func (b *BootstrapBridge) updateVerification(method string, params any) (Verific
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.account == nil || b.generation != generation {
+	if account == nil || b.account == nil || b.generation != generation || b.logout != logoutIdle {
 		return VerificationState{}, errMatrixSessionEnded
 	}
-	state.InitiatedHere = method == "verification.request_self"
+	current := b.verification
+	if state.FlowID == "" || (!request && state.FlowID != flowID) ||
+		(current != nil && current.FlowID != state.FlowID &&
+			(!request || startingFlow == nil || current.FlowID != startingFlow.FlowID)) {
+		return VerificationState{}, errVerificationChanged
+	}
+	if b.sessionRevision != revision {
+		completed := method == "verification.confirm_sas" && startingFlow != nil && startingFlow.FlowID == flowID &&
+			current != nil && current.FlowID == flowID && (state.Stage == "done" || current.Stage == "done")
+		upgraded := b.sessionRevision == revision+1 && account.VerificationState != "verified" &&
+			b.account.VerificationState == "verified" && b.account.MXID == account.MXID && b.account.DeviceID == account.DeviceID
+		if !completed || !upgraded {
+			return VerificationState{}, errVerificationChanged
+		}
+	}
+	if current != nil && current.FlowID == state.FlowID && verificationProgress(current.Stage) == 6 {
+		return current.clone(), nil
+	}
+	state.InitiatedHere = request
 	b.setVerificationLocked(state)
 	if b.verification != nil && b.verification.FlowID == state.FlowID {
 		state = b.verification.clone()

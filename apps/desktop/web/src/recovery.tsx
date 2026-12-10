@@ -40,14 +40,16 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
     setPhase('pending')
     setError('')
     try {
-      if (!await verifySession() || !isOpen()) return
+      if (!await verifySession()) throw new Error('当前设备状态无法确认')
+      if (!isOpen()) return
       {
         const ticket = await (rotating ? security.bridge.resetRecoveryKey() : security.bridge.setupRecoveryKey())
         issuedThisRound.current = true
         if (!isOpen()) return
         pending.current.ticket = ticket.revealToken
       }
-      if (!await verifySession() || !isOpen()) return
+      if (!await verifySession()) throw new Error('当前设备状态无法确认')
+      if (!isOpen()) return
       {
         const claim = security.bridge.claimOneTimeRecoveryKey(pending.current.ticket)
         pending.current.ticket = ''
@@ -55,7 +57,8 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
         if (!isOpen()) return
         pending.current.key = received
       }
-      if (!await verifySession() || !isOpen()) return
+      if (!await verifySession()) throw new Error('当前设备状态无法确认')
+      if (!isOpen()) return
       if (!pending.current.key) throw new Error('Missing recovery key')
       setKey(pending.current.key)
       setPhase('shown')

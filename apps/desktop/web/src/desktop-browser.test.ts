@@ -30,6 +30,7 @@ declare global {
       signUpCalls: number
       tokenSignUpCalls: number
       probes: string[]
+      finishProbe?: () => void
       retryCalls: number
       rejectSignOut?: () => void
       resolveSignOut?: () => void
@@ -139,6 +140,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
+  holdProbe?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -146,7 +148,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   const pageErrors: Error[] = []
   page.on('pageerror', (error) => pageErrors.push(error))
   try {
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -218,6 +220,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
               case 'BootstrapBridge.ProbeHomeserverFor':
                 if (args[0] !== snapshot.homeserver.effectiveUrl) throw new Error('Probe target changed')
                 window.browserFixture.probes.push(snapshot.homeserver.effectiveUrl)
+                if (holdProbe) await new Promise<void>((resolve) => { window.browserFixture.finishProbe = resolve })
                 snapshot.homeserver = { ...snapshot.homeserver, registrationMode: snapshot.homeserver.customUrl ? 'token' : 'open' }
                 return { ...snapshot }
               case 'BootstrapBridge.SignInForHomeserver':
@@ -291,6 +294,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
+      holdProbe: options.holdProbe,
     })
     if (options.data) {
       // The shipped entry starts with an empty workspace. Seed App through its
@@ -665,6 +669,67 @@ it('Chromium 注册表单切换和重试时跟随键盘焦点', async () => {
   }, { loggedOut: true, registrationMode: 'disabled' })
 })
 
+it('Chromium 320px 高级服务探测等待和完成后保留键盘焦点', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.getByText('高级服务设置', { exact: true }).press('Enter')
+    const probe = page.getByRole('button', { name: '重试服务探测' })
+    await probe.press('Enter')
+    await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.finishProbe))).toBe(true)
+    expect(await probe.isDisabled()).toBe(true)
+    await expectFocus(probe)
+    await page.keyboard.press('Space')
+    expect(await page.evaluate(() => window.browserFixture.probes.length)).toBe(1)
+    await page.evaluate(() => window.browserFixture.finishProbe?.())
+    await expect.poll(() => probe.isEnabled()).toBe(true)
+    await expectFocus(probe)
+    await page.keyboard.press('Shift+Tab')
+    await expectFocus(page.getByRole('button', { name: '保存自选服务' }))
+    await page.keyboard.press('Tab')
+    await expectFocus(probe)
+  }, { loggedOut: true, holdProbe: true })
+})
+
+it('Chromium 320px 关闭工作区 SAS 提示后从聊天标题继续导航', async () => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    await page.getByText('暂无会话').waitFor()
+    await page.evaluate(() => window.browserFixture.setVerification({
+      flowId: 'remote', stage: 'keys_exchanged', decimals: [1234, 2345, 3456],
+    }))
+    const cancel = page.getByRole('button', { name: '取消验证' })
+    await cancel.focus()
+    await page.evaluate(() => window.browserFixture.setVerification({ flowId: 'remote', stage: 'cancelled' }))
+    const status = page.getByRole('status').filter({ hasText: '验证已取消或过期' })
+    await status.waitFor()
+    await expectFocus(status)
+    await page.keyboard.press('Tab')
+    const dismiss = page.getByRole('button', { name: '关闭验证提示' })
+    await expectFocus(dismiss)
+    await page.keyboard.press('Enter')
+    expect(await dismiss.count()).toBe(0)
+    await expectFocus(page.getByRole('heading', { level: 1, name: '聊天' }))
+    await page.keyboard.press('Tab')
+    await expectFocus(page.getByRole('button', { name: '空间信息' }))
+  })
+}, 8_000)
+
+it.each(['light', 'dark'])('Chromium 320px %s 主题显示名称和自选地址边界清晰', async (theme) => {
+  await withDesktop({ width: 320, height: 480 }, async (page) => {
+    if (await page.locator('html').getAttribute('data-theme') !== theme) {
+      await page.getByRole('button', { name: '切换深浅色' }).click()
+    }
+    expect(await page.locator('html').getAttribute('data-theme')).toBe(theme)
+    await page.getByRole('button', { name: '创建新账号' }).press('Enter')
+    await page.getByText('高级服务设置', { exact: true }).press('Enter')
+    for (const label of ['显示名称（选填）', '自选 Homeserver 地址']) {
+      const field = page.getByLabel(label)
+      expect(await field.isEditable()).toBe(true)
+      expect(await field.evaluate((node) => document.activeElement !== node)).toBe(true)
+      expect(await inputBorderContrast(field, '.welcome-card')).toBeGreaterThanOrEqual(3)
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  }, { loggedOut: true, registrationMode: 'token' })
+})
+
 it('Chromium 对端 SAS 变更只接管被移除控件的焦点', async () => {
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     await page.evaluate(() => {
@@ -688,6 +753,18 @@ it('Chromium 对端 SAS 变更只接管被移除控件的焦点', async () => {
   })
 }, 8_000)
 
+function inputBorderContrast(field: Locator, panelSelector: string) {
+  return field.evaluate((node, panelSelector) => {
+    const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3)
+      .map((channel) => Number(channel) / 255)
+      .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+      .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0)
+    const border = luminance(getComputedStyle(node).borderTopColor)
+    const panel = luminance(getComputedStyle(node.closest(panelSelector)!).backgroundColor)
+    return (Math.max(border, panel) + 0.05) / (Math.min(border, panel) + 0.05)
+  }, panelSelector)
+}
+
 it.each(['light', 'dark'])('Chromium %s 主题恢复凭据边界和异步错误可辨识', async (theme) => {
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     await page.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
@@ -698,15 +775,7 @@ it.each(['light', 'dark'])('Chromium %s 主题恢复凭据边界和异步错误�
     const dialog = page.getByRole('dialog', { name: '使用恢复密钥' })
     const field = dialog.getByLabel('恢复密钥', { exact: true })
     await dialog.getByRole('button', { name: '取消', exact: true }).focus()
-    const contrast = await field.evaluate((node) => {
-      const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3)
-        .map((channel) => Number(channel) / 255)
-        .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
-        .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0)
-      const border = luminance(getComputedStyle(node).borderTopColor)
-      const panel = luminance(getComputedStyle(node.closest('dialog')!).backgroundColor)
-      return (Math.max(border, panel) + 0.05) / (Math.min(border, panel) + 0.05)
-    })
+    const contrast = await inputBorderContrast(field, 'dialog')
     expect(contrast).toBeGreaterThanOrEqual(3)
     await field.fill('synthetic-wrong-key')
     await dialog.getByRole('button', { name: '验证恢复密钥' }).press('Enter')

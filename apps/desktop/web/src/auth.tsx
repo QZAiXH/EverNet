@@ -237,7 +237,8 @@ function HomeserverSettings({ homeserver, busy, changeHomeserver, registrationMe
         defaultValue={homeserver?.customUrl} required disabled={busy} error={error} onChange={() => { setError(''); setFeedback('') }} />
       <div className="welcome-actions">
         <Button type="submit" disabled={busy}>保存自选服务</Button>
-        {probe && <Button variant="link" disabled={busy} onClick={() => {
+        {probe && <Button variant="link" aria-disabled={busy} onClick={() => {
+          if (busy) return
           setError('')
           setFeedback('')
           setShowProbe(true)
