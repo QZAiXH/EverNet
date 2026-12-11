@@ -1,4 +1,5 @@
 mod auth;
+mod business;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -229,6 +230,9 @@ impl MatrixService {
             "session.status" if empty => Ok(self.status().await),
             "devices.list" if empty => self.devices().await,
             "devices.delete" => self.delete_device(params).await,
+            "business.getPublicKey" if empty => self.business_public_key().await,
+            "business.signRegistrationChallenge" => self.sign_registration_challenge(params).await,
+            "business.sign" => self.sign_business_request(params).await,
             "verification.request_self" if empty => self.request_self().await,
             "verification.accept"
             | "verification.start_sas"

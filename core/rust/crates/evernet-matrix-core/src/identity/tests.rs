@@ -1153,7 +1153,7 @@ fn session(path: PathBuf, profile: &str) -> (MatrixService, mpsc::Receiver<Frame
     )
 }
 
-async fn rpc(service: &mut MatrixService, method: &str, params: Value) -> Value {
+pub(super) async fn rpc(service: &mut MatrixService, method: &str, params: Value) -> Value {
     let mut request = json!({"jsonrpc": "2.0", "id": 1, "method": method});
     if !params.is_null() {
         request["params"] = params;
