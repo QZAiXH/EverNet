@@ -1,0 +1,108 @@
+diff --git a/easytier-core/src/gateway/dataplane/mod.rs b/easytier-core/src/gateway/dataplane/mod.rs
+index 9ec1397..90389b5 100644
+--- a/easytier-core/src/gateway/dataplane/mod.rs
++++ b/easytier-core/src/gateway/dataplane/mod.rs
+@@ -141,6 +141,16 @@ impl DataPlaneTcpConnectOptions {
+             deadline: DataPlaneDeadline::from_timeout(timeout),
+         }
+     }
++
++    pub(crate) fn overlay_tcp_forward(timeout: Duration, source_hint: SocketAddr) -> Self {
++        Self {
++            policy: DataPlaneRoutePolicy::RemoteOverlayOnly,
++            transport: DataPlaneTransportPreference::SmoltcpOnly,
++            purpose: TcpSocketPurpose::PortForward,
++            source_hint: Some(source_hint),
++            deadline: DataPlaneDeadline::from_timeout(timeout),
++        }
++    }
+ }
+ 
+ pub(super) struct DataPlaneUdpIo(UdpSocket);
+diff --git a/easytier-core/src/gateway/dataplane/route.rs b/easytier-core/src/gateway/dataplane/route.rs
+index 356da53..cd0aa77 100644
+--- a/easytier-core/src/gateway/dataplane/route.rs
++++ b/easytier-core/src/gateway/dataplane/route.rs
+@@ -6,6 +6,7 @@ use super::{DataPlaneError, DataPlaneErrorKind, DataPlaneResult};
+ pub(crate) enum DataPlaneRoutePolicy {
+     OverlayOnly,
+     OverlayOrDirect,
++    RemoteOverlayOnly,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -37,6 +38,14 @@ pub(super) struct DataPlaneTcpRouteInput {
+ 
+ impl DataPlaneTcpRouteInput {
+     pub(super) fn select(self) -> DataPlaneResult<DataPlaneTcpRoute> {
++        if self.policy == DataPlaneRoutePolicy::RemoteOverlayOnly
++            && (self.local_endpoint || self.local_virtual_destination)
++        {
++            return Err(DataPlaneError::new(
++                DataPlaneErrorKind::NoOverlayRoute,
++                "TCP forwarding requires a remote EasyTier overlay destination",
++            ));
++        }
+         if self.local_endpoint {
+             return self
+                 .smoltcp_ready
+@@ -105,6 +114,35 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn remote_overlay_only_accepts_only_remote_overlay_destinations() {
++        let input = DataPlaneTcpRouteInput {
++            policy: DataPlaneRoutePolicy::RemoteOverlayOnly,
++            ..overlay()
++        };
++        assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::Smoltcp);
++        for rejected in [
++            DataPlaneTcpRouteInput {
++                local_endpoint: true,
++                local_virtual_destination: true,
++                ..input
++            },
++            DataPlaneTcpRouteInput {
++                local_virtual_destination: true,
++                ..input
++            },
++            DataPlaneTcpRouteInput {
++                overlay_destination: false,
++                ..input
++            },
++        ] {
++            assert_eq!(
++                rejected.select().unwrap_err().kind(),
++                DataPlaneErrorKind::NoOverlayRoute
++            );
++        }
++    }
++
+     #[test]
+     fn gateway_policy_can_select_direct_host_route() {
+         let input = DataPlaneTcpRouteInput {
+diff --git a/easytier-core/src/gateway/port_forward.rs b/easytier-core/src/gateway/port_forward.rs
+index dd02e12..894fc6e 100644
+--- a/easytier-core/src/gateway/port_forward.rs
++++ b/easytier-core/src/gateway/port_forward.rs
+@@ -34,7 +34,7 @@ use crate::{
+     socket::{
+         SocketContext,
+         tcp::{
+-            TcpListenOptions, TcpSocketPurpose, VirtualTcpListener, VirtualTcpListenerFactory,
++            TcpListenOptions, VirtualTcpListener, VirtualTcpListenerFactory,
+             VirtualTcpSocket, VirtualTcpSocketFactory,
+         },
+         udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+@@ -454,9 +454,8 @@ where
+                         ?dst_addr,
+                         "port-forward data-plane connect started"
+                     );
+-                    let options = DataPlaneTcpConnectOptions::gateway(
++                    let options = DataPlaneTcpConnectOptions::overlay_tcp_forward(
+                         Duration::from_secs(10),
+-                        TcpSocketPurpose::PortForward,
+                         source_addr,
+                     );
+                     let outgoing = match data_plane.connect_tcp(dst_addr, options).await {

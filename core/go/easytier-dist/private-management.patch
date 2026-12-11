@@ -1,0 +1,265 @@
+diff --git a/easytier/src/core.rs b/easytier/src/core.rs
+index 198c0ab..446f72d 100644
+--- a/easytier/src/core.rs
++++ b/easytier/src/core.rs
+@@ -513,6 +513,14 @@ struct RpcPortalOptions {
+         help = t!("core_clap.rpc_portal_whitelist").to_string(),
+     )]
+     rpc_portal_whitelist: Option<Vec<IpCidr>>,
++
++    #[arg(
++        long,
++        conflicts_with_all = ["rpc_portal", "rpc_portal_whitelist"],
++        value_name = "PATH",
++        help = "Use a private Unix socket for management RPC"
++    )]
++    rpc_portal_unix: Option<PathBuf>,
+ }
+ 
+ impl Cli {
+@@ -1258,13 +1266,31 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
+             .with_config_path(cli.config_dir.clone()),
+     );
+ 
+-    let _rpc_server = ApiRpcServer::new(
+-        cli.rpc_portal_options.rpc_portal,
+-        cli.rpc_portal_options.rpc_portal_whitelist,
+-        manager.clone(),
+-    )?
+-    .serve()
+-    .await?;
++    let _tcp_rpc_server;
++    #[cfg(unix)]
++    let _unix_rpc_server;
++    match cli.rpc_portal_options.rpc_portal_unix {
++        #[cfg(unix)]
++        Some(path) => {
++            _unix_rpc_server = ApiRpcServer::from_tunnel(
++                crate::rpc_service::unix::UnixManagementListener::new(path),
++                manager.clone(),
++            )
++            .serve()
++            .await?;
++        }
++        #[cfg(not(unix))]
++        Some(_) => anyhow::bail!("--rpc-portal-unix is only supported on Unix"),
++        None => {
++            _tcp_rpc_server = ApiRpcServer::new(
++                cli.rpc_portal_options.rpc_portal,
++                cli.rpc_portal_options.rpc_portal_whitelist,
++                manager.clone(),
++            )?
++            .serve()
++            .await?;
++        }
++    }
+ 
+     let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
+         let wc = web_client::run_web_client(
+diff --git a/easytier/src/easytier-cli.rs b/easytier/src/easytier-cli.rs
+index e19a5b4..60a7d90 100644
+--- a/easytier/src/easytier-cli.rs
++++ b/easytier/src/easytier-cli.rs
+@@ -20,7 +20,10 @@ use cidr::Ipv4Inet;
+ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, builder::BoolishValueParser};
+ use dashmap::DashMap;
+ use easytier::ShellType;
+-use easytier_core::connectivity::stun::StunInfoProvider as _;
++use easytier_core::{
++    connectivity::{protocol::raw::TunnelDialer, stun::StunInfoProvider as _},
++    rpc::standalone::StandAloneClient,
++};
+ use humansize::format_size;
+ use rust_i18n::t;
+ use service_manager::*;
+@@ -78,7 +81,7 @@ use easytier::{
+             GetGlobalPeerMapRequest, PeerCenterRpc, PeerCenterRpcClientFactory, PeerIdentityType,
+             SecureAuthLevel,
+         },
+-        rpc::standalone::{RuntimeRpcClient, runtime_rpc_client},
++        rpc::standalone::runtime_rpc_dialer,
+         rpc_types::{controller::BaseController, error::Error as RpcError},
+     },
+     tunnel::TunnelScheme,
+@@ -98,6 +101,14 @@ struct Cli {
+     )]
+     rpc_portal: SocketAddr,
+ 
++    #[arg(
++        long,
++        conflicts_with = "rpc_portal",
++        value_name = "PATH",
++        help = "Connect to a private Unix socket for management RPC"
++    )]
++    rpc_portal_unix: Option<PathBuf>,
++
+     #[arg(short, long, default_value = "false", help = "verbose output")]
+     verbose: bool,
+ 
+@@ -633,7 +644,7 @@ struct CommandHandler<'a> {
+     resolved_target: Option<InstanceTarget>,
+ }
+ 
+-type RpcClient = RuntimeRpcClient;
++type RpcClient = StandAloneClient<Box<dyn TunnelDialer>>;
+ type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a>>;
+ type ForeignNetworkMap = BTreeMap<String, ForeignNetworkEntryPb>;
+ type GlobalForeignNetworkMap = BTreeMap<u32, list_global_foreign_network_response::ForeignNetworks>;
+@@ -3881,11 +3892,18 @@ async fn main() -> Result<(), Error> {
+     rust_i18n::set_locale(&locale);
+     let cli = Cli::parse();
+ 
+-    let client = runtime_rpc_client(
+-        format!("tcp://{}:{}", cli.rpc_portal.ip(), cli.rpc_portal.port())
+-            .parse()
+-            .unwrap(),
+-    );
++    let dialer: Box<dyn TunnelDialer> = match cli.rpc_portal_unix {
++        #[cfg(unix)]
++        Some(path) => Box::new(easytier::rpc_service::unix::UnixManagementDialer::new(path)),
++        #[cfg(not(unix))]
++        Some(_) => anyhow::bail!("--rpc-portal-unix is only supported on Unix"),
++        None => Box::new(runtime_rpc_dialer(
++            format!("tcp://{}:{}", cli.rpc_portal.ip(), cli.rpc_portal.port())
++                .parse()
++                .unwrap(),
++        )),
++    };
++    let client = RpcClient::new(dialer);
+     let handler = CommandHandler {
+         client: Arc::new(tokio::sync::Mutex::new(client)),
+         verbose: cli.verbose,
+diff --git a/easytier/src/rpc_service/mod.rs b/easytier/src/rpc_service/mod.rs
+index 5a79dbb..abec1fe 100644
+--- a/easytier/src/rpc_service/mod.rs
++++ b/easytier/src/rpc_service/mod.rs
+@@ -3,6 +3,8 @@ pub mod api;
+ pub mod logger;
+ #[cfg(feature = "management")]
+ pub use easytier_core::management::remote_client;
++#[cfg(all(unix, feature = "management"))]
++pub mod unix;
+ 
+ #[cfg(feature = "management")]
+ pub type ApiRpcServer<T> = self::api::ApiRpcServer<T>;
+diff --git a/easytier/src/rpc_service/unix.rs b/easytier/src/rpc_service/unix.rs
+new file mode 100644
+index 0000000..ea9476c
+--- /dev/null
++++ b/easytier/src/rpc_service/unix.rs
+@@ -0,0 +1,115 @@
++use std::{
++    fs,
++    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
++    path::{Path, PathBuf},
++};
++
++use anyhow::Context as _;
++use easytier_core::{
++    connectivity::protocol::raw::TunnelDialer,
++    socket::SocketListener,
++    tunnel::{Tunnel, tcp::TcpTunnelUpgrader},
++};
++use tokio::net::{UnixListener, UnixStream};
++use url::Url;
++
++use crate::{proto::common::TunnelInfo, socket::tcp::RuntimeTcpSocket};
++
++fn management_url() -> Url {
++    "unix:///management".parse().unwrap()
++}
++
++fn require_private_parent(path: &Path) -> anyhow::Result<()> {
++    let parent = path
++        .parent()
++        .filter(|parent| !parent.as_os_str().is_empty())
++        .unwrap_or_else(|| Path::new("."));
++    let metadata = fs::symlink_metadata(parent).context("inspect Unix RPC portal directory")?;
++    if !metadata.is_dir()
++        || metadata.uid() != unsafe { nix::libc::geteuid() }
++        || metadata.mode() & 0o077 != 0
++    {
++        anyhow::bail!("Unix RPC portal requires a directory private to the current user");
++    }
++    Ok(())
++}
++
++#[derive(Debug)]
++pub(crate) struct UnixManagementListener {
++    path: PathBuf,
++    listener: Option<UnixListener>,
++}
++
++impl UnixManagementListener {
++    pub(crate) fn new(path: PathBuf) -> Self {
++        Self {
++            path,
++            listener: None,
++        }
++    }
++}
++
++#[async_trait::async_trait]
++impl SocketListener for UnixManagementListener {
++    type Accepted = Box<dyn Tunnel>;
++
++    async fn listen(&mut self) -> anyhow::Result<()> {
++        require_private_parent(&self.path)?;
++        let listener = UnixListener::bind(&self.path)
++            .with_context(|| format!("bind Unix RPC portal {}", self.path.display()))?;
++        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))
++            .context("restrict Unix RPC portal permissions")?;
++        self.listener = Some(listener);
++        Ok(())
++    }
++
++    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
++        let listener = self
++            .listener
++            .as_ref()
++            .context("Unix RPC portal is not bound")?;
++        let (stream, _) = listener.accept().await?;
++        let info = TunnelInfo {
++            tunnel_type: "unix".to_owned(),
++            local_addr: Some(self.local_url().into()),
++            remote_addr: None,
++            resolved_remote_addr: None,
++        };
++        Ok(TcpTunnelUpgrader::new(info).upgrade(RuntimeTcpSocket::from_unix(stream))?)
++    }
++
++    fn local_url(&self) -> Url {
++        management_url()
++    }
++}
++
++pub struct UnixManagementDialer {
++    path: PathBuf,
++}
++
++impl UnixManagementDialer {
++    pub fn new(path: PathBuf) -> Self {
++        Self { path }
++    }
++}
++
++#[async_trait::async_trait]
++impl TunnelDialer for UnixManagementDialer {
++    async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
++        require_private_parent(&self.path)?;
++        let stream = UnixStream::connect(&self.path)
++            .await
++            .with_context(|| format!("connect to Unix RPC portal {}", self.path.display()))?;
++        let info = TunnelInfo {
++            tunnel_type: "unix".to_owned(),
++            local_addr: None,
++            remote_addr: Some(self.remote_url().into()),
++            resolved_remote_addr: None,
++        };
++        Ok(TcpTunnelUpgrader::new(info).upgrade(RuntimeTcpSocket::from_unix(stream))?)
++    }
++
++    fn remote_url(&self) -> Url {
++        management_url()
++    }
++}

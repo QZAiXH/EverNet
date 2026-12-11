@@ -3,9 +3,10 @@ module github.com/QZAiXH/EverNet
 go 1.27.4
 
 require (
-	github.com/QZAiXH/EverNet/protocol v0.0.0
+	github.com/QZAiXH/EverNet/protocol v0.3.0
 	github.com/egoist/mygo v0.11.1
 	golang.org/x/sys v0.48.0
+	google.golang.org/protobuf v1.36.11
 )
 
 require (
@@ -23,7 +24,6 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20260511170946-3700d4141b60 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260511170946-3700d4141b60 // indirect
 	google.golang.org/grpc v1.81.0 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 

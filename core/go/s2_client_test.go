@@ -1,0 +1,288 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+const s2TestOrigin = "https://control.example.test"
+
+type memoryHTTPListener struct {
+	sockets chan net.Conn
+	done    chan struct{}
+	close   sync.Once
+}
+
+func (listener *memoryHTTPListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-listener.sockets:
+		return conn, nil
+	case <-listener.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (listener *memoryHTTPListener) Close() error {
+	listener.close.Do(func() { close(listener.done) })
+	return nil
+}
+
+func (listener *memoryHTTPListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+func newTestS2Client(t *testing.T, rpc BusinessRPC, handler http.HandlerFunc) *S2Client {
+	t.Helper()
+	client, err := NewS2Client(s2TestOrigin, rpc, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := NewGateCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := GateTLSFingerprint(certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTLS, err := pinnedGateTLS(fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &memoryHTTPListener{sockets: make(chan net.Conn), done: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	go func() {
+		_ = server.Serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}))
+	}()
+	client.plane.transport.ForceAttemptHTTP2 = false
+	client.plane.transport.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		remote, local := net.Pipe()
+		select {
+		case listener.sockets <- local:
+		case <-ctx.Done():
+			local.Close()
+			remote.Close()
+			return nil, ctx.Err()
+		case <-listener.done:
+			local.Close()
+			remote.Close()
+			return nil, net.ErrClosed
+		}
+		conn := tls.Client(remote, clientTLS)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			remote.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	t.Cleanup(func() {
+		client.Close()
+		listener.Close()
+		server.Close()
+	})
+	return client
+}
+
+func testWriteProto(t *testing.T, writer io.Writer, message proto.Message) {
+	t.Helper()
+	data, err := (protojson.MarshalOptions{EmitUnpopulated: true}).Marshal(message)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	_, _ = writer.Write(data)
+}
+
+func checkS2RequestSignature(t *testing.T, request *http.Request, body []byte, rpc testBusinessRPC, nonces *sync.Map) {
+	t.Helper()
+	parts := strings.Split(strings.TrimPrefix(request.Header.Get("Authorization"), "EverNet-S2 "), ".")
+	identity := rpc.identity()
+	if len(parts) != 5 || parts[0] != s2Base64([]byte(identity.MXID)) || parts[1] != s2Base64([]byte(identity.DeviceID)) {
+		t.Error("missing signed business identity")
+		return
+	}
+	timestamp, err := strconv.ParseInt(parts[2], 10, 64)
+	_, validNonce := decodeS2Bytes(parts[3], 32)
+	_, duplicate := nonces.LoadOrStore(parts[3], struct{}{})
+	if err != nil || time.Since(time.Unix(timestamp, 0)).Abs() > 30*time.Second || !validNonce || duplicate {
+		t.Error("invalid or duplicated request nonce or timestamp")
+	}
+	wire := strings.Join([]string{"evernet.s2.control-request.v1", s2Base64([]byte(s2TestOrigin)), parts[0], parts[1],
+		request.Method, s2Base64([]byte(request.RequestURI)), s2Digest(body), parts[2], parts[3], ""}, "\n")
+	signature, ok := decodeS2Bytes(parts[4], ed25519.SignatureSize)
+	if !ok || !ed25519.Verify(rpc.key.Public().(ed25519.PublicKey), []byte(wire), signature) {
+		t.Error("signature does not match the exact HTTP request")
+	}
+}
+
+func TestS2ClientRegistrationSignedRequestsSSEAndFrozenAccount(t *testing.T) {
+	rpc := makeTestBusinessRPC("DEV-A", 2)
+	identity := rpc.identity()
+	var challenges, registrations atomic.Int32
+	var frozen atomic.Bool
+	var nonces sync.Map
+	expires := time.Now().Unix() + 120
+	nonce := s2Base64(bytes.Repeat([]byte{3}, 32))
+	digest := "9DjbA3j1c3NTWQAqHAUzwlUl2swNC8Lo53dYuQNElRk"
+	matrixPublic, _ := decodeS2Bytes("iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w", 32)
+	previousPin, currentPin := s2Digest([]byte("previous")), s2Digest([]byte("current"))
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/protojson")
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		switch request.URL.Path {
+		case "/v1/s2/registrationChallenges":
+			if request.Header.Get("Authorization") != "" {
+				t.Error("registration challenge leaked authorization")
+			}
+			var input v1.CreateRegistrationChallengeRequest
+			if protojson.Unmarshal(body, &input) != nil || input.GetDevicePub() != identity.DevicePub ||
+				input.GetMxid() != identity.MXID || input.GetDeviceId() != identity.DeviceID {
+				t.Error("registration challenge has wrong identity")
+			}
+			id := fmt.Sprintf("challenge-%d", challenges.Add(1))
+			testWriteProto(t, writer, &v1.CreateRegistrationChallengeResponse{Challenge: &v1.RegistrationChallenge{
+				ChallengeId: id, Aud: s2TestOrigin, Nonce: nonce, OperationDigest: digest, ExpiresAt: strconv.FormatInt(expires, 10),
+				Mxid: identity.MXID, DeviceId: identity.DeviceID, DevicePub: identity.DevicePub,
+			}})
+		case "/v1/s2/devices":
+			var input v1.RegisterDeviceRequest
+			if protojson.Unmarshal(body, &input) != nil || request.Header.Get("Authorization") != "" {
+				t.Error("registration submit has invalid encoding")
+			}
+			id := fmt.Sprintf("challenge-%d", registrations.Add(1))
+			if input.GetChallengeId() != id {
+				t.Error("wrong challenge consumed")
+			}
+			wire := strings.Join([]string{"evernet.s2.registration.v1", s2Base64([]byte(s2TestOrigin)), s2Base64([]byte(id)), nonce,
+				strconv.FormatInt(expires, 10), digest, s2Base64([]byte(identity.MXID)), s2Base64([]byte(identity.DeviceID)), identity.DevicePub, ""}, "\n")
+			matrix, matrixOK := decodeS2Bytes(input.GetMatrixSignature(), 64)
+			business, businessOK := decodeS2Bytes(input.GetBusinessSignature(), 64)
+			if !matrixOK || !businessOK || !ed25519.Verify(matrixPublic, []byte(wire), matrix) ||
+				!ed25519.Verify(rpc.key.Public().(ed25519.PublicKey), []byte(wire), business) {
+				t.Error("invalid registration double signature")
+			}
+			if frozen.Load() {
+				testWriteProto(t, writer, &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Frozen{
+					Frozen: &v1.AccountKeyFrozen{Reason: v1.Reason_REASON_ACCOUNT_KEY_FROZEN, PreviousFingerprint: previousPin, CurrentFingerprint: currentPin},
+				}})
+				return
+			}
+			testWriteProto(t, writer, &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
+				Device: &v1.RegisteredDevice{DeviceRef: "provider", Mxid: identity.MXID, DeviceId: identity.DeviceID, DevicePub: identity.DevicePub},
+			}})
+		case "/v1/s2/permits":
+			checkS2RequestSignature(t, request, body, rpc, &nonces)
+			if !bytes.Contains(body, []byte(`"grantId"`)) {
+				t.Error("Permit request has wrong body")
+			}
+			testWriteProto(t, writer, &v1.IssuePermitResponse{Permit: "fixture"})
+		case "/v1/s2/grants":
+			checkS2RequestSignature(t, request, body, rpc, &nonces)
+			if request.URL.Query().Get("resourceRef") != "ref+a b" {
+				t.Error("signed query lost escaping")
+			}
+			writer.WriteHeader(http.StatusConflict)
+			testWriteProto(t, writer, &v1.ErrorResponse{Code: 409, Reason: v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String()})
+		case "/v1/s2/revocations":
+			checkS2RequestSignature(t, request, body, rpc, &nonces)
+			if request.URL.Query().Get("afterCursor") != "0" {
+				t.Error("unexpected pull cursor")
+			}
+			testWriteProto(t, writer, &v1.ListRevocationsResponse{Batch: revocationBatch("4", "4")})
+		case "/v1/s2/revocations/sse":
+			checkS2RequestSignature(t, request, body, rpc, &nonces)
+			if request.URL.Query().Get("afterCursor") != "4" || !strings.Contains(request.Header.Get("Accept"), "text/event-stream") {
+				t.Error("wrong SSE request")
+			}
+			writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			fmt.Fprint(writer, ": comment\r\nevent: message\r\ndata: ")
+			testWriteProto(t, writer, &v1.WatchRevocationsResponse{Batch: revocationBatch("5", "5", &v1.RevocationEvent{Cursor: "5", PermitId: "revoked"})})
+			fmt.Fprint(writer, "\r\n\r\nevent: error\ndata: ")
+			testWriteProto(t, writer, &v1.ErrorResponse{Code: 400, Reason: v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String()})
+			fmt.Fprint(writer, "\n\n")
+		default:
+			t.Errorf("unexpected HTTP request %s", request.RequestURI)
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})
+	if permit, err := client.IssuePermit(t.Context(), "grant"); err != nil || permit != "fixture" {
+		t.Fatalf("automatic registration and signed Permit request: %q, %v", permit, err)
+	}
+	feed := s2RevocationFeed{client: client, deviceRef: "provider"}
+	if batch, err := feed.pull(t.Context(), 0); err != nil || batch.GetHeadCursor() != "4" {
+		t.Fatalf("revocation pull: %v, %v", batch, err)
+	}
+	var pushed *v1.RevocationBatch
+	err := feed.watch(t.Context(), 4, func(batch *v1.RevocationBatch) error { pushed = batch; return nil })
+	var failure *HTTPError
+	if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String() ||
+		pushed.GetScannedThroughCursor() != "5" || len(pushed.GetEvents()) != 1 {
+		t.Fatalf("SSE batch or terminal error: %v, %v", pushed, err)
+	}
+	frozen.Store(true)
+	if _, err := client.ListGrants(t.Context(), "ref+a b"); !errors.As(err, &failure) ||
+		failure.Reason != v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String() {
+		t.Fatalf("sensitive request after master-key change: %v", err)
+	}
+	if _, err := client.IssuePermit(t.Context(), "grant"); err == nil || registrations.Load() != 1 {
+		t.Fatal("a frozen registration was retried implicitly")
+	}
+	result, err := client.RegisterDevice(t.Context())
+	if err != nil || result.GetDevice() != nil || result.GetFrozen().GetPreviousFingerprint() != previousPin ||
+		result.GetFrozen().GetCurrentFingerprint() != currentPin || registrations.Load() != 2 {
+		t.Fatalf("frozen registration outcome: %v, %v", result, err)
+	}
+}
+
+func TestS2ClientRefusesForeignRegistrationAudienceBeforeSigning(t *testing.T) {
+	var signed atomic.Bool
+	rpc := makeTestBusinessRPC("DEV-A", 2)
+	rpc.onProof = func() { signed.Store(true) }
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/s2/registrationChallenges" {
+			t.Errorf("unexpected request %s", request.RequestURI)
+		}
+		testWriteProto(t, writer, &v1.CreateRegistrationChallengeResponse{Challenge: &v1.RegistrationChallenge{
+			ChallengeId: "challenge", Aud: "https://different.example.test", Mxid: rpc.identity().MXID,
+			DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub, ExpiresAt: strconv.FormatInt(time.Now().Unix()+120, 10),
+			Nonce: s2Digest([]byte("nonce")), OperationDigest: "9DjbA3j1c3NTWQAqHAUzwlUl2swNC8Lo53dYuQNElRk",
+		}})
+	})
+	if _, err := client.EnsureRegistered(t.Context()); err == nil || signed.Load() {
+		t.Fatal("foreign control-plane challenge reached the signer")
+	}
+}
+
+func TestS2RevocationRejectsMissingEventList(t *testing.T) {
+	for _, data := range []string{
+		`{"batch":{"scannedThroughCursor":"1","headCursor":"1"}}`,
+		`{"batch":{"events":null,"scannedThroughCursor":"1","headCursor":"1"}}`,
+	} {
+		stream := strings.NewReader("event: message\ndata: " + data + "\n\n")
+		err := readRevocationEvents(stream, func(*v1.RevocationBatch) error {
+			t.Error("incomplete batch advanced the revocation cursor")
+			return nil
+		})
+		if !errors.Is(err, errInvalidRevocationBatch) {
+			t.Fatalf("unexpected stream result: %v", err)
+		}
+	}
+}
