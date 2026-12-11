@@ -5,23 +5,28 @@ import type { RefObject } from 'react'
 import type { BootstrapBridge, ConnectionState } from '@evernet/shared-ts'
 import { Button, Status } from './ui'
 
-export async function writeClipboard(text: Promise<string>) {
+export async function writeClipboard(text: Promise<string>, validate?: () => void) {
+  const currentText = (value: string) => {
+    validate?.()
+    return value
+  }
   if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
     try {
       // WebKit needs clipboard activation before the asynchronous native reply.
-      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((value) => new Blob([value], { type: 'text/plain' })) })])
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((value) => new Blob([currentText(value)], { type: 'text/plain' })) })])
       return
     } catch { /* Older or restricted WebViews may only support copying a selection. */ }
   } else if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(await text)
+    await navigator.clipboard.writeText(currentText(await text))
     return
   }
   const field = document.createElement('textarea')
   field.className = 'clipboard-buffer'
   field.readOnly = true
-  field.value = await text
+  field.value = currentText(await text)
   const focused = document.activeElement
-  document.body.append(field)
+  const container = focused?.closest('dialog[open]') ?? document.body
+  container.append(field)
   try {
     field.select()
     if (!document.execCommand('copy')) throw new Error('clipboard unavailable')

@@ -469,6 +469,23 @@
 .horizontal-tabs button:hover, .settings-tabs button:hover { color: var(--ink); }
 .drawer-panel { padding: 14px; color: var(--secondary); }
 .drawer-panel > .connection-status { margin-bottom: 8px; }
+.s2-services, .s2-form, .s2-service-list, .s2-service, .s2-source, .s2-grant {
+  display: grid;
+  gap: 8px;
+  min-inline-size: 0;
+}
+.s2-services { gap: 12px; overflow-wrap: anywhere; }
+.s2-services h3, .s2-services h4 { color: var(--ink); font-size: 14px; font-weight: 600; }
+.s2-service-heading, .s2-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.s2-service-heading { justify-content: space-between; }
+.s2-service, .s2-source, .s2-grant { border-block-start: 1px solid var(--border); padding-block-start: 8px; }
+.s2-form input { inline-size: 100%; }
+.s2-address, .s2-fingerprints dd { overflow-wrap: anywhere; user-select: text; }
+.s2-fingerprints { display: grid; gap: 4px; }
+.s2-fingerprints dt { color: var(--secondary); }
+.s2-fingerprints dd + dt { margin-block-start: 4px; }
+.s2-path { color: var(--ink); }
+.space-invite-trigger { align-self: start; margin-block: 8px 0; }
 .member-list, .file-list { display: grid; gap: 4px; }
 .member-list li, .file-list li { overflow-wrap: anywhere; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 30px; }
 .file-list li > :last-child { white-space: nowrap; }
