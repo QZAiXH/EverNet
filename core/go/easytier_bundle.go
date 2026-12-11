@@ -1,0 +1,108 @@
+package core
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+const (
+	easyTierBundleManifest        = "evernet-easytier.json"
+	easyTierVersion               = "v2.7.1"
+	easyTierRevision              = "0d9c52b169dc2112687ddefcf571cd01d383193c"
+	easyTierPatchSHA256           = "26dd75b6f7d168882f1935eea0ae05308fc88fb7f82246e4cf2cd754d0e04cb9"
+	easyTierManagementPatchSHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
+)
+
+type easyTierManifest struct {
+	Version               string `json:"version"`
+	Revision              string `json:"revision"`
+	PatchSHA256           string `json:"patch_sha256"`
+	ManagementPatchSHA256 string `json:"management_patch_sha256"`
+	GOOS                  string `json:"goos"`
+	GOARCH                string `json:"goarch"`
+	CoreSHA256            string `json:"core_sha256"`
+	CLISHA256             string `json:"cli_sha256"`
+}
+
+func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
+	var dir string
+	switch {
+	case corePath != "":
+		dir = filepath.Dir(corePath)
+	case cliPath != "":
+		dir = filepath.Dir(cliPath)
+	default:
+		app, err := os.Executable()
+		if err != nil {
+			return "", "", err
+		}
+		dir = filepath.Join(filepath.Dir(app), "easytier")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", err
+	}
+	coreName, cliName := "easytier-core", "easytier-cli"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+		cliName += ".exe"
+	}
+	coreBinary, cliBinary := filepath.Join(dir, coreName), filepath.Join(dir, cliName)
+	for _, path := range [][2]string{{corePath, coreBinary}, {cliPath, cliBinary}} {
+		if path[0] == "" {
+			continue
+		}
+		supplied, err := filepath.Abs(path[0])
+		if err != nil || supplied != path[1] {
+			return "", "", errors.New("EasyTier requires the core and CLI from the same EverNet bundle")
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, easyTierBundleManifest))
+	if err != nil {
+		return "", "", fmt.Errorf("read EverNet EasyTier bundle manifest: %w", err)
+	}
+	var manifest easyTierManifest
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != easyTierVersion ||
+		manifest.Revision != easyTierRevision || manifest.PatchSHA256 != easyTierPatchSHA256 ||
+		manifest.ManagementPatchSHA256 != easyTierManagementPatchSHA256 ||
+		manifest.GOOS != runtime.GOOS || manifest.GOARCH != runtime.GOARCH {
+		return "", "", errors.New("EverNet EasyTier bundle does not match the pinned release or platform")
+	}
+	if err := verifyEasyTierBinary(coreBinary, manifest.CoreSHA256); err != nil {
+		return "", "", err
+	}
+	if err := verifyEasyTierBinary(cliBinary, manifest.CLISHA256); err != nil {
+		return "", "", err
+	}
+	return coreBinary, cliBinary, nil
+}
+
+func verifyEasyTierBinary(path, checksum string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0) {
+		return fmt.Errorf("invalid EverNet EasyTier executable %s", filepath.Base(path))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return err
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != checksum {
+		return fmt.Errorf("EverNet EasyTier checksum mismatch for %s", filepath.Base(path))
+	}
+	return nil
+}

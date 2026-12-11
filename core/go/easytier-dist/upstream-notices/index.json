@@ -1,0 +1,41 @@
+[
+  {
+    "packages": ["prost-wkt@0.7.2", "prost-wkt-build@0.7.2", "prost-wkt-types@0.7.2"],
+    "repository": "https://github.com/fdeantoni/prost-wkt",
+    "revision": "2f30fc63e8d2a238ee518344d02ea8e006525fba",
+    "files": {"LICENSE": "prost-wkt-LICENSE.txt"}
+  },
+  {
+    "packages": ["pbjson@0.9.0", "pbjson-build@0.9.0"],
+    "repository": "https://github.com/influxdata/pbjson",
+    "revision": "48ee5989564e0ace82ad71b87736d3d1b2e0e1cd",
+    "files": {"LICENSE": "pbjson-LICENSE.txt"}
+  },
+  {
+    "packages": ["rust-i18n-support@4.2.2", "rust-i18n-macro@4.2.2"],
+    "repository": "https://github.com/longbridge/rust-i18n",
+    "revision": "c47194deeee01c7ce75b883193ed96fc048df235",
+    "files": {"LICENSE": "rust-i18n-LICENSE.txt"}
+  },
+  {
+    "packages": ["delegate@0.13.5"],
+    "repository": "https://github.com/kobzol/rust-delegate",
+    "revision": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+    "files": {
+      "LICENSE-APACHE": "rust-delegate-LICENSE-APACHE.txt",
+      "LICENSE-MIT": "rust-delegate-LICENSE-MIT.txt"
+    }
+  },
+  {
+    "packages": ["boringtun-easytier@0.6.1"],
+    "repository": "https://github.com/EasyTier/boringtun",
+    "revision": "431e8c49567c7c870e96d2d07770cff078e010cb",
+    "files": {"LICENSE.md": "boringtun-LICENSE.md.txt"}
+  },
+  {
+    "packages": ["tun-easytier@1.1.1"],
+    "repository": "https://github.com/spdx/license-list-data",
+    "revision": "v3.27.0",
+    "files": {"text/WTFPL.txt": "WTFPL.txt"}
+  }
+]

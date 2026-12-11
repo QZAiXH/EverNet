@@ -55,9 +55,12 @@ type HelperCapabilities struct {
 	MatrixEngine       string   `json:"matrixEngine"`
 	IPCProtocolVersion string   `json:"ipcProtocolVersion"`
 	Methods            []string `json:"methods"`
+	BusinessMethods    []string `json:"businessMethods,omitempty"`
 	SQLCipherVersion   string   `json:"sqlcipherVersion"`
 	SecretStore        string   `json:"secretStore"`
 }
+
+var helperBusinessMethods = []string{businessGetPublicKey, businessSignRegistration, businessSign}
 
 type HelperNotification struct {
 	Method string
@@ -245,6 +248,7 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	}
 	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
 		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
+		(len(result.BusinessMethods) != 0 && !slices.Equal(result.BusinessMethods, helperBusinessMethods)) ||
 		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported") {
 		return HelperCapabilities{}, ErrHelperProtocol
 	}
@@ -258,7 +262,7 @@ func (h *Helper) probe(ctx context.Context, method string, result any) error {
 }
 
 func (h *Helper) Call(ctx context.Context, method string, params any, result any) error {
-	if !slices.Contains(helperMethods, method) || method == shutdownMethod {
+	if (!slices.Contains(helperMethods, method) && !slices.Contains(helperBusinessMethods, method)) || method == shutdownMethod {
 		return ErrHelperProtocol
 	}
 	if _, set := ctx.Deadline(); !set {

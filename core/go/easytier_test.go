@@ -1,0 +1,580 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix executable fixtures")
+	}
+	dir := t.TempDir()
+	corePath := filepath.Join(dir, "easytier-core")
+	cliPath := filepath.Join(dir, "easytier-cli")
+	if err := os.WriteFile(corePath, []byte(`#!/bin/sh
+test -z "$ET_NETWORK_SECRET" && test -z "$ET_CONFIG_FILE" || exit 7
+test "$1" = "--config-file" && test -r "$2" || exit 8
+test "$#" -eq 5 && test "$3 $4 $5" = "--disable-env-parsing --rpc-portal-unix management.sock" || exit 9
+printf '%s\n' "$@" > params
+exec sleep 120
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliPath, []byte(`#!/bin/sh
+test "$1 $2" = "--rpc-portal-unix management.sock" || exit 8
+shift 4
+case "$1 $2" in
+  'node info') test -s params && printf '{}\n' ;;
+  'connector list') config=$(sed -n '2p' params)
+                    relay=$(sed -n 's/^uri = "\(.*\)"$/\1/p' "$config")
+                    test -n "$relay" && printf '[{"url":{"url":"%s"}}]\n' "$relay" ;;
+  'route list') printf '[{"ipv4":"198.18.11.3/24","path_len":2}]\n' ;;
+  *) exit 3 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ET_CONFIG_FILE", "/path/from/parent")
+	t.Setenv("ET_NETWORK_SECRET", "wrong-parent-secret")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	tier, err := startEasyTier(ctx, EasyTierConfig{
+		CorePath: corePath, CLIPath: cliPath, NetworkName: "evernet-test", NetworkSecret: "fixture-secret",
+		VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tier.Close() })
+	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(ctx).RelayConnected })
+	initial := tier.Status(ctx)
+	arguments, err := os.ReadFile(filepath.Join(tier.dir, "params"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := easyTierFixtureConfig(t, tier.dir)
+	config, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"no_tun = true", `tcp_whitelist = ["0"]`, `udp_whitelist = ["0"]`,
+		`network_secret = "fixture-secret"`} {
+		if !strings.Contains(string(config), expected) {
+			t.Errorf("missing private config setting %q", expected)
+		}
+	}
+	if !initial.Running || !initial.Ready || initial.PID == 0 || strings.Contains(string(arguments), "fixture-secret") {
+		t.Fatalf("unexpected initial process status: %+v", initial)
+	}
+	if err := tier.SetRelay("tcp://user:secret@127.0.0.1:23444"); err == nil {
+		t.Fatal("credential-bearing relay accepted")
+	}
+	old := tier.child
+	const replacement = "tcp://127.0.0.1:23444"
+	if err := tier.SetRelay(replacement); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-old.done:
+	default:
+		t.Fatal("old process has not been reaped")
+	}
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old config was not removed: %v", err)
+	}
+	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(ctx).RelayConnected })
+	status := tier.Status(ctx)
+	if status.PID == initial.PID || status.Relay != replacement {
+		t.Fatalf("relay switch did not replace the subprocess: %+v", status)
+	}
+	tier.mu.Lock()
+	err = tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.3"))
+	missing := tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.4"))
+	tier.mu.Unlock()
+	if err != nil || missing == nil {
+		t.Fatalf("overlay route validation: %v, %v", err, missing)
+	}
+	configPath = easyTierFixtureConfig(t, tier.dir)
+	if err := tier.child.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, time.Second, func() bool {
+		crashed := tier.Status(ctx)
+		return !crashed.Running && crashed.Error != ""
+	})
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("crashed process config was not removed: %v", err)
+	}
+	if err := tier.SetRelay(replacement); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, time.Second, func() bool { return tier.Status(ctx).RelayConnected })
+	child := tier.child
+	stop()
+	select {
+	case <-child.done:
+	case <-time.After(time.Second):
+		t.Fatal("EasyTier process survived host cancellation")
+	}
+	if err := tier.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if tier.Status(t.Context()).Running {
+		t.Fatal("closed EasyTier still reports running")
+	}
+	if _, err := os.Stat(tier.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("EasyTier process directory was not cleaned: %v", err)
+	}
+}
+
+func easyTierFixtureConfig(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := filepath.Glob(filepath.Join(dir, "network-*.toml"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected one active configuration, got %v (%v)", entries, err)
+	}
+	for path, mode := range map[string]os.FileMode{dir: 0700, entries[0]: 0600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode {
+			t.Fatalf("%s mode = %o, want %o", path, info.Mode().Perm(), mode)
+		}
+	}
+	return entries[0]
+}
+
+func waitEasyTierTest(t *testing.T, within time.Duration, condition func() bool) {
+	t.Helper()
+	until := time.Now().Add(within)
+	for !condition() {
+		if time.Now().After(until) {
+			t.Fatal("EasyTier did not reach the expected state")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestEasyTierInstalledBinaryAcceptsS2Flags(t *testing.T) {
+	binary, _ := easyTierTestPair(t)
+	tier := &EasyTier{
+		config: EasyTierConfig{NetworkName: "evernet-test", NetworkSecret: "secret \"\\\n\x01\x7f汉字",
+			VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443"},
+		dir: t.TempDir(),
+		forwards: map[string]netip.AddrPort{
+			"127.0.0.1:21979": netip.MustParseAddrPort("198.18.11.3:21980"),
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	configPath, err := tier.writeConfigLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, binary, "--config-file", configPath, "--disable-env-parsing", "--check-config")
+	cmd.Dir, cmd.Env = tier.dir, easyTierEnv()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(fmt.Errorf("EasyTier rejected the S2 flags: %w: %s", err, output))
+	}
+}
+
+func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
+	target := startTestEcho(t)
+	corePath, cliPath := easyTierTestPair(t)
+	relayPath := easyTierTestRelay(t, corePath)
+	t.Setenv("EVERNET_TEST_LITERAL_SECRET", "must-remain-unexpanded")
+	listener, err := ListenOverlayGate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	nonce := s2Nonce()
+	network := "evernet-test-" + s2Base64(nonce[:8])
+	secret := s2Base64(nonce[8:]) + "-${EVERNET_TEST_LITERAL_SECRET}"
+	first := startTestRelay(t, relayPath, network, secret)
+	second := startTestRelay(t, relayPath, network, secret)
+	providerConfig := EasyTierConfig{
+		CorePath: corePath, CLIPath: cliPath, NetworkName: network, NetworkSecret: secret,
+		VirtualIPv4: "198.18.11.2/24", Relay: first, Gates: []*OverlayGateListener{listener},
+	}
+	provider, err := StartEasyTier(t.Context(), providerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { provider.Close() })
+	if err := listener.Close(); err == nil {
+		t.Fatal("Gate port was released while EasyTier still exposes it")
+	}
+	visitorConfig := providerConfig
+	visitorConfig.VirtualIPv4 = "198.18.11.3/24"
+	visitorConfig.Gates = nil
+	visitor, err := StartEasyTier(t.Context(), visitorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { visitor.Close() })
+	gate, feed, issuer, rpc := gateTestSetup(t, 25*time.Second)
+	gate.target = target.Addr().String()
+	go func() {
+		if err := gate.ServeOverlay(t.Context(), listener, provider); err != nil {
+			t.Error(err)
+		}
+	}()
+	feed.pulls <- testRevocationReply{batch: revocationBatch("0", "0")}
+	expectCursor(t, feed.watching, 0)
+	destination := netip.AddrPortFrom(netip.MustParseAddr("198.18.11.2"), listener.Port())
+	waitEasyTierTest(t, 10*time.Second, func() bool {
+		return provider.Status(t.Context()).RelayConnected && visitor.Status(t.Context()).RelayConnected &&
+			visitor.checkGateRoute(t.Context(), destination) == nil
+	})
+	requirePrivateEasyTierSocket(t, provider)
+	requirePrivateEasyTierSocket(t, visitor)
+	bind, release, err := visitor.forwardGate(t.Context(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { release() })
+	now := time.Now().Unix()
+	compact := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", now+60, now+120)
+	check := func() net.Conn {
+		t.Helper()
+		conn, err := visitor.dialGate(t.Context(), destination, bind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proveToGate(t.Context(), conn, rpc, compact, "provider", "service", visitor.gateKey()); err != nil {
+			t.Fatal(err)
+		}
+		expectEcho(t, conn)
+		return conn
+	}
+	original := check()
+	if err := provider.SetRelay(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := visitor.SetRelay(second); err != nil {
+		t.Fatal(err)
+	}
+	expectDisconnected(t, original, time.Second)
+	waitEasyTierTest(t, 10*time.Second, func() bool {
+		return provider.Status(t.Context()).RelayConnected && visitor.Status(t.Context()).RelayConnected &&
+			visitor.checkGateRoute(t.Context(), destination) == nil
+	})
+	requirePrivateEasyTierSocket(t, provider)
+	requirePrivateEasyTierSocket(t, visitor)
+	check()
+	backend := netip.AddrPortFrom(destination.Addr(), uint16(target.Addr().(*net.TCPAddr).Port))
+	unsafeBind, releaseBackend, err := visitor.forwardGate(t.Context(), backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { releaseBackend() })
+	bypass, err := visitor.dialGate(t.Context(), backend, unsafeBind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bypass.Close()
+	_ = bypass.SetDeadline(time.Now().Add(time.Second))
+	_, _ = bypass.Write([]byte("blocked"))
+	var response [1]byte
+	if count, _ := bypass.Read(response[:]); count != 0 {
+		t.Fatal("real local target port responded over EasyTier")
+	}
+}
+
+func TestEasyTierForwardReleaseReapsListenerWhenRelayManagementIsUnavailable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix executable fixture")
+	}
+	corePath, cliPath := easyTierTestPair(t)
+	cliWrapper := filepath.Join(t.TempDir(), "easytier-cli")
+	if err := os.WriteFile(cliWrapper, []byte(`#!/bin/sh
+if [ "$5 $6" = "port-forward remove" ]; then
+  exit 1
+fi
+if [ "$5 $6" = "port-forward add" ] && [ -f fail-add-response ]; then
+  "$EVERNET_TEST_EASYTIER_CLI" "$@" || exit $?
+  printf '%s\n' "$8" > response-lost-bind
+  exit 1
+fi
+exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EVERNET_TEST_EASYTIER_CLI", cliPath)
+	t.Setenv("EVERNET_TEST_LITERAL_SECRET", "must-remain-unexpanded")
+	nonce := s2Nonce()
+	tier, err := startEasyTier(t.Context(), EasyTierConfig{
+		CorePath: corePath, CLIPath: cliWrapper, NetworkName: "evernet-test-" + s2Base64(nonce[:8]),
+		NetworkSecret: s2Base64(nonce[8:]) + "-${EVERNET_TEST_LITERAL_SECRET}",
+		VirtualIPv4:   "198.18.11.3/24", Relay: "tcp://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tier.Close() })
+	waitEasyTierTest(t, 5*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	destination := netip.MustParseAddrPort("198.18.11.2:23443")
+	closedBind, closeForward, err := tier.forwardGate(t.Context(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptBind, keepForward, err := tier.forwardGate(t.Context(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { keepForward() })
+	requirePrivateEasyTierSocket(t, tier)
+	if err := tier.SetRelay("tcp://127.0.0.1:2"); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, 5*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	replacement := tier.child
+	conn, err := net.DialTimeout("tcp4", closedBind, time.Second)
+	if err != nil {
+		t.Fatalf("replacement never replayed the forward: %v", err)
+	}
+	conn.Close()
+
+	if err := closeForward(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", closedBind)
+	if err != nil {
+		t.Fatalf("released forward still binds %s: %v", closedBind, err)
+	}
+	listener.Close()
+	select {
+	case <-replacement.done:
+	default:
+		t.Fatal("replacement was not reaped after management failure")
+	}
+	waitEasyTierTest(t, 5*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	conn, err = net.DialTimeout("tcp4", keptBind, time.Second)
+	if err != nil {
+		t.Fatalf("remaining forward was not restored: %v", err)
+	}
+	conn.Close()
+
+	if err := os.WriteFile(filepath.Join(tier.dir, "fail-add-response"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	child := tier.child
+	if _, _, err := tier.forwardGate(t.Context(), destination); err == nil {
+		t.Fatal("forward succeeded without a management response")
+	}
+	select {
+	case <-child.done:
+	default:
+		t.Fatal("process with unconfirmed forward was not reaped")
+	}
+	addedBind, err := os.ReadFile(filepath.Join(tier.dir, "response-lost-bind"))
+	if err != nil {
+		t.Fatalf("test did not simulate a lost response after the add: %v", err)
+	}
+	listener, err = net.Listen("tcp4", strings.TrimSpace(string(addedBind)))
+	if err != nil {
+		t.Fatalf("unconfirmed forward still binds: %v", err)
+	}
+	listener.Close()
+	waitEasyTierTest(t, 5*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	conn, err = net.DialTimeout("tcp4", keptBind, time.Second)
+	if err != nil {
+		t.Fatalf("confirmed forward was not restored: %v", err)
+	}
+	conn.Close()
+}
+
+func TestEasyTierRemoteOnlyForwardRejectsHostTCP(t *testing.T) {
+	corePath, cliPath := easyTierTestPair(t)
+	relayPath := easyTierTestRelay(t, corePath)
+	nonce := s2Nonce()
+	network, secret := "evernet-test-"+s2Base64(nonce[:8]), s2Base64(nonce[8:])
+	first := startTestRelay(t, relayPath, network, secret)
+	second := startTestRelay(t, relayPath, network, secret)
+	echo := startTestEcho(t)
+	destination := netip.MustParseAddrPort(echo.Addr().String())
+	visitor, err := StartEasyTier(t.Context(), EasyTierConfig{
+		CorePath: corePath, CLIPath: cliPath, NetworkName: network, NetworkSecret: secret,
+		VirtualIPv4: "198.18.11.3/24", Relay: first,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { visitor.Close() })
+	waitEasyTierTest(t, 10*time.Second, func() bool { return visitor.Status(t.Context()).RelayConnected })
+	bind, release, err := visitor.forwardGate(t.Context(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = release() })
+	requireRefused := func() {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp4", bind, time.Second)
+		if err != nil {
+			t.Fatalf("forward did not listen: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		_, _ = conn.Write([]byte("probe"))
+		number, readErr := conn.Read(make([]byte, 5))
+		var timeout net.Error
+		if number != 0 || readErr == nil || (errors.As(readErr, &timeout) && timeout.Timeout()) {
+			t.Fatalf("forward did not close the host connection: %d bytes (%v)", number, readErr)
+		}
+	}
+	requireRefused()
+	if err := visitor.SetRelay(second); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, 10*time.Second, func() bool { return visitor.Status(t.Context()).RelayConnected })
+	requireRefused()
+}
+
+func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
+	dir := t.TempDir()
+	coreName, cliName := "easytier-core", "easytier-cli"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+		cliName += ".exe"
+	}
+	corePath := filepath.Join(dir, coreName)
+	cliPath := filepath.Join(dir, cliName)
+	coreBytes, cliBytes := []byte("fixture core"), []byte("fixture cli")
+	if err := os.WriteFile(corePath, coreBytes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliPath, cliBytes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := easyTierManifest{
+		Version: easyTierVersion, Revision: easyTierRevision, PatchSHA256: easyTierPatchSHA256,
+		ManagementPatchSHA256: easyTierManagementPatchSHA256,
+		GOOS:                  runtime.GOOS, GOARCH: runtime.GOARCH,
+		CoreSHA256: fmt.Sprintf("%x", sha256.Sum256(coreBytes)), CLISHA256: fmt.Sprintf("%x", sha256.Sum256(cliBytes)),
+	}
+	writeManifest := func() {
+		t.Helper()
+		data, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, easyTierBundleManifest), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeManifest()
+	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := verifiedEasyTierPair(corePath, filepath.Join(t.TempDir(), cliName)); err == nil {
+		t.Fatal("accepted CLI from a separate bundle")
+	}
+	manifest.PatchSHA256 = strings.Repeat("0", 64)
+	writeManifest()
+	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
+		t.Fatal("accepted the wrong patch revision")
+	}
+	manifest.PatchSHA256 = easyTierPatchSHA256
+	manifest.ManagementPatchSHA256 = ""
+	writeManifest()
+	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
+		t.Fatal("accepted a bundle without private management")
+	}
+	manifest.ManagementPatchSHA256 = easyTierManagementPatchSHA256
+	writeManifest()
+	if err := os.WriteFile(cliPath, []byte("changed CLI"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
+		t.Fatal("accepted changed binary contents")
+	}
+}
+
+func easyTierTestPair(t *testing.T) (string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix socket management")
+	}
+	dir := os.Getenv("EVERNET_TEST_EASYTIER_BUNDLE")
+	if dir == "" {
+		t.Skip("EverNet EasyTier bundle unavailable (set EVERNET_TEST_EASYTIER_BUNDLE)")
+	}
+	name := "easytier-core"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	corePath, cliPath, err := verifiedEasyTierPair(filepath.Join(dir, name), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return corePath, cliPath
+}
+
+func requirePrivateEasyTierSocket(t *testing.T, tier *EasyTier) {
+	t.Helper()
+	easyTierFixtureConfig(t, tier.dir)
+	info, err := os.Lstat(filepath.Join(tier.dir, easyTierManagementSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
+		t.Fatalf("management endpoint is not a private Unix socket: %v", info.Mode())
+	}
+}
+
+func easyTierTestRelay(t *testing.T, fallback string) string {
+	t.Helper()
+	if relay := os.Getenv("EVERNET_TEST_EASYTIER_RELAY_CORE"); relay != "" {
+		path, err := filepath.Abs(relay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return fallback
+}
+
+func startTestRelay(t *testing.T, core, network, secret string) string {
+	t.Helper()
+	address, err := reserveLoopbackAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal, err := reserveLoopbackAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := "tcp://" + address
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, core, "--no-tun", "true", "--listeners", relay, "--rpc-portal", portal,
+		"--disable-upnp", "true", "--disable-ipv6", "true", "--network-name", network,
+		"--encryption-algorithm", "aes-gcm", "--stun-servers", "--stun-servers-v6")
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(easyTierEnv(), "ET_NETWORK_SECRET="+secret)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = cmd.Wait()
+	})
+	return relay
+}

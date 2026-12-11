@@ -1,0 +1,419 @@
+package core
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+type EasyTierConfig struct {
+	CorePath      string
+	CLIPath       string
+	NetworkName   string
+	NetworkSecret string
+	VirtualIPv4   string
+	Relay         string
+	Gates         []*OverlayGateListener
+}
+
+type EasyTierStatus struct {
+	Running        bool
+	Ready          bool
+	RelayConnected bool
+	PID            int
+	Relay          string
+	Error          string
+}
+
+type EasyTier struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	config EasyTierConfig
+	dir    string
+
+	mu       sync.Mutex
+	child    *easyTierChild
+	forwards map[string]netip.AddrPort
+	closed   bool
+}
+
+type easyTierChild struct {
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+const easyTierManagementSocket = "management.sock"
+
+func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
+	if runtime.GOOS == "windows" {
+		return nil, errors.New("EasyTier private management requires Unix sockets")
+	}
+	if !validS2Ref(config.NetworkName) || config.NetworkSecret == "" ||
+		!utf8.ValidString(config.NetworkSecret) || strings.ContainsRune(config.NetworkSecret, 0) {
+		return nil, errors.New("EasyTier requires a named private network and its secret")
+	}
+	ip, err := netip.ParsePrefix(config.VirtualIPv4)
+	if err != nil || !ip.Addr().Is4() || !ip.Addr().IsGlobalUnicast() {
+		return nil, errors.New("invalid EasyTier virtual IPv4 prefix")
+	}
+	if config.Relay, err = validateEasyTierRelay(config.Relay); err != nil {
+		return nil, err
+	}
+	config.Gates = slices.Clone(config.Gates)
+	for _, gate := range config.Gates {
+		if gate == nil || gate.listener == nil {
+			return nil, errors.New("invalid EasyTier Gate listener")
+		}
+	}
+	if config.CorePath, config.CLIPath, err = verifiedEasyTierPair(config.CorePath, config.CLIPath); err != nil {
+		return nil, err
+	}
+	return startEasyTier(ctx, config)
+}
+
+func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
+	dir, err := os.MkdirTemp("", "evernet-easytier-")
+	if err != nil {
+		return nil, err
+	}
+	for index, gate := range config.Gates {
+		if !gate.retain() {
+			for _, retained := range config.Gates[:index] {
+				retained.release()
+			}
+			os.RemoveAll(dir)
+			return nil, errors.New("closed EasyTier Gate listener")
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	supervisor := &EasyTier{
+		ctx: ctx, cancel: cancel, config: config, dir: dir, forwards: make(map[string]netip.AddrPort),
+	}
+	if err := supervisor.startLocked(); err != nil {
+		supervisor.Close()
+		return nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		supervisor.Close()
+	}()
+	return supervisor, nil
+}
+
+func reserveLoopbackAddress() (string, error) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := listener.Addr().String()
+	return addr, listener.Close()
+}
+
+func validateEasyTierRelay(address string) (string, error) {
+	relay, err := url.Parse(address)
+	if err != nil || relay.User != nil || relay.Hostname() == "" || !validAuthority(relay) ||
+		strings.ContainsAny(address, "?#") || (relay.Path != "" && relay.Path != "/") || relay.Port() == "" {
+		return "", errors.New("invalid EasyTier relay endpoint")
+	}
+	switch relay.Scheme {
+	case "tcp", "udp", "quic", "ws", "wss":
+		return relay.String(), nil
+	}
+	return "", errors.New("invalid EasyTier relay transport")
+}
+
+func overlayAddress(address string) (netip.AddrPort, error) {
+	parsed, err := netip.ParseAddrPort(address)
+	if err != nil || !parsed.Addr().Is4() || !parsed.Addr().IsGlobalUnicast() || parsed.Port() == 0 {
+		return netip.AddrPort{}, errors.New("invalid EasyTier Gate address")
+	}
+	return parsed, nil
+}
+
+func (tier *EasyTier) configLocked() string {
+	var config strings.Builder
+	fmt.Fprintf(&config, "ipv4 = %q\nlisteners = []\nstun_servers = []\nstun_servers_v6 = []\nudp_whitelist = [\"0\"]\n",
+		tier.config.VirtualIPv4)
+	ports := make([]string, 0, len(tier.config.Gates))
+	if len(tier.config.Gates) == 0 {
+		ports = append(ports, `"0"`)
+	}
+	for _, gate := range tier.config.Gates {
+		ports = append(ports, strconv.Quote(strconv.Itoa(int(gate.Port()))))
+	}
+	fmt.Fprintf(&config, "tcp_whitelist = [%s]\n", strings.Join(ports, ","))
+	fmt.Fprintf(&config, "\n[network_identity]\nnetwork_name = %s\nnetwork_secret = %s\n",
+		easyTierTOMLString(tier.config.NetworkName), easyTierTOMLString(tier.config.NetworkSecret))
+	fmt.Fprintf(&config, "\n[[peer]]\nuri = %s\n", easyTierTOMLString(tier.config.Relay))
+	config.WriteString("\n[flags]\nno_tun = true\nuse_smoltcp = true\ndisable_p2p = true\ndisable_udp_hole_punching = true\ndisable_tcp_hole_punching = true\ndisable_upnp = true\nenable_ipv6 = false\naccept_dns = false\nprivate_mode = true\nenable_encryption = true\nencryption_algorithm = \"aes-gcm\"\n")
+	for bind, dest := range tier.forwards {
+		fmt.Fprintf(&config, "\n[[port_forward]]\nproto = \"tcp\"\nbind_addr = %q\ndst_addr = %q\n", bind, dest.String())
+	}
+	return config.String()
+}
+
+func easyTierTOMLString(value string) string {
+	encoded, _ := json.Marshal(value)
+	return strings.ReplaceAll(string(encoded), "\x7f", `\u007f`)
+}
+
+func (tier *EasyTier) writeConfigLocked() (string, error) {
+	file, err := os.CreateTemp(tier.dir, "network-*.toml")
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.WriteString(tier.configLocked())
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(file.Name()))
+	}
+	return file.Name(), nil
+}
+
+func easyTierEnv() []string {
+	env := os.Environ()
+	return slices.DeleteFunc(env, func(entry string) bool { return strings.HasPrefix(strings.ToUpper(entry), "ET_") })
+}
+
+func (tier *EasyTier) startLocked() error {
+	configPath, err := tier.writeConfigLocked()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(tier.ctx)
+	cmd := exec.CommandContext(ctx, tier.config.CorePath, "--config-file", configPath, "--disable-env-parsing",
+		"--rpc-portal-unix", easyTierManagementSocket)
+	cmd.Dir = tier.dir
+	cmd.Env = easyTierEnv()
+	setHelperProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return errors.Join(err, os.Remove(configPath))
+	}
+	child := &easyTierChild{cmd: cmd, cancel: cancel, done: make(chan struct{})}
+	tier.child = child
+	go func() {
+		child.err = cmd.Wait()
+		_ = os.Remove(configPath)
+		_ = os.Remove(filepath.Join(tier.dir, easyTierManagementSocket))
+		close(child.done)
+	}()
+	return nil
+}
+
+func (tier *EasyTier) stopLocked() {
+	if tier.child != nil {
+		tier.child.cancel()
+		<-tier.child.done
+	}
+}
+
+func (tier *EasyTier) runningLocked() bool {
+	if tier.closed || tier.child == nil {
+		return false
+	}
+	select {
+	case <-tier.child.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (tier *EasyTier) SetRelay(address string) error {
+	relay, err := validateEasyTierRelay(address)
+	if err != nil {
+		return err
+	}
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	if tier.closed || tier.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	if relay == tier.config.Relay && tier.runningLocked() {
+		return nil
+	}
+	previous := tier.config.Relay
+	tier.stopLocked()
+	tier.config.Relay = relay
+	if err := tier.startLocked(); err != nil {
+		tier.config.Relay = previous
+		return errors.Join(err, tier.startLocked())
+	}
+	return nil
+}
+
+func (tier *EasyTier) Close() error {
+	tier.cancel()
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	if tier.closed {
+		return nil
+	}
+	tier.closed = true
+	tier.stopLocked()
+	for _, gate := range tier.config.Gates {
+		gate.release()
+	}
+	return os.RemoveAll(tier.dir)
+}
+
+func (tier *EasyTier) Status(ctx context.Context) EasyTierStatus {
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	status := EasyTierStatus{Running: tier.runningLocked(), Relay: tier.config.Relay}
+	if !status.Running {
+		if !tier.closed && tier.child != nil && tier.child.err != nil {
+			status.Error = "EasyTier process exited"
+		}
+		return status
+	}
+	status.PID = tier.child.cmd.Process.Pid
+	if _, err := tier.cliLocked(ctx, "node", "info"); err != nil {
+		status.Error = "EasyTier management endpoint unavailable"
+		return status
+	}
+	status.Ready = true
+	output, err := tier.cliLocked(ctx, "connector", "list")
+	if err != nil {
+		status.Error = "EasyTier connector state unavailable"
+		return status
+	}
+	var connectors []struct {
+		URL struct {
+			Value string `json:"url"`
+		} `json:"url"`
+		Status *int `json:"status"`
+	}
+	if json.Unmarshal(output, &connectors) != nil {
+		status.Error = "invalid EasyTier connector state"
+		return status
+	}
+	for _, connector := range connectors {
+		if strings.TrimSuffix(connector.URL.Value, "/") == strings.TrimSuffix(status.Relay, "/") &&
+			(connector.Status == nil || *connector.Status == 0) {
+			status.RelayConnected = true
+			break
+		}
+	}
+	return status
+}
+
+func (tier *EasyTier) cliLocked(ctx context.Context, args ...string) ([]byte, error) {
+	if !tier.runningLocked() {
+		return nil, net.ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tier.config.CLIPath,
+		append([]string{"--rpc-portal-unix", easyTierManagementSocket, "-o", "json"}, args...)...)
+	cmd.Dir, cmd.Env = tier.dir, easyTierEnv()
+	return cmd.Output()
+}
+
+func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPort) (string, func() error, error) {
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	if !tier.runningLocked() {
+		return "", nil, net.ErrClosed
+	}
+	local, _ := netip.ParsePrefix(tier.config.VirtualIPv4)
+	if destination.Addr() == local.Addr() {
+		return "", nil, errors.New("EasyTier Visitor requires a remote Gate")
+	}
+	bind, err := reserveLoopbackAddress()
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := tier.cliLocked(ctx, "port-forward", "add", "tcp", bind, destination.String()); err != nil {
+		return "", nil, errors.Join(err, tier.restartForwardsLocked())
+	}
+	tier.forwards[bind] = destination
+	return bind, sync.OnceValue(func() error {
+		tier.mu.Lock()
+		defer tier.mu.Unlock()
+		delete(tier.forwards, bind)
+		if !tier.runningLocked() {
+			return nil
+		}
+		_, err := tier.cliLocked(tier.ctx, "port-forward", "remove", "tcp", bind, destination.String())
+		if err == nil {
+			return nil
+		}
+		if restartErr := tier.restartForwardsLocked(); restartErr != nil {
+			return errors.Join(err, restartErr)
+		}
+		return nil
+	}), nil
+}
+
+func (tier *EasyTier) restartForwardsLocked() error {
+	tier.stopLocked()
+	if tier.ctx.Err() != nil {
+		return nil
+	}
+	return tier.startLocked()
+}
+
+func (tier *EasyTier) dialGate(ctx context.Context, destination netip.AddrPort, bind string) (net.Conn, error) {
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	if tier.forwards[bind] != destination {
+		return nil, net.ErrClosed
+	}
+	if err := tier.checkRouteLocked(ctx, destination.Addr()); err != nil {
+		return nil, err
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", bind)
+}
+
+func (tier *EasyTier) gateKey() []byte {
+	mac := hmac.New(sha256.New, []byte(tier.config.NetworkSecret))
+	mac.Write([]byte("evernet.s2.easytier-gate-key.v1\n"))
+	mac.Write([]byte(tier.config.NetworkName))
+	return mac.Sum(nil)
+}
+
+func (tier *EasyTier) checkGateRoute(ctx context.Context, destination netip.AddrPort) error {
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	return tier.checkRouteLocked(ctx, destination.Addr())
+}
+
+func (tier *EasyTier) checkRouteLocked(ctx context.Context, destination netip.Addr) error {
+	output, err := tier.cliLocked(ctx, "route", "list")
+	if err != nil {
+		return err
+	}
+	var routes []struct {
+		IPv4    string `json:"ipv4"`
+		PathLen int    `json:"path_len"`
+	}
+	if err := json.Unmarshal(output, &routes); err != nil {
+		return err
+	}
+	for _, route := range routes {
+		ip, _, _ := strings.Cut(route.IPv4, "/")
+		if ip == destination.String() && route.PathLen > 0 {
+			return nil
+		}
+	}
+	return errors.New("EasyTier Gate has no overlay route")
+}
