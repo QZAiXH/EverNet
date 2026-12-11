@@ -48,15 +48,13 @@ impl Helper {
     }
 
     fn rpc(&mut self, method: &str, id: u32) -> Value {
-        self.send(
-            format!(
-                "{}\n",
-                json!({"jsonrpc": "2.0", "method": method, "id": id})
-            )
-            .as_bytes(),
-        );
+        self.call(json!({"jsonrpc": "2.0", "method": method, "id": id}))
+    }
+
+    fn call(&mut self, request: Value) -> Value {
+        self.send(format!("{request}\n").as_bytes());
         let response = self.response();
-        assert_eq!(response["id"], id);
+        assert_eq!(response["id"], request["id"]);
         response
     }
 
@@ -161,6 +159,52 @@ fn stdio_roundtrip_flushes_shutdown_reply_before_successful_exit() {
             .contains(&json!("recovery.claim_one_time_key"))
     );
     assert_eq!(helper.rpc("system.shutdown", 3)["result"]["shutdown"], true);
+    assert!(helper.wait().success());
+}
+
+#[test]
+fn stdio_business_methods_require_a_session_and_reject_unknown_purposes() {
+    let mut helper = Helper::start();
+    let capabilities = helper.rpc("system.capabilities", 1);
+    for method in [
+        "business.getPublicKey",
+        "business.signRegistrationChallenge",
+        "business.sign",
+    ] {
+        assert!(
+            capabilities["result"]["businessMethods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method))
+        );
+        assert!(
+            !capabilities["result"]["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method))
+        );
+    }
+    assert_eq!(
+        helper.rpc("business.getPublicKey", 2)["error"]["code"],
+        -32002
+    );
+    let call =
+        |params| json!({"jsonrpc": "2.0", "id": 3, "method": "business.sign", "params": params});
+    assert_eq!(
+        helper.call(call(
+            json!({"purpose": "registration", "message": "arbitrary"})
+        ))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        helper.call(call(json!({
+            "purpose": "tcp_pop", "aud": "provider", "resource_ref": "service",
+            "challenge_nonce": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+            "permit_sha256": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+        })))["error"]["code"],
+        -32002
+    );
+    assert_eq!(helper.rpc("system.shutdown", 4)["result"]["shutdown"], true);
     assert!(helper.wait().success());
 }
 

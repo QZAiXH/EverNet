@@ -76,6 +76,19 @@ pub fn sqlcipher_version() -> Result<String, StorageError> {
         .ok_or(StorageError::SqlCipherUnavailable)
 }
 
+pub(crate) fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    // The bundled-sqlcipher-vendored-openssl feature makes libsqlite3-sys
+    // link OpenSSL through openssl-sys. Keep this ABI binding with that backend.
+    unsafe extern "C" {
+        fn SHA256(data: *const u8, len: usize, digest: *mut u8) -> *mut u8;
+    }
+
+    let mut digest = [0; 32];
+    // SAFETY: SHA256 reads `bytes.len()` bytes and writes the 32-byte digest.
+    let result = unsafe { SHA256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
+    (!result.is_null()).then_some(digest)
+}
+
 pub struct MatrixStorage {
     client: Client,
     base_client: BaseClient,
