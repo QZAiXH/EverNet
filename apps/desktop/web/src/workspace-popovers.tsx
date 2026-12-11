@@ -1,9 +1,12 @@
 import { Activity, Download, X } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
-import type { ConnectionState, TransferTask } from '@evernet/shared-ts'
-import { Button, Status, Switch } from './ui'
+import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/shared-ts'
+import { s2Error, useS2Feedback } from './s2'
+import type { S2Workspace } from './s2'
+import { Button, Field, Status, Switch, submitOnEnter } from './ui'
+import { S2Feedback } from './workspace-dialogs'
 
 export const gameConnectionHint = '仅在局域网游戏内搜不到房间时开启。'
 
@@ -33,7 +36,8 @@ function CapsulePopover({ kind, title, description, icon, children, blocked }: {
     if (native) return
     dismiss.current?.focus({ preventScroll: true })
     function lightDismiss(event: MouseEvent) {
-      if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.current?.contains(event.target)) {
+      const path = event.composedPath()
+      if (panel.current && trigger.current && !path.includes(panel.current) && !path.includes(trigger.current)) {
         setOpen(false)
         if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true })
       }
@@ -75,18 +79,90 @@ function CapsulePopover({ kind, title, description, icon, children, blocked }: {
   </>
 }
 
-export function ConnectionPopover({ connection, statusLabel = connectionCopy[connection].label, latencyMillis, checked, setChecked, blocked }: {
-  connection: ConnectionState; statusLabel?: string; latencyMillis?: number; checked: boolean; setChecked(value: boolean): void; blocked: boolean
+const networkLabels: Record<S2NetworkStatus['state'], { state: ConnectionState; label: string }> = {
+  online: { state: 'online', label: '联机运行中' },
+  connecting: { state: 'connecting', label: '联机连接中' },
+  offline: { state: 'offline', label: '联机已离线' },
+  error: { state: 'core-error', label: '联机运行异常' },
+}
+
+export function ConnectionPopover({ connection, statusLabel = connectionCopy[connection].label, latencyMillis, checked, setChecked, blocked, s2 }: {
+  connection: ConnectionState; statusLabel?: string; latencyMillis?: number; checked: boolean; setChecked(value: boolean): void
+  blocked: boolean; s2: S2Workspace
 }) {
-  return <CapsulePopover kind="status" title="联机状态" description={`当前状态：${statusLabel}`} blocked={blocked}
-    icon={<><Activity aria-hidden /><span className="capsule-mark" data-state={connection} aria-hidden /></>}>
-    <div className="popover-row"><span>当前连接</span><Status state={connection} label={statusLabel} /></div>
+  const display = s2.networkError ? { state: 'core-error' as const, label: '无法读取联机状态' }
+    : s2.network ? networkLabels[s2.network.state] : { state: connection, label: statusLabel }
+  const paths = [...new Set(s2.usableConnections.map(({ path }) => path === 'direct' ? '直连' : '中继'))]
+  return <CapsulePopover kind="status" title="联机状态" description={`当前状态：${display.label}${paths.length ? ` · ${paths.join('、')}` : ''}`} blocked={blocked}
+    icon={<><Activity aria-hidden /><span className="capsule-mark" data-state={display.state} aria-hidden /></>}>
+    <div className="popover-row"><span>{s2.network || s2.networkError ? 'no-TUN' : '当前连接'}</span><Status {...display} /></div>
+    {(s2.network || s2.networkError) && <RelayControls s2={s2} paths={paths} />}
     {connection === 'online' && latencyMillis !== undefined && <div className="popover-row">
       <span>服务响应耗时</span><strong>{latencyMillis < 1 ? '< 1' : Math.round(latencyMillis)} ms</strong>
     </div>}
     <Switch label="允许游戏客户端联机" description={gameConnectionHint} checked={checked} onChange={setChecked}
       aria-disabled={connection !== 'online'} />
   </CapsulePopover>
+}
+
+function RelayControls({ s2, paths }: { s2: S2Workspace; paths: string[] }) {
+  const { feedback, act } = useS2Feedback()
+  const { network, networkError, registration, busy } = s2
+  const [inputError, setInputError] = useState('')
+  const relayLabel = useId()
+  const currentRelay = useRef<HTMLDivElement>(null)
+  const switchRelay = useRef<HTMLButtonElement>(null)
+  const lastFocus = useRef<HTMLElement>(null)
+  const registered = registration?.state === 'registered'
+  const blocked = busy || !registered
+  const reason = networkError || (network?.reason ? s2Error(network.reason) : '')
+
+  useLayoutEffect(() => {
+    if (lastFocus.current && !lastFocus.current.isConnected && document.activeElement === document.body) {
+      const target = registered ? switchRelay.current : currentRelay.current
+      target?.focus({ preventScroll: true })
+      lastFocus.current = null
+    }
+  }, [network?.relayUrl, registered])
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (blocked) return
+    const field = event.currentTarget.elements.namedItem('relay') as HTMLInputElement
+    const address = field.value.trim()
+    try {
+      const url = new URL(address)
+      if (!url.hostname || url.username || url.password) throw new Error()
+    } catch {
+      setInputError('请输入含协议和主机、且不含账号密码的中继地址。')
+      field.focus()
+      return
+    }
+    setInputError('')
+    void act(() => s2.setRelay(address))
+  }
+
+  return <div className="s2-form">
+    {reason && <p role="status" className="field-error">{reason}</p>}
+    <div className="popover-row"><span>最近连接路径</span><strong>{paths.length ? paths.join('、') : '暂无连接'}</strong></div>
+    <div className="s2-form" ref={currentRelay} role="group" aria-labelledby={relayLabel} tabIndex={-1}>
+      <span id={relayLabel}>当前中继设置</span><strong className="s2-address">{network ? network.relayUrl ?? '默认设置' : '暂不可用'}</strong>
+    </div>
+    {registered && <form className="s2-form" noValidate onSubmit={submit} onKeyDown={submitOnEnter}
+      onFocusCapture={(event) => { lastFocus.current = event.target }}>
+      <Field label="自建中继地址" name="relay" type="url" required error={inputError} announceError
+        placeholder="tcp://relay.example:11010" autoComplete="off" onChange={() => setInputError('')} />
+      <div className="s2-actions">
+        <Button ref={switchRelay} type="submit" aria-disabled={blocked}>切换中继</Button>
+        {network?.relayUrl && <Button aria-disabled={blocked} onClick={() => {
+          if (blocked) return
+          setInputError('')
+          void act(() => s2.setRelay(null))
+        }}>恢复默认</Button>}
+      </div>
+    </form>}
+    <S2Feedback feedback={feedback} />
+  </div>
 }
 
 export function TransfersPopover({ tasks, blocked }: { tasks: TransferTask[]; blocked: boolean }) {

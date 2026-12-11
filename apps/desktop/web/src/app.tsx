@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { clientVersion, connectionState, measuredLatency } from '@evernet/shared-ts'
-import type { BootstrapBridge, Diagnostics, Preferences, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import type { BootstrapBridge, Diagnostics, Preferences, S2Bridge, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { AuthScreen, SessionGate } from './auth'
 import { isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
@@ -32,13 +32,16 @@ function sessionKey(snapshot: Snapshot | null | undefined) {
 
 type SnapshotMonitor = (next: Snapshot | null, polling: boolean) => boolean
 type SnapshotRequest = { lifetime: object | undefined; epoch: number; order: number }
+type VerifiedSession = { key: string; id: number }
+type SnapshotProjection = { bridge: BootstrapBridge; snapshot: Snapshot | null; verifiedSession?: VerifiedSession }
 
 function useBootstrap(bridge: BootstrapBridge) {
-  const [projection, setProjection] = useState<{ bridge: BootstrapBridge; snapshot: Snapshot | null }>()
+  const [projection, setProjection] = useState<SnapshotProjection>()
   const current = useRef<typeof projection>(undefined)
   const lifetime = useRef<{ bridge: BootstrapBridge }>(undefined)
   const epoch = useRef(0)
   const readSequence = useRef(0)
+  const verifiedSessionSequence = useRef(0)
   const applied = useRef<{ order: number; sessionRevision: number; hostSequence?: number }>({ order: 0, sessionRevision: 0 })
   const mutation = useRef<{ monitor?: SnapshotMonitor } | undefined>(undefined)
   const [busy, setBusy] = useState(false)
@@ -70,7 +73,10 @@ function useBootstrap(bridge: BootstrapBridge) {
       epoch.current++
       setBusy(false)
     }
-    current.current = { bridge, snapshot }
+    const key = snapshot?.account?.verificationState === 'verified' ? sessionKey(snapshot) : ''
+    const previousSession = current.current?.verifiedSession
+    const verifiedSession = key ? previousSession?.key === key ? previousSession : { key, id: ++verifiedSessionSequence.current } : undefined
+    current.current = { bridge, snapshot, verifiedSession }
     setProjection(current.current)
     return true
   }, [bridge])
@@ -138,21 +144,23 @@ function useBootstrap(bridge: BootstrapBridge) {
     }
   }, [publish, startRead])
 
-  async function verifySession(key: string) {
-    const binding = lifetime.current
-    const matches = (snapshot: Snapshot | null | undefined) =>
-      snapshot?.account?.verificationState === 'verified' && sessionKey(snapshot) === key
-    const stillCurrent = () => binding === lifetime.current && matches(current.current?.snapshot)
-    let observed = await refresh(true)
-    if (observed === undefined && stillCurrent()) observed = await refresh(true)
-    return matches(observed) && stillCurrent()
+  function isVerifiedSession(session: VerifiedSession | undefined) {
+    return session !== undefined && lifetime.current?.bridge === bridge && current.current?.verifiedSession === session
   }
 
-  return { snapshot: projection?.bridge === bridge ? projection.snapshot : undefined, change, refresh, verifySession, busy }
+  async function verifySession(session: VerifiedSession | undefined) {
+    if (!isVerifiedSession(session)) return false
+    let observed = await refresh(true)
+    if (observed === undefined && isVerifiedSession(session)) observed = await refresh(true)
+    return observed !== undefined && isVerifiedSession(session)
+  }
+
+  const rendered = projection?.bridge === bridge ? projection : undefined
+  return { snapshot: rendered?.snapshot, verifiedSession: rendered?.verifiedSession, change, refresh, verifySession, isVerifiedSession, busy }
 }
 
-export function App({ bridge, data }: { bridge: BootstrapBridge; data?: WorkspaceData }) {
-  const { snapshot, change, refresh, verifySession, busy } = useBootstrap(bridge)
+export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge; data?: WorkspaceData }) {
+  const { snapshot, verifiedSession, change, refresh, verifySession, isVerifiedSession, busy } = useBootstrap(bridge)
   const [preferences, setPreferences] = useState(readPreferences)
   const readiness = snapshot ?? unavailable
   const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
@@ -240,9 +248,10 @@ export function App({ bridge, data }: { bridge: BootstrapBridge; data?: Workspac
       switchTheme={switchTheme} signOut={signOut} />
   }
 
-  return <Workspace key={accountKey} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+  return <Workspace key={verifiedSession?.id} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+    s2Bridge={'getS2Registration' in bridge ? bridge : undefined}
     serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
     latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
     setPreferences={setPreferences} signOut={signOut} security={security} flow={snapshot?.activeVerification}
-    verifyKeySession={() => verifySession(accountKey)} />
+    verifyKeySession={() => verifySession(verifiedSession)} isVerifiedSession={() => isVerifiedSession(verifiedSession)} />
 }

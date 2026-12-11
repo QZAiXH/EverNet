@@ -2,7 +2,7 @@ import { Hash, MessageCircle, PanelLeft, PanelRight, Plus, Search, Send, Setting
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
-import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, SharedFile, VerificationState, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, S2Bridge, S2Space, SharedFile, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import { ConnectionBanner } from './connection-banner'
 import { DeviceVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
@@ -11,22 +11,25 @@ import type { RecoveryKeyMode } from './recovery'
 import { Settings, useDeviceList } from './settings'
 import type { SettingsTab, SignOutStatus } from './settings'
 import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, submitOnEnter } from './ui'
-import { QuickJump, SpaceDialog } from './workspace-dialogs'
+import { useS2 } from './s2'
+import type { S2Workspace } from './s2'
+import { FrozenAccountDialog, QuickJump, RegistrationNotice, SpaceDialog, SpaceInviteDialog } from './workspace-dialogs'
 import { ConnectionPopover, TransfersPopover } from './workspace-popovers'
+import { S2Services } from './workspace-services'
 
 const emptyWorkspace: WorkspaceData = { spaces: [], directMessages: [] }
 
-type Selection = { mode: 'space'; spaceId?: string; channelId?: string } | { mode: 'dm'; channelId?: string }
-type Modal = 'settings' | 'quick' | 'space'
+type Selection = { mode: 'space'; spaceId?: string; channelId?: string; s2SpaceId?: string } | { mode: 'dm'; channelId?: string }
+type Modal = 'settings' | 'quick' | 'space' | 'invite' | 'frozen'
 const drawerWidth = 1080
 const compactWidth = 420
 
-export function Workspace({ account, connection, invalidConfig, serverConfigInvalid, bridge, retry, preferences, setPreferences, signOut,
-  clientVersion, latencyMillis, data = emptyWorkspace, security, flow, verifyKeySession }: {
+export function Workspace({ account, connection, invalidConfig, serverConfigInvalid, bridge, s2Bridge, retry, preferences, setPreferences, signOut,
+  clientVersion, latencyMillis, data = emptyWorkspace, security, flow, verifyKeySession, isVerifiedSession }: {
   account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; invalidConfig: boolean
-  serverConfigInvalid: boolean; bridge: BootstrapBridge; retry(): void
+  serverConfigInvalid: boolean; bridge: BootstrapBridge; s2Bridge?: S2Bridge; retry(): void
   preferences: Preferences; setPreferences(value: Preferences): void; signOut(): Promise<void>; data?: WorkspaceData
-  security: SecurityActions; flow?: VerificationState | null; verifyKeySession(): Promise<boolean>
+  security: SecurityActions; flow?: VerificationState | null; verifyKeySession(): Promise<boolean>; isVerifiedSession(): boolean
 }) {
   const statusLabel = invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined
   const connectionDescription = invalidConfig ? configurationErrorCopy.local :
@@ -59,17 +62,20 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const restoreSidebarFocus = useRef(false)
   const modalOpener = useRef<HTMLElement | null>(null)
   const dm = selection.mode === 'dm'
-  const space = dm ? undefined : data.spaces.find(({ id }) => id === selection.spaceId) ?? data.spaces[0]
-  const conversations = dm ? data.directMessages : space?.channels ?? []
-  const conversation = conversations.find(({ id }) => id === selection.channelId) ?? conversations[0]
-  const files = conversation?.files ?? space?.files ?? []
-  const hasUnread = data.directMessages.some(({ unread }) => unread)
-  const draftKey = JSON.stringify([selection.mode, space?.id, conversation?.id])
-  const title = conversation?.name ?? (dm ? '私聊' : space?.name ?? '聊天')
   const activeDrawer = dm && drawer === 'members' ? 'services' : drawer
   // Keep the selected drawer tab while another dialog owns the top layer.
   const visibleDrawer = overlay && modal !== null ? null : activeDrawer
   const overlayOpen = overlay && visibleDrawer !== null
+  const s2SpaceId = dm ? undefined : selection.s2SpaceId
+  const s2 = useS2(s2Bridge, s2SpaceId, visibleDrawer === 'services', verifyKeySession, isVerifiedSession)
+  const s2Space = s2.spaces.find(({ spaceId }) => spaceId === s2SpaceId)
+  const space = dm || s2Space ? undefined : data.spaces.find(({ id }) => id === selection.spaceId) ?? data.spaces[0]
+  const conversations = dm ? data.directMessages : space?.channels ?? []
+  const conversation = conversations.find(({ id }) => id === selection.channelId) ?? conversations[0]
+  const files = conversation?.files ?? space?.files ?? []
+  const hasUnread = data.directMessages.some(({ unread }) => unread)
+  const draftKey = JSON.stringify([selection.mode, space?.id, s2Space?.spaceId, conversation?.id])
+  const title = conversation?.name ?? (dm ? '私聊' : s2Space?.name ?? space?.name ?? '聊天')
 
   useLayoutEffect(() => {
     const element = frame.current!
@@ -134,7 +140,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     setModal(null)
     if (overlay && activeDrawer) return
     requestAnimationFrame(() => {
-      const opener = modalOpener.current?.isConnected ? modalOpener.current : sidebarToggle.current
+      const opener = modalOpener.current?.isConnected ? modalOpener.current : modal === 'frozen' ? chatHeading.current : sidebarToggle.current
       opener?.focus({ preventScroll: true })
     })
   }
@@ -167,7 +173,8 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
         return
       }
       if (event.key === 'Escape' && activeDrawer && !overlay) {
-        if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) return
+        if ((event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement) &&
+          !event.target.closest('#context-drawer')) return
         event.preventDefault()
         closeDrawer()
       }
@@ -211,13 +218,17 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     })),
   ]
 
+  function openFrozen(control: HTMLElement) {
+    openModal('frozen', control)
+  }
+
   return <div ref={frame} className="workspace" data-auth="logged-in" data-drawer-mode={overlay ? 'overlay' : 'docked'}>
     <span className="sr-only" role="status" aria-atomic="true">{connectionDescription}</span>
     <div className="workspace-layout">
       <div className="workspace-primary" inert={overlayOpen}>
         <nav className="space-rail" aria-label="空间导航">
           <Button className="rail-brand rail-tip" variant="icon" aria-label="空间" data-tip="空间"
-            aria-pressed={!dm && !space} onClick={() => selectMode({ mode: 'space' })}><MountainMark /></Button>
+            aria-pressed={!dm && !space && !s2Space} onClick={() => selectMode({ mode: 'space' })}><MountainMark /></Button>
           <div className="rail-divider" />
           <Button className="rail-space rail-tip" variant="icon" aria-label="私聊" data-tip="私聊"
             aria-pressed={dm} aria-describedby={hasUnread ? unreadDescription : undefined} onClick={() => selectMode({ mode: 'dm' })}>
@@ -228,11 +239,14 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
             {data.spaces.map((entry) => <Button className="rail-space rail-tip" variant="icon" key={entry.id}
               aria-label={entry.name} data-tip={entry.name} aria-pressed={space?.id === entry.id}
               onClick={() => selectMode({ mode: 'space', spaceId: entry.id })}>{Array.from(entry.name)[0]}</Button>)}
+            {s2.spaces.map((entry) => <Button className="rail-space rail-tip" variant="icon" key={`s2-${entry.spaceId}`}
+              aria-label={entry.name} data-tip={entry.name} aria-pressed={s2SpaceId === entry.spaceId}
+              onClick={() => selectMode({ mode: 'space', s2SpaceId: entry.spaceId })}>{Array.from(entry.name)[0]}</Button>)}
           </div>
           <Button className="rail-add rail-tip" variant="icon" aria-label="创建或加入空间" data-tip="创建或加入空间"
             onClick={(event) => openModal('space', event.currentTarget)}><Plus aria-hidden /></Button>
           <div className="rail-capsules">
-            <ConnectionPopover connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
+            <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
             <TransfersPopover tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
@@ -242,13 +256,18 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
         {compactSidebarOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={closeCompactSidebar} />}
         {sidebarOpen && <aside id="conversation-sidebar" className="conversation-sidebar" aria-label="会话列表">
           <div className="sidebar-heading">
-            <h2>{dm ? '私聊' : space?.name ?? '空间'}</h2>
+            <h2 className="truncate">{dm ? '私聊' : s2Space?.name ?? space?.name ?? '空间'}</h2>
             {compactSidebarOpen && <Button ref={sidebarClose} variant="icon" aria-label="收起会话栏"
               onClick={closeCompactSidebar}><X aria-hidden /></Button>}
           </div>
           <Button className="quick-trigger" onClick={(event) => openModal('quick', event.currentTarget)}>
             <Search aria-hidden /><span>快速跳转</span><kbd>⌘K</kbd>
           </Button>
+          {s2Space && <Button className="space-invite-trigger" onClick={(event) => openModal('invite', event.currentTarget)}>生成加入码</Button>}
+          {s2.spacesError && !dm && <div className="sidebar-empty">
+            <p role="alert">读取空间失败。{s2.spacesError}</p>
+            <Button onClick={s2.refresh}>重试加载空间</Button>
+          </div>}
           <h3>{dm ? '好友' : '频道'}</h3>
           {conversations.length === 0 ? <p className="sidebar-empty">{dm ? '暂无私聊会话' : '暂无频道'}</p> :
             <ul className="conversation-list">{conversations.map((entry) => <li key={entry.id}>
@@ -274,6 +293,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
             description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           <div className="workspace-security">
+            <RegistrationNotice s2={s2} openDetails={openFrozen} />
             <DeviceVerification flow={flow} security={security} surface="workspace" returnFocus={chatHeading} />
             {account.needsRecoveryPrompt && <section className="security-notice" aria-label="首次设置恢复密钥">
               <h2>设置恢复密钥</h2>
@@ -313,25 +333,29 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
       </div>
       {visibleDrawer && (overlay ? <Dialog title={dm ? '联机与文件' : '空间信息'} className="drawer-overlay drawer-container" onClose={closeDrawer}>
         <div id="context-drawer"><DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
-          files={files} connection={connection} statusLabel={statusLabel} /></div>
+          files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} /></div>
       </Dialog> : <aside id="context-drawer" className="context-drawer drawer-container" aria-label={dm ? '联机与文件' : '空间信息'}>
         <header><h2>{dm ? '联机与文件' : '空间信息'}</h2><Button variant="icon" aria-label="关闭抽屉" onClick={closeDrawer}><X aria-hidden /></Button></header>
         <DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
-          files={files} connection={connection} statusLabel={statusLabel} />
+          files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
       </aside>)}
     </div>
     {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}
-    {modal === 'space' && <SpaceDialog onClose={closeModal} />}
+    {modal === 'space' && <SpaceDialog onClose={closeModal} s2={s2}
+      select={(entry) => selectMode({ mode: 'space', s2SpaceId: entry.spaceId })} />}
+    {modal === 'invite' && <SpaceInviteDialog space={s2Space} s2={s2} onClose={closeModal} />}
+    {modal === 'frozen' && <FrozenAccountDialog s2={s2} onClose={closeModal} />}
     {recoveryDialog && <RecoveryKeyDialog mode={recoveryDialog} security={security} verifySession={verifyKeySession}
       lock={recoveryLock} onClose={closeRecovery} />}
   </div>
 }
 
-function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel }: {
+function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel, s2, space, openFrozen }: {
   dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; files: SharedFile[]; connection: ConnectionState; statusLabel?: string
+  s2: S2Workspace; space?: S2Space; openFrozen(control: HTMLElement): void
 }) {
   return <Tabs.Root className="drawer-tabs" value={tab} onValueChange={(value) => setTab(value as DrawerTab)}>
     <Tabs.List className="horizontal-tabs" aria-label="会话详情">
@@ -340,7 +364,8 @@ function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel
       {!dm && <Tabs.Trigger value="members" data-initial-focus={tab === 'members' ? '' : undefined}>成员</Tabs.Trigger>}
     </Tabs.List>
     <Tabs.Content className="drawer-panel" value="services">
-      <Status state={connection} label={statusLabel} /><p>暂无联机服务</p>
+      {s2.available ? <S2Services s2={s2} space={space} openDetails={openFrozen} />
+        : <><Status state={connection} label={statusLabel} /><p>暂无联机服务</p></>}
     </Tabs.Content>
     <Tabs.Content className="drawer-panel" value="files">
       {files.length ? <ul className="file-list">{files.map((file) => <li key={file.id}>
