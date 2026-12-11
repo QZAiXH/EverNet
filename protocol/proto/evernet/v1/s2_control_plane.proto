@@ -1,0 +1,549 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "evernet/v1/reason.proto";
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+
+option (openapi.v3.document) = {
+  info: {
+    title: "ControlPlaneService API"
+    description: "EverNet bootstrap and S2 device authorization over REST, SSE and WebSocket."
+  }
+  components: {
+    security_schemes: {
+      additional_properties: {
+        name: "S2DeviceSignature"
+        value: {
+          security_scheme: {
+            type: "apiKey"
+            in: "header"
+            name: "Authorization"
+            description: "EverNet-S2 B64(mxid).B64(device_id).unix_seconds.nonce.signature. See protocol/README.md for the Ed25519 signing input."
+          }
+        }
+      }
+    }
+  }
+};
+
+// S2 uses ProtoJSON for REST bodies and requires device request signatures
+// except for key discovery and the two registration calls. See protocol/README.md.
+service S2ControlPlaneService {
+  // Discovers trusted Permit issuer keys from the configured HTTPS origin.
+  rpc GetPermitSigningKeys(GetPermitSigningKeysRequest) returns (GetPermitSigningKeysResponse) {
+    option (google.api.http) = {get: "/v1/s2/permitSigningKeys"};
+  }
+
+  // Creates a single-use challenge bound to the requested Matrix and business device.
+  rpc CreateRegistrationChallenge(CreateRegistrationChallengeRequest) returns (CreateRegistrationChallengeResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/registrationChallenges"
+      body: "*"
+    };
+  }
+
+  // Consumes a verified challenge and returns either a device or the frozen account state.
+  rpc RegisterDevice(RegisterDeviceRequest) returns (RegisterDeviceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/devices"
+      body: "*"
+    };
+  }
+
+  // Uses the caller's authenticated account and target Matrix device ID to find the
+  // current active business registration. Lookup, revocation of the registration and
+  // both sides of its authorizations, and recording revocation events are atomic.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse) {
+    option (google.api.http) = {delete: "/v1/s2/devices/{device_id_b64}"};
+  }
+
+  rpc ListSpaces(ListSpacesRequest) returns (ListSpacesResponse) {
+    option (google.api.http) = {get: "/v1/s2/spaces"};
+  }
+
+  rpc CreateSpace(CreateSpaceRequest) returns (CreateSpaceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces"
+      body: "*"
+    };
+  }
+
+  rpc CreateSpaceInvite(CreateSpaceInviteRequest) returns (CreateSpaceInviteResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces/{space_id}/invites"
+      body: "options"
+    };
+  }
+
+  rpc JoinSpace(JoinSpaceRequest) returns (JoinSpaceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces:join"
+      body: "*"
+    };
+  }
+
+  // Publishes addresses for the authenticated Provider's Gate.
+  rpc PublishService(PublishServiceRequest) returns (PublishServiceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/services"
+      body: "*"
+    };
+  }
+
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse) {
+    option (google.api.http) = {get: "/v1/s2/services"};
+  }
+
+  rpc CloseService(CloseServiceRequest) returns (CloseServiceResponse) {
+    option (google.api.http) = {delete: "/v1/s2/services/{resource_ref}"};
+  }
+
+  rpc CreateSource(CreateSourceRequest) returns (CreateSourceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/services/{resource_ref}/sources"
+      body: "scope"
+    };
+  }
+
+  rpc RevokeSource(RevokeSourceRequest) returns (RevokeSourceResponse) {
+    option (google.api.http) = {delete: "/v1/s2/sources/{source_id}"};
+  }
+
+  rpc RequestGrant(RequestGrantRequest) returns (RequestGrantResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/grants"
+      body: "*"
+    };
+  }
+
+  rpc ListGrants(ListGrantsRequest) returns (ListGrantsResponse) {
+    option (google.api.http) = {get: "/v1/s2/grants"};
+  }
+
+  rpc ApproveGrant(ApproveGrantRequest) returns (ApproveGrantResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/grants/{grant_id}:approve"
+      body: "approval"
+    };
+  }
+
+  // Revokes a grant for one Visitor device and one source.
+  rpc RevokeGrant(RevokeGrantRequest) returns (RevokeGrantResponse) {
+    option (google.api.http) = {delete: "/v1/s2/grants/{grant_id}"};
+  }
+
+  // Issues a short-lived JWS only after the corresponding authorization transaction commits.
+  rpc IssuePermit(IssuePermitRequest) returns (IssuePermitResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/permits"
+      body: "*"
+    };
+  }
+
+  // Returns Gate addresses and the direct TLS pin to the device holding an active grant.
+  rpc DiscoverService(DiscoverServiceRequest) returns (DiscoverServiceResponse) {
+    option (google.api.http) = {get: "/v1/s2/services/{resource_ref}:discover"};
+  }
+
+  rpc ListRevocations(ListRevocationsRequest) returns (ListRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s2/revocations"};
+  }
+}
+
+// Both streams deliver the same batches and cursor semantics as ListRevocations.
+service S2RevocationService {
+  // SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
+  rpc WatchRevocations(WatchRevocationsRequest) returns (stream WatchRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s2/revocations/sse"};
+  }
+
+  // GET /v1/s2/revocations/ws authenticates before upgrade. The signed afterCursor
+  // query is the sole subscription input. The server sends ProtoJSON text frames.
+  rpc WatchRevocationsWebSocket(WatchRevocationsWebSocketRequest) returns (stream WatchRevocationsWebSocketResponse);
+}
+
+message GetPermitSigningKeysRequest {}
+
+message GetPermitSigningKeysResponse {
+  // The issuer value expected inside a Permit issued by this control plane.
+  string issuer = 1;
+  repeated PermitSigningKey keys = 2;
+}
+
+message PermitSigningKey {
+  string kid = 1;
+  // The JOSE algorithm name Ed25519.
+  string alg = 2;
+  // Unpadded Base64url of the raw 32-byte Ed25519 public key.
+  string public_key = 3;
+}
+
+message CreateRegistrationChallengeRequest {
+  string mxid = 1;
+  string device_id = 2;
+  // Unpadded Base64url of the device's raw 32-byte business public key.
+  string device_pub = 3;
+}
+
+message CreateRegistrationChallengeResponse {
+  RegistrationChallenge challenge = 1;
+}
+
+message RegistrationChallenge {
+  string challenge_id = 1;
+  // Configured control-plane HTTPS origin.
+  string aud = 2;
+  // Unpadded Base64url of 32 random bytes.
+  string nonce = 3;
+  // Decimal Unix seconds as a string. The default lifetime is 120 seconds.
+  string expires_at = 4;
+  // Unpadded Base64url of the SHA-256 registration operation digest.
+  string operation_digest = 5;
+  string mxid = 6;
+  string device_id = 7;
+  string device_pub = 8;
+}
+
+message RegisterDeviceRequest {
+  string challenge_id = 1;
+  // Unpadded Base64url of the 64-byte Matrix device Ed25519 signature.
+  string matrix_signature = 2;
+  // Unpadded Base64url of the 64-byte business device Ed25519 signature.
+  string business_signature = 3;
+}
+
+message RegisteredDevice {
+  // Opaque control-plane reference to this device registration, also used as Permit aud.
+  string device_ref = 1;
+  string mxid = 2;
+  string device_id = 3;
+  string device_pub = 4;
+}
+
+message AccountKeyFrozen {
+  // Always REASON_ACCOUNT_KEY_FROZEN.
+  Reason reason = 1 [(openapi.v3.property) = {
+    type: "string"
+    format: "reason"
+    enum: {yaml: "REASON_ACCOUNT_KEY_FROZEN"}
+  }];
+  // Unpadded Base64url SHA-256 of the raw pinned Matrix master public key.
+  string previous_fingerprint = 2;
+  // Unpadded Base64url SHA-256 of the raw currently observed Matrix master public key.
+  string current_fingerprint = 3;
+}
+
+message RegisterDeviceResponse {
+  option (openapi.v3.schema) = {
+    one_of: [
+      {schema: {required: "device"}},
+      {schema: {required: "frozen"}}
+    ]
+  };
+  oneof outcome {
+    RegisteredDevice device = 1;
+    AccountKeyFrozen frozen = 2;
+  }
+}
+
+message RevokeDeviceRequest {
+  // Nonempty, unpadded Base64url of the UTF-8 Matrix device ID in the caller's account.
+  string device_id_b64 = 1;
+}
+
+message RevokeDeviceResponse {}
+
+message Space {
+  string space_id = 1;
+  string name = 2;
+  // May be absent in S2.
+  optional string matrix_space_ref = 3;
+}
+
+message ListSpacesRequest {}
+
+message ListSpacesResponse {
+  repeated Space spaces = 1;
+}
+
+message CreateSpaceRequest {
+  string name = 1;
+}
+
+message CreateSpaceResponse {
+  Space space = 1;
+}
+
+message CreateSpaceInviteRequest {
+  string space_id = 1;
+  SpaceInviteOptions options = 2;
+}
+
+message SpaceInviteOptions {
+  // 1 to 100 uses. Omitted means one use.
+  optional uint32 max_uses = 1 [(openapi.v3.property) = {minimum: 1 maximum: 100}];
+  // 1 to 3600 seconds. Omitted means 600 seconds.
+  optional uint32 ttl_seconds = 2 [(openapi.v3.property) = {minimum: 1 maximum: 3600}];
+}
+
+message CreateSpaceInviteResponse {
+  // Opaque secret returned only at creation. Submit it in a JSON body.
+  string code = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  uint32 max_uses = 3;
+}
+
+message JoinSpaceRequest {
+  string code = 1;
+}
+
+message JoinSpaceResponse {
+  Space space = 1;
+}
+
+message Service {
+  string resource_ref = 1;
+  string name = 2;
+  // The registered Provider device reference, expected as aud when connecting.
+  string provider_device_ref = 3;
+}
+
+message DirectServiceEndpoint {
+  // Gate host and port. TLS 1.3 is mandatory for this route.
+  string gate_address = 1;
+  // Unpadded Base64url SHA-256 of the TLS leaf certificate's DER SPKI.
+  string tls_spki_sha256 = 2;
+}
+
+message ServiceEndpoints {
+  DirectServiceEndpoint direct = 1;
+  // EasyTier no-TUN Gate host and port, absent when unavailable.
+  optional string easy_tier_gate_address = 2;
+}
+
+message PublishServiceRequest {
+  string name = 1;
+  // At least one Gate route is required.
+  ServiceEndpoints endpoints = 2;
+}
+
+message PublishServiceResponse {
+  Service service = 1;
+}
+
+message ListServicesRequest {
+  // When supplied, limits the list to this Space's sources. Otherwise returns the
+  // device's own services and services with a direct source addressed to it.
+  optional string space_id = 1 [json_name = "spaceId"];
+}
+
+message ServiceListing {
+  Service service = 1;
+  repeated Source sources = 2;
+}
+
+message ListServicesResponse {
+  repeated ServiceListing services = 1;
+}
+
+message CloseServiceRequest {
+  string resource_ref = 1;
+}
+
+message CloseServiceResponse {}
+
+enum SourceKind {
+  SOURCE_KIND_UNSPECIFIED = 0;
+  SOURCE_KIND_SPACE_SERVICE = 1;
+  SOURCE_KIND_DIRECT_SHARE = 2;
+}
+
+message SourceScope {
+  option (openapi.v3.schema) = {
+    one_of: [
+      {schema: {required: "spaceId"}},
+      {schema: {required: "visitorDeviceRef"}}
+    ]
+  };
+  oneof scope {
+    string space_id = 1;
+    string visitor_device_ref = 2;
+  }
+}
+
+message Source {
+  string source_id = 1;
+  string resource_ref = 2;
+  SourceKind kind = 3 [(openapi.v3.property) = {
+    type: "string"
+    format: "source-kind"
+    enum: [
+      {yaml: "SOURCE_KIND_SPACE_SERVICE"},
+      {yaml: "SOURCE_KIND_DIRECT_SHARE"}
+    ]
+  }];
+  SourceScope scope = 4;
+}
+
+message CreateSourceRequest {
+  string resource_ref = 1;
+  // The kind follows from the supplied scope: Space or one registered device.
+  SourceScope scope = 2;
+}
+
+message CreateSourceResponse {
+  Source source = 1;
+}
+
+message RevokeSourceRequest {
+  string source_id = 1;
+}
+
+message RevokeSourceResponse {}
+
+enum GrantState {
+  GRANT_STATE_UNSPECIFIED = 0;
+  GRANT_STATE_PENDING = 1;
+  GRANT_STATE_APPROVED = 2;
+  GRANT_STATE_REVOKED = 3;
+  GRANT_STATE_EXPIRED = 4;
+}
+
+message Grant {
+  string grant_id = 1;
+  string source_id = 2;
+  string resource_ref = 3;
+  string visitor_device_ref = 4;
+  GrantState state = 5 [(openapi.v3.property) = {
+    type: "string"
+    format: "grant-state"
+    enum: [
+      {yaml: "GRANT_STATE_PENDING"},
+      {yaml: "GRANT_STATE_APPROVED"},
+      {yaml: "GRANT_STATE_REVOKED"},
+      {yaml: "GRANT_STATE_EXPIRED"}
+    ]
+  }];
+  // Present after approval and immutable for the lifetime of this grant.
+  google.protobuf.Timestamp hard_exp = 6;
+}
+
+message RequestGrantRequest {
+  string source_id = 1;
+}
+
+message RequestGrantResponse {
+  Grant grant = 1;
+}
+
+message ListGrantsRequest {
+  optional string resource_ref = 1 [json_name = "resourceRef"];
+}
+
+message ListGrantsResponse {
+  repeated Grant grants = 1;
+}
+
+message ApproveGrantRequest {
+  string grant_id = 1;
+  GrantApproval approval = 2;
+}
+
+message GrantApproval {
+  // Absolute deadline selected by the Provider, at whole Unix-second precision.
+  google.protobuf.Timestamp hard_exp = 1;
+}
+
+message ApproveGrantResponse {
+  Grant grant = 1;
+}
+
+message RevokeGrantRequest {
+  string grant_id = 1;
+}
+
+message RevokeGrantResponse {}
+
+message IssuePermitRequest {
+  string grant_id = 1;
+}
+
+message IssuePermitResponse {
+  // The complete ASCII JWS Compact string. See testdata/s2-permit-v1.json.
+  string permit = 1;
+}
+
+message DiscoverServiceRequest {
+  string resource_ref = 1;
+  string grant_id = 2 [json_name = "grantId"];
+}
+
+message DiscoverServiceResponse {
+  Service service = 1;
+  ServiceEndpoints endpoints = 2;
+}
+
+message ListRevocationsRequest {
+  // Exclusive cursor, a canonical unsigned decimal string. Start at "0".
+  string after_cursor = 1 [json_name = "afterCursor"];
+  // Maximum number of global log entries to scan, subject to the server bound.
+  optional uint32 limit = 2;
+}
+
+message ListRevocationsResponse {
+  RevocationBatch batch = 1;
+}
+
+message WatchRevocationsRequest {
+  string after_cursor = 1 [json_name = "afterCursor"];
+}
+
+message WatchRevocationsResponse {
+  RevocationBatch batch = 1;
+}
+
+message WatchRevocationsWebSocketRequest {
+  // Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
+  string after_cursor = 1 [json_name = "afterCursor"];
+}
+
+message WatchRevocationsWebSocketResponse {
+  option (openapi.v3.schema) = {
+    one_of: [
+      {schema: {required: "batch"}},
+      {schema: {required: "error"}}
+    ]
+  };
+  oneof outcome {
+    RevocationBatch batch = 1;
+    // Terminal structured error when the connection has already been upgraded.
+    ErrorResponse error = 2;
+  }
+}
+
+message RevocationEvent {
+  string cursor = 1;
+  // An invalidated Permit, visible only to its Provider audience.
+  string permit_id = 2;
+  Reason reason = 3 [(openapi.v3.property) = {
+    type: "string"
+    format: "reason"
+  }];
+}
+
+message RevocationBatch {
+  option (openapi.v3.schema) = {
+    required: ["events", "scannedThroughCursor", "headCursor"]
+  };
+  // Visible events ordered by increasing cursor, possibly empty.
+  repeated RevocationEvent events = 1;
+  // Highest global position scanned, including entries invisible to this Provider.
+  string scanned_through_cursor = 2;
+  // Committed log waterline from the same snapshot as the scan.
+  string head_cursor = 3;
+}

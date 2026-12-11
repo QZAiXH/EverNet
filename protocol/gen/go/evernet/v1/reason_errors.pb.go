@@ -58,3 +58,279 @@ func IsReasonUnavailable(err error) bool {
 func ErrorReasonUnavailable(format string, args ...interface{}) *errors.Error {
 	return errors.New(503, Reason_REASON_UNAVAILABLE.String(), fmt.Sprintf(format, args...))
 }
+
+func IsReasonDeviceAuthRequired(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_DEVICE_AUTH_REQUIRED.String() && e.Code == 401
+}
+
+func ErrorReasonDeviceAuthRequired(format string, args ...interface{}) *errors.Error {
+	return errors.New(401, Reason_REASON_DEVICE_AUTH_REQUIRED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonDeviceAuthInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_DEVICE_AUTH_INVALID.String() && e.Code == 401
+}
+
+func ErrorReasonDeviceAuthInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(401, Reason_REASON_DEVICE_AUTH_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonDeviceRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_DEVICE_REVOKED.String() && e.Code == 403
+}
+
+func ErrorReasonDeviceRevoked(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_DEVICE_REVOKED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRegistrationChallengeInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REGISTRATION_CHALLENGE_INVALID.String() && e.Code == 404
+}
+
+func ErrorReasonRegistrationChallengeInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(404, Reason_REASON_REGISTRATION_CHALLENGE_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRegistrationChallengeExpired(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REGISTRATION_CHALLENGE_EXPIRED.String() && e.Code == 410
+}
+
+func ErrorReasonRegistrationChallengeExpired(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_REGISTRATION_CHALLENGE_EXPIRED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRegistrationChallengeConsumed(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REGISTRATION_CHALLENGE_CONSUMED.String() && e.Code == 409
+}
+
+func ErrorReasonRegistrationChallengeConsumed(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_REGISTRATION_CHALLENGE_CONSUMED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRegistrationProofInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REGISTRATION_PROOF_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonRegistrationProofInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_REGISTRATION_PROOF_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonAccountKeyFrozen(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_ACCOUNT_KEY_FROZEN.String() && e.Code == 409
+}
+
+func ErrorReasonAccountKeyFrozen(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_ACCOUNT_KEY_FROZEN.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonSpaceInviteInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SPACE_INVITE_INVALID.String() && e.Code == 404
+}
+
+func ErrorReasonSpaceInviteInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(404, Reason_REASON_SPACE_INVITE_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonSpaceInviteExpired(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SPACE_INVITE_EXPIRED.String() && e.Code == 410
+}
+
+func ErrorReasonSpaceInviteExpired(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_SPACE_INVITE_EXPIRED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonSpaceInviteExhausted(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SPACE_INVITE_EXHAUSTED.String() && e.Code == 409
+}
+
+func ErrorReasonSpaceInviteExhausted(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_SPACE_INVITE_EXHAUSTED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_NOT_FOUND.String() && e.Code == 404
+}
+
+func ErrorReasonNotFound(format string, args ...interface{}) *errors.Error {
+	return errors.New(404, Reason_REASON_NOT_FOUND.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonForbidden(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FORBIDDEN.String() && e.Code == 403
+}
+
+func ErrorReasonForbidden(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FORBIDDEN.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonServiceClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SERVICE_CLOSED.String() && e.Code == 410
+}
+
+func ErrorReasonServiceClosed(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_SERVICE_CLOSED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonSourceRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SOURCE_REVOKED.String() && e.Code == 410
+}
+
+func ErrorReasonSourceRevoked(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_SOURCE_REVOKED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonGrantPending(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_GRANT_PENDING.String() && e.Code == 409
+}
+
+func ErrorReasonGrantPending(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_GRANT_PENDING.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonGrantRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_GRANT_REVOKED.String() && e.Code == 410
+}
+
+func ErrorReasonGrantRevoked(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_GRANT_REVOKED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonGrantExpired(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_GRANT_EXPIRED.String() && e.Code == 410
+}
+
+func ErrorReasonGrantExpired(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_GRANT_EXPIRED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonPermitInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_PERMIT_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonPermitInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_PERMIT_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonPermitExpired(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_PERMIT_EXPIRED.String() && e.Code == 410
+}
+
+func ErrorReasonPermitExpired(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_PERMIT_EXPIRED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonPermitRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_PERMIT_REVOKED.String() && e.Code == 410
+}
+
+func ErrorReasonPermitRevoked(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_PERMIT_REVOKED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRevocationCursorInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REVOCATION_CURSOR_INVALID.String() && e.Code == 400
+}
+
+func ErrorReasonRevocationCursorInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(400, Reason_REASON_REVOCATION_CURSOR_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRevocationNotCaughtUp(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_REVOCATION_NOT_CAUGHT_UP.String() && e.Code == 503
+}
+
+func ErrorReasonRevocationNotCaughtUp(format string, args ...interface{}) *errors.Error {
+	return errors.New(503, Reason_REASON_REVOCATION_NOT_CAUGHT_UP.String(), fmt.Sprintf(format, args...))
+}

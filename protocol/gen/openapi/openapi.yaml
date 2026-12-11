@@ -4,9 +4,7 @@
 openapi: 3.0.3
 info:
     title: ControlPlaneService API
-    description: |-
-        Public HTTP endpoints used before a client obtains an access permit.
-         Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
+    description: EverNet bootstrap and S2 device authorization over REST, SSE and WebSocket.
     version: 0.2.0
 paths:
     /v1/bootstrap:
@@ -70,8 +68,845 @@ paths:
                         application/protojson:
                             schema:
                                 $ref: '#/components/schemas/ErrorResponse'
+    /v1/s2/devices:
+        post:
+            tags:
+                - S2ControlPlaneService
+            description: Consumes a verified challenge and returns either a device or the frozen account state.
+            operationId: S2ControlPlaneService_RegisterDevice
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RegisterDeviceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/RegisterDeviceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RegisterDeviceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RegisterDeviceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+    /v1/s2/devices/{deviceIdB64}:
+        delete:
+            tags:
+                - S2ControlPlaneService
+            description: |-
+                Uses the caller's authenticated account and target Matrix device ID to find the
+                 current active business registration. Lookup, revocation of the registration and
+                 both sides of its authorizations, and recording revocation events are atomic.
+            operationId: S2ControlPlaneService_RevokeDevice
+            parameters:
+                - name: deviceIdB64
+                  in: path
+                  description: Nonempty, unpadded Base64url of the UTF-8 Matrix device ID in the caller's account.
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeDeviceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeDeviceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/grants:
+        get:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_ListGrants
+            parameters:
+                - name: resourceRef
+                  in: query
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListGrantsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListGrantsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_RequestGrant
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RequestGrantRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/RequestGrantRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RequestGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RequestGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/grants/{grantId}:
+        delete:
+            tags:
+                - S2ControlPlaneService
+            description: Revokes a grant for one Visitor device and one source.
+            operationId: S2ControlPlaneService_RevokeGrant
+            parameters:
+                - name: grantId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/grants/{grantId}:approve:
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_ApproveGrant
+            parameters:
+                - name: grantId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/GrantApproval'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/GrantApproval'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApproveGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ApproveGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/permitSigningKeys:
+        get:
+            tags:
+                - S2ControlPlaneService
+            description: Discovers trusted Permit issuer keys from the configured HTTPS origin.
+            operationId: S2ControlPlaneService_GetPermitSigningKeys
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetPermitSigningKeysResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetPermitSigningKeysResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+    /v1/s2/permits:
+        post:
+            tags:
+                - S2ControlPlaneService
+            description: Issues a short-lived JWS only after the corresponding authorization transaction commits.
+            operationId: S2ControlPlaneService_IssuePermit
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/IssuePermitRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/IssuePermitRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/IssuePermitResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/IssuePermitResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/registrationChallenges:
+        post:
+            tags:
+                - S2ControlPlaneService
+            description: Creates a single-use challenge bound to the requested Matrix and business device.
+            operationId: S2ControlPlaneService_CreateRegistrationChallenge
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateRegistrationChallengeRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/CreateRegistrationChallengeRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateRegistrationChallengeResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateRegistrationChallengeResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+    /v1/s2/revocations:
+        get:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_ListRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  description: Exclusive cursor, a canonical unsigned decimal string. Start at "0".
+                  schema:
+                    type: string
+                  required: true
+                - name: limit
+                  in: query
+                  description: Maximum number of global log entries to scan, subject to the server bound.
+                  schema:
+                    type: integer
+                    format: uint32
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListRevocationsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListRevocationsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/revocations/sse:
+        get:
+            tags:
+                - S2RevocationService
+            description: SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
+            operationId: S2RevocationService_WatchRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "200":
+                    content:
+                        text/event-stream:
+                            schema:
+                                type: string
+                            x-error-schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                            x-message-schema:
+                                $ref: '#/components/schemas/WatchRevocationsResponse'
+                    description: Revocation stream with message and terminal error events
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/revocations/ws:
+        get:
+            tags:
+                - S2RevocationService
+            description: |-
+                GET /v1/s2/revocations/ws authenticates before upgrade. The signed afterCursor
+                 query is the sole subscription input. The server sends ProtoJSON text frames.
+            operationId: S2RevocationService_WatchRevocationsWebSocket
+            parameters:
+                - name: afterCursor
+                  in: query
+                  description: Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "101":
+                    description: Switching Protocols
+                    x-message-schema:
+                        $ref: '#/components/schemas/WatchRevocationsWebSocketResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/services:
+        get:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_ListServices
+            parameters:
+                - name: spaceId
+                  in: query
+                  description: |-
+                    When supplied, limits the list to this Space's sources. Otherwise returns the
+                     device's own services and services with a direct source addressed to it.
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListServicesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListServicesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+        post:
+            tags:
+                - S2ControlPlaneService
+            description: Publishes addresses for the authenticated Provider's Gate.
+            operationId: S2ControlPlaneService_PublishService
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/PublishServiceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/PublishServiceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/PublishServiceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/PublishServiceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/services/{resourceRef}:
+        delete:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_CloseService
+            parameters:
+                - name: resourceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CloseServiceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CloseServiceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/services/{resourceRef}/sources:
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_CreateSource
+            parameters:
+                - name: resourceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/SourceScope'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/SourceScope'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/services/{resourceRef}:discover:
+        get:
+            tags:
+                - S2ControlPlaneService
+            description: Returns Gate addresses and the direct TLS pin to the device holding an active grant.
+            operationId: S2ControlPlaneService_DiscoverService
+            parameters:
+                - name: resourceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: grantId
+                  in: query
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/DiscoverServiceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/DiscoverServiceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/sources/{sourceId}:
+        delete:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_RevokeSource
+            parameters:
+                - name: sourceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces:
+        get:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_ListSpaces
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpacesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpacesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_CreateSpace
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateSpaceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/CreateSpaceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateSpaceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateSpaceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/invites:
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_CreateSpaceInvite
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/SpaceInviteOptions'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/SpaceInviteOptions'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateSpaceInviteResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateSpaceInviteResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces:join:
+        post:
+            tags:
+                - S2ControlPlaneService
+            operationId: S2ControlPlaneService_JoinSpace
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/JoinSpaceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/JoinSpaceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/JoinSpaceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/JoinSpaceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
 components:
     schemas:
+        AccountKeyFrozen:
+            type: object
+            properties:
+                reason:
+                    enum:
+                        - REASON_ACCOUNT_KEY_FROZEN
+                    type: string
+                    description: Always REASON_ACCOUNT_KEY_FROZEN.
+                    format: reason
+                previousFingerprint:
+                    type: string
+                    description: Unpadded Base64url SHA-256 of the raw pinned Matrix master public key.
+                currentFingerprint:
+                    type: string
+                    description: Unpadded Base64url SHA-256 of the raw currently observed Matrix master public key.
+        ApproveGrantResponse:
+            type: object
+            properties:
+                grant:
+                    $ref: '#/components/schemas/Grant'
+        CloseServiceResponse:
+            type: object
+            properties: {}
+        CreateRegistrationChallengeRequest:
+            type: object
+            properties:
+                mxid:
+                    type: string
+                deviceId:
+                    type: string
+                devicePub:
+                    type: string
+                    description: Unpadded Base64url of the device's raw 32-byte business public key.
+        CreateRegistrationChallengeResponse:
+            type: object
+            properties:
+                challenge:
+                    $ref: '#/components/schemas/RegistrationChallenge'
+        CreateSourceResponse:
+            type: object
+            properties:
+                source:
+                    $ref: '#/components/schemas/Source'
+        CreateSpaceInviteResponse:
+            type: object
+            properties:
+                code:
+                    type: string
+                    description: Opaque secret returned only at creation. Submit it in a JSON body.
+                expiresAt:
+                    type: string
+                    format: date-time
+                maxUses:
+                    type: integer
+                    format: uint32
+        CreateSpaceRequest:
+            type: object
+            properties:
+                name:
+                    type: string
+        CreateSpaceResponse:
+            type: object
+            properties:
+                space:
+                    $ref: '#/components/schemas/Space'
+        DirectServiceEndpoint:
+            type: object
+            properties:
+                gateAddress:
+                    type: string
+                    description: Gate host and port. TLS 1.3 is mandatory for this route.
+                tlsSpkiSha256:
+                    type: string
+                    description: Unpadded Base64url SHA-256 of the TLS leaf certificate's DER SPKI.
+        DiscoverServiceResponse:
+            type: object
+            properties:
+                service:
+                    $ref: '#/components/schemas/Service'
+                endpoints:
+                    $ref: '#/components/schemas/ServiceEndpoints'
         ErrorResponse:
             type: object
             properties:
@@ -86,6 +921,7 @@ components:
                     type: object
                     additionalProperties:
                         type: string
+            description: ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.
         GetBootstrapResponse:
             type: object
             properties:
@@ -126,5 +962,336 @@ components:
                     type: string
                     description: The server's current time, serialized as a UTC RFC 3339 timestamp.
                     format: date-time
+        GetPermitSigningKeysResponse:
+            type: object
+            properties:
+                issuer:
+                    type: string
+                    description: The issuer value expected inside a Permit issued by this control plane.
+                keys:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/PermitSigningKey'
+        Grant:
+            type: object
+            properties:
+                grantId:
+                    type: string
+                sourceId:
+                    type: string
+                resourceRef:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+                state:
+                    enum:
+                        - GRANT_STATE_PENDING
+                        - GRANT_STATE_APPROVED
+                        - GRANT_STATE_REVOKED
+                        - GRANT_STATE_EXPIRED
+                    type: string
+                    format: grant-state
+                hardExp:
+                    type: string
+                    description: Present after approval and immutable for the lifetime of this grant.
+                    format: date-time
+        GrantApproval:
+            type: object
+            properties:
+                hardExp:
+                    type: string
+                    description: Absolute deadline selected by the Provider, at whole Unix-second precision.
+                    format: date-time
+        IssuePermitRequest:
+            type: object
+            properties:
+                grantId:
+                    type: string
+        IssuePermitResponse:
+            type: object
+            properties:
+                permit:
+                    type: string
+                    description: The complete ASCII JWS Compact string. See testdata/s2-permit-v1.json.
+        JoinSpaceRequest:
+            type: object
+            properties:
+                code:
+                    type: string
+        JoinSpaceResponse:
+            type: object
+            properties:
+                space:
+                    $ref: '#/components/schemas/Space'
+        ListGrantsResponse:
+            type: object
+            properties:
+                grants:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/Grant'
+        ListRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/RevocationBatch'
+        ListServicesResponse:
+            type: object
+            properties:
+                services:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/ServiceListing'
+        ListSpacesResponse:
+            type: object
+            properties:
+                spaces:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/Space'
+        PermitSigningKey:
+            type: object
+            properties:
+                kid:
+                    type: string
+                alg:
+                    type: string
+                    description: The JOSE algorithm name Ed25519.
+                publicKey:
+                    type: string
+                    description: Unpadded Base64url of the raw 32-byte Ed25519 public key.
+        PublishServiceRequest:
+            type: object
+            properties:
+                name:
+                    type: string
+                endpoints:
+                    allOf:
+                        - $ref: '#/components/schemas/ServiceEndpoints'
+                    description: At least one Gate route is required.
+        PublishServiceResponse:
+            type: object
+            properties:
+                service:
+                    $ref: '#/components/schemas/Service'
+        RegisterDeviceRequest:
+            type: object
+            properties:
+                challengeId:
+                    type: string
+                matrixSignature:
+                    type: string
+                    description: Unpadded Base64url of the 64-byte Matrix device Ed25519 signature.
+                businessSignature:
+                    type: string
+                    description: Unpadded Base64url of the 64-byte business device Ed25519 signature.
+        RegisterDeviceResponse:
+            type: object
+            oneOf:
+                - required:
+                    - device
+                - required:
+                    - frozen
+            properties:
+                device:
+                    $ref: '#/components/schemas/RegisteredDevice'
+                frozen:
+                    $ref: '#/components/schemas/AccountKeyFrozen'
+        RegisteredDevice:
+            type: object
+            properties:
+                deviceRef:
+                    type: string
+                    description: Opaque control-plane reference to this device registration, also used as Permit aud.
+                mxid:
+                    type: string
+                deviceId:
+                    type: string
+                devicePub:
+                    type: string
+        RegistrationChallenge:
+            type: object
+            properties:
+                challengeId:
+                    type: string
+                aud:
+                    type: string
+                    description: Configured control-plane HTTPS origin.
+                nonce:
+                    type: string
+                    description: Unpadded Base64url of 32 random bytes.
+                expiresAt:
+                    type: string
+                    description: Decimal Unix seconds as a string. The default lifetime is 120 seconds.
+                operationDigest:
+                    type: string
+                    description: Unpadded Base64url of the SHA-256 registration operation digest.
+                mxid:
+                    type: string
+                deviceId:
+                    type: string
+                devicePub:
+                    type: string
+        RequestGrantRequest:
+            type: object
+            properties:
+                sourceId:
+                    type: string
+        RequestGrantResponse:
+            type: object
+            properties:
+                grant:
+                    $ref: '#/components/schemas/Grant'
+        RevocationBatch:
+            required:
+                - events
+                - scannedThroughCursor
+                - headCursor
+            type: object
+            properties:
+                events:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/RevocationEvent'
+                    description: Visible events ordered by increasing cursor, possibly empty.
+                scannedThroughCursor:
+                    type: string
+                    description: Highest global position scanned, including entries invisible to this Provider.
+                headCursor:
+                    type: string
+                    description: Committed log waterline from the same snapshot as the scan.
+        RevocationEvent:
+            type: object
+            properties:
+                cursor:
+                    type: string
+                permitId:
+                    type: string
+                    description: An invalidated Permit, visible only to its Provider audience.
+                reason:
+                    type: string
+                    format: reason
+        RevokeDeviceResponse:
+            type: object
+            properties: {}
+        RevokeGrantResponse:
+            type: object
+            properties: {}
+        RevokeSourceResponse:
+            type: object
+            properties: {}
+        Service:
+            type: object
+            properties:
+                resourceRef:
+                    type: string
+                name:
+                    type: string
+                providerDeviceRef:
+                    type: string
+                    description: The registered Provider device reference, expected as aud when connecting.
+        ServiceEndpoints:
+            type: object
+            properties:
+                direct:
+                    $ref: '#/components/schemas/DirectServiceEndpoint'
+                easyTierGateAddress:
+                    type: string
+                    description: EasyTier no-TUN Gate host and port, absent when unavailable.
+        ServiceListing:
+            type: object
+            properties:
+                service:
+                    $ref: '#/components/schemas/Service'
+                sources:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/Source'
+        Source:
+            type: object
+            properties:
+                sourceId:
+                    type: string
+                resourceRef:
+                    type: string
+                kind:
+                    enum:
+                        - SOURCE_KIND_SPACE_SERVICE
+                        - SOURCE_KIND_DIRECT_SHARE
+                    type: string
+                    format: source-kind
+                scope:
+                    $ref: '#/components/schemas/SourceScope'
+        SourceScope:
+            type: object
+            oneOf:
+                - required:
+                    - spaceId
+                - required:
+                    - visitorDeviceRef
+            properties:
+                spaceId:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+        Space:
+            type: object
+            properties:
+                spaceId:
+                    type: string
+                name:
+                    type: string
+                matrixSpaceRef:
+                    type: string
+                    description: May be absent in S2.
+        SpaceInviteOptions:
+            type: object
+            properties:
+                maxUses:
+                    maximum: !!float 100
+                    minimum: !!float 1
+                    type: integer
+                    description: 1 to 100 uses. Omitted means one use.
+                    format: uint32
+                ttlSeconds:
+                    maximum: !!float 3600
+                    minimum: !!float 1
+                    type: integer
+                    description: 1 to 3600 seconds. Omitted means 600 seconds.
+                    format: uint32
+        WatchRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/RevocationBatch'
+        WatchRevocationsWebSocketResponse:
+            type: object
+            oneOf:
+                - required:
+                    - batch
+                - required:
+                    - error
+            properties:
+                batch:
+                    $ref: '#/components/schemas/RevocationBatch'
+                error:
+                    allOf:
+                        - $ref: '#/components/schemas/ErrorResponse'
+                    description: Terminal structured error when the connection has already been upgraded.
+    securitySchemes:
+        S2DeviceSignature:
+            type: apiKey
+            description: EverNet-S2 B64(mxid).B64(device_id).unix_seconds.nonce.signature. See protocol/README.md for the Ed25519 signing input.
+            name: Authorization
+            in: header
 tags:
     - name: ControlPlaneService
+      description: |-
+        Public HTTP endpoints used before a client obtains an access permit.
+         Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
+    - name: S2ControlPlaneService
+      description: |-
+        S2 uses ProtoJSON for REST bodies and requires device request signatures
+         except for key discovery and the two registration calls. See protocol/README.md.
+    - name: S2RevocationService
+      description: Both streams deliver the same batches and cursor semantics as ListRevocations.
