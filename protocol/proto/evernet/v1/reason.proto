@@ -3,63 +3,8 @@ syntax = "proto3";
 package evernet.v1;
 
 import "errors/errors.proto";
-import "openapiv3/annotations.proto";
 
 option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
-// The error envelope is emitted by the HTTP error encoder rather than returned
-// as an RPC success message, so expose its schema explicitly to OpenAPI.
-option (openapi.v3.document) = {
-  components: {
-    schemas: {
-      additional_properties: {
-        name: "ErrorResponse"
-        value: {
-          schema: {
-            type: "object"
-            properties: {
-              additional_properties: [
-                {
-                  name: "code"
-                  value: {
-                    schema: {
-                      type: "integer"
-                      format: "int32"
-                    }
-                  }
-                },
-                {
-                  name: "reason"
-                  value: {
-                    schema: {type: "string"}
-                  }
-                },
-                {
-                  name: "message"
-                  value: {
-                    schema: {type: "string"}
-                  }
-                },
-                {
-                  name: "metadata"
-                  value: {
-                    schema: {
-                      type: "object"
-                      additional_properties: {
-                        schema_or_reference: {
-                          schema: {type: "string"}
-                        }
-                      }
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        }
-      }
-    }
-  }
-};
 
 enum Reason {
   option (errors.default_code) = 500;
@@ -68,6 +13,29 @@ enum Reason {
   REASON_INVALID_REQUEST = 1 [(errors.code) = 400];
   REASON_INTERNAL = 2 [(errors.code) = 500];
   REASON_UNAVAILABLE = 3 [(errors.code) = 503];
+  REASON_DEVICE_AUTH_REQUIRED = 4 [(errors.code) = 401];
+  REASON_DEVICE_AUTH_INVALID = 5 [(errors.code) = 401];
+  REASON_DEVICE_REVOKED = 6 [(errors.code) = 403];
+  REASON_REGISTRATION_CHALLENGE_INVALID = 7 [(errors.code) = 404];
+  REASON_REGISTRATION_CHALLENGE_EXPIRED = 8 [(errors.code) = 410];
+  REASON_REGISTRATION_CHALLENGE_CONSUMED = 9 [(errors.code) = 409];
+  REASON_REGISTRATION_PROOF_INVALID = 10 [(errors.code) = 403];
+  REASON_ACCOUNT_KEY_FROZEN = 11 [(errors.code) = 409];
+  REASON_SPACE_INVITE_INVALID = 12 [(errors.code) = 404];
+  REASON_SPACE_INVITE_EXPIRED = 13 [(errors.code) = 410];
+  REASON_SPACE_INVITE_EXHAUSTED = 14 [(errors.code) = 409];
+  REASON_NOT_FOUND = 15 [(errors.code) = 404];
+  REASON_FORBIDDEN = 16 [(errors.code) = 403];
+  REASON_SERVICE_CLOSED = 17 [(errors.code) = 410];
+  REASON_SOURCE_REVOKED = 18 [(errors.code) = 410];
+  REASON_GRANT_PENDING = 19 [(errors.code) = 409];
+  REASON_GRANT_REVOKED = 20 [(errors.code) = 410];
+  REASON_GRANT_EXPIRED = 21 [(errors.code) = 410];
+  REASON_PERMIT_INVALID = 22 [(errors.code) = 403];
+  REASON_PERMIT_EXPIRED = 23 [(errors.code) = 410];
+  REASON_PERMIT_REVOKED = 24 [(errors.code) = 410];
+  REASON_REVOCATION_CURSOR_INVALID = 25 [(errors.code) = 400];
+  REASON_REVOCATION_NOT_CAUGHT_UP = 26 [(errors.code) = 503];
 }
 
 // ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.

@@ -3,14 +3,21 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 
+	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/pluginpb"
 	"gopkg.in/yaml.v3"
 )
+
+const revocationsWebSocketPath = "/v1/s2/revocations/ws"
 
 func main() {
 	if err := generate(); err != nil {
@@ -20,9 +27,17 @@ func main() {
 }
 
 func generate() error {
+	payload, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	payload, err = bindWebSocketForOpenAPI(payload)
+	if err != nil {
+		return err
+	}
 	command := exec.Command("protoc-gen-openapi")
-	command.Stdin, command.Stderr = os.Stdin, os.Stderr
-	payload, err := command.Output()
+	command.Stdin, command.Stderr = bytes.NewReader(payload), os.Stderr
+	payload, err = command.Output()
 	if err != nil {
 		return fmt.Errorf("protoc-gen-openapi: %w", err)
 	}
@@ -48,6 +63,35 @@ func generate() error {
 	return err
 }
 
+func bindWebSocketForOpenAPI(payload []byte) ([]byte, error) {
+	var request pluginpb.CodeGeneratorRequest
+	if err := proto.Unmarshal(payload, &request); err != nil {
+		return nil, err
+	}
+	for _, file := range request.GetProtoFile() {
+		if file.GetPackage() != "evernet.v1" {
+			continue
+		}
+		for _, service := range file.GetService() {
+			if service.GetName() != "S2RevocationService" {
+				continue
+			}
+			for _, method := range service.GetMethod() {
+				if method.GetName() == "WatchRevocationsWebSocket" {
+					if method.Options == nil {
+						method.Options = new(descriptorpb.MethodOptions)
+					}
+					proto.SetExtension(method.Options, annotations.E_Http, &annotations.HttpRule{
+						Pattern: &annotations.HttpRule_Get{Get: revocationsWebSocketPath},
+					})
+					return proto.Marshal(&request)
+				}
+			}
+		}
+	}
+	return payload, nil
+}
+
 func addProtoJSON(content string) (string, error) {
 	var document yaml.Node
 	if err := yaml.Unmarshal([]byte(content), &document); err != nil {
@@ -61,22 +105,101 @@ func addProtoJSON(content string) (string, error) {
 		return "", fmt.Errorf("OpenAPI document has no paths")
 	}
 	for i := 1; i < len(paths.Content); i += 2 {
+		name := paths.Content[i-1].Value
 		path := paths.Content[i]
 		for j := 1; j < len(path.Content); j += 2 {
-			responses := lookup(path.Content[j], "responses")
+			operation := path.Content[j]
+			responses := lookup(operation, "responses")
 			if responses == nil || responses.Kind != yaml.MappingNode {
 				continue
 			}
-			for k := 1; k < len(responses.Content); k += 2 {
-				media := lookup(responses.Content[k], "content")
-				if standard := lookup(media, "application/json"); standard != nil && lookup(media, "application/protojson") == nil {
-					media.Content = append(media.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "application/protojson"}, standard)
+			if strings.HasPrefix(name, "/v1/s2/") {
+				if err := amendS2Operation(name, operation, responses); err != nil {
+					return "", err
 				}
+				addProtoJSONMedia(lookup(lookup(operation, "requestBody"), "content"))
+			}
+			for k := 1; k < len(responses.Content); k += 2 {
+				addProtoJSONMedia(lookup(responses.Content[k], "content"))
 			}
 		}
 	}
 	encoded, err := yaml.Marshal(&document)
 	return string(encoded), err
+}
+
+func amendS2Operation(path string, operation, responses *yaml.Node) error {
+	if err := appendField(responses, "default", map[string]any{
+		"description": "Control plane error",
+		"content": map[string]any{"application/json": map[string]any{
+			"schema": map[string]string{"$ref": "#/components/schemas/ErrorResponse"},
+		}},
+	}); err != nil {
+		return err
+	}
+	switch path {
+	case "/v1/s2/permitSigningKeys", "/v1/s2/registrationChallenges", "/v1/s2/devices":
+	default:
+		if err := appendField(operation, "security", []map[string][]string{{"S2DeviceSignature": {}}}); err != nil {
+			return err
+		}
+	}
+	switch path {
+	case "/v1/s2/revocations", "/v1/s2/revocations/sse", revocationsWebSocketPath:
+		parameters := lookup(operation, "parameters")
+		if parameters == nil {
+			return fmt.Errorf("missing generated cursor parameter for %s", path)
+		}
+		for _, parameter := range parameters.Content {
+			if name := lookup(parameter, "name"); name != nil && name.Value == "afterCursor" {
+				if err := appendField(parameter, "required", true); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	switch path {
+	case "/v1/s2/revocations/sse", revocationsWebSocketPath:
+		for i := 0; i < len(responses.Content); i += 2 {
+			status, response := responses.Content[i], responses.Content[i+1]
+			if status.Value != "200" {
+				continue
+			}
+			payload := lookup(lookup(lookup(response, "content"), "application/json"), "schema")
+			if payload == nil {
+				return fmt.Errorf("missing generated stream payload for %s", path)
+			}
+			if path == revocationsWebSocketPath {
+				status.Value = "101"
+				return response.Encode(map[string]any{"description": "Switching Protocols", "x-message-schema": payload})
+			}
+			return response.Encode(map[string]any{
+				"description": "Revocation stream with message and terminal error events",
+				"content": map[string]any{"text/event-stream": map[string]any{
+					"schema":           map[string]string{"type": "string"},
+					"x-message-schema": payload,
+					"x-error-schema":   map[string]string{"$ref": "#/components/schemas/ErrorResponse"},
+				}},
+			})
+		}
+		return fmt.Errorf("missing generated stream response for %s", path)
+	}
+	return nil
+}
+
+func addProtoJSONMedia(media *yaml.Node) {
+	if standard := lookup(media, "application/json"); standard != nil && lookup(media, "application/protojson") == nil {
+		media.Content = append(media.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "application/protojson"}, standard)
+	}
+}
+
+func appendField(node *yaml.Node, name string, value any) error {
+	var encoded yaml.Node
+	if err := encoded.Encode(value); err != nil {
+		return err
+	}
+	node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: name}, &encoded)
+	return nil
 }
 
 func lookup(node *yaml.Node, field string) *yaml.Node {

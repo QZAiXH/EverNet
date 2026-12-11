@@ -1,0 +1,22 @@
+{
+  "public_key": "ypOsFwUYcHHWe4PH_w7-gQjo7EUwV113JoeTM9vavnw",
+  "protected_header": {
+    "typ": "evernet-permit-v1",
+    "alg": "Ed25519",
+    "kid": "test-key-1"
+  },
+  "payload": {
+    "permit_id": "permit-1",
+    "mxid": "@a:example.test",
+    "device_id": "DEV-A",
+    "device_pub": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+    "resource_ref": "service-1",
+    "source_id": "source-1",
+    "issuer": "https://control.example.test",
+    "aud": "provider-device-1",
+    "exp": 1800000060,
+    "hard_exp": 1800003600,
+    "state_version": "9007199254740993"
+  },
+  "permit": "eyJ0eXAiOiJldmVybmV0LXBlcm1pdC12MSIsImFsZyI6IkVkMjU1MTkiLCJraWQiOiJ0ZXN0LWtleS0xIn0.eyJwZXJtaXRfaWQiOiJwZXJtaXQtMSIsIm14aWQiOiJAYTpleGFtcGxlLnRlc3QiLCJkZXZpY2VfaWQiOiJERVYtQSIsImRldmljZV9wdWIiOiJnVGwzRHFoOUYxOVdvMVJtdzB4LXpNdU5pcEcwN2plaVhmWVBXNF9KczVRIiwicmVzb3VyY2VfcmVmIjoic2VydmljZS0xIiwic291cmNlX2lkIjoic291cmNlLTEiLCJpc3N1ZXIiOiJodHRwczovL2NvbnRyb2wuZXhhbXBsZS50ZXN0IiwiYXVkIjoicHJvdmlkZXItZGV2aWNlLTEiLCJleHAiOjE4MDAwMDAwNjAsImhhcmRfZXhwIjoxODAwMDAzNjAwLCJzdGF0ZV92ZXJzaW9uIjoiOTAwNzE5OTI1NDc0MDk5MyJ9.72SJtwwN_bnr5TN9XxHZu_GwSKF1tBcuiaHGnMiyruLKYNlomBwITZOvrx5AEkYDFo3gFYXZQutHnf7UOGIGDg"
+}

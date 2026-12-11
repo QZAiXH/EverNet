@@ -3,7 +3,7 @@ plugins:
   - local: protoc-gen-go
     out: gen/go
     opt: paths=source_relative
-  - local: protoc-gen-go-http
+  - local: [go, run, ./internal/s2gen, protoc-gen-go-http]
     out: gen/go
     opt: paths=source_relative
   - local: protoc-gen-go-errors
@@ -13,7 +13,7 @@ plugins:
     out: gen/openapi
     opt: [version=0.2.0, default_response=false]
     strategy: all
-  - local: [npx, --yes, --package=ts-proto@2.11.6, protoc-gen-ts_proto]
+  - local: [go, run, ./internal/s2gen, npx, --yes, --package=ts-proto@2.11.6, protoc-gen-ts_proto]
     out: gen/ts
     strategy: all
     opt:

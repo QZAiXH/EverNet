@@ -1,3 +1,5 @@
+import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
+
 export type ConnectionState = 'online' | 'connecting' | 'offline' | 'core-error'
 export type ProbeStatus = 'healthy' | 'degraded' | 'error' | 'unconfigured'
 
@@ -104,6 +106,99 @@ export interface BootstrapBridge {
   resetCryptoIdentity(password: string): Promise<Account>
   listDevices(): Promise<DeviceInfo[] | null>
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
+}
+
+export type S2Reason = `${Exclude<Reason, Reason.REASON_UNSPECIFIED | Reason.UNRECOGNIZED>}`
+
+export type S2Result<Value> =
+  | { ok: true; value: Value }
+  | { ok: false; reason: S2Reason }
+
+export type S2Registration =
+  | { state: 'unregistered' }
+  | { state: 'registered'; deviceRef: string }
+  | {
+      state: 'frozen'
+      reason: 'REASON_ACCOUNT_KEY_FROZEN'
+      previousFingerprint: string
+      currentFingerprint: string
+    }
+
+export interface S2Space {
+  spaceId: string
+  name: string
+  matrixSpaceRef?: string
+}
+
+export interface S2SpaceInvite {
+  code: string
+  expiresAt: string
+  maxUses: number
+}
+
+export type S2SourceScope =
+  | { kind: 'space_service'; spaceId: string }
+  | { kind: 'direct_share'; visitorDeviceRef: string }
+
+export type S2Source = S2SourceScope & { sourceId: string; resourceRef: string }
+
+export interface S2Service {
+  resourceRef: string
+  name: string
+  providerDeviceRef: string
+  sources: S2Source[]
+}
+
+interface S2GrantIdentity {
+  grantId: string
+  sourceId: string
+  resourceRef: string
+  visitorDeviceRef: string
+}
+
+export type S2Grant = S2GrantIdentity & (
+  | { state: 'pending' }
+  | { state: 'approved' | 'expired'; hardExp: string }
+  | { state: 'revoked'; hardExp?: string }
+)
+
+export type S2ConnectionPath = 'direct' | 'relay'
+
+export interface S2NetworkStatus {
+  state: 'offline' | 'connecting' | 'online' | 'error'
+  relayUrl: string | null
+  reason?: S2Reason
+}
+
+export interface S2ServiceConnection {
+  grantId: string
+  resourceRef: string
+  localAddress: string
+  path: S2ConnectionPath
+  hardExp: string
+}
+
+export interface S2Bridge extends BootstrapBridge {
+  getS2Registration(): Promise<S2Result<S2Registration>>
+  registerS2Device(): Promise<S2Result<S2Registration>>
+  revokeS2Device(deviceId: DeviceInfo['deviceId']): Promise<S2Result<null>>
+  listSpaces(): Promise<S2Result<S2Space[]>>
+  createSpace(name: string): Promise<S2Result<S2Space>>
+  createSpaceInvite(spaceId: string, options?: { maxUses?: number; ttlSeconds?: number }): Promise<S2Result<S2SpaceInvite>>
+  joinSpace(code: string): Promise<S2Result<S2Space>>
+  listServices(spaceId?: string): Promise<S2Result<S2Service[]>>
+  publishService(input: { name: string; localTarget: string }): Promise<S2Result<S2Service>>
+  closeService(resourceRef: string): Promise<S2Result<null>>
+  createSource(resourceRef: string, scope: S2SourceScope): Promise<S2Result<S2Source>>
+  revokeSource(sourceId: string): Promise<S2Result<null>>
+  listGrants(resourceRef?: string): Promise<S2Result<S2Grant[]>>
+  requestGrant(sourceId: string): Promise<S2Result<S2Grant>>
+  approveGrant(grantId: string, hardExp: string): Promise<S2Result<S2Grant>>
+  revokeGrant(grantId: string): Promise<S2Result<null>>
+  connectService(grantId: string): Promise<S2Result<S2ServiceConnection>>
+  disconnectService(grantId: string): Promise<S2Result<null>>
+  getNetworkStatus(): Promise<S2Result<S2NetworkStatus>>
+  setRelay(relayUrl: string | null): Promise<S2Result<S2NetworkStatus>>
 }
 
 export type Theme = 'system' | 'dark' | 'light'

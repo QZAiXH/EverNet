@@ -8,7 +8,6 @@ package v1
 
 import (
 	_ "github.com/go-kratos/kratos/v3/errors"
-	_ "github.com/google/gnostic/openapiv3"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -26,25 +25,94 @@ const (
 type Reason int32
 
 const (
-	Reason_REASON_UNSPECIFIED     Reason = 0
-	Reason_REASON_INVALID_REQUEST Reason = 1
-	Reason_REASON_INTERNAL        Reason = 2
-	Reason_REASON_UNAVAILABLE     Reason = 3
+	Reason_REASON_UNSPECIFIED                     Reason = 0
+	Reason_REASON_INVALID_REQUEST                 Reason = 1
+	Reason_REASON_INTERNAL                        Reason = 2
+	Reason_REASON_UNAVAILABLE                     Reason = 3
+	Reason_REASON_DEVICE_AUTH_REQUIRED            Reason = 4
+	Reason_REASON_DEVICE_AUTH_INVALID             Reason = 5
+	Reason_REASON_DEVICE_REVOKED                  Reason = 6
+	Reason_REASON_REGISTRATION_CHALLENGE_INVALID  Reason = 7
+	Reason_REASON_REGISTRATION_CHALLENGE_EXPIRED  Reason = 8
+	Reason_REASON_REGISTRATION_CHALLENGE_CONSUMED Reason = 9
+	Reason_REASON_REGISTRATION_PROOF_INVALID      Reason = 10
+	Reason_REASON_ACCOUNT_KEY_FROZEN              Reason = 11
+	Reason_REASON_SPACE_INVITE_INVALID            Reason = 12
+	Reason_REASON_SPACE_INVITE_EXPIRED            Reason = 13
+	Reason_REASON_SPACE_INVITE_EXHAUSTED          Reason = 14
+	Reason_REASON_NOT_FOUND                       Reason = 15
+	Reason_REASON_FORBIDDEN                       Reason = 16
+	Reason_REASON_SERVICE_CLOSED                  Reason = 17
+	Reason_REASON_SOURCE_REVOKED                  Reason = 18
+	Reason_REASON_GRANT_PENDING                   Reason = 19
+	Reason_REASON_GRANT_REVOKED                   Reason = 20
+	Reason_REASON_GRANT_EXPIRED                   Reason = 21
+	Reason_REASON_PERMIT_INVALID                  Reason = 22
+	Reason_REASON_PERMIT_EXPIRED                  Reason = 23
+	Reason_REASON_PERMIT_REVOKED                  Reason = 24
+	Reason_REASON_REVOCATION_CURSOR_INVALID       Reason = 25
+	Reason_REASON_REVOCATION_NOT_CAUGHT_UP        Reason = 26
 )
 
 // Enum value maps for Reason.
 var (
 	Reason_name = map[int32]string{
-		0: "REASON_UNSPECIFIED",
-		1: "REASON_INVALID_REQUEST",
-		2: "REASON_INTERNAL",
-		3: "REASON_UNAVAILABLE",
+		0:  "REASON_UNSPECIFIED",
+		1:  "REASON_INVALID_REQUEST",
+		2:  "REASON_INTERNAL",
+		3:  "REASON_UNAVAILABLE",
+		4:  "REASON_DEVICE_AUTH_REQUIRED",
+		5:  "REASON_DEVICE_AUTH_INVALID",
+		6:  "REASON_DEVICE_REVOKED",
+		7:  "REASON_REGISTRATION_CHALLENGE_INVALID",
+		8:  "REASON_REGISTRATION_CHALLENGE_EXPIRED",
+		9:  "REASON_REGISTRATION_CHALLENGE_CONSUMED",
+		10: "REASON_REGISTRATION_PROOF_INVALID",
+		11: "REASON_ACCOUNT_KEY_FROZEN",
+		12: "REASON_SPACE_INVITE_INVALID",
+		13: "REASON_SPACE_INVITE_EXPIRED",
+		14: "REASON_SPACE_INVITE_EXHAUSTED",
+		15: "REASON_NOT_FOUND",
+		16: "REASON_FORBIDDEN",
+		17: "REASON_SERVICE_CLOSED",
+		18: "REASON_SOURCE_REVOKED",
+		19: "REASON_GRANT_PENDING",
+		20: "REASON_GRANT_REVOKED",
+		21: "REASON_GRANT_EXPIRED",
+		22: "REASON_PERMIT_INVALID",
+		23: "REASON_PERMIT_EXPIRED",
+		24: "REASON_PERMIT_REVOKED",
+		25: "REASON_REVOCATION_CURSOR_INVALID",
+		26: "REASON_REVOCATION_NOT_CAUGHT_UP",
 	}
 	Reason_value = map[string]int32{
-		"REASON_UNSPECIFIED":     0,
-		"REASON_INVALID_REQUEST": 1,
-		"REASON_INTERNAL":        2,
-		"REASON_UNAVAILABLE":     3,
+		"REASON_UNSPECIFIED":                     0,
+		"REASON_INVALID_REQUEST":                 1,
+		"REASON_INTERNAL":                        2,
+		"REASON_UNAVAILABLE":                     3,
+		"REASON_DEVICE_AUTH_REQUIRED":            4,
+		"REASON_DEVICE_AUTH_INVALID":             5,
+		"REASON_DEVICE_REVOKED":                  6,
+		"REASON_REGISTRATION_CHALLENGE_INVALID":  7,
+		"REASON_REGISTRATION_CHALLENGE_EXPIRED":  8,
+		"REASON_REGISTRATION_CHALLENGE_CONSUMED": 9,
+		"REASON_REGISTRATION_PROOF_INVALID":      10,
+		"REASON_ACCOUNT_KEY_FROZEN":              11,
+		"REASON_SPACE_INVITE_INVALID":            12,
+		"REASON_SPACE_INVITE_EXPIRED":            13,
+		"REASON_SPACE_INVITE_EXHAUSTED":          14,
+		"REASON_NOT_FOUND":                       15,
+		"REASON_FORBIDDEN":                       16,
+		"REASON_SERVICE_CLOSED":                  17,
+		"REASON_SOURCE_REVOKED":                  18,
+		"REASON_GRANT_PENDING":                   19,
+		"REASON_GRANT_REVOKED":                   20,
+		"REASON_GRANT_EXPIRED":                   21,
+		"REASON_PERMIT_INVALID":                  22,
+		"REASON_PERMIT_EXPIRED":                  23,
+		"REASON_PERMIT_REVOKED":                  24,
+		"REASON_REVOCATION_CURSOR_INVALID":       25,
+		"REASON_REVOCATION_NOT_CAUGHT_UP":        26,
 	}
 )
 
@@ -149,7 +217,7 @@ var File_evernet_v1_reason_proto protoreflect.FileDescriptor
 const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\n" +
 	"\x17evernet/v1/reason.proto\x12\n" +
-	"evernet.v1\x1a\x13errors/errors.proto\x1a\x1bopenapiv3/annotations.proto\"\xd7\x01\n" +
+	"evernet.v1\x1a\x13errors/errors.proto\"\xd7\x01\n" +
 	"\rErrorResponse\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\x05R\x04code\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x18\n" +
@@ -157,30 +225,36 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2'.evernet.v1.ErrorResponse.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x81\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xe0\a\n" +
 	"\x06Reason\x12\x16\n" +
 	"\x12REASON_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x16REASON_INVALID_REQUEST\x10\x01\x1a\x04\xa8E\x90\x03\x12\x19\n" +
 	"\x0fREASON_INTERNAL\x10\x02\x1a\x04\xa8E\xf4\x03\x12\x1c\n" +
-	"\x12REASON_UNAVAILABLE\x10\x03\x1a\x04\xa8E\xf7\x03\x1a\x04\xa0E\xf4\x03B\xdd\x01\xbaG\xa0\x01*\x9d\x01\n" +
-	"\x9a\x01\n" +
-	"\x97\x01\n" +
-	"\rErrorResponse\x12\x85\x01\n" +
-	"\x82\x01\xca\x01\x06object\xfa\x01v\n" +
-	"\x1c\n" +
-	"\x04code\x12\x14\n" +
-	"\x12\xca\x01\ainteger\x9a\x02\x05int32\n" +
-	"\x15\n" +
-	"\x06reason\x12\v\n" +
-	"\t\xca\x01\x06string\n" +
-	"\x16\n" +
-	"\amessage\x12\v\n" +
-	"\t\xca\x01\x06string\n" +
-	"'\n" +
-	"\bmetadata\x12\x1b\n" +
-	"\x19\xca\x01\x06object\x82\x02\r\n" +
-	"\v\n" +
-	"\t\xca\x01\x06stringZ7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	"\x12REASON_UNAVAILABLE\x10\x03\x1a\x04\xa8E\xf7\x03\x12%\n" +
+	"\x1bREASON_DEVICE_AUTH_REQUIRED\x10\x04\x1a\x04\xa8E\x91\x03\x12$\n" +
+	"\x1aREASON_DEVICE_AUTH_INVALID\x10\x05\x1a\x04\xa8E\x91\x03\x12\x1f\n" +
+	"\x15REASON_DEVICE_REVOKED\x10\x06\x1a\x04\xa8E\x93\x03\x12/\n" +
+	"%REASON_REGISTRATION_CHALLENGE_INVALID\x10\a\x1a\x04\xa8E\x94\x03\x12/\n" +
+	"%REASON_REGISTRATION_CHALLENGE_EXPIRED\x10\b\x1a\x04\xa8E\x9a\x03\x120\n" +
+	"&REASON_REGISTRATION_CHALLENGE_CONSUMED\x10\t\x1a\x04\xa8E\x99\x03\x12+\n" +
+	"!REASON_REGISTRATION_PROOF_INVALID\x10\n" +
+	"\x1a\x04\xa8E\x93\x03\x12#\n" +
+	"\x19REASON_ACCOUNT_KEY_FROZEN\x10\v\x1a\x04\xa8E\x99\x03\x12%\n" +
+	"\x1bREASON_SPACE_INVITE_INVALID\x10\f\x1a\x04\xa8E\x94\x03\x12%\n" +
+	"\x1bREASON_SPACE_INVITE_EXPIRED\x10\r\x1a\x04\xa8E\x9a\x03\x12'\n" +
+	"\x1dREASON_SPACE_INVITE_EXHAUSTED\x10\x0e\x1a\x04\xa8E\x99\x03\x12\x1a\n" +
+	"\x10REASON_NOT_FOUND\x10\x0f\x1a\x04\xa8E\x94\x03\x12\x1a\n" +
+	"\x10REASON_FORBIDDEN\x10\x10\x1a\x04\xa8E\x93\x03\x12\x1f\n" +
+	"\x15REASON_SERVICE_CLOSED\x10\x11\x1a\x04\xa8E\x9a\x03\x12\x1f\n" +
+	"\x15REASON_SOURCE_REVOKED\x10\x12\x1a\x04\xa8E\x9a\x03\x12\x1e\n" +
+	"\x14REASON_GRANT_PENDING\x10\x13\x1a\x04\xa8E\x99\x03\x12\x1e\n" +
+	"\x14REASON_GRANT_REVOKED\x10\x14\x1a\x04\xa8E\x9a\x03\x12\x1e\n" +
+	"\x14REASON_GRANT_EXPIRED\x10\x15\x1a\x04\xa8E\x9a\x03\x12\x1f\n" +
+	"\x15REASON_PERMIT_INVALID\x10\x16\x1a\x04\xa8E\x93\x03\x12\x1f\n" +
+	"\x15REASON_PERMIT_EXPIRED\x10\x17\x1a\x04\xa8E\x9a\x03\x12\x1f\n" +
+	"\x15REASON_PERMIT_REVOKED\x10\x18\x1a\x04\xa8E\x9a\x03\x12*\n" +
+	" REASON_REVOCATION_CURSOR_INVALID\x10\x19\x1a\x04\xa8E\x90\x03\x12)\n" +
+	"\x1fREASON_REVOCATION_NOT_CAUGHT_UP\x10\x1a\x1a\x04\xa8E\xf7\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_reason_proto_rawDescOnce sync.Once
