@@ -8,11 +8,14 @@ use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
 mod identity;
+mod local;
+mod matrix_transport;
 pub mod network;
 pub mod profile;
 pub mod secrets;
 pub mod session_runtime;
 pub mod storage;
+mod strict_json;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const IPC_PROTOCOL_VERSION: &str = "0.2.0";
@@ -167,7 +170,7 @@ impl Events {
 }
 
 pub async fn dispatch(service: &mut MatrixService, input: &[u8]) -> Dispatch {
-    let Ok(request) = serde_json::from_slice::<Value>(input) else {
+    let Ok(request) = strict_json::from_slice(input) else {
         return Dispatch {
             response: Some(invalid_frame()),
             shutdown: false,
@@ -268,6 +271,7 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
                 "ipcProtocolVersion": IPC_PROTOCOL_VERSION,
                 "methods": METHODS,
                 "businessMethods": BUSINESS_METHODS,
+                "messagingMethods": identity::messaging::METHODS,
                 "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
                 "secretStore": if cfg!(target_os = "macos") { "macos-keychain" } else { "unsupported" },
             })),
@@ -275,7 +279,11 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
         ),
         SHUTDOWN => (Ok(json!({"shutdown": true})), true),
         "recovery.claim_one_time_key" if id.is_none() => (Err(INVALID_PARAMS), false),
-        method if METHODS.contains(&method) || BUSINESS_METHODS.contains(&method) => {
+        method
+            if METHODS.contains(&method)
+                || BUSINESS_METHODS.contains(&method)
+                || identity::messaging::METHODS.contains(&method) =>
+        {
             (service.call(method, &params.0, no_params).await, false)
         }
         _ => (Err((-32601, "Method not found")), false),

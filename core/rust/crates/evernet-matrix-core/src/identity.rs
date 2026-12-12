@@ -1,5 +1,6 @@
 mod auth;
 mod business;
+pub(crate) mod messaging;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,6 @@ use std::{
 
 use matrix_sdk::{
     Client, LoopCtrl,
-    config::SyncSettings,
     encryption::{VerificationState, backups::BackupState, recovery::RecoveryState},
     ruma::{OwnedDeviceId, api::client::uiaa},
 };
@@ -62,6 +62,7 @@ pub struct MatrixService {
     revocations: (mpsc::UnboundedSender<u64>, mpsc::UnboundedReceiver<u64>),
     logout: LogoutState,
     cleanup_profile: Option<Profile>,
+    messaging: Option<messaging::Messaging>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -137,6 +138,7 @@ impl MatrixService {
             revocations: mpsc::unbounded_channel(),
             logout: LogoutState::Idle,
             cleanup_profile: None,
+            messaging: None,
         }
     }
 
@@ -190,6 +192,7 @@ impl MatrixService {
     }
 
     async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
+        self.messaging = None;
         if let Some(storage) = self.storage.as_ref() {
             storage
                 .client()
@@ -252,6 +255,13 @@ impl MatrixService {
             }
             "recovery.recover_with_key" => self.recover(params).await,
             "recovery.reset_identity" => self.reset_identity(params).await,
+            method if messaging::METHODS.contains(&method) => {
+                self.messaging
+                    .as_ref()
+                    .ok_or(NO_SESSION)?
+                    .call(method, params)
+                    .await
+            }
             _ => Err(INVALID_PARAMS),
         };
         if empty
@@ -288,6 +298,7 @@ impl MatrixService {
             needs_validation: AtomicBool::new(!online),
         });
         self.account = Some(account.clone());
+        self.start_messaging(generation).await?;
         self.install_verification_handler(&client, &mxid);
         let initial = account_status(&client, &account, online).await;
         self.events
@@ -305,20 +316,40 @@ impl MatrixService {
         );
         self.runtime.spawn(generation, self.reveal.clone().expire());
         let revoked = self.revocations.0.clone();
+        let messaging = self.messaging.clone().ok_or(NO_SESSION)?;
         self.runtime.spawn(generation, async move {
+            let settings = loop {
+                match crate::matrix_transport::sdk_sync_settings(&client).await {
+                    Ok(settings) => break settings,
+                    Err(crate::matrix_transport::TransportError::InvalidRequest) => return,
+                    Err(
+                        crate::matrix_transport::TransportError::Unavailable
+                        | crate::matrix_transport::TransportError::ResponseTooLarge,
+                    ) => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            };
             let _ = client
-                .sync_with_result_callback(SyncSettings::default(), |result| {
+                .sync_with_result_callback(settings, |result| async {
+                    if let Ok(sync) = result {
+                        while messaging.record_sync_redactions(&sync.rooms).is_err() {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        messaging.ingest_sync(sync.to_device).await;
+                        return Ok(LoopCtrl::Continue);
+                    }
                     let rejected = result
                         .err()
                         .and_then(|error| auth::token_rejection(error.as_client_api_error()));
                     if rejected == Some(false) {
                         let _ = revoked.send(generation);
                     }
-                    std::future::ready(Ok(if rejected.is_some() {
+                    Ok(if rejected.is_some() {
                         LoopCtrl::Break
                     } else {
                         LoopCtrl::Continue
-                    }))
+                    })
                 })
                 .await;
         });

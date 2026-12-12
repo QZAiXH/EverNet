@@ -15,6 +15,516 @@ use crate::{
 const USER: &str = "@alice:example.test";
 const PASSWORD: &str = "fixture-matrix-password";
 const TOKEN: &str = "fixture-registration-token";
+const MESSAGING_ROOM: &str = "!messages:example.test";
+const MESSAGING_PEER: &str = "@bob:example.test";
+const MESSAGE_FIXTURE_TEXT: &str = "fixture secret only inside Matrix event ciphertext";
+
+async fn contact_account(
+    root: &std::path::Path,
+    device: &str,
+    mxid: &str,
+    server: &MatrixFixture,
+) -> MatrixService {
+    use matrix_sdk::{SessionMeta, SessionTokens, authentication::matrix::MatrixSession};
+
+    let (mut service, _events) = session(root.to_owned(), device);
+    let homeserver = format!("http://{}", server.address);
+    let storage = MatrixStorage::open(
+        service.profile().unwrap(),
+        &homeserver,
+        service.secrets().unwrap(),
+    )
+    .await
+    .unwrap();
+    storage
+        .client()
+        .restore_session(MatrixSession {
+            meta: SessionMeta {
+                user_id: matrix_sdk::ruma::UserId::parse(mxid).unwrap(),
+                device_id: device.into(),
+            },
+            tokens: SessionTokens {
+                access_token: format!("access-fixture-{device}"),
+                refresh_token: None,
+            },
+        })
+        .await
+        .unwrap();
+    storage
+        .client()
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    let olm = storage.olm_machine().await.unwrap();
+    let mut keys = std::mem::take(&mut server.state.lock().unwrap().contact_keys);
+    add_contact_keys(&olm, &mut keys).await;
+    server.state.lock().unwrap().contact_keys = keys;
+    let generation = service.runtime.start().await.unwrap();
+    service.storage = Some(storage);
+    service.account = Some(Arc::new(AccountIdentity {
+        mxid: mxid.into(),
+        device_id: device.into(),
+        display_name: device.into(),
+        homeserver_url: homeserver,
+        is_first_device: true,
+        session_generation: generation,
+        backup_error: AtomicBool::new(false),
+        needs_validation: AtomicBool::new(false),
+    }));
+    service.start_messaging(generation).await.unwrap();
+    service
+}
+
+pub(super) async fn add_contact_keys(
+    olm: &matrix_sdk_crypto::OlmMachine,
+    result: &mut Value,
+) -> Value {
+    use matrix_sdk_crypto::types::requests::AnyOutgoingRequest;
+
+    let mxid = olm.user_id().as_str();
+    let device = olm.device_id().as_str();
+    let bootstrap = olm.bootstrap_cross_signing(false).await.unwrap();
+    let signing = bootstrap.upload_signing_keys_req;
+    let upload = bootstrap.upload_keys_req.unwrap();
+    let AnyOutgoingRequest::KeysUpload(upload) = upload.request() else {
+        panic!("expected device keys");
+    };
+    let mut keys = json!(upload.device_keys.as_ref().unwrap());
+    let signatures = json!(bootstrap.upload_signatures_req.signed_keys);
+    keys["signatures"][mxid].as_object_mut().unwrap().extend(
+        signatures[mxid][device]["signatures"][mxid]
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    result["master_keys"][mxid] = json!(signing.master_key.unwrap());
+    result["self_signing_keys"][mxid] = json!(signing.self_signing_key.unwrap());
+    result["user_signing_keys"][mxid] = json!(signing.user_signing_key.unwrap());
+    result["device_keys"][mxid] = json!({device: keys});
+    json!({device: upload.one_time_keys})
+}
+
+#[tokio::test]
+async fn contacts_require_independent_sdk_signature_upload_and_fresh_readback() {
+    let server = MatrixFixture::start();
+    server.state.lock().unwrap().room_admission = true;
+    let root = tempfile::tempdir().unwrap();
+    let bob_id = "@bob:example.test";
+    let mut alice = contact_account(root.path(), "alice", USER, &server).await;
+    let mut bob = contact_account(root.path(), "bob", bob_id, &server).await;
+    let alice_generation = alice.account.as_ref().unwrap().session_generation;
+    let bob_generation = bob.account.as_ref().unwrap().session_generation;
+    let alice_card = rpc(
+        &mut alice,
+        "contact.card",
+        json!({"session_generation":alice_generation}),
+    )
+    .await;
+    let bob_card = rpc(
+        &mut bob,
+        "contact.card",
+        json!({"session_generation":bob_generation}),
+    )
+    .await;
+    let to_bob = json!({
+        "session_generation": alice_generation,
+        "contact":{"mxid":bob_id, "master_key_fingerprint":bob_card["result"]["fingerprint"]},
+    });
+    let to_alice = json!({
+        "session_generation": bob_generation,
+        "contact":{"mxid":USER, "master_key_fingerprint":alice_card["result"]["fingerprint"]},
+    });
+    async fn verified(service: &MatrixService, peer: &str) -> bool {
+        service
+            .client()
+            .unwrap()
+            .encryption()
+            .get_user_identity(matrix_sdk::ruma::UserId::parse(peer).unwrap().as_ref())
+            .await
+            .unwrap()
+            .is_some_and(|identity| identity.is_verified())
+    }
+    assert!(!verified(&alice, bob_id).await);
+    assert!(!verified(&bob, USER).await);
+    server.state.lock().unwrap().room_admission = false;
+    assert_eq!(
+        rpc(
+            &mut alice,
+            "contact.card",
+            json!({"session_generation":alice_generation})
+        )
+        .await["error"]["code"],
+        -32016
+    );
+    assert_eq!(
+        rpc(&mut alice, "contact.verify", to_bob.clone()).await["error"]["code"],
+        -32016
+    );
+    assert!(!verified(&alice, bob_id).await);
+    assert!(server.state.lock().unwrap().contact_uploads.is_empty());
+    server.state.lock().unwrap().room_admission = true;
+    let mut wrong = to_bob.clone();
+    wrong["contact"]["master_key_fingerprint"] = alice_card["result"]["fingerprint"].clone();
+    assert_eq!(
+        rpc(&mut alice, "contact.verify", wrong).await["error"]["code"],
+        -32017
+    );
+    assert!(server.state.lock().unwrap().contact_uploads.is_empty());
+    server.state.lock().unwrap().drop_contact_signature = true;
+    assert_eq!(
+        rpc(&mut alice, "contact.verify", to_bob.clone()).await["error"]["code"],
+        -32017
+    );
+    assert!(!verified(&alice, bob_id).await);
+    server.state.lock().unwrap().drop_contact_signature = false;
+    assert_eq!(
+        rpc(&mut alice, "contact.verify", to_bob).await["result"]["verified"],
+        true
+    );
+    assert!(verified(&alice, bob_id).await);
+    assert!(!verified(&bob, USER).await);
+    assert_eq!(
+        rpc(&mut bob, "contact.verify", to_alice).await["result"]["verified"],
+        true
+    );
+    assert!(verified(&bob, USER).await);
+    assert_eq!(
+        server.state.lock().unwrap().contact_uploads,
+        ["alice", "alice", "bob"]
+    );
+    alice.close().await.unwrap();
+    bob.close().await.unwrap();
+}
+
+pub(super) async fn fixture_ciphertext(
+    sender: &matrix_sdk_crypto::OlmMachine,
+    event_id: &str,
+    content: Value,
+) -> Value {
+    use matrix_sdk::ruma::{UserId, events::room::history_visibility::HistoryVisibility, room_id};
+
+    let room = room_id!("!messages:example.test");
+    sender.discard_room_key(room).await.unwrap();
+    let requests = sender
+        .share_room_key(
+            room,
+            std::iter::empty::<&UserId>(),
+            matrix_sdk_crypto::EncryptionSettings {
+                history_visibility: HistoryVisibility::Joined,
+                sharing_strategy: matrix_sdk_crypto::CollectStrategy::OnlyTrustedDevices,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(requests.is_empty());
+    let ciphertext = messaging::Messaging::encrypt_room_content(sender, room, "current", content)
+        .await
+        .unwrap();
+    json!({"event_id":event_id,"sender":sender.user_id(),"type":"m.room.encrypted",
+        "origin_server_ts":1, "content":ciphertext})
+}
+
+#[tokio::test]
+async fn recovery_event_distinguishes_an_absent_room_key_from_invalid_ciphertext() {
+    use matrix_sdk::ruma::{device_id, room_id, serde::Raw, user_id};
+    use matrix_sdk_crypto::OlmMachine;
+
+    let room = room_id!("!messages:example.test");
+    let sender = OlmMachine::new(user_id!("@bob:example.test"), device_id!("writer")).await;
+    let reader = OlmMachine::new(user_id!("@alice:example.test"), device_id!("reader")).await;
+    let event = fixture_ciphertext(
+        &sender,
+        "$visible",
+        json!({"msgtype":"m.text","body":MESSAGE_FIXTURE_TEXT}),
+    )
+    .await;
+    let raw = Raw::new(&event).unwrap().cast_unchecked();
+    assert!(!reader.is_room_key_available(&raw, room).await.unwrap());
+    assert!(sender.is_room_key_available(&raw, room).await.unwrap());
+    let mut malformed = event;
+    malformed["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("algorithm");
+    let raw = Raw::new(&malformed).unwrap().cast_unchecked();
+    assert!(reader.is_room_key_available(&raw, room).await.is_err());
+}
+
+#[test]
+fn backup_session_id_is_a_single_path_segment() {
+    let mut fixture = MessagingFixture::default();
+    fixture.backup_sessions.insert("a/b+c".into(), json!({}));
+    let response = fixture.respond(
+        "GET",
+        "/_matrix/client/v3/room_keys/keys/!messages:example.test/a%2Fb+c",
+        "version=1",
+        &Value::Null,
+    );
+    assert_eq!(response, Some(("200 OK", json!({}))));
+    assert_eq!(fixture.downloaded_keys, ["a/b+c"]);
+}
+
+#[tokio::test]
+async fn production_sync_counts_private_unread_and_restores_only_authorized_backups() {
+    use matrix_sdk::ruma::room_id;
+    use matrix_sdk_crypto::store::types::BackupDecryptionKey;
+
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.room_admission = true;
+        state.messaging = Some(MessagingFixture::default());
+    }
+    let mut second = contact_account(root.path(), "second", USER, &server).await;
+    let mut viewer = contact_account(root.path(), "reader", USER, &server).await;
+    let mut sender = contact_account(root.path(), "writer", MESSAGING_PEER, &server).await;
+    let viewer_generation = viewer.account.as_ref().unwrap().session_generation;
+    let second_generation = second.account.as_ref().unwrap().session_generation;
+    let sender_generation = sender.account.as_ref().unwrap().session_generation;
+    let card = rpc(
+        &mut sender,
+        "contact.card",
+        json!({"session_generation":sender_generation}),
+    )
+    .await;
+    assert_eq!(
+        rpc(&mut viewer, "contact.verify", json!({
+            "session_generation":viewer_generation,
+            "contact":{"mxid":MESSAGING_PEER,"master_key_fingerprint":card["result"]["fingerprint"]},
+        })).await["result"]["verified"],
+        true
+    );
+    let room_params = json!({"session_generation":viewer_generation,"room_id":MESSAGING_ROOM});
+    let list_params = json!({"session_generation":viewer_generation});
+    let unread = async |viewer: &mut MatrixService| {
+        let rooms = rpc(viewer, "rooms.list", list_params.clone()).await;
+        assert_eq!(
+            rooms["result"]["items"][0]["room_id"], MESSAGING_ROOM,
+            "{rooms}"
+        );
+        rooms["result"]["items"][0]["unread"].clone()
+    };
+    let sync = async |viewer: &MatrixService| {
+        let client = viewer.client().unwrap();
+        let settings = crate::matrix_transport::sdk_sync_settings(client)
+            .await
+            .unwrap();
+        Box::pin(client.sync_once(settings.timeout(Duration::ZERO)))
+            .await
+            .unwrap();
+    };
+    sync(&viewer).await;
+    assert_eq!(unread(&mut viewer).await["unread_count"], 0);
+
+    let olm = sender.storage().unwrap().olm_machine().await.unwrap();
+    let body = json!({"msgtype":"m.text","body":MESSAGE_FIXTURE_TEXT});
+    let absent = fixture_ciphertext(&olm, "$gap", body.clone()).await;
+    let visible = fixture_ciphertext(&olm, "$visible", body).await;
+    let recovery_key = BackupDecryptionKey::new();
+    let public_key = recovery_key.megolm_v1_public_key();
+    public_key.set_version("1".into());
+    let encoded_public_key = public_key.to_base64();
+    olm.backup_machine()
+        .enable_backup_v1(public_key)
+        .await
+        .unwrap();
+    let (_, backup) = olm.backup_machine().backup().await.unwrap().unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.backup = Some(json!({
+            "algorithm":"m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data":{"public_key":encoded_public_key},
+            "version":"1","count":2,"etag":"two",
+        }));
+        let messaging = state.messaging.as_mut().unwrap();
+        messaging.events = vec![absent.clone(), visible.clone()];
+        messaging.backup_sessions = backup.rooms[room_id!("!messages:example.test")]
+            .sessions
+            .iter()
+            .map(|(session, key)| (session.clone(), json!(key)))
+            .collect();
+        assert_eq!(messaging.backup_sessions.len(), 2);
+    }
+    sync(&viewer).await;
+    let mut restore = room_params.clone();
+    restore["event_id"] = json!("$visible");
+    let without_recovery_key = rpc(&mut viewer, "room.restore_local", restore.clone()).await;
+    assert_eq!(
+        without_recovery_key["result"]["key_recovery"], "missing_recovery_key",
+        "{without_recovery_key}"
+    );
+    assert_eq!(
+        without_recovery_key["result"]["ciphertext_status"],
+        "present_undecryptable"
+    );
+    let viewer_olm = viewer.storage().unwrap().olm_machine().await.unwrap();
+    viewer_olm
+        .backup_machine()
+        .save_decryption_key(Some(recovery_key), Some("1".into()))
+        .await
+        .unwrap();
+    restore["event_id"] = json!("$gap");
+    let gap = rpc(&mut viewer, "room.restore_local", restore.clone()).await;
+    assert_eq!(gap["result"]["ciphertext_status"], "absent_or_redacted");
+    assert!(gap["result"]["key_recovery"].is_null());
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .messaging
+            .as_ref()
+            .unwrap()
+            .downloaded_keys
+            .is_empty()
+    );
+    restore["event_id"] = json!("$visible");
+    let restored = rpc(&mut viewer, "room.restore_local", restore).await;
+    assert_eq!(
+        restored["result"]["key_recovery"], "restored_from_backup",
+        "{restored}"
+    );
+    assert_eq!(restored["result"]["ciphertext_status"], "present_decrypted");
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .messaging
+            .as_ref()
+            .unwrap()
+            .downloaded_keys,
+        [visible["content"]["session_id"].as_str().unwrap()]
+    );
+    let timeline = rpc(&mut viewer, "room.timeline", room_params.clone()).await;
+    assert_eq!(timeline["result"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(timeline["result"]["items"][0]["text"], MESSAGE_FIXTURE_TEXT);
+    assert_eq!(unread(&mut viewer).await["unread_count"], 1);
+
+    let cleared = rpc(&mut viewer, "room.clear_local", room_params.clone()).await;
+    assert_eq!(cleared["result"]["boundary_event_id"], "$visible");
+    sync(&viewer).await;
+    assert_eq!(unread(&mut viewer).await["unread_count"], 0);
+    assert_eq!(
+        rpc(&mut viewer, "room.timeline", room_params.clone()).await["result"]["items"],
+        json!([])
+    );
+    let restored = rpc(&mut viewer, "room.restore_local", room_params.clone()).await;
+    assert_eq!(restored["result"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(unread(&mut viewer).await["unread_count"], 1);
+    let marked = rpc(&mut second, "room.read_markers", json!({
+        "session_generation":second_generation,"room_id":MESSAGING_ROOM,"m.read.private":"$visible",
+    })).await;
+    assert_eq!(marked["result"]["unread_count"], 0);
+    assert_eq!(unread(&mut viewer).await["unread_count"], 1);
+    sync(&viewer).await;
+    assert_eq!(
+        unread(&mut viewer).await,
+        json!({"unread_count":0,"last_read_event_id":"$visible"})
+    );
+    assert_eq!(server.state.lock().unwrap().other_presence_syncs, 0);
+
+    let path = viewer.storage().unwrap().profile().store_directory();
+    drop(viewer_olm);
+    drop(olm);
+    let scan = || {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(
+                    !bytes
+                        .windows(MESSAGE_FIXTURE_TEXT.len())
+                        .any(|window| window == MESSAGE_FIXTURE_TEXT.as_bytes())
+                );
+            }
+        }
+    };
+    scan();
+    viewer.close().await.unwrap();
+    scan();
+    second.close().await.unwrap();
+    sender.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn production_http_shrinks_oversized_timeline_and_restore_from_original_cursor() {
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = contact_account(root.path(), "reader", USER, &server).await;
+    let generation = viewer.account.as_ref().unwrap().session_generation;
+    let olm = viewer.storage().unwrap().olm_machine().await.unwrap();
+    let body = "x".repeat(8192);
+    let event = fixture_ciphertext(
+        &olm,
+        "$edit",
+        json!({
+            "msgtype":"m.text","body":format!("* {body}"),
+            "m.new_content":{"msgtype":"m.text","body":body},
+            "m.relates_to":{"rel_type":"m.replace","event_id":"$original"},
+        }),
+    )
+    .await;
+    let mut events = (0..24)
+        .map(|index| {
+            let mut event = event.clone();
+            event["event_id"] = json!(format!("$edit-{index}"));
+            event["unsigned"]["redacted_because"] = json!({"event_id":"$redaction"});
+            event
+        })
+        .collect::<Vec<_>>();
+    assert!(serde_json::to_vec(&events).unwrap().len() > 512 * 1024);
+    events.push(json!({"event_id":"$head","type":"m.room.member"}));
+    server.state.lock().unwrap().messaging = Some(MessagingFixture {
+        events,
+        ..Default::default()
+    });
+    let head = rpc(
+        &mut viewer,
+        "room.timeline",
+        json!({
+            "session_generation":generation,"room_id":MESSAGING_ROOM,"limit":1,
+        }),
+    )
+    .await;
+    let cursor = head["result"]["next_cursor"].clone();
+    assert!(cursor.is_string(), "{head}");
+    let query = json!({"session_generation":generation,"room_id":MESSAGING_ROOM,"limit":24,"cursor":cursor});
+    let page = rpc(&mut viewer, "room.timeline", query.clone()).await;
+    assert_eq!(
+        page["result"]["items"].as_array().unwrap().len(),
+        12,
+        "{page}"
+    );
+    assert_eq!(page["result"]["items"][0]["event_id"], "$edit-23");
+    assert!(page["result"]["next_cursor"].is_string());
+    let restored = rpc(&mut viewer, "room.restore_local", query).await;
+    assert_eq!(restored["result"]["items"][0]["event_id"], "$edit-23");
+    assert!(restored["result"]["next_cursor"].is_string());
+    {
+        let state = server.state.lock().unwrap();
+        let requests = &state.messaging.as_ref().unwrap().page_requests;
+        assert_eq!(
+            &requests[..5],
+            &[
+                (None, 1),
+                (Some(24), 24),
+                (Some(24), 12),
+                (Some(24), 24),
+                (Some(24), 12)
+            ]
+        );
+        assert!(
+            requests[5..]
+                .iter()
+                .all(|(from, limit)| *from == Some(24) && *limit < 12)
+        );
+    }
+    drop(olm);
+    viewer.close().await.unwrap();
+}
 
 #[tokio::test]
 async fn restore_reports_unavailable_secure_storage_before_a_profile_error() {
@@ -241,6 +751,10 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
     let login = rpc(&mut second, "auth.login", credentials).await;
     let new_account = &login["result"];
     assert_eq!(new_account["deviceId"], "B", "{login}");
+    let logged_in = second.storage().unwrap().olm_machine().await.unwrap();
+    assert!(logged_in.are_room_key_requests_enabled());
+    assert!(!logged_in.is_room_key_forwarding_enabled());
+    drop(logged_in);
     assert_eq!(new_account["isFirstDevice"], false);
     assert_eq!(new_account["verificationState"], "unverified");
     assert_eq!(new_account["backupState"], "disabled");
@@ -278,6 +792,10 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
     server.state.lock().unwrap().whoami_unavailable = false;
     let restored = rpc(&mut first, "auth.restore_session", Value::Null).await;
     assert_eq!(restored["result"]["deviceId"], "A", "{restored}");
+    let resumed = first.storage().unwrap().olm_machine().await.unwrap();
+    assert!(resumed.are_room_key_requests_enabled());
+    assert!(!resumed.is_room_key_forwarding_enabled());
+    drop(resumed);
     assert_eq!(restored["result"]["isFirstDevice"], true);
     assert!(root.path().join("profiles/first/matrix-store").is_dir());
     assert!(rpc(&mut first, "devices.list", Value::Null).await["result"].is_array());
@@ -469,6 +987,10 @@ async fn offline_and_soft_logout_sync_keep_the_profile() {
         assert!(root.path().join("profiles/first/matrix-store").is_dir());
     }
     service.close().await.unwrap();
+    let offline_syncs = server.state.lock().unwrap();
+    assert!(offline_syncs.offline_syncs > 0);
+    assert_eq!(offline_syncs.other_presence_syncs, 0);
+    drop(offline_syncs);
     let profile = service.profile().unwrap();
     assert!(!profile.logout_pending().unwrap());
     assert!(
@@ -881,6 +1403,146 @@ async fn register_fixture_device(service: &mut MatrixService, address: SocketAdd
     assert_eq!(result["result"]["deviceId"], "A", "{result}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn login_and_restore_answer_legacy_requests_through_the_production_sync_loop() {
+    use matrix_sdk::ruma::{
+        TransactionId,
+        api::{
+            IncomingResponseExt,
+            client::{keys::get_keys, sync::sync_events},
+        },
+        device_id,
+        exports::http,
+        room_id,
+        serde::Raw,
+        user_id,
+    };
+    use matrix_sdk_crypto::{CollectStrategy, EncryptionSettings, OlmMachine};
+    let server = MatrixFixture::start();
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, _events) = session(root.path().to_owned(), "legacy");
+    let login=rpc(&mut service,"auth.login",json!({
+        "username":"alice","password":PASSWORD,"homeserverUrl":format!("http://{}",server.address),
+    })).await;
+    assert_eq!(login["result"]["deviceId"], "B", "{login}");
+    await_verified(&mut service).await;
+    let room = room_id!("!legacy:example.test");
+    let store = service.storage().unwrap();
+    let sync = json!({"next_batch":"legacy-state","rooms":{"join":{room.as_str():{
+        "state":{"events":[
+            {"type":"m.room.create","state_key":"","event_id":"$create","sender":USER,
+             "origin_server_ts":1,"content":{"creator":USER,"m.federate":true}},
+            {"type":"m.room.member","state_key":USER,"event_id":"$join","sender":USER,
+             "origin_server_ts":2,"content":{"membership":"join"}}
+        ]}
+    }}}});
+    store
+        .test_base_client()
+        .receive_sync_response(
+            sync_events::v3::Response::try_from_http_response(http::Response::new(
+                serde_json::to_vec(&sync).unwrap().as_slice(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let origin = store.olm_machine().await.unwrap();
+    origin
+        .share_room_key(
+            room,
+            std::iter::once(origin.user_id()),
+            EncryptionSettings {
+                sharing_strategy: CollectStrategy::OnlyTrustedDevices,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let encrypted = origin
+        .encrypt_room_event_raw(
+            room,
+            "m.room.message",
+            &Raw::new(&json!({"msgtype":"m.text","body":"own old event"}))
+                .unwrap()
+                .cast_unchecked(),
+        )
+        .await
+        .unwrap();
+    let session_id = encrypted.content.deserialize_as::<Value>().unwrap()["session_id"].clone();
+    let target = OlmMachine::new(user_id!("@alice:example.test"), device_id!("OTHER")).await;
+    let (_, upload) = target.upload_device_keys().await.unwrap().unwrap();
+    let keys = {
+        let mut state = server.state.lock().unwrap();
+        state
+            .device_keys
+            .insert("OTHER".into(), json!(upload.device_keys.unwrap()));
+        state.claim =
+            Some(json!({"failures":{},"one_time_keys":{USER:{"OTHER":upload.one_time_keys}}}));
+        response("POST", "/keys/query", "B", json!({}), &mut state).1
+    };
+    let keys = get_keys::v3::Response::try_from_http_response(http::Response::new(
+        serde_json::to_vec(&keys).unwrap().as_slice(),
+    ))
+    .unwrap();
+    origin
+        .mark_request_as_sent(&TransactionId::new(), &keys)
+        .await
+        .unwrap();
+    let device = origin
+        .get_device(origin.user_id(), target.device_id(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let signed = json!(device.verify().await.unwrap().signed_keys);
+    drop(device);
+    drop(origin);
+    service.close().await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.device_keys.get_mut("OTHER").unwrap()["signatures"][USER]
+            .as_object_mut()
+            .unwrap()
+            .extend(
+                signed[USER]["OTHER"]["signatures"][USER]
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        state.to_device.entry("B".into()).or_default().push(json!({
+            "type":"m.room_key_request","sender":USER,"content":{
+                "request_id":"legacy-request","action":"request","requesting_device_id":"OTHER",
+                "body":{"room_id":room,"algorithm":"m.megolm.v1.aes-sha2","session_id":session_id}
+            }
+        }));
+    }
+    let restored = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    assert_eq!(restored["result"]["deviceId"], "B", "{restored}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if server
+                .state
+                .lock()
+                .unwrap()
+                .to_device
+                .get("OTHER")
+                .is_some_and(|events| {
+                    events.iter().any(|event| {
+                        event["type"] == "m.room.encrypted"
+                            && event["content"]["algorithm"] == "m.olm.v1.curve25519-aes-sha2"
+                    })
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("legacy Olm response was not delivered");
+    service.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endpoints() {
     let server = MatrixFixture::start();
@@ -1168,6 +1830,12 @@ pub(super) async fn rpc(service: &mut MatrixService, method: &str, params: Value
 
 #[derive(Default)]
 struct FixtureState {
+    claim: Option<Value>,
+    contact_keys: Value,
+    contact_uploads: Vec<String>,
+    drop_contact_signature: bool,
+    room_admission: bool,
+    messaging: Option<MessagingFixture>,
     registrations: Vec<String>,
     signing_uploads: usize,
     signing_keys: Value,
@@ -1190,9 +1858,212 @@ struct FixtureState {
     whoami_disconnected: bool,
     soft_logout: bool,
     sync_disconnected: bool,
+    offline_syncs: usize,
+    other_presence_syncs: usize,
     sync_rejection: Option<(&'static str, Value)>,
     rejected_syncs: usize,
     password_challenge_override: Option<Value>,
+}
+
+#[derive(Default)]
+pub(super) struct MessagingFixture {
+    pub(super) events: Vec<Value>,
+    page_requests: Vec<(Option<usize>, usize)>,
+    private_read: Option<String>,
+    backup_sessions: BTreeMap<String, Value>,
+    downloaded_keys: Vec<String>,
+}
+
+impl MessagingFixture {
+    fn admission() -> Value {
+        json!({
+            "room_id":MESSAGING_ROOM,"kind":"temporary_group","owner":MESSAGING_PEER,
+            "encrypted":true,"history_visibility":"joined","frozen":false,"generation":"current",
+            "joined":{USER:{"join_event_id":"$reader"},MESSAGING_PEER:{"join_event_id":"$writer"}},
+            "invited":{},"permissions":{"can_invite":true,"can_kick":true},
+        })
+    }
+
+    fn member_state(viewer_present: bool) -> Vec<Value> {
+        let membership = |user: &str, event: &str, state: &str| {
+            json!({
+                "event_id":event,"type":"m.room.member","state_key":user,
+                "sender":user,"origin_server_ts":1,"content":{"membership":state},
+            })
+        };
+        vec![
+            membership(MESSAGING_PEER, "$writer", "join"),
+            membership(
+                USER,
+                "$reader",
+                if viewer_present { "join" } else { "leave" },
+            ),
+        ]
+    }
+
+    fn sync_room(&self) -> Value {
+        let receipt = self.private_read.as_ref().map(|event| {
+            json!({
+                "type":"m.receipt","content":{event:{"m.read.private":{USER:{"ts":1}}}},
+            })
+        });
+        json!({
+            "state":{"events":Self::member_state(true)},
+            "timeline":{"events":self.events.iter().filter(|event| event["event_id"] != "$gap").collect::<Vec<_>>()},
+            "ephemeral":{"events":receipt.into_iter().collect::<Vec<_>>()},
+        })
+    }
+
+    pub(super) fn respond(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &Value,
+    ) -> Option<(&'static str, Value)> {
+        let decoded = path
+            .split('/')
+            .skip(1)
+            .map(|part| {
+                percent_encoding::percent_decode_str(part)
+                    .decode_utf8()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let parts = decoded
+            .iter()
+            .map(|part| part.as_ref())
+            .collect::<Vec<&str>>();
+        let query = reqwest::Url::parse(&format!("http://fixture.invalid/?{query}")).unwrap();
+        let query = query.query_pairs().collect::<BTreeMap<_, _>>();
+        let result = match (method, parts.as_slice()) {
+            (
+                "GET",
+                [
+                    "_evernet",
+                    "matrix",
+                    "v1",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "admission",
+                ],
+            ) => Self::admission(),
+            (
+                "GET",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "joined_members",
+                ],
+            ) => {
+                json!({"joined":Self::admission()["joined"]})
+            }
+            (
+                "GET",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "messages",
+                ],
+            ) => {
+                assert_eq!(query["dir"], "b");
+                let position = |key| {
+                    query
+                        .get(key)
+                        .map(|token| token.strip_prefix('m').unwrap().parse::<usize>().unwrap())
+                };
+                let requested = position("from");
+                let start = requested.unwrap_or(self.events.len());
+                let to = position("to").unwrap_or(0);
+                let limit = query["limit"].parse::<usize>().unwrap();
+                self.page_requests.push((requested, limit));
+                let end = start.saturating_sub(limit).max(to);
+                json!({
+                    "start":format!("m{start}"),"end":(end > to).then(||format!("m{end}")),
+                    "chunk":self.events[end..start].iter().rev().collect::<Vec<_>>(),
+                })
+            }
+            (
+                "GET",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "context" | "event",
+                    id,
+                ],
+            ) => {
+                let (index, event) = self
+                    .events
+                    .iter()
+                    .enumerate()
+                    .find(|(_, event)| event["event_id"] == *id)?;
+                if parts[5] == "context" {
+                    json!({
+                        "event":event,"state":Self::member_state(*id != "$gap"),
+                        "end":format!("m{}", index + 1),"events_before":[],"events_after":[],
+                    })
+                } else {
+                    event.clone()
+                }
+            }
+            (
+                "GET",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "relations",
+                    _,
+                    "m.replace",
+                    "m.room.encrypted",
+                ],
+            ) => json!({"chunk":[]}),
+            (
+                "GET",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "room_keys",
+                    "keys",
+                    MESSAGING_ROOM,
+                    session,
+                ],
+            ) => {
+                assert_eq!(query["version"], "1");
+                self.downloaded_keys.push((*session).into());
+                self.backup_sessions.get(*session)?.clone()
+            }
+            (
+                "POST",
+                [
+                    "_matrix",
+                    "client",
+                    "v3",
+                    "rooms",
+                    MESSAGING_ROOM,
+                    "read_markers",
+                ],
+            ) => {
+                assert_eq!(body, &json!({"m.read.private":"$visible"}));
+                self.private_read = Some("$visible".into());
+                json!({})
+            }
+            _ => return None,
+        };
+        Some(("200 OK", result))
+    }
 }
 
 struct MatrixFixture {
@@ -1271,11 +2142,22 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut request = start.split_ascii_whitespace();
     let method = request.next().unwrap();
-    let path = request.next().unwrap().split('?').next().unwrap();
+    let target = request.next().unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path.ends_with("/sync") {
         thread::sleep(Duration::from_millis(25));
     }
     let mut state = state.lock().unwrap();
+    if path.ends_with("/sync") {
+        let mut presence = query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("set_presence="));
+        if presence.next() == Some("offline") && presence.next().is_none() {
+            state.offline_syncs += 1;
+        } else {
+            state.other_presence_syncs += 1;
+        }
+    }
     if path.ends_with("/account/whoami") && state.whoami_disconnected {
         return;
     }
@@ -1283,7 +2165,15 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
         state.rejected_syncs += 1;
         return;
     }
-    let (status, data) = response(method, path, device, body, &mut state);
+    let (status, data) = if let Some(result) = state
+        .messaging
+        .as_mut()
+        .and_then(|messaging| messaging.respond(method, path, query, &body))
+    {
+        result
+    } else {
+        response(method, path, device, body, &mut state)
+    };
     let data = data.to_string();
     let _ = write!(
         stream,
@@ -1335,6 +2225,9 @@ fn response(
         && body["auth"]["identifier"] == json!({"type": "m.id.user", "user": USER})
         && body["auth"]["password"] == PASSWORD;
     match (method, path) {
+        ("GET", "/_evernet/matrix/v1/capabilities") if state.room_admission => {
+            ("200 OK", json!({"room_admission":true}))
+        }
         ("GET", "/_matrix/client/versions") => ("200 OK", json!({"versions": ["v1.16"]})),
         ("POST", "/register") => {
             if body["auth"] == json!({"session": ""}) {
@@ -1428,6 +2321,11 @@ fn response(
             ("200 OK", json!({}))
         }
         ("GET", _) if path.ends_with("/displayname") => ("200 OK", json!({"displayname": "Alice"})),
+        ("POST", "/keys/query") if !state.contact_keys.is_null() => {
+            let mut result = state.contact_keys.clone();
+            result["failures"] = json!({});
+            ("200 OK", result)
+        }
         ("POST", "/keys/query") => {
             let mut output = json!({"device_keys": {USER: state.device_keys}, "failures":{}});
             for key in ["master_key", "self_signing_key", "user_signing_key"] {
@@ -1437,6 +2335,7 @@ fn response(
             }
             ("200 OK", output)
         }
+        ("POST", "/keys/claim") if state.claim.is_some() => ("200 OK", state.claim.take().unwrap()),
         ("POST", "/keys/upload") => {
             if let Some(keys) = body.get("device_keys") {
                 state.device_keys.insert(device.to_owned(), keys.clone());
@@ -1474,6 +2373,18 @@ fn response(
             state.signing_keys = body;
             state.signing_keys.as_object_mut().unwrap().remove("auth");
             ("200 OK", json!({}))
+        }
+        ("POST", "/keys/signatures/upload") if !state.contact_keys.is_null() => {
+            state.contact_uploads.push(device.to_owned());
+            if !state.drop_contact_signature {
+                for (target, documents) in body.as_object().unwrap() {
+                    let signed = documents.as_object().unwrap().values().next().unwrap();
+                    assert_eq!(signed["user_id"], target.as_str());
+                    assert_eq!(signed["usage"], json!(["master"]));
+                    state.contact_keys["master_keys"][target] = signed.clone();
+                }
+            }
+            ("200 OK", json!({"failures":{}}))
         }
         ("POST", "/keys/signatures/upload") => {
             if let Some(signed) = body[USER].as_object() {
@@ -1541,15 +2452,16 @@ fn response(
         }
         ("GET", "/sync") => {
             state.sync_generation += 1;
-            (
-                "200 OK",
-                json!({
-                    "next_batch": format!("sync-{}", state.sync_generation),
-                    "device_one_time_keys_count": {"signed_curve25519":50},
-                    "device_lists": {"changed":[USER]},
-                    "to_device": {"events": state.to_device.remove(device).unwrap_or_default()},
-                }),
-            )
+            let mut sync = json!({
+                "next_batch": format!("sync-{}", state.sync_generation),
+                "device_one_time_keys_count": {"signed_curve25519":50},
+                "device_lists": {"changed":[USER]},
+                "to_device": {"events": state.to_device.remove(device).unwrap_or_default()},
+            });
+            if let Some(messaging) = &state.messaging {
+                sync["rooms"]["join"][MESSAGING_ROOM] = messaging.sync_room();
+            }
+            ("200 OK", sync)
         }
         _ => not_found(),
     }

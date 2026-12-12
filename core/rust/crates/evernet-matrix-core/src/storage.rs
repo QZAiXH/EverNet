@@ -31,16 +31,18 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    network::{NetworkError, controlled_http_client, parse_homeserver_url},
+    network::{NetworkError, parse_homeserver_url},
     profile::{Profile, ProfileError, private_directory},
     secrets::SecretStore,
 };
 
-const DATABASE_FILES: [&str; 4] = [
+const LOCAL_DATABASE: &str = "evernet-local.sqlite3";
+const DATABASE_FILES: [&str; 5] = [
     STATE_STORE_DATABASE_NAME,
     EVENT_CACHE_STORE_DATABASE_NAME,
     MEDIA_STORE_DATABASE_NAME,
     "matrix-sdk-crypto.sqlite3",
+    LOCAL_DATABASE,
 ];
 
 type DatabaseKey = Zeroizing<Vec<u8>>;
@@ -91,7 +93,9 @@ pub(crate) fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
 
 pub struct MatrixStorage {
     client: Client,
+    gateway: crate::matrix_transport::Gateway,
     base_client: BaseClient,
+    local: Arc<crate::local::LocalStore>,
     key_registration: RegisteredKey,
     profile: Profile,
 }
@@ -103,7 +107,11 @@ impl MatrixStorage {
         secrets: &dyn SecretStore,
     ) -> Result<Self, StorageError> {
         let homeserver = parse_homeserver_url(homeserver)?;
-        let http_client = controlled_http_client()?;
+        if !crate::matrix_transport::valid_base(&homeserver) {
+            return Err(NetworkError::InvalidHomeserverUrl.into());
+        }
+        let (gateway, homeserver, http_client) =
+            crate::matrix_transport::Gateway::start(homeserver)?;
         sqlcipher_version()?;
         let directory = profile.store_directory();
         private_directory(&directory)?;
@@ -113,6 +121,10 @@ impl MatrixStorage {
         for name in DATABASE_FILES {
             prepare_database(&directory.join(name))?;
         }
+        let local = Arc::new(
+            crate::local::LocalStore::open(&directory.join(LOCAL_DATABASE))
+                .map_err(|_| StorageError::OpenEncryptedStore)?,
+        );
         let config = SqliteStoreConfig::new(&directory);
         let (state, event_cache, media, crypto) = tokio::try_join!(
             SqliteStateStore::open_with_config(&config),
@@ -141,19 +153,31 @@ impl MatrixStorage {
             .request_config(
                 RequestConfig::new()
                     .timeout(Duration::from_secs(12))
-                    .retry_limit(1),
+                    .disable_retry(),
             )
             .with_encryption_settings(EncryptionSettings {
                 backup_download_strategy: BackupDownloadStrategy::OneShot,
                 ..Default::default()
             })
             .with_event_cache(false)
+            .with_enable_share_history_on_invite(false)
             .build()
+            .await
+            .map_err(|_| StorageError::OpenEncryptedStore)?;
+        gateway.bind_account(&client);
+        client
+            .set_presence(
+                matrix_sdk::ruma::presence::PresenceState::Offline,
+                None,
+                false,
+            )
             .await
             .map_err(|_| StorageError::OpenEncryptedStore)?;
         Ok(Self {
             client,
+            gateway,
             base_client,
+            local,
             key_registration,
             profile,
         })
@@ -163,8 +187,24 @@ impl MatrixStorage {
         &self.client
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_base_client(&self) -> &BaseClient {
+        &self.base_client
+    }
+
     pub(crate) async fn olm_machine(&self) -> Option<matrix_sdk_crypto::OlmMachine> {
         self.base_client.olm_machine().await.clone()
+    }
+
+    pub(crate) async fn messaging_olm(&self) -> Option<matrix_sdk_crypto::OlmMachine> {
+        let olm = self.olm_machine().await?;
+        olm.set_room_key_forwarding_enabled(false);
+        olm.set_room_key_requests_enabled(true);
+        Some(olm)
+    }
+
+    pub(crate) fn shared_local(&self) -> Arc<crate::local::LocalStore> {
+        Arc::clone(&self.local)
     }
 
     pub fn profile(&self) -> &Profile {
@@ -186,12 +226,16 @@ impl MatrixStorage {
     pub(crate) fn into_profile(self) -> Profile {
         let Self {
             client,
+            gateway,
             base_client,
+            local,
             key_registration,
             profile,
         } = self;
         drop(client);
+        drop(gateway);
         drop(base_client);
+        drop(local);
         drop(key_registration);
         profile
     }
@@ -308,7 +352,11 @@ fn sqlite_failure(code: c_int) -> rusqlite::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{profile::DATABASE_KEY_BYTES, secrets::MemorySecretStore};
+    use crate::{
+        local::{LocalError, Message, Prepared, Scope, SendState, Watermark},
+        profile::DATABASE_KEY_BYTES,
+        secrets::MemorySecretStore,
+    };
 
     #[tokio::test]
     async fn sdk_store_is_encrypted_and_reopens_with_the_profile_key() {
@@ -333,6 +381,107 @@ mod tests {
             .set_custom_value(b"test-key", marker.to_vec())
             .await
             .unwrap();
+        let queue_marker = "evernet-queued-message-cleartext-marker-c83f";
+        let scope = Scope {
+            mxid: "@alice:example.test",
+            device: "DEVICE",
+        };
+        let room = "!room:example.test";
+        let payload = Message::Text {
+            body: queue_marker.into(),
+        };
+        {
+            let local = first.shared_local();
+            let accepted = local.enqueue(&scope, "send-one", room, &payload).unwrap();
+            assert_eq!(accepted.txn_id, "send-one");
+            assert_eq!(accepted.state, SendState::Queued);
+            assert_eq!(
+                local
+                    .enqueue(&scope, "send-one", room, &payload)
+                    .unwrap()
+                    .txn_id,
+                "send-one"
+            );
+            assert_eq!(
+                local
+                    .enqueue(&scope, "send-one", "!different:example.test", &payload)
+                    .unwrap_err(),
+                LocalError::Conflict,
+            );
+            for (operation_id, action) in [
+                (
+                    "reply",
+                    Message::Reply {
+                        target: "$parent".into(),
+                        body: "reply".into(),
+                    },
+                ),
+                (
+                    "edit",
+                    Message::Edit {
+                        target: "$parent".into(),
+                        body: "edit".into(),
+                    },
+                ),
+                (
+                    "redact",
+                    Message::Redact {
+                        target: "$parent".into(),
+                    },
+                ),
+            ] {
+                let accepted = local.enqueue(&scope, operation_id, room, &action).unwrap();
+                let duplicate = local.enqueue(&scope, operation_id, room, &action).unwrap();
+                assert_eq!(accepted.txn_id, duplicate.txn_id);
+                assert_eq!(
+                    local
+                        .enqueue(&scope, operation_id, room, &payload)
+                        .unwrap_err(),
+                    LocalError::Conflict,
+                );
+                assert_eq!(
+                    local.cancel(&scope, operation_id).unwrap().state,
+                    SendState::Cancelled
+                );
+                assert_eq!(
+                    local
+                        .enqueue(&scope, operation_id, room, &action)
+                        .unwrap()
+                        .state,
+                    SendState::Cancelled
+                );
+            }
+            local
+                .prepare(
+                    &scope,
+                    "send-one",
+                    &Prepared {
+                        generation: "generation-one".into(),
+                        trust_digest: "digest".into(),
+                        ciphertext: serde_json::json!({"ciphertext": "fixture"}),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                local.cancel(&scope, "send-one").unwrap_err(),
+                LocalError::Conflict
+            );
+            local
+                .clear(
+                    &scope,
+                    room,
+                    &Watermark {
+                        event_id: Some("$older".into()),
+                        token: "checkpoint".into(),
+                        join_event_id: "$join".into(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            second.shared_local().get(&scope, "send-one").unwrap_err(),
+            LocalError::Missing,
+        );
         assert!(
             second
                 .client()
@@ -382,6 +531,11 @@ mod tests {
                 let entry = entry.unwrap();
                 let bytes = fs::read(entry.path()).unwrap();
                 assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+                assert!(
+                    !bytes
+                        .windows(queue_marker.len())
+                        .any(|window| window == queue_marker.as_bytes())
+                );
                 #[cfg(unix)]
                 assert_eq!(
                     entry.metadata().unwrap().permissions().mode() & 0o777,
@@ -395,6 +549,7 @@ mod tests {
             Err(ProfileError::InUse)
         ));
         assert!(Connection::open(first_path.join(STATE_STORE_DATABASE_NAME)).is_err());
+        assert!(Connection::open(first_path.join(LOCAL_DATABASE)).is_err());
         let unregistered = root.path().join(STATE_STORE_DATABASE_NAME);
         assert!(Connection::open(&unregistered).is_err());
         assert!(fs::read(unregistered).unwrap_or_default().is_empty());
@@ -415,6 +570,34 @@ mod tests {
         let first = MatrixStorage::open(first, endpoint, &secrets)
             .await
             .unwrap();
+        {
+            let local = first.shared_local();
+            let resumed = local.get(&scope, "send-one").unwrap();
+            assert_eq!(resumed.state, SendState::InFlight);
+            assert_eq!(resumed.prepared.unwrap().generation, "generation-one");
+            assert_eq!(
+                local.boundary(&scope, room).unwrap().unwrap().token,
+                "checkpoint"
+            );
+            local
+                .confirm(&scope, "send-one", room, "$confirmed")
+                .unwrap();
+            assert_eq!(
+                local
+                    .enqueue(&scope, "send-one", room, &payload)
+                    .unwrap()
+                    .state,
+                SendState::Sent
+            );
+            assert_eq!(
+                local
+                    .confirm(&scope, "send-one", room, "$other")
+                    .unwrap_err(),
+                LocalError::Conflict
+            );
+            local.restore(&scope, room).unwrap();
+            assert!(local.boundary(&scope, room).unwrap().is_none());
+        }
         assert_eq!(
             first
                 .client()

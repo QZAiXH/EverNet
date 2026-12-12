@@ -209,6 +209,42 @@ fn stdio_business_methods_require_a_session_and_reject_unknown_purposes() {
 }
 
 #[test]
+fn stdio_messaging_requires_a_session_and_rejects_escaped_duplicate_keys() {
+    let mut helper = Helper::start();
+    let capabilities = helper.rpc("system.capabilities", 1);
+    for method in ["message.enqueue", "room.invites", "room.read_markers"] {
+        assert!(
+            capabilities["result"]["messagingMethods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method))
+        );
+        assert_eq!(helper.rpc(method, 2)["error"]["code"], -32002);
+    }
+    for removed in [
+        "room.set_history",
+        "room.background",
+        "room.background_status",
+    ] {
+        assert!(
+            !capabilities["result"]["messagingMethods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(removed))
+        );
+        assert_eq!(helper.rpc(removed, 2)["error"]["code"], -32601);
+    }
+    helper.send(br#"{"jsonrpc":"2.0","id":3,"method":"room.read_markers","params":{"m.fully_read":"$safe","m.fully\u005fread":"$duplicate"}}"#);
+    helper.send(b"\n");
+    let error = helper.response();
+    assert!(error["id"].is_null());
+    assert_eq!(error["error"]["code"], -32700);
+    assert!(!error.to_string().contains("$duplicate"));
+    assert_eq!(helper.rpc("system.shutdown", 4)["result"]["shutdown"], true);
+    assert!(helper.wait().success());
+}
+
+#[test]
 fn stdio_recovers_after_invalid_frames_and_logs_only_fixed_events() {
     let mut helper = Helper::start();
     let frames: &[(&[u8], i64)] = &[
