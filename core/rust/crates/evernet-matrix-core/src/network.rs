@@ -145,6 +145,15 @@ pub fn controlled_http_client() -> Result<Client, NetworkError> {
         .map_err(|_| NetworkError::HttpClient)
 }
 
+pub(crate) fn authenticated_http_client() -> Result<Client, NetworkError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| NetworkError::HttpClient)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

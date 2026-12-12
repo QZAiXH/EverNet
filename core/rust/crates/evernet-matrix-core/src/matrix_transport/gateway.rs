@@ -1,0 +1,734 @@
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use reqwest::{
+    Client, Method, StatusCode, Url,
+    header::{self, HeaderMap, HeaderValue},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    task::{JoinHandle, JoinSet},
+};
+use zeroize::Zeroizing;
+
+use super::{Base64, UrlSafe, prepare_url, strict_json, valid_base};
+use crate::network::{NetworkError, authenticated_http_client};
+
+const HOST: &str = "matrix.invalid";
+const PRIVATE_HEADER: &str = "evernet-local";
+const HEADER_LIMIT: usize = 32 * 1024;
+const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+
+pub(crate) struct Gateway {
+    worker: Option<JoinHandle<()>>,
+    account: Arc<OnceLock<matrix_sdk::WeakClient>>,
+    #[cfg(unix)]
+    _directory: tempfile::TempDir,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+struct Upstream {
+    client: Client,
+    account: Arc<OnceLock<matrix_sdk::WeakClient>>,
+    base: Url,
+    secret: HeaderValue,
+}
+
+impl Gateway {
+    pub(crate) fn bind_account(&self, client: &matrix_sdk::Client) {
+        let _ = self.account.set(client.downgrade());
+    }
+
+    pub(crate) fn start(base: Url) -> Result<(Self, Url, Client), NetworkError> {
+        if !valid_base(&base) {
+            return Err(NetworkError::InvalidHomeserverUrl);
+        }
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| NetworkError::HttpClient)?;
+        let mut secret = HeaderValue::from_str(&Base64::<UrlSafe>::new(nonce.to_vec()).encode())
+            .map_err(|_| NetworkError::HttpClient)?;
+        secret.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(PRIVATE_HEADER, secret.clone());
+        let mut origin =
+            Url::parse("http://matrix.invalid").map_err(|_| NetworkError::HttpClient)?;
+        origin.set_path(base.path());
+        let account = Arc::new(OnceLock::new());
+        let upstream = Arc::new(Upstream {
+            client: authenticated_http_client()?,
+            base,
+            secret,
+            account: account.clone(),
+        });
+        let builder = Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        #[cfg(unix)]
+        let (gateway, builder) = {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .map_err(|_| NetworkError::HttpClient)?;
+            let path = directory.path().join("m");
+            let (worker, builder) = match tokio::net::UnixListener::bind(&path) {
+                Ok(listener) => {
+                    let worker = tokio::spawn(async move {
+                        let mut tasks = JoinSet::new();
+                        while let Ok((stream, _)) = listener.accept().await {
+                            upstream.dispatch(&mut tasks, stream);
+                        }
+                    });
+                    (Some(worker), builder.unix_socket(path))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    (None, builder.unix_socket("/dev/null/evernet-offline"))
+                }
+                Err(_) => return Err(NetworkError::HttpClient),
+            };
+            (
+                Self {
+                    worker,
+                    account,
+                    _directory: directory,
+                },
+                builder,
+            )
+        };
+        #[cfg(windows)]
+        let (gateway, builder) = {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let mut random = [0; 32];
+            getrandom::fill(&mut random).map_err(|_| NetworkError::HttpClient)?;
+            let path = format!(
+                r"\\.\pipe\evernet-{}",
+                Base64::<UrlSafe>::new(random.to_vec()).encode()
+            );
+            let builder = builder.windows_named_pipe(path.clone());
+            let mut pipe = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&path)
+                .map_err(|_| NetworkError::HttpClient)?;
+            let worker = tokio::spawn(async move {
+                let mut tasks = JoinSet::new();
+                while pipe.connect().await.is_ok() {
+                    let Ok(next) = ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(&path)
+                    else {
+                        break;
+                    };
+                    upstream.dispatch(&mut tasks, pipe);
+                    pipe = next;
+                }
+            });
+            (
+                Self {
+                    worker: Some(worker),
+                    account,
+                },
+                builder,
+            )
+        };
+        Ok((
+            gateway,
+            origin,
+            builder.build().map_err(|_| NetworkError::HttpClient)?,
+        ))
+    }
+}
+
+impl Upstream {
+    fn dispatch<Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self: &Arc<Self>,
+        tasks: &mut JoinSet<()>,
+        mut stream: Stream,
+    ) {
+        while tasks.try_join_next().is_some() {}
+        if tasks.len() >= 32 {
+            return;
+        }
+        let upstream = Arc::clone(self);
+        tasks.spawn(async move {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(90), upstream.serve(&mut stream)).await;
+        });
+    }
+
+    async fn serve(&self, stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<(), ()> {
+        let request = tokio::time::timeout(Duration::from_secs(5), self.read_request(stream))
+            .await
+            .map_err(|_| ())?;
+        let Ok(request) = request else {
+            return reply(
+                stream,
+                StatusCode::FORBIDDEN,
+                br#"{"errcode":"M_FORBIDDEN","error":"request rejected"}"#,
+            )
+            .await;
+        };
+        let mut result = request.send().await.map_err(|_| ())?;
+        let status = result.status();
+        if status.is_redirection() {
+            return Err(());
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = result.chunk().await.map_err(|_| ())? {
+            if bytes.len() + chunk.len() > RESPONSE_LIMIT {
+                return Err(());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        reply(stream, status, &bytes).await
+    }
+
+    async fn read_request(
+        &self,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> Result<reqwest::RequestBuilder, ()> {
+        let mut bytes = Zeroizing::new(vec![0; HEADER_LIMIT]);
+        let mut used = 0;
+        let end = loop {
+            let read = stream.read(&mut bytes[used..]).await.map_err(|_| ())?;
+            if read == 0 {
+                return Err(());
+            }
+            let start = used.saturating_sub(3);
+            used += read;
+            if let Some(index) = bytes[start..used]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                break start + index;
+            }
+        };
+        let mut lines = std::str::from_utf8(&bytes[..end])
+            .map_err(|_| ())?
+            .split("\r\n");
+        let mut line = lines.next().ok_or(())?.split(' ');
+        let method = Method::from_bytes(line.next().ok_or(())?.as_bytes()).map_err(|_| ())?;
+        let target = line.next().ok_or(())?.to_owned();
+        if line.next() != Some("HTTP/1.1") || line.next().is_some() {
+            return Err(());
+        }
+        let mut fields = HeaderMap::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').ok_or(())?;
+            let name = header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?;
+            let value = HeaderValue::from_str(value.trim_matches(' ')).map_err(|_| ())?;
+            if fields.insert(name, value).is_some() {
+                return Err(());
+            }
+        }
+        if fields.get(PRIVATE_HEADER) != Some(&self.secret)
+            || fields.get(header::HOST).is_none_or(|host| host != HOST)
+            || [
+                header::TRANSFER_ENCODING,
+                header::CONTENT_ENCODING,
+                header::EXPECT,
+                header::UPGRADE,
+            ]
+            .iter()
+            .any(|name| fields.contains_key(name))
+        {
+            return Err(());
+        }
+        let size = match fields.get(header::CONTENT_LENGTH) {
+            None => 0,
+            Some(value) => {
+                let text = value.to_str().map_err(|_| ())?;
+                let size = text.parse::<usize>().map_err(|_| ())?;
+                if size > BODY_LIMIT || size.to_string() != text {
+                    return Err(());
+                }
+                size
+            }
+        };
+        if used > end + 4 + size
+            || (size != 0
+                && fields.get(header::CONTENT_TYPE).is_none_or(|value| {
+                    value != "application/json" && value != "application/json; charset=utf-8"
+                }))
+        {
+            return Err(());
+        }
+        bytes.resize(end + 4 + size, 0);
+        stream
+            .read_exact(&mut bytes[used..])
+            .await
+            .map_err(|_| ())?;
+        let body = (size != 0).then_some(&bytes[end + 4..]);
+        let generation = fields
+            .get("evernet-room-generation")
+            .map(|value| value.to_str())
+            .transpose()
+            .map_err(|_| ())?;
+        if generation.is_some_and(|value| !super::valid_generation(value)) {
+            return Err(());
+        }
+        let account = self.account.get().and_then(matrix_sdk::WeakClient::get);
+        let url = checked_url(
+            &self.base,
+            &method,
+            &target,
+            body,
+            generation,
+            account.as_ref(),
+        )?;
+        if let Some(kind) = url
+            .path()
+            .strip_prefix(self.base.path().trim_end_matches('/'))
+            .and_then(|path| path.strip_prefix("/_matrix/client/v3/sendToDevice/"))
+            .and_then(|path| path.split_once('/'))
+            .map(|(kind, _)| kind)
+            && !fields.contains_key("evernet-room-generation")
+        {
+            let client = account.ok_or(())?;
+            let user = client.user_id().ok_or(())?;
+            let data = strict_json::from_slice(body.ok_or(())?).map_err(|_| ())?;
+            let messages = data["messages"].as_object().ok_or(())?;
+            if messages.len() != 1 || !messages.contains_key(user.as_str()) {
+                return Err(());
+            }
+            if kind == "m.room_key_request" {
+                for content in messages[user.as_str()].as_object().ok_or(())?.values() {
+                    if content["action"] == "request_cancellation" && content.get("body").is_none()
+                    {
+                        continue;
+                    }
+                    let room = matrix_sdk::ruma::RoomId::parse(
+                        content["body"]["room_id"].as_str().ok_or(())?,
+                    )
+                    .map_err(|_| ())?;
+                    if content["action"] != "request" || !super::legacy_room(&client, &room) {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        let mut request = self.client.request(method, url);
+        for name in [
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("evernet-room-generation"),
+        ] {
+            if let Some(value) = fields.remove(&name) {
+                request = request.header(name, value);
+            }
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_vec());
+        }
+        Ok(request)
+    }
+}
+
+async fn reply(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: StatusCode,
+    body: &[u8],
+) -> Result<(), ()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
+    stream.write_all(body).await.map_err(|_| ())?;
+    stream.shutdown().await.map_err(|_| ())
+}
+
+pub(super) fn checked_url(
+    base: &Url,
+    method: &Method,
+    target: &str,
+    body: Option<&[u8]>,
+    generation: Option<&str>,
+    account: Option<&matrix_sdk::Client>,
+) -> Result<Url, ()> {
+    let prefix = base.path().trim_end_matches('/');
+    let target = target
+        .strip_prefix(prefix)
+        .and_then(|path| path.strip_prefix('/'))
+        .ok_or(())?;
+    let (path, raw) = target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)));
+    if target.contains(['#', '\\'])
+        || !target.is_ascii()
+        || target.match_indices('%').any(|(index, _)| {
+            !target
+                .as_bytes()
+                .get(index + 1..index + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return Err(());
+    }
+    let parts = path.split('/').collect::<Vec<_>>();
+    let route = parts.as_slice();
+    let backup_key = matches!(
+        route,
+        ["_matrix", "client", "v3", "room_keys", "keys", _, _]
+    );
+    if parts.iter().enumerate().any(|(index, part)| {
+        matches!(*part, "" | "." | "..")
+            || (part.contains('%')
+                && !(backup_key
+                    && index == 6
+                    && part.replace("%2F", "/").bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
+                    })))
+    }) {
+        return Err(());
+    }
+    let mut query = Vec::new();
+    for field in raw.into_iter().flat_map(|text| text.split('&')) {
+        let (name, encoded) = field.split_once('=').ok_or(())?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || query.iter().any(|(old, _)| name == *old)
+            || encoded.contains([';', '?'])
+            || (name == "set_presence" && encoded != "offline")
+        {
+            return Err(());
+        }
+        let value = percent_encoding::percent_decode_str(&encoded.replace('+', " "))
+            .decode_utf8()
+            .map_err(|_| ())?
+            .into_owned();
+        if value.chars().any(char::is_control) {
+            return Err(());
+        }
+        query.push((name, value));
+    }
+    let pairs = query
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect::<Vec<_>>();
+    if let Ok(url) = prepare_url(base.clone(), method, route, &pairs, body) {
+        if super::room_write(method, route) && generation.is_none() {
+            let [
+                "_matrix",
+                "client",
+                "v3",
+                "rooms",
+                room,
+                "send",
+                "m.room.encrypted",
+                _,
+            ] = route
+            else {
+                return Err(());
+            };
+            let room = matrix_sdk::ruma::RoomId::parse(*room).map_err(|_| ())?;
+            if !super::legacy_room(account.ok_or(())?, &room) {
+                return Err(());
+            }
+        }
+        if matches!(
+            route,
+            [
+                "_matrix",
+                "client",
+                "v3",
+                "rooms",
+                _,
+                "send",
+                "m.room.encrypted",
+                _
+            ]
+        ) {
+            let message = strict_json::from_slice(body.ok_or(())?).map_err(|_| ())?;
+            if message["org.evernet.send_generation"].as_str() != generation {
+                return Err(());
+            }
+        }
+        return Ok(url);
+    }
+    if generation.is_some() || !matches!(route, ["_matrix", "client", ..]) {
+        return Err(());
+    }
+    let object = body
+        .map(strict_json::from_slice)
+        .transpose()
+        .map_err(|_| ())?;
+    if object.as_ref().is_some_and(|value| !value.is_object())
+        || (*method == Method::GET && body.is_some())
+    {
+        return Err(());
+    }
+    let allowed = match (method, &route[2..]) {
+        (
+            &Method::GET,
+            ["versions"]
+            | ["v3", "account", "whoami"]
+            | ["v3", "devices" | "login" | "capabilities"]
+            | ["v3", "rooms", _, "members"]
+            | ["v3", "rooms", _, "state", "m.room.encryption"]
+            | ["v3", "profile", _]
+            | ["v3", "keys", "changes"],
+        ) => true,
+        (
+            &Method::GET | &Method::PUT,
+            ["v3", "profile", _, "displayname"] | ["v3", "user", _, "account_data", _],
+        ) => true,
+        (
+            &Method::POST,
+            [
+                "v3",
+                "register" | "login" | "logout" | "refresh" | "delete_devices",
+            ]
+            | ["v3", "keys", "upload"]
+            | ["v3", "keys", "device_signing" | "signatures", "upload"]
+            | ["v3", "user", _, "filter"],
+        ) => true,
+        (
+            &Method::GET | &Method::PUT | &Method::DELETE | &Method::POST,
+            ["v3", "room_keys", "version"]
+            | ["v3", "room_keys", "version", _]
+            | ["v3", "room_keys", "keys"]
+            | ["v3", "room_keys", "keys", _]
+            | ["v3", "room_keys", "keys", _, _],
+        ) => true,
+        (&Method::PUT, ["v3", "sendToDevice", kind, _])
+            if object
+                .as_ref()
+                .is_some_and(|value| value["messages"].is_object()) =>
+        {
+            matches!(
+                *kind,
+                "m.room.encrypted"
+                    | "m.room_key_request"
+                    | "m.room_key.withheld"
+                    | "m.secret.request"
+                    | "m.key.verification.request"
+                    | "m.key.verification.ready"
+                    | "m.key.verification.start"
+                    | "m.key.verification.accept"
+                    | "m.key.verification.key"
+                    | "m.key.verification.mac"
+                    | "m.key.verification.done"
+                    | "m.key.verification.cancel"
+            )
+        }
+        _ => false,
+    };
+    if !allowed
+        || pairs.iter().any(|(key, _)| {
+            !matches!(
+                *key,
+                "version" | "kind" | "at" | "from" | "to" | "membership" | "not_membership"
+            )
+        })
+    {
+        return Err(());
+    }
+    let mut url = base.clone();
+    url.set_path(&format!("{prefix}/{path}"));
+    if !pairs.is_empty() {
+        url.query_pairs_mut().extend_pairs(pairs);
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matrix_sdk::ruma::{
+        api::{
+            MatrixVersion, OutgoingRequest, OutgoingRequestExt, SupportedVersions,
+            auth_scheme::{AuthScheme, SendAccessToken},
+            client::{
+                backup::get_backup_keys_for_session, keys::get_keys, read_marker::set_read_marker,
+                receipt::create_receipt, session::login, sync::sync_events,
+            },
+            path_builder::VersionHistory,
+        },
+        owned_event_id, owned_room_id, owned_user_id,
+    };
+
+    async fn forward_sdk<Request: OutgoingRequest<PathBuilder = VersionHistory>>(
+        request: Request,
+    ) -> Result<reqwest::Request, ()>
+    where
+        for<'token> Request::Authentication: AuthScheme<Input<'token> = SendAccessToken<'token>>,
+    {
+        let versions = SupportedVersions {
+            versions: [MatrixVersion::V1_11].into(),
+            features: Default::default(),
+        };
+        let (parts, body) = request
+            .try_into_http_request::<Vec<u8>>(
+                "http://matrix.invalid",
+                SendAccessToken::IfRequired("fixture"),
+                std::borrow::Cow::Borrowed(&versions),
+            )
+            .unwrap()
+            .into_parts();
+        let mut frame = format!(
+            "{} {} HTTP/1.1\r\nhost: matrix.invalid\r\nevernet-local: fixture\r\ncontent-length: {}\r\n",
+            parts.method,
+            parts.uri.path_and_query().unwrap(),
+            body.len()
+        );
+        for (name, value) in &parts.headers {
+            frame.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+        }
+        frame.push_str("\r\n");
+        let mut frame = frame.into_bytes();
+        frame.extend(body);
+        let upstream = Upstream {
+            client: authenticated_http_client().unwrap(),
+            account: Default::default(),
+            base: Url::parse("https://trusted.test").unwrap(),
+            secret: HeaderValue::from_static("fixture"),
+        };
+        upstream
+            .read_request(&mut frame.as_slice())
+            .await?
+            .build()
+            .map_err(|_| ())
+    }
+
+    #[tokio::test]
+    async fn sdk_wire_requests_preserve_private_receipts_login_and_queries() {
+        let login = login::v3::Request::new(login::v3::LoginInfo::Token(login::v3::Token::new(
+            "fixture".into(),
+        )));
+        assert_eq!(
+            forward_sdk(login).await.unwrap().url().path(),
+            "/_matrix/client/v3/login"
+        );
+        let mut keys = get_keys::v3::Request::new();
+        keys.device_keys
+            .insert(owned_user_id!("@viewer:example.test"), Vec::new());
+        assert_eq!(
+            forward_sdk(keys).await.unwrap().url().path(),
+            "/_matrix/client/v3/keys/query"
+        );
+        let mut sync = sync_events::v3::Request::new();
+        sync.use_state_after = true;
+        assert_eq!(
+            forward_sdk(sync).await.unwrap().url().query(),
+            Some("use_state_after=true&set_presence=offline")
+        );
+        let room = owned_room_id!("!room:example.test");
+        let backup =
+            get_backup_keys_for_session::v3::Request::new("1".into(), room.clone(), "a/b+c".into());
+        let backup = forward_sdk(backup).await.unwrap();
+        assert_eq!(
+            backup.url().path(),
+            "/_matrix/client/v3/room_keys/keys/!room:example.test/a%2Fb+c"
+        );
+        assert_eq!(backup.url().query(), Some("version=1"));
+        let receipt =
+            |kind| create_receipt::v3::Request::new(room.clone(), kind, owned_event_id!("$event"));
+        assert!(
+            forward_sdk(receipt(create_receipt::v3::ReceiptType::Read))
+                .await
+                .is_err()
+        );
+        let private = forward_sdk(receipt(create_receipt::v3::ReceiptType::ReadPrivate))
+            .await
+            .unwrap();
+        assert!(
+            private
+                .url()
+                .path()
+                .ends_with("/receipt/m.read.private/$event")
+        );
+        assert_eq!(private.body().unwrap().as_bytes().unwrap(), b"{}");
+        let mut markers = set_read_marker::v3::Request::new(room);
+        markers.fully_read = Some(owned_event_id!("$fully"));
+        markers.private_read_receipt = Some(owned_event_id!("$private"));
+        assert!(forward_sdk(markers.clone()).await.is_ok());
+        markers.read_receipt = Some(owned_event_id!("$public"));
+        assert!(forward_sdk(markers).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn first_request_is_fully_validated_before_forwarding() {
+        let upstream = Upstream {
+            client: authenticated_http_client().unwrap(),
+            account: Default::default(),
+            base: Url::parse("https://trusted.test/prefix").unwrap(),
+            secret: HeaderValue::from_static("fixture"),
+        };
+        let parse = async |line: &str, extra: &str, body: &str| {
+            let frame = format!(
+                "{line} HTTP/1.1\r\nhost: matrix.invalid\r\nevernet-local: fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}\r\n{body}",
+                body.len()
+            );
+            upstream
+                .read_request(&mut frame.as_bytes())
+                .await?
+                .build()
+                .map_err(|_| ())
+        };
+        let sync = "GET /prefix/_matrix/client/v3/sync?use_state_after=true";
+        let result = parse(sync, "authorization: Bearer token\r\n", "")
+            .await
+            .unwrap();
+        assert_eq!(
+            result.url().as_str(),
+            "https://trusted.test/prefix/_matrix/client/v3/sync?use_state_after=true&set_presence=offline"
+        );
+        assert_eq!(result.headers()[header::AUTHORIZATION], "Bearer token");
+        assert!(!result.headers().contains_key(PRIVATE_HEADER));
+        for header in [
+            "host: attacker\r\n",
+            "Content-Length: 0\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Content-Encoding: gzip\r\n",
+            " Header: folded\r\n",
+        ] {
+            assert!(parse(sync, header, "").await.is_err());
+        }
+        for path in [
+            "sync?set_presence=online",
+            "sync?set_presence=offline&set_presence=offline",
+            "sync?%73et_presence=offline",
+            "%73ync",
+            "sync/../sync",
+            "rooms/!r:x/receipt/m.read/$e",
+            "rooms/!r:x/typing/@a:x",
+            "presence/@a:x/status",
+        ] {
+            assert!(
+                parse(&format!("GET /prefix/_matrix/client/v3/{path}"), "", "")
+                    .await
+                    .is_err()
+            );
+        }
+        let marker = "POST /prefix/_matrix/client/v3/rooms/!r:x/read_markers";
+        for invalid in [
+            r#"{"m.read.private":"$a","m.read":"$b"}"#,
+            r#"{"m.fully_read":"$a","m.fully\u005fread":"$b"}"#,
+            r#"{"m.read.private":"$a"}{}"#,
+        ] {
+            assert!(parse(marker, "", invalid).await.is_err());
+        }
+        assert!(
+            parse(marker, "", r#"{"m.read.private":"$a","m.fully_read":"$b"}"#)
+                .await
+                .is_ok()
+        );
+    }
+}

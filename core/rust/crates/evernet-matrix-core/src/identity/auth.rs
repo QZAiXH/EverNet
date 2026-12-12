@@ -2,7 +2,7 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::{
     Client, HttpError, SessionMeta,
     authentication::{SessionTokens, matrix::MatrixSession as SdkSession},
-    config::{RequestConfig, SyncSettings},
+    config::RequestConfig,
     ruma::{
         UserId,
         api::client::{account::register, uiaa},
@@ -11,7 +11,7 @@ use matrix_sdk::{
 
 use super::*;
 use crate::{
-    network::{controlled_http_client, parse_homeserver_url},
+    network::parse_homeserver_url,
     profile::ProfileMetadata,
     secrets::{KEYCHAIN_NOT_AVAILABLE, MatrixSession, SecretError},
     storage::StorageError,
@@ -21,14 +21,19 @@ const KEYCHAIN_AVAILABILITY_PROBE: &str = "evernet:unwritten-keychain-availabili
 
 pub(super) async fn probe(homeserver: &str) -> RpcResult {
     let url = parse_homeserver_url(homeserver).map_err(|_| INVALID_PARAMS)?;
+    if !crate::matrix_transport::valid_base(&url) {
+        return Err(INVALID_PARAMS);
+    }
+    let (_gateway, url, http) =
+        crate::matrix_transport::Gateway::start(url).map_err(|_| MATRIX_ERROR)?;
     let client = Client::builder()
         .homeserver_url(url)
-        .http_client(controlled_http_client().map_err(|_| MATRIX_ERROR)?)
+        .http_client(http)
         .disable_well_known_lookup(true)
         .request_config(
             RequestConfig::new()
                 .timeout(Duration::from_secs(5))
-                .retry_limit(1),
+                .disable_retry(),
         )
         .build()
         .await
@@ -147,8 +152,12 @@ impl MatrixService {
                 .await
                 .map_err(|_| AUTH_ERROR)?;
         }
-        client
-            .sync_once(SyncSettings::new().timeout(Duration::ZERO))
+        storage.messaging_olm().await.ok_or(CRYPTO_ERROR)?;
+        let settings = crate::matrix_transport::sdk_sync_settings(client)
+            .await
+            .map_err(|_| MATRIX_ERROR)?;
+        let initial_sync = client
+            .sync_once(settings.timeout(Duration::ZERO))
             .await
             .map_err(|_| MATRIX_ERROR)?;
         let first = initialize_identity(client, password).await?;
@@ -185,8 +194,15 @@ impl MatrixService {
             .profile()
             .save_session(self.secrets()?, &session)
             .map_err(|_| STORAGE_ERROR)?;
-        self.activate(display_name, homeserver.to_owned(), first, true)
-            .await
+        let result = self
+            .activate(display_name, homeserver.to_owned(), first, true)
+            .await?;
+        self.messaging
+            .as_ref()
+            .ok_or(NO_SESSION)?
+            .ingest_sync(initial_sync.to_device)
+            .await;
+        Ok(result)
     }
 
     pub(super) async fn restore(&mut self) -> RpcResult {
@@ -452,13 +468,13 @@ pub(super) async fn device_deletion_auth(
     direct_password_auth(client, password, None)
 }
 
-enum SessionCheck {
+pub(super) enum SessionCheck {
     Verified,
     Unavailable,
     Revoked,
 }
 
-async fn check_session(client: &Client) -> Result<SessionCheck, RpcError> {
+pub(super) async fn check_session(client: &Client) -> Result<SessionCheck, RpcError> {
     match client.whoami().await {
         Ok(user)
             if Some(user.user_id.as_ref()) == client.user_id()

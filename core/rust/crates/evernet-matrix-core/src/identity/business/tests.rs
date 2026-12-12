@@ -23,6 +23,17 @@ const MXID: &str = "@a:example.test";
 const AUD: &str = "https://control.example.test";
 const NONCE: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM";
 const CHILD_ROOT: &str = "EVERNET_TEST_BUSINESS_CHILD_ROOT";
+const QUEUE_MARKER: &str = "evernet-abrupt-exit-private-message-a772";
+const QUEUE_ROOM: &str = "!room:example.test";
+
+fn crash_actions() -> [Value; 4] {
+    [
+        json!({"kind":"text", "text":QUEUE_MARKER}),
+        json!({"kind":"reply", "target_event_id":"$original", "text":QUEUE_MARKER}),
+        json!({"kind":"edit", "target_event_id":"$original", "text":QUEUE_MARKER}),
+        json!({"kind":"redact", "target_event_id":"$original"}),
+    ]
+}
 
 #[tokio::test]
 async fn registration_uses_the_shared_signing_vector() {
@@ -126,12 +137,96 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
     assert!(!status.success());
     let first_path = root.path().join("profiles/first");
     let after_crash = raw_files(&first_path);
+    assert_no_queued_body(&after_crash);
 
     let (mut first, _events) = fixture_service(root.path(), "first", "A").await;
     let (mut second, _events_second) = fixture_service(root.path(), "second", "B").await;
 
     let reopened = rpc(&mut first, "business.getPublicKey", Value::Null).await;
     assert_eq!(reopened["result"], public);
+    let generation = first.account.as_ref().unwrap().session_generation;
+    let operation = rpc(
+        &mut first,
+        "message.status",
+        json!({
+            "session_generation": generation,
+            "operation_id": "crash-queue",
+        }),
+    )
+    .await;
+    assert_eq!(operation["result"]["txn_id"], "crash-queue");
+    assert_eq!(operation["result"]["action"]["text"], QUEUE_MARKER);
+    let interrupted = json!({"session_generation":generation, "operation_id":"interrupted"});
+    assert_eq!(
+        rpc(&mut first, "message.status", interrupted.clone()).await["error"]["code"],
+        -32019
+    );
+    let submit = json!({
+        "session_generation":generation, "operation_id":"interrupted", "room_id":QUEUE_ROOM,
+        "action":{"kind":"text", "text":QUEUE_MARKER},
+    });
+    assert_eq!(
+        rpc(&mut first, "message.enqueue", submit).await["result"]["txn_id"],
+        "interrupted"
+    );
+    assert_eq!(
+        rpc(&mut first, "message.cancel", interrupted).await["result"]["state"],
+        "cancelled"
+    );
+    {
+        let local = first.storage().unwrap().shared_local();
+        let scope = crate::local::Scope {
+            mxid: MXID,
+            device: "A",
+        };
+        for action in crash_actions() {
+            let id = action["kind"].as_str().unwrap();
+            let mut params = json!({
+                "session_generation":generation, "operation_id":id, "room_id":QUEUE_ROOM, "action":action,
+            });
+            let duplicate = rpc(&mut first, "message.enqueue", params.clone()).await;
+            assert_eq!(duplicate["result"]["txn_id"], id);
+            assert_eq!(duplicate["result"]["state"], "reconciling");
+            assert_eq!(duplicate["result"]["action"], action);
+            params["room_id"] = json!("!another:example.test");
+            assert_eq!(
+                rpc(&mut first, "message.enqueue", params.clone()).await["error"]["code"],
+                -32018
+            );
+            params["room_id"] = json!(QUEUE_ROOM);
+            if id == "text" {
+                params["action"]["text"] = json!("changed");
+            } else {
+                params["action"]["target_event_id"] = json!("$other");
+            }
+            assert_eq!(
+                rpc(&mut first, "message.enqueue", params).await["error"]["code"],
+                -32018
+            );
+            let pending = local.get(&scope, id).unwrap();
+            let prepared = pending.prepared.unwrap();
+            assert_eq!(prepared.generation, "before-crash");
+            assert_eq!(prepared.ciphertext["fixture"], id);
+            assert_eq!(
+                local.cancel(&scope, id).unwrap_err(),
+                crate::local::LocalError::Conflict
+            );
+            let event = format!("$accepted-{id}");
+            local.confirm(&scope, id, QUEUE_ROOM, &event).unwrap();
+            local.confirm(&scope, id, QUEUE_ROOM, &event).unwrap();
+            let retried = rpc(
+                &mut first,
+                "message.retry",
+                json!({
+                    "session_generation": generation, "operation_id": id,
+                }),
+            )
+            .await;
+            assert_eq!(retried["result"]["event_id"], event);
+            assert_eq!(retried["result"]["state"], "sent");
+        }
+        assert_eq!(local.pending(&scope, 0).unwrap().len(), 1);
+    }
     let other = rpc(&mut second, "business.getPublicKey", Value::Null).await;
     assert_eq!(other["result"]["mxid"], public["mxid"]);
     assert_eq!(other["result"]["device_id"], "B");
@@ -161,6 +256,7 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
     first.close().await.unwrap();
     second.close().await.unwrap();
     assert_no_plaintext_seed(&raw_files(&first_path), seed);
+    assert_no_queued_body(&raw_files(&first_path));
 
     let (mut first, _events) = fixture_service(root.path(), "first", "A").await;
     assert_eq!(
@@ -178,9 +274,80 @@ async fn business_crash_child() {
     let (mut service, _events) = fixture_service(Path::new(&root), "first", "A").await;
     let reply = rpc(&mut service, "business.getPublicKey", Value::Null).await;
     assert_eq!(reply["result"]["device_id"], "A", "{reply}");
+    let generation = service.account.as_ref().unwrap().session_generation;
+    let params = json!({
+        "session_generation": generation,
+        "room_id": "!room:example.test",
+        "operation_id": "crash-queue",
+        "action": {"kind": "text", "text": QUEUE_MARKER},
+    });
+    let queued = rpc(&mut service, "message.enqueue", params.clone()).await;
+    assert_eq!(queued["result"]["state"], "sending");
+    let duplicate = rpc(&mut service, "message.enqueue", params.clone()).await;
+    assert_eq!(duplicate["result"]["txn_id"], queued["result"]["txn_id"]);
+    assert!(duplicate["result"]["revision"].as_u64() > queued["result"]["revision"].as_u64());
+    assert_eq!(duplicate["result"]["session_generation"], generation);
+    let mut conflict = params.clone();
+    conflict["action"] = json!({"kind": "text", "text": "different"});
+    assert_eq!(
+        rpc(&mut service, "message.enqueue", conflict).await["error"]["code"],
+        -32018
+    );
+    let mut stale = params;
+    stale["session_generation"] = json!(generation + 1);
+    stale["operation_id"] = json!("stale-queue");
+    assert_eq!(
+        rpc(&mut service, "message.enqueue", stale).await["error"]["code"],
+        -32021
+    );
+    let local = service.storage().unwrap().shared_local();
+    let scope = crate::local::Scope {
+        mxid: MXID,
+        device: "A",
+    };
+    for action in crash_actions() {
+        let id = action["kind"].as_str().unwrap();
+        let params = json!({
+            "session_generation":generation, "operation_id":id, "room_id":QUEUE_ROOM, "action":action,
+        });
+        let accepted = rpc(&mut service, "message.enqueue", params).await;
+        assert_eq!(accepted["result"]["txn_id"], id);
+        local
+            .prepare(
+                &scope,
+                id,
+                &crate::local::Prepared {
+                    generation: "before-crash".into(),
+                    trust_digest: "fixture".into(),
+                    ciphertext: json!({"fixture":id}),
+                },
+            )
+            .unwrap();
+    }
+    let path = service
+        .storage()
+        .unwrap()
+        .profile()
+        .store_directory()
+        .join("evernet-local.sqlite3");
+    let mut connection = rusqlite::Connection::open(path).unwrap();
+    let incomplete = connection.transaction().unwrap();
+    assert_eq!(incomplete.execute(
+        "INSERT INTO outgoing(mxid, device, operation_id, txn_id, room_id, payload, digest, state)
+         SELECT mxid, device, 'interrupted', 'interrupted', room_id, payload, digest, state
+         FROM outgoing WHERE operation_id = 'crash-queue'", [],
+    ).unwrap(), 1);
     println!("business-public {}", reply["result"]);
     std::io::stdout().flush().unwrap();
     std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+fn assert_no_queued_body(files: &[Vec<u8>]) {
+    assert!(files.iter().all(|data| {
+        !data
+            .windows(QUEUE_MARKER.len())
+            .any(|bytes| bytes == QUEUE_MARKER.as_bytes())
+    }));
 }
 
 async fn assert_rpc_signatures(
