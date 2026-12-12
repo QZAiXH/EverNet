@@ -5,11 +5,15 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"sync"
+	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 var errInvalidS2Reference = errors.New("invalid S2 reference")
+
+const preparedServiceCloseLifetime = 25 * time.Second
 
 func (client *S2Client) PermitSigningKeys(ctx context.Context) (*PermitKeys, error) {
 	var result v1.GetPermitSigningKeysResponse
@@ -71,6 +75,69 @@ func (client *S2Client) CloseService(ctx context.Context, resource string) error
 		return errInvalidS2Reference
 	}
 	return client.signed(ctx, http.MethodDelete, "/v1/s2/services/"+resource, nil, &v1.CloseServiceResponse{})
+}
+
+func (client *S2Client) PrepareServiceClosures(ctx context.Context, deviceRef string, resources []string) (func() error, error) {
+	if !validS2Ref(deviceRef) {
+		return nil, errInvalidS2Reference
+	}
+	lifetime, cancel := context.WithTimeout(ctx, preparedServiceCloseLifetime)
+	preparation, finish := context.WithTimeout(lifetime, client.plane.timeout)
+	defer finish()
+	device, err := client.registeredDevice(preparation, deviceRef)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	var requests []*http.Request
+	var failures []error
+	for _, resource := range resources {
+		if err := preparation.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
+		if !validS2Ref(resource) {
+			failures = append(failures, errInvalidS2Reference)
+			continue
+		}
+		request, err := client.newRequest(preparation, http.MethodDelete, "/v1/s2/services/"+resource, nil, "application/protojson", device)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		requests = append(requests, request.WithContext(lifetime))
+	}
+	if len(requests) == 0 {
+		cancel()
+		return nil, errors.Join(failures...)
+	}
+	var once sync.Once
+	stopDiscard := context.AfterFunc(lifetime, func() {
+		once.Do(func() { requests = nil })
+	})
+	return func() error {
+		var pending []*http.Request
+		once.Do(func() { pending, requests = requests, nil })
+		if err := lifetime.Err(); err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			return errors.New("prepared S2 service closures already used")
+		}
+		defer cancel()
+		defer stopDiscard()
+		sendCtx, finish := context.WithTimeout(lifetime, client.plane.timeout)
+		defer finish()
+		results := make([]error, len(pending))
+		var sends sync.WaitGroup
+		for index, request := range pending {
+			sends.Go(func() {
+				results[index] = client.doRequest(request.WithContext(sendCtx), &v1.CloseServiceResponse{}, device)
+			})
+		}
+		sends.Wait()
+		return errors.Join(results...)
+	}, errors.Join(failures...)
 }
 
 func (client *S2Client) CreateSource(ctx context.Context, resource string, scope *v1.SourceScope) (*v1.CreateSourceResponse, error) {

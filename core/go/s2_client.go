@@ -215,7 +215,15 @@ func (client *S2Client) do(ctx context.Context, method, path string, input, outp
 			return err
 		}
 	}
-	response, err := client.roundTrip(ctx, method, path, body, "application/protojson", device)
+	request, err := client.newRequest(ctx, method, path, body, "application/protojson", device)
+	if err != nil {
+		return err
+	}
+	return client.doRequest(request, output, device)
+}
+
+func (client *S2Client) doRequest(request *http.Request, output proto.Message, device *v1.RegisteredDevice) error {
+	response, err := client.sendRequest(request)
 	if err != nil {
 		client.recordDeviceError(device, err)
 		return err
@@ -223,7 +231,7 @@ func (client *S2Client) do(ctx context.Context, method, path string, input, outp
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPBodyBytes+1))
 	if err != nil {
-		return httpIOError(ctx, err, response.StatusCode, HTTPInvalidResponse)
+		return httpIOError(request.Context(), err, response.StatusCode, HTTPInvalidResponse)
 	}
 	if len(data) > maxHTTPBodyBytes {
 		return &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode}
@@ -235,6 +243,14 @@ func (client *S2Client) do(ctx context.Context, method, path string, input, outp
 }
 
 func (client *S2Client) roundTrip(ctx context.Context, method, path string, body []byte, accept string, device *v1.RegisteredDevice) (*http.Response, error) {
+	request, err := client.newRequest(ctx, method, path, body, accept, device)
+	if err != nil {
+		return nil, err
+	}
+	return client.sendRequest(request)
+}
+
+func (client *S2Client) newRequest(ctx context.Context, method, path string, body []byte, accept string, device *v1.RegisteredDevice) (*http.Request, error) {
 	request, err := http.NewRequestWithContext(ctx, method, client.plane.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, &HTTPError{Kind: HTTPInvalidURL}
@@ -259,9 +275,13 @@ func (client *S2Client) roundTrip(ctx context.Context, method, path string, body
 			strconv.FormatInt(proof.Timestamp, 10), proof.Nonce, signature,
 		}, "."))
 	}
+	return request, nil
+}
+
+func (client *S2Client) sendRequest(request *http.Request) (*http.Response, error) {
 	response, err := client.plane.transport.RoundTrip(request)
 	if err != nil {
-		return nil, httpIOError(ctx, err, 0, HTTPNetwork)
+		return nil, httpIOError(request.Context(), err, 0, HTTPNetwork)
 	}
 	if response.StatusCode == http.StatusOK {
 		return response, nil

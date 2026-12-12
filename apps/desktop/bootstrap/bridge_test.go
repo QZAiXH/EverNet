@@ -616,12 +616,14 @@ func TestBoundMethods(t *testing.T) {
 		methods = append(methods, service.Method(i).Name)
 	}
 	want := []string{
-		"AcceptVerification", "CancelVerification", "ClaimOneTimeRecoveryKey", "ClearCustomHomeserver",
-		"ConfirmSasVerification", "DeleteDevice", "DismissFirstDeviceRecoveryPrompt", "GetSanitizedDiagnostics",
-		"GetSnapshot", "ListDevices", "MismatchSasVerification", "ProbeHomeserver", "ProbeHomeserverFor", "RecoverWithKey",
-		"RequestSelfVerification", "ResetCryptoIdentity", "ResetRecoveryKey", "Retry", "SetCustomHomeserver",
-		"SetupRecoveryKey", "SignIn", "SignInForHomeserver", "SignOut", "SignUp", "SignUpForHomeserver",
-		"SignUpWithToken", "StartSasVerification",
+		"AcceptVerification", "ApproveGrant", "CancelVerification", "ClaimOneTimeRecoveryKey", "ClearCustomHomeserver",
+		"CloseService", "ConfirmSasVerification", "ConnectService", "CreateSource", "CreateSpace", "CreateSpaceInvite",
+		"DeleteDevice", "DisconnectService", "DismissFirstDeviceRecoveryPrompt", "GetNetworkStatus", "GetS2Registration",
+		"GetSanitizedDiagnostics", "GetSnapshot", "JoinSpace", "ListDevices", "ListGrants", "ListServices", "ListSpaces",
+		"MismatchSasVerification", "ProbeHomeserver", "ProbeHomeserverFor", "PublishService", "RecoverWithKey",
+		"RegisterS2Device", "RequestGrant", "RequestSelfVerification", "ResetCryptoIdentity", "ResetRecoveryKey", "Retry",
+		"RevokeGrant", "RevokeS2Device", "RevokeSource", "SetCustomHomeserver", "SetRelay", "SetupRecoveryKey", "SignIn",
+		"SignInForHomeserver", "SignOut", "SignUp", "SignUpForHomeserver", "SignUpWithToken", "StartSasVerification",
 	}
 	if !slices.Equal(methods, want) {
 		t.Fatalf("MyGo method set = %v, want %v", methods, want)

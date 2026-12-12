@@ -53,7 +53,7 @@ func runWindow(options mygo.WindowOptions, onReady func(*mygo.Page)) error {
 	assets, closeAssets := frontendAssets(installDir)
 	defer closeAssets()
 
-	bridge, stop := bootstrap.Start(context.Background(), findHelper(installDir))
+	bridge, stop := bootstrap.StartWithS2(context.Background(), findHelper(installDir), desktopS2Config())
 	defer stop()
 	mygo.App.SetName("EverNet")
 	if err := mygo.Protocol.Handle("mygo", frontendHandler(assets)); err != nil {
@@ -75,6 +75,24 @@ func runWindow(options mygo.WindowOptions, onReady func(*mygo.Page)) error {
 		}
 	})
 	return mygo.App.Run()
+}
+
+func desktopS2Config() bootstrap.S2Config {
+	bundle := ""
+	if os.Getenv("EVERNET_DESKTOP_DEV") == "1" {
+		if dir := os.Getenv("EVERNET_EASYTIER_BUNDLE"); dir != "" {
+			name := "easytier-core"
+			if runtime.GOOS == "windows" {
+				name += ".exe"
+			}
+			bundle = filepath.Join(dir, name)
+		}
+	}
+	return bootstrap.S2Config{
+		CorePath: bundle, NetworkName: os.Getenv("EVERNET_EASYTIER_NETWORK_NAME"),
+		NetworkSecret: os.Getenv("EVERNET_EASYTIER_NETWORK_SECRET"), Relay: os.Getenv("EVERNET_EASYTIER_RELAY"),
+		DirectListenIP: os.Getenv("EVERNET_S2_DIRECT_LISTEN_IP"),
+	}
 }
 
 func findHelper(installDir string) string {
