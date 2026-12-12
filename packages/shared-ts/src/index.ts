@@ -108,7 +108,7 @@ export interface BootstrapBridge {
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 
-export type S2Reason = `${Exclude<Reason, Reason.REASON_UNSPECIFIED | Reason.UNRECOGNIZED>}`
+export type S2Reason = `${Exclude<Reason, Reason.REASON_UNSPECIFIED | Reason.UNRECOGNIZED | Reason.REASON_SPACE_MEMBERSHIP_REVOKED>}`
 
 export type S2Result<Value> =
   | { ok: true; value: Value }
@@ -199,6 +199,228 @@ export interface S2Bridge extends BootstrapBridge {
   disconnectService(grantId: string): Promise<S2Result<null>>
   getNetworkStatus(): Promise<S2Result<S2NetworkStatus>>
   setRelay(relayUrl: string | null): Promise<S2Result<S2NetworkStatus>>
+}
+
+export type S3MatrixEventId = `$${string}`
+export type S3Reason = S2Reason | 'REASON_SPACE_MEMBERSHIP_REVOKED'
+
+export interface S3MessagingRevision {
+  session_generation: number
+  revision: number
+}
+
+export type S3Result<Value> = S3MessagingRevision & (
+  | { ok: true; value: Value }
+  | { ok: false; reason: S3Reason | 'stale_session' }
+)
+
+export type S3SessionInput<Input = object> = { session_generation: number } & Input
+
+export interface S3PageRequest {
+  cursor?: string
+  limit?: number
+  max_bytes?: number
+}
+
+export interface S3Page<Item> {
+  items: readonly Item[]
+  next_cursor: string | null
+}
+
+export interface S3ContactCard {
+  mxid: string
+  master_key_fingerprint: string
+  homeserver?: string
+}
+
+export type S3DirectTrust =
+  | { state: 'pending_verification'; local_verified: boolean; peer_confirmed: boolean; invite_event_id?: S3MatrixEventId }
+  | { state: 'pending_join'; invite_event_id: S3MatrixEventId }
+  | { state: 'pending_join_confirmation'; invite_event_id: S3MatrixEventId; join_event_id: S3MatrixEventId }
+  | { state: 'verified'; invite_event_id: S3MatrixEventId; join_event_id: S3MatrixEventId }
+  | { state: 'invalidated'; reason: 'key_changed' | 'untrusted_devices' | 'membership_changed' | 'invite_mismatch' }
+
+export interface S3PendingMember {
+  mxid: string
+  reason: 'unverified' | 'key_changed' | 'no_trusted_device'
+}
+
+export type S3RoomSendState = { send_generation: string } & (
+  | { state: 'ready' }
+  | { state: 'syncing_members' | 'rotating_keys' }
+  | { state: 'pending_verification'; pending_members: readonly [S3PendingMember, ...S3PendingMember[]] }
+  | { state: 'frozen'; departure_ids: readonly string[] }
+)
+
+export interface S3PrivateUnread {
+  unread_count: number
+  last_read_event_id: S3MatrixEventId | null
+}
+
+export interface S3SpaceRoom {
+  matrix_room_id: string
+  name: string
+  creator_mxid: string
+  binding_id: string
+  send_generation: string
+  frozen: boolean
+}
+
+export interface S3RoomPermissions {
+  can_invite: boolean
+}
+
+export type S3RoomMember =
+  | { mxid: string; membership: 'joined'; join_event_id: S3MatrixEventId; can_remove: boolean }
+  | { mxid: string; membership: 'invited'; invite_event_id: S3MatrixEventId; can_revoke_invite: boolean }
+
+interface S3GroupRoom {
+  send: S3RoomSendState
+  permissions: S3RoomPermissions
+}
+
+export type S3RoomMembership =
+  | { membership: 'invited'; invite_event_id: S3MatrixEventId }
+  | { membership: 'joined'; join_event_id: S3MatrixEventId }
+  | { membership: 'left' }
+
+export type S3Room = {
+  room_id: string
+  name: string
+  unread: S3PrivateUnread
+} & S3RoomMembership & (
+  | { kind: 'dm'; peer_mxid: string; trust: S3DirectTrust; space_id?: never; binding_id?: never }
+  | (S3GroupRoom & (
+      | { kind: 'temporary_group'; space_id?: never; binding_id?: never }
+      | { kind: 'space_room'; space_id: string; binding_id: string }
+    ))
+)
+
+export type S3ChatAction =
+  | { kind: 'text'; text: string }
+  | { kind: 'reply' | 'edit'; target_event_id: S3MatrixEventId; text: string }
+  | { kind: 'redact'; target_event_id: S3MatrixEventId; text?: never }
+
+export type S3Operation = {
+  operation_id: string
+  room_id: string
+  action: S3ChatAction
+} & (
+  | { state: 'sending' | 'reconciling' | 'cancelled'; event_id?: never }
+  | { state: 'failed'; reason: S3Reason; event_id?: never }
+  | { state: 'sent'; event_id: S3MatrixEventId }
+)
+
+export type S3TimelineItem = {
+  event_id: S3MatrixEventId
+  sender_mxid: string
+  timestamp_ms: number
+  operation_id?: string
+} & (
+  | { kind: 'message'; text: string; reply_to_event_id?: S3MatrixEventId; edited: boolean }
+  | { kind: 'redacted' | 'undecryptable'; text?: never }
+)
+
+export interface S3RoomInvite {
+  room_id: string
+  inviter_mxid: string
+  invitee_mxid: string
+  invite_event_id: S3MatrixEventId
+}
+
+export interface S3HistoryClearance {
+  room_id: string
+  boundary_event_id: S3MatrixEventId | null
+}
+
+export interface S3RecoveryResult {
+  room_id: string
+  key_recovery: 'local_present' | 'restored_from_backup' | 'missing_recovery_key' | 'backup_unavailable'
+  ciphertext_status: 'present_decrypted' | 'present_undecryptable' | 'absent_or_redacted'
+  next_cursor: string | null
+}
+
+export interface S3SpaceInvite {
+  invite_id: string
+  created_at: string | null
+  expires_at: string
+  max_uses: number
+  used_count: number
+  status: 'active' | 'expired' | 'exhausted' | 'revoked'
+}
+
+export interface S3CreatedSpaceInvite {
+  invite_id: string
+  code: string
+  created_at: string
+  expires_at: string
+  max_uses: number
+}
+
+export interface S3SpaceMember {
+  mxid: string
+  membership_id: string
+  role: 'owner' | 'member'
+}
+
+export interface S3DepartureRoom {
+  matrix_room_id: string
+  binding_id: string
+  status: 'pending' | 'confirmed'
+}
+
+export interface S3SpaceDeparture {
+  space_id: string
+  departure_id: string
+  mxid: string
+  membership_id: string
+  rooms: readonly S3DepartureRoom[]
+}
+
+export type S3DepartureResult =
+  | { state: 'pending_commit'; space_id: string; membership_id: string }
+  | { state: 'revoked'; departure: S3SpaceDeparture }
+
+export interface S3Bridge extends S2Bridge {
+  listRooms(input: S3SessionInput<S3PageRequest>): Promise<S3Result<S3Page<S3Room>>>
+  listRoomMembers(input: S3SessionInput<S3PageRequest & { room_id: string }>): Promise<S3Result<S3Page<S3RoomMember>>>
+  listTimeline(input: S3SessionInput<S3PageRequest & { room_id: string }>): Promise<S3Result<S3Page<S3TimelineItem>>>
+  markReadPrivately(input: S3SessionInput<{ room_id: string; event_id: S3MatrixEventId }>): Promise<S3Result<S3PrivateUnread>>
+  getContactCard(input: S3SessionInput): Promise<S3Result<string>>
+  inspectContactCard(input: S3SessionInput<{ uri: string }>): Promise<S3Result<S3ContactCard>>
+  verifyContact(input: S3SessionInput<{ contact: S3ContactCard }>): Promise<S3Result<null>>
+  startDirectChat(input: S3SessionInput<{ mxid: string }>): Promise<S3Result<S3RoomInvite>>
+  createTemporaryRoom(input: S3SessionInput<{ name: string }>): Promise<S3Result<S3Room>>
+  createSpaceRoom(input: S3SessionInput<{ space_id: string; name: string }>): Promise<S3Result<S3Room>>
+  inviteToRoom(input: S3SessionInput<{ room_id: string; mxid: string }>): Promise<S3Result<S3RoomInvite>>
+  listRoomInvites(input: S3SessionInput<S3PageRequest>): Promise<S3Result<S3Page<S3RoomInvite>>>
+  acceptRoomInvite(input: S3SessionInput<{ room_id: string; invite_event_id: S3MatrixEventId }>): Promise<S3Result<Extract<S3Room, { membership: 'joined' }>>>
+  declineRoomInvite(input: S3SessionInput<{ room_id: string; invite_event_id: S3MatrixEventId }>): Promise<S3Result<null>>
+  revokeRoomInvite(input: S3SessionInput<{ room_id: string; mxid: string; invite_event_id: S3MatrixEventId }>): Promise<S3Result<null>>
+  leaveRoom(input: S3SessionInput<{ room_id: string; join_event_id: S3MatrixEventId }>): Promise<S3Result<null>>
+  removeRoomMember(input: S3SessionInput<{ room_id: string; mxid: string; join_event_id: S3MatrixEventId }>): Promise<S3Result<null>>
+  sendChatOperation(input: S3SessionInput<{ room_id: string; operation_id: string; action: S3ChatAction }>): Promise<S3Result<S3Operation>>
+  listChatOperations(input: S3SessionInput<S3PageRequest & { room_id: string }>): Promise<S3Result<S3Page<S3Operation>>>
+  retryChatOperation(input: S3SessionInput<{ operation_id: string }>): Promise<S3Result<S3Operation>>
+  cancelChatOperation(input: S3SessionInput<{ operation_id: string }>): Promise<S3Result<S3Operation>>
+  clearRoomHistory(input: S3SessionInput<{ room_id: string }>): Promise<S3Result<S3HistoryClearance>>
+  restoreRoomHistory(input: S3SessionInput<S3PageRequest & { room_id: string }>): Promise<S3Result<S3RecoveryResult>>
+  createS3SpaceInvite(input: S3SessionInput<{ space_id: string; options?: { max_uses?: number; ttl_seconds?: number } }>): Promise<S3Result<S3CreatedSpaceInvite>>
+  listSpaceInvites(input: S3SessionInput<{ space_id: string }>): Promise<S3Result<readonly S3SpaceInvite[]>>
+  revokeSpaceInvite(input: S3SessionInput<{ space_id: string; invite_id: string }>): Promise<S3Result<null>>
+  listSpaceMembers(input: S3SessionInput<{ space_id: string }>): Promise<S3Result<readonly S3SpaceMember[]>>
+  listSpaceRooms(input: S3SessionInput<{ space_id: string }>): Promise<S3Result<readonly S3SpaceRoom[]>>
+  unbindSpaceRoom(input: S3SessionInput<{ space_id: string; matrix_room_id: string; binding_id: string }>): Promise<S3Result<null>>
+  leaveSpace(input: S3SessionInput<{ space_id: string; membership_id: string }>): Promise<S3Result<S3DepartureResult>>
+  removeSpaceMember(input: S3SessionInput<{ space_id: string; mxid: string; membership_id: string }>): Promise<S3Result<S3DepartureResult>>
+  listSpaceDepartures(input: S3SessionInput): Promise<S3Result<readonly S3SpaceDeparture[]>>
+  confirmSpaceDeparture(input: S3SessionInput<{
+    space_id: string
+    departure_id: string
+    matrix_room_id: string
+    membership_id: string
+    binding_id: string
+  }>): Promise<S3Result<S3SpaceDeparture>>
 }
 
 export type Theme = 'system' | 'dark' | 'light'

@@ -146,16 +146,16 @@ func amendS2Operation(path string, operation, responses *yaml.Node) error {
 	}
 	switch path {
 	case "/v1/s2/revocations", "/v1/s2/revocations/sse", revocationsWebSocketPath:
-		parameters := lookup(operation, "parameters")
-		if parameters == nil {
-			return fmt.Errorf("missing generated cursor parameter for %s", path)
+		if err := requireQueryParameter(operation, "afterCursor"); err != nil {
+			return err
 		}
-		for _, parameter := range parameters.Content {
-			if name := lookup(parameter, "name"); name != nil && name.Value == "afterCursor" {
-				if err := appendField(parameter, "required", true); err != nil {
-					return err
-				}
-			}
+	case "/v1/s2/spaces/{spaceId}/rooms/{roomIdB64}":
+		return requireQueryParameter(operation, "bindingId")
+	case "/v1/s2/spaces/{spaceId}/members/{mxidB64}":
+		return requireQueryParameter(operation, "membershipId")
+	case "/v1/s2/spaces/{spaceId}/invites:create":
+		if required := lookup(lookup(operation, "requestBody"), "required"); required != nil {
+			required.Value = "false"
 		}
 	}
 	switch path {
@@ -185,6 +185,18 @@ func amendS2Operation(path string, operation, responses *yaml.Node) error {
 		return fmt.Errorf("missing generated stream response for %s", path)
 	}
 	return nil
+}
+
+func requireQueryParameter(operation *yaml.Node, name string) error {
+	if parameters := lookup(operation, "parameters"); parameters != nil {
+		for _, parameter := range parameters.Content {
+			if key, location := lookup(parameter, "name"), lookup(parameter, "in"); key != nil &&
+				key.Value == name && location != nil && location.Value == "query" {
+				return appendField(parameter, "required", true)
+			}
+		}
+	}
+	return fmt.Errorf("missing generated query parameter %s", name)
 }
 
 func addProtoJSONMedia(media *yaml.Node) {
