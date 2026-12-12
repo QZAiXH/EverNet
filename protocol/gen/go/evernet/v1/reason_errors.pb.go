@@ -334,3 +334,15 @@ func IsReasonRevocationNotCaughtUp(err error) bool {
 func ErrorReasonRevocationNotCaughtUp(format string, args ...interface{}) *errors.Error {
 	return errors.New(503, Reason_REASON_REVOCATION_NOT_CAUGHT_UP.String(), fmt.Sprintf(format, args...))
 }
+
+func IsReasonSpaceMembershipRevoked(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_SPACE_MEMBERSHIP_REVOKED.String() && e.Code == 410
+}
+
+func ErrorReasonSpaceMembershipRevoked(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_SPACE_MEMBERSHIP_REVOKED.String(), fmt.Sprintf(format, args...))
+}

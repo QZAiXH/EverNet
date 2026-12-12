@@ -36,6 +36,7 @@ enum Reason {
   REASON_PERMIT_REVOKED = 24 [(errors.code) = 410];
   REASON_REVOCATION_CURSOR_INVALID = 25 [(errors.code) = 400];
   REASON_REVOCATION_NOT_CAUGHT_UP = 26 [(errors.code) = 503];
+  REASON_SPACE_MEMBERSHIP_REVOKED = 27 [(errors.code) = 410];
 }
 
 // ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.

@@ -1,0 +1,312 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+
+// HTTP-only space administration. Every operation requires the EverNet-S2
+// device signature and a refreshed Matrix master key.
+service S3SpaceService {
+  // Space owner. Creates a revocable code that is returned once. Redeem through S2 JoinSpace.
+  rpc CreateS3SpaceInvite(CreateS3SpaceInviteRequest) returns (CreateS3SpaceInviteResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces/{space_id}/invites:create"
+      body: "options"
+    };
+  }
+
+  // Space owner. Lists both generations of space invites, with usage and status.
+  rpc ListSpaceInvites(ListSpaceInvitesRequest) returns (ListSpaceInvitesResponse) {
+    option (google.api.http) = {get: "/v1/s2/spaces/{space_id}/invites"};
+  }
+
+  // Space owner. Revokes the identified invite idempotently within the space.
+  rpc RevokeSpaceInvite(RevokeSpaceInviteRequest) returns (RevokeSpaceInviteResponse) {
+    option (google.api.http) = {delete: "/v1/s2/spaces/{space_id}/invites/{invite_id}"};
+  }
+
+  // Space member. Lists current members and their membership generations.
+  rpc ListSpaceMembers(ListSpaceMembersRequest) returns (ListSpaceMembersResponse) {
+    option (google.api.http) = {get: "/v1/s2/spaces/{space_id}/members"};
+  }
+
+  // Space member. Lists currently bound Matrix rooms and their admission state.
+  rpc ListSpaceRooms(ListSpaceRoomsRequest) returns (ListSpaceRoomsResponse) {
+    option (google.api.http) = {get: "/v1/s2/spaces/{space_id}/rooms"};
+  }
+
+  // Space owner. Issues an expiring, single-use credential bound to the caller and this space.
+  rpc PrepareSpaceRoom(PrepareSpaceRoomRequest) returns (PrepareSpaceRoomResponse) {
+    option (google.api.http) = {post: "/v1/s2/spaces/{space_id}/rooms:prepare"};
+  }
+
+  // Space owner. Consumes the credential and verifies the entrance proof of a new
+  // private, invite-only, non-federated encrypted room with joined history. The
+  // owner must be the sole creator and initial member with invite and kick rights.
+  // Retrying the same binding returns the original result.
+  rpc BindSpaceRoom(BindSpaceRoomRequest) returns (BindSpaceRoomResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces/{space_id}/rooms"
+      body: "binding"
+    };
+  }
+
+  // Space owner. Unbinds the matching generation only once all other members,
+  // pending invites and unresolved departures are absent.
+  rpc UnbindSpaceRoom(UnbindSpaceRoomRequest) returns (UnbindSpaceRoomResponse) {
+    option (google.api.http) = {delete: "/v1/s2/spaces/{space_id}/rooms/{room_id_b64}"};
+  }
+
+  // Departing member. Revokes space authorizations and records room work atomically.
+  // Owners cannot leave. Retrying the same membership generation returns its departure.
+  rpc LeaveSpace(LeaveSpaceRequest) returns (LeaveSpaceResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces/{space_id}:leave"
+      body: "membership"
+    };
+  }
+
+  // Space owner. Departs another member's specified generation, using the same
+  // atomic revocation and durable room work as self-departure.
+  rpc RemoveSpaceMember(RemoveSpaceMemberRequest) returns (RemoveSpaceMemberResponse) {
+    option (google.api.http) = {delete: "/v1/s2/spaces/{space_id}/members/{mxid_b64}"};
+  }
+
+  // Departing account or space owner. Finds the caller's own unresolved departures
+  // across spaces and unresolved departures in spaces they own.
+  rpc ListSpaceDepartures(ListSpaceDeparturesRequest) returns (ListSpaceDeparturesResponse) {
+    option (google.api.http) = {get: "/v1/s2/spaceDepartures"};
+  }
+
+  // Departing account or space owner. Verifies one room receipt against the
+  // recorded generations and idempotently confirms that room, even after departure.
+  rpc ConfirmSpaceDeparture(ConfirmSpaceDepartureRequest) returns (ConfirmSpaceDepartureResponse) {
+    option (google.api.http) = {
+      post: "/v1/s2/spaces/{space_id}/departures/{departure_id}:confirm"
+      body: "confirmation"
+    };
+  }
+}
+
+message CreateS3SpaceInviteRequest {
+  string space_id = 1;
+  S3SpaceInviteOptions options = 2;
+}
+
+message S3SpaceInviteOptions {
+  // Omitted means one use. Explicit zero is invalid.
+  optional uint32 max_uses = 1 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 1}}];
+  // Omitted means seven days. Explicit zero is invalid.
+  optional uint32 ttl_seconds = 2 [(openapi.v3.property) = {minimum: 600 maximum: 2592000 default: {number: 604800}}];
+}
+
+message CreateS3SpaceInviteResponse {
+  // Immutable space invite ID for listing and revocation.
+  string invite_id = 1;
+  // Secret code returned only at creation. Pass it in the S2 JoinSpace body.
+  string code = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp expires_at = 4;
+  uint32 max_uses = 5;
+}
+
+enum S3SpaceInviteStatus {
+  S3_SPACE_INVITE_STATUS_UNSPECIFIED = 0;
+  S3_SPACE_INVITE_STATUS_ACTIVE = 1;
+  S3_SPACE_INVITE_STATUS_EXPIRED = 2;
+  S3_SPACE_INVITE_STATUS_EXHAUSTED = 3;
+  S3_SPACE_INVITE_STATUS_REVOKED = 4;
+}
+
+message S3SpaceInvite {
+  string invite_id = 1;
+  // Absent if the original creation time of a migrated invite is unknown.
+  google.protobuf.Timestamp created_at = 2;
+  google.protobuf.Timestamp expires_at = 3;
+  uint32 max_uses = 4;
+  uint32 used_count = 5;
+  S3SpaceInviteStatus status = 6 [(openapi.v3.property) = {
+    type: "string"
+    enum: [{yaml: "S3_SPACE_INVITE_STATUS_ACTIVE"}, {yaml: "S3_SPACE_INVITE_STATUS_EXPIRED"}, {yaml: "S3_SPACE_INVITE_STATUS_EXHAUSTED"}, {yaml: "S3_SPACE_INVITE_STATUS_REVOKED"}]
+  }];
+}
+
+message ListSpaceInvitesRequest {
+  string space_id = 1;
+}
+
+message ListSpaceInvitesResponse {
+  repeated S3SpaceInvite invites = 1;
+}
+
+message RevokeSpaceInviteRequest {
+  string space_id = 1;
+  string invite_id = 2;
+}
+
+message RevokeSpaceInviteResponse {}
+
+enum S3SpaceMemberRole {
+  S3_SPACE_MEMBER_ROLE_UNSPECIFIED = 0;
+  S3_SPACE_MEMBER_ROLE_OWNER = 1;
+  S3_SPACE_MEMBER_ROLE_MEMBER = 2;
+}
+
+message S3SpaceMember {
+  string mxid = 1;
+  S3SpaceMemberRole role = 2 [(openapi.v3.property) = {
+    type: "string"
+    enum: [{yaml: "S3_SPACE_MEMBER_ROLE_OWNER"}, {yaml: "S3_SPACE_MEMBER_ROLE_MEMBER"}]
+  }];
+  // Opaque ID of the current membership. Rejoining yields a new ID.
+  string membership_id = 3;
+}
+
+message ListSpaceMembersRequest {
+  string space_id = 1;
+}
+
+message ListSpaceMembersResponse {
+  repeated S3SpaceMember members = 1;
+}
+
+message S3SpaceRoom {
+  string matrix_room_id = 1;
+  string name = 2;
+  string creator_mxid = 3;
+  // Opaque ID of the current binding. Used for unbinding and departure receipts.
+  string binding_id = 4;
+  // Canonical unsigned decimal generation for message and key-share admission.
+  string send_generation = 5;
+  // Frozen rooms reject new messages and key shares while departures are pending.
+  bool frozen = 6;
+}
+
+message ListSpaceRoomsRequest {
+  string space_id = 1;
+}
+
+message ListSpaceRoomsResponse {
+  repeated S3SpaceRoom rooms = 1;
+}
+
+message PrepareSpaceRoomRequest {
+  string space_id = 1;
+}
+
+message PrepareSpaceRoomResponse {
+  // Opaque secret passed to the controlled Matrix createRoom entry point.
+  string room_creation_credential = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message SpaceRoomBinding {
+  option (openapi.v3.schema) = {
+    required: ["matrixRoomId", "roomCreationCredential", "creationReceipt"]
+  };
+  string matrix_room_id = 1 [(openapi.v3.property) = {min_length: 1}];
+  string room_creation_credential = 2 [(openapi.v3.property) = {min_length: 1 write_only: true}];
+  // Opaque entrance proof binding the credential, authenticated owner, space,
+  // actual room ID and verified createRoom request.
+  string creation_receipt = 3 [(openapi.v3.property) = {min_length: 1 write_only: true}];
+}
+
+message BindSpaceRoomRequest {
+  string space_id = 1;
+  SpaceRoomBinding binding = 2;
+}
+
+message BindSpaceRoomResponse {
+  S3SpaceRoom room = 1;
+}
+
+message UnbindSpaceRoomRequest {
+  string space_id = 1;
+  // Nonempty, unpadded Base64url of the UTF-8 Matrix room ID.
+  string room_id_b64 = 2;
+  // Required query parameter for the binding being removed.
+  string binding_id = 3 [json_name = "bindingId", (openapi.v3.property) = {min_length: 1}];
+}
+
+message UnbindSpaceRoomResponse {}
+
+enum SpaceDepartureRoomStatus {
+  SPACE_DEPARTURE_ROOM_STATUS_UNSPECIFIED = 0;
+  SPACE_DEPARTURE_ROOM_STATUS_PENDING = 1;
+  SPACE_DEPARTURE_ROOM_STATUS_CONFIRMED = 2;
+}
+
+message SpaceDepartureRoom {
+  string matrix_room_id = 1;
+  string binding_id = 2;
+  SpaceDepartureRoomStatus status = 3 [(openapi.v3.property) = {
+    type: "string"
+    enum: [{yaml: "SPACE_DEPARTURE_ROOM_STATUS_PENDING"}, {yaml: "SPACE_DEPARTURE_ROOM_STATUS_CONFIRMED"}]
+  }];
+}
+
+message SpaceDeparture {
+  string departure_id = 1;
+  string space_id = 2;
+  string mxid = 3;
+  string membership_id = 4;
+  repeated SpaceDepartureRoom rooms = 5;
+}
+
+message SpaceMembershipTarget {
+  option (openapi.v3.schema) = {required: ["membershipId"]};
+  string membership_id = 1 [(openapi.v3.property) = {min_length: 1}];
+}
+
+message LeaveSpaceRequest {
+  string space_id = 1;
+  SpaceMembershipTarget membership = 2;
+}
+
+message LeaveSpaceResponse {
+  SpaceDeparture departure = 1;
+}
+
+message RemoveSpaceMemberRequest {
+  string space_id = 1;
+  // Nonempty, unpadded Base64url of the UTF-8 target Matrix user ID.
+  string mxid_b64 = 2;
+  // Required query parameter for the target's current membership generation.
+  string membership_id = 3 [json_name = "membershipId", (openapi.v3.property) = {min_length: 1}];
+}
+
+message RemoveSpaceMemberResponse {
+  SpaceDeparture departure = 1;
+}
+
+message ListSpaceDeparturesRequest {}
+
+message ListSpaceDeparturesResponse {
+  repeated SpaceDeparture departures = 1;
+}
+
+message SpaceDepartureConfirmation {
+  option (openapi.v3.schema) = {
+    required: ["matrixRoomId", "bindingId", "membershipId", "receipt"]
+  };
+  string matrix_room_id = 1 [(openapi.v3.property) = {min_length: 1}];
+  string binding_id = 2 [(openapi.v3.property) = {min_length: 1}];
+  string membership_id = 3 [(openapi.v3.property) = {min_length: 1}];
+  // Opaque entrance proof binding the departure, target, room and generations.
+  // It proves the target is neither joined nor invited in that room.
+  string receipt = 4 [(openapi.v3.property) = {min_length: 1 write_only: true}];
+}
+
+message ConfirmSpaceDepartureRequest {
+  string space_id = 1;
+  string departure_id = 2;
+  SpaceDepartureConfirmation confirmation = 3;
+}
+
+message ConfirmSpaceDepartureResponse {
+  SpaceDeparture departure = 1;
+}

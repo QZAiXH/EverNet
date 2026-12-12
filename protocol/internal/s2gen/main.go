@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -21,6 +22,9 @@ const generatedWSResponse = `export interface WatchRevocationsWebSocketResponse 
 const wireWSResponse = `export type WatchRevocationsWebSocketResponse =
   | { batch: RevocationBatch; error?: never }
   | { batch?: never; error: ErrorResponse };`
+
+var s3ClientPath = regexp.MustCompile(`pattern := ("/v1/s2/[^"\n]*\{[^"\n]*")\n\tpath := http\.BuildPath\(pattern, in, http\.WithQueryParams\(\)`)
+var s3ClientReply = regexp.MustCompile(`\n\tvar out (\w+Response)\n`)
 
 func main() {
 	if err := generate(os.Args[1:]); err != nil {
@@ -87,6 +91,8 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 		}
 	case "evernet/v1/s2_control_plane.ts":
 		substitutions = [][2]string{{generatedWSResponse, wireWSResponse}}
+	case "evernet/v1/s3_space_http.pb.go":
+		return amendS3SpaceHTTP(file)
 	default:
 		return nil
 	}
@@ -99,5 +105,39 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 		content = strings.Replace(content, before, after, 1)
 	}
 	file.Content = proto.String(content)
+	return nil
+}
+
+func amendS3SpaceHTTP(file *pluginpb.CodeGeneratorResponse_File) error {
+	content := file.GetContent()
+	jsonNames := strings.NewReplacer(
+		"{space_id}", "{spaceId}", "{invite_id}", "{inviteId}",
+		"{room_id_b64}", "{roomIdB64}", "{mxid_b64}", "{mxidB64}",
+		"{departure_id}", "{departureId}",
+	)
+	paths := s3ClientPath.FindAllStringSubmatch(content, -1)
+	replies := s3ClientReply.FindAllStringSubmatch(content, -1)
+	const inviteBodyBinding = "ctx.Bind(&in.Options)"
+	const inviteClientBody = `c.cc.Invoke(ctx, "POST", path, in.Options, &out, opts...)`
+	if len(paths) != 11 || len(replies) != 12 || strings.Count(content, "ctx.BindQuery(&in)") != 12 ||
+		strings.Count(content, "http.SetOperation(ctx, OperationS3SpaceService") != 12 ||
+		strings.Count(content, inviteBodyBinding) != 1 || strings.Count(content, inviteClientBody) != 1 {
+		return fmt.Errorf("%s: unexpected S3 HTTP paths or handler bindings", file.GetName())
+	}
+	for _, path := range paths {
+		content = strings.Replace(content, path[0], strings.Replace(path[0],
+			"BuildPath(pattern,", "BuildPath("+jsonNames.Replace(path[1])+",", 1), 1)
+	}
+	content = strings.Replace(content, inviteBodyBinding, "bindS3SpaceInviteOptions(ctx, &in.Options)", 1)
+	content = strings.Replace(content, inviteClientBody, `c.cc.Invoke(ctx, "POST", path, s3InviteOptionsOrEmpty(in.GetOptions()), &out, opts...)`, 1)
+	content = strings.ReplaceAll(content, "ctx.BindQuery(&in)", "bindS3SpaceQuery(ctx, &in)")
+	content = strings.ReplaceAll(content, "\t\thttp.SetOperation(ctx, OperationS3SpaceService",
+		"\t\tif err := validateS3SpaceRequest(&in); err != nil {\n\t\t\treturn err\n\t\t}\n\t\thttp.SetOperation(ctx, OperationS3SpaceService")
+	var generated strings.Builder
+	generated.WriteString(content)
+	for _, reply := range replies {
+		fmt.Fprintf(&generated, "\nfunc (m *%s) UnmarshalJSON(data []byte) error {\n\treturn unmarshalHTTPJSON.Unmarshal(data, m)\n}\n", reply[1])
+	}
+	file.Content = proto.String(generated.String())
 	return nil
 }

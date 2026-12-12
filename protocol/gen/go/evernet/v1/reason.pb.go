@@ -52,6 +52,7 @@ const (
 	Reason_REASON_PERMIT_REVOKED                  Reason = 24
 	Reason_REASON_REVOCATION_CURSOR_INVALID       Reason = 25
 	Reason_REASON_REVOCATION_NOT_CAUGHT_UP        Reason = 26
+	Reason_REASON_SPACE_MEMBERSHIP_REVOKED        Reason = 27
 )
 
 // Enum value maps for Reason.
@@ -84,6 +85,7 @@ var (
 		24: "REASON_PERMIT_REVOKED",
 		25: "REASON_REVOCATION_CURSOR_INVALID",
 		26: "REASON_REVOCATION_NOT_CAUGHT_UP",
+		27: "REASON_SPACE_MEMBERSHIP_REVOKED",
 	}
 	Reason_value = map[string]int32{
 		"REASON_UNSPECIFIED":                     0,
@@ -113,6 +115,7 @@ var (
 		"REASON_PERMIT_REVOKED":                  24,
 		"REASON_REVOCATION_CURSOR_INVALID":       25,
 		"REASON_REVOCATION_NOT_CAUGHT_UP":        26,
+		"REASON_SPACE_MEMBERSHIP_REVOKED":        27,
 	}
 )
 
@@ -225,7 +228,7 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2'.evernet.v1.ErrorResponse.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xe0\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x8b\b\n" +
 	"\x06Reason\x12\x16\n" +
 	"\x12REASON_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x16REASON_INVALID_REQUEST\x10\x01\x1a\x04\xa8E\x90\x03\x12\x19\n" +
@@ -254,7 +257,8 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\x15REASON_PERMIT_EXPIRED\x10\x17\x1a\x04\xa8E\x9a\x03\x12\x1f\n" +
 	"\x15REASON_PERMIT_REVOKED\x10\x18\x1a\x04\xa8E\x9a\x03\x12*\n" +
 	" REASON_REVOCATION_CURSOR_INVALID\x10\x19\x1a\x04\xa8E\x90\x03\x12)\n" +
-	"\x1fREASON_REVOCATION_NOT_CAUGHT_UP\x10\x1a\x1a\x04\xa8E\xf7\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	"\x1fREASON_REVOCATION_NOT_CAUGHT_UP\x10\x1a\x1a\x04\xa8E\xf7\x03\x12)\n" +
+	"\x1fREASON_SPACE_MEMBERSHIP_REVOKED\x10\x1b\x1a\x04\xa8E\x9a\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_reason_proto_rawDescOnce sync.Once

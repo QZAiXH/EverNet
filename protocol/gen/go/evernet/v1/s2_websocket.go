@@ -89,8 +89,13 @@ func validWebSocketCursor(cursor string) bool {
 
 func publicWebSocketError(err error) *kerrors.Error {
 	failure := kerrors.FromError(err)
-	if Reason_value[failure.Reason] == 0 {
+	reason := Reason(Reason_value[failure.Reason])
+	if reason == Reason_REASON_UNSPECIFIED {
 		return ErrorReasonInternal("revocation stream failed")
+	}
+	if legacy := LegacyRevocationReason(reason); legacy != reason {
+		failure = kerrors.Clone(failure)
+		failure.Reason = legacy.String()
 	}
 	return failure
 }

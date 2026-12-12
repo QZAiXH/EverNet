@@ -688,6 +688,35 @@ paths:
                     description: Control plane error
             security:
                 - S2DeviceSignature: []
+    /v1/s2/spaceDepartures:
+        get:
+            tags:
+                - S3SpaceService
+            description: |-
+                Departing account or space owner. Finds the caller's own unresolved departures
+                 across spaces and unresolved departures in spaces they own.
+            operationId: S3SpaceService_ListSpaceDepartures
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceDeparturesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceDeparturesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
     /v1/s2/spaces:
         get:
             tags:
@@ -748,7 +777,88 @@ paths:
                     description: Control plane error
             security:
                 - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/departures/{departureId}:confirm:
+        post:
+            tags:
+                - S3SpaceService
+            description: |-
+                Departing account or space owner. Verifies one room receipt against the
+                 recorded generations and idempotently confirms that room, even after departure.
+            operationId: S3SpaceService_ConfirmSpaceDeparture
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: departureId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/SpaceDepartureConfirmation'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/SpaceDepartureConfirmation'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ConfirmSpaceDepartureResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ConfirmSpaceDepartureResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
     /v1/s2/spaces/{spaceId}/invites:
+        get:
+            tags:
+                - S3SpaceService
+            description: Space owner. Lists both generations of space invites, with usage and status.
+            operationId: S3SpaceService_ListSpaceInvites
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceInvitesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceInvitesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
         post:
             tags:
                 - S2ControlPlaneService
@@ -778,6 +888,368 @@ paths:
                         application/protojson:
                             schema:
                                 $ref: '#/components/schemas/CreateSpaceInviteResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/invites/{inviteId}:
+        delete:
+            tags:
+                - S3SpaceService
+            description: Space owner. Revokes the identified invite idempotently within the space.
+            operationId: S3SpaceService_RevokeSpaceInvite
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: inviteId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeSpaceInviteResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeSpaceInviteResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/invites:create:
+        post:
+            tags:
+                - S3SpaceService
+            description: Space owner. Creates a revocable code that is returned once. Redeem through S2 JoinSpace.
+            operationId: S3SpaceService_CreateS3SpaceInvite
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/S3SpaceInviteOptions'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/S3SpaceInviteOptions'
+                required: false
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateS3SpaceInviteResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateS3SpaceInviteResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/members:
+        get:
+            tags:
+                - S3SpaceService
+            description: Space member. Lists current members and their membership generations.
+            operationId: S3SpaceService_ListSpaceMembers
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceMembersResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceMembersResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/members/{mxidB64}:
+        delete:
+            tags:
+                - S3SpaceService
+            description: |-
+                Space owner. Departs another member's specified generation, using the same
+                 atomic revocation and durable room work as self-departure.
+            operationId: S3SpaceService_RemoveSpaceMember
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: mxidB64
+                  in: path
+                  description: Nonempty, unpadded Base64url of the UTF-8 target Matrix user ID.
+                  required: true
+                  schema:
+                    type: string
+                - name: membershipId
+                  in: query
+                  description: Required query parameter for the target's current membership generation.
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RemoveSpaceMemberResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RemoveSpaceMemberResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/rooms:
+        get:
+            tags:
+                - S3SpaceService
+            description: Space member. Lists currently bound Matrix rooms and their admission state.
+            operationId: S3SpaceService_ListSpaceRooms
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceRoomsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceRoomsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+        post:
+            tags:
+                - S3SpaceService
+            description: |-
+                Space owner. Consumes the credential and verifies the entrance proof of a new
+                 private, invite-only, non-federated encrypted room with joined history. The
+                 owner must be the sole creator and initial member with invite and kick rights.
+                 Retrying the same binding returns the original result.
+            operationId: S3SpaceService_BindSpaceRoom
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/SpaceRoomBinding'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/SpaceRoomBinding'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/BindSpaceRoomResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/BindSpaceRoomResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/rooms/{roomIdB64}:
+        delete:
+            tags:
+                - S3SpaceService
+            description: |-
+                Space owner. Unbinds the matching generation only once all other members,
+                 pending invites and unresolved departures are absent.
+            operationId: S3SpaceService_UnbindSpaceRoom
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: roomIdB64
+                  in: path
+                  description: Nonempty, unpadded Base64url of the UTF-8 Matrix room ID.
+                  required: true
+                  schema:
+                    type: string
+                - name: bindingId
+                  in: query
+                  description: Required query parameter for the binding being removed.
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/UnbindSpaceRoomResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/UnbindSpaceRoomResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}/rooms:prepare:
+        post:
+            tags:
+                - S3SpaceService
+            description: Space owner. Issues an expiring, single-use credential bound to the caller and this space.
+            operationId: S3SpaceService_PrepareSpaceRoom
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/PrepareSpaceRoomResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/PrepareSpaceRoomResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s2/spaces/{spaceId}:leave:
+        post:
+            tags:
+                - S3SpaceService
+            description: |-
+                Departing member. Revokes space authorizations and records room work atomically.
+                 Owners cannot leave. Retrying the same membership generation returns its departure.
+            operationId: S3SpaceService_LeaveSpace
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/SpaceMembershipTarget'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/SpaceMembershipTarget'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/LeaveSpaceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/LeaveSpaceResponse'
                 default:
                     content:
                         application/json:
@@ -846,9 +1318,19 @@ components:
             properties:
                 grant:
                     $ref: '#/components/schemas/Grant'
+        BindSpaceRoomResponse:
+            type: object
+            properties:
+                room:
+                    $ref: '#/components/schemas/S3SpaceRoom'
         CloseServiceResponse:
             type: object
             properties: {}
+        ConfirmSpaceDepartureResponse:
+            type: object
+            properties:
+                departure:
+                    $ref: '#/components/schemas/SpaceDeparture'
         CreateRegistrationChallengeRequest:
             type: object
             properties:
@@ -864,6 +1346,24 @@ components:
             properties:
                 challenge:
                     $ref: '#/components/schemas/RegistrationChallenge'
+        CreateS3SpaceInviteResponse:
+            type: object
+            properties:
+                inviteId:
+                    type: string
+                    description: Immutable space invite ID for listing and revocation.
+                code:
+                    type: string
+                    description: Secret code returned only at creation. Pass it in the S2 JoinSpace body.
+                createdAt:
+                    type: string
+                    format: date-time
+                expiresAt:
+                    type: string
+                    format: date-time
+                maxUses:
+                    type: integer
+                    format: uint32
         CreateSourceResponse:
             type: object
             properties:
@@ -1023,6 +1523,11 @@ components:
             properties:
                 space:
                     $ref: '#/components/schemas/Space'
+        LeaveSpaceResponse:
+            type: object
+            properties:
+                departure:
+                    $ref: '#/components/schemas/SpaceDeparture'
         ListGrantsResponse:
             type: object
             properties:
@@ -1042,6 +1547,34 @@ components:
                     type: array
                     items:
                         $ref: '#/components/schemas/ServiceListing'
+        ListSpaceDeparturesResponse:
+            type: object
+            properties:
+                departures:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/SpaceDeparture'
+        ListSpaceInvitesResponse:
+            type: object
+            properties:
+                invites:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S3SpaceInvite'
+        ListSpaceMembersResponse:
+            type: object
+            properties:
+                members:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S3SpaceMember'
+        ListSpaceRoomsResponse:
+            type: object
+            properties:
+                rooms:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S3SpaceRoom'
         ListSpacesResponse:
             type: object
             properties:
@@ -1060,6 +1593,15 @@ components:
                 publicKey:
                     type: string
                     description: Unpadded Base64url of the raw 32-byte Ed25519 public key.
+        PrepareSpaceRoomResponse:
+            type: object
+            properties:
+                roomCreationCredential:
+                    type: string
+                    description: Opaque secret passed to the controlled Matrix createRoom entry point.
+                expiresAt:
+                    type: string
+                    format: date-time
         PublishServiceRequest:
             type: object
             properties:
@@ -1132,6 +1674,11 @@ components:
                     type: string
                 devicePub:
                     type: string
+        RemoveSpaceMemberResponse:
+            type: object
+            properties:
+                departure:
+                    $ref: '#/components/schemas/SpaceDeparture'
         RequestGrantRequest:
             type: object
             properties:
@@ -1180,6 +1727,84 @@ components:
         RevokeSourceResponse:
             type: object
             properties: {}
+        RevokeSpaceInviteResponse:
+            type: object
+            properties: {}
+        S3SpaceInvite:
+            type: object
+            properties:
+                inviteId:
+                    type: string
+                createdAt:
+                    type: string
+                    description: Absent if the original creation time of a migrated invite is unknown.
+                    format: date-time
+                expiresAt:
+                    type: string
+                    format: date-time
+                maxUses:
+                    type: integer
+                    format: uint32
+                usedCount:
+                    type: integer
+                    format: uint32
+                status:
+                    enum:
+                        - S3_SPACE_INVITE_STATUS_ACTIVE
+                        - S3_SPACE_INVITE_STATUS_EXPIRED
+                        - S3_SPACE_INVITE_STATUS_EXHAUSTED
+                        - S3_SPACE_INVITE_STATUS_REVOKED
+                    type: string
+                    format: enum
+        S3SpaceInviteOptions:
+            type: object
+            properties:
+                maxUses:
+                    maximum: !!float 100
+                    minimum: !!float 1
+                    type: integer
+                    default: !!float 1
+                    description: Omitted means one use. Explicit zero is invalid.
+                    format: uint32
+                ttlSeconds:
+                    maximum: 2.592e+06
+                    minimum: !!float 600
+                    type: integer
+                    default: !!float 604800
+                    description: Omitted means seven days. Explicit zero is invalid.
+                    format: uint32
+        S3SpaceMember:
+            type: object
+            properties:
+                mxid:
+                    type: string
+                role:
+                    enum:
+                        - S3_SPACE_MEMBER_ROLE_OWNER
+                        - S3_SPACE_MEMBER_ROLE_MEMBER
+                    type: string
+                    format: enum
+                membershipId:
+                    type: string
+                    description: Opaque ID of the current membership. Rejoining yields a new ID.
+        S3SpaceRoom:
+            type: object
+            properties:
+                matrixRoomId:
+                    type: string
+                name:
+                    type: string
+                creatorMxid:
+                    type: string
+                bindingId:
+                    type: string
+                    description: Opaque ID of the current binding. Used for unbinding and departure receipts.
+                sendGeneration:
+                    type: string
+                    description: Canonical unsigned decimal generation for message and key-share admission.
+                frozen:
+                    type: boolean
+                    description: Frozen rooms reject new messages and key shares while departures are pending.
         Service:
             type: object
             properties:
@@ -1244,6 +1869,58 @@ components:
                 matrixSpaceRef:
                     type: string
                     description: May be absent in S2.
+        SpaceDeparture:
+            type: object
+            properties:
+                departureId:
+                    type: string
+                spaceId:
+                    type: string
+                mxid:
+                    type: string
+                membershipId:
+                    type: string
+                rooms:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/SpaceDepartureRoom'
+        SpaceDepartureConfirmation:
+            required:
+                - matrixRoomId
+                - bindingId
+                - membershipId
+                - receipt
+            type: object
+            properties:
+                matrixRoomId:
+                    minLength: 1
+                    type: string
+                bindingId:
+                    minLength: 1
+                    type: string
+                membershipId:
+                    minLength: 1
+                    type: string
+                receipt:
+                    writeOnly: true
+                    minLength: 1
+                    type: string
+                    description: |-
+                        Opaque entrance proof binding the departure, target, room and generations.
+                         It proves the target is neither joined nor invited in that room.
+        SpaceDepartureRoom:
+            type: object
+            properties:
+                matrixRoomId:
+                    type: string
+                bindingId:
+                    type: string
+                status:
+                    enum:
+                        - SPACE_DEPARTURE_ROOM_STATUS_PENDING
+                        - SPACE_DEPARTURE_ROOM_STATUS_CONFIRMED
+                    type: string
+                    format: enum
         SpaceInviteOptions:
             type: object
             properties:
@@ -1259,6 +1936,38 @@ components:
                     type: integer
                     description: 1 to 3600 seconds. Omitted means 600 seconds.
                     format: uint32
+        SpaceMembershipTarget:
+            required:
+                - membershipId
+            type: object
+            properties:
+                membershipId:
+                    minLength: 1
+                    type: string
+        SpaceRoomBinding:
+            required:
+                - matrixRoomId
+                - roomCreationCredential
+                - creationReceipt
+            type: object
+            properties:
+                matrixRoomId:
+                    minLength: 1
+                    type: string
+                roomCreationCredential:
+                    writeOnly: true
+                    minLength: 1
+                    type: string
+                creationReceipt:
+                    writeOnly: true
+                    minLength: 1
+                    type: string
+                    description: |-
+                        Opaque entrance proof binding the credential, authenticated owner, space,
+                         actual room ID and verified createRoom request.
+        UnbindSpaceRoomResponse:
+            type: object
+            properties: {}
         WatchRevocationsResponse:
             type: object
             properties:
@@ -1295,3 +2004,7 @@ tags:
          except for key discovery and the two registration calls. See protocol/README.md.
     - name: S2RevocationService
       description: Both streams deliver the same batches and cursor semantics as ListRevocations.
+    - name: S3SpaceService
+      description: |-
+        HTTP-only space administration. Every operation requires the EverNet-S2
+         device signature and a refreshed Matrix master key.

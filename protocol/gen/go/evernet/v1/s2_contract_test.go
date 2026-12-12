@@ -23,6 +23,7 @@ import (
 	kerrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 )
@@ -457,10 +458,11 @@ func TestS2GeneratedClientPathBindings(t *testing.T) {
 	ctx := t.Context()
 	deviceID := base64.RawURLEncoding.EncodeToString([]byte(specialDeviceID))
 	maxUses, ttlSeconds := uint32(2), uint32(60)
-	for _, test := range []struct {
+	type bindingTest struct {
 		name, method, target, body string
 		call                       func(v1.S2ControlPlaneServiceHTTPClient) error
-	}{
+	}
+	tests := []bindingTest{
 		{
 			name: "approve grant", method: http.MethodPost, target: "/v1/s2/grants/grant-1:approve",
 			body: `{"hardExp":"2027-01-15T08:00:00Z"}`,
@@ -507,6 +509,14 @@ func TestS2GeneratedClientPathBindings(t *testing.T) {
 			},
 		},
 		{
+			name: "join space", method: http.MethodPost, target: "/v1/s2/spaces:join",
+			body: `{"code":"test-code"}`,
+			call: func(client v1.S2ControlPlaneServiceHTTPClient) error {
+				_, err := client.JoinSpace(ctx, &v1.JoinSpaceRequest{Code: "test-code"})
+				return err
+			},
+		},
+		{
 			name: "revoke device", method: http.MethodDelete, target: "/v1/s2/devices/" + deviceID,
 			call: func(client v1.S2ControlPlaneServiceHTTPClient) error {
 				_, err := client.RevokeDevice(ctx, &v1.RevokeDeviceRequest{DeviceIdB64: deviceID})
@@ -527,7 +537,34 @@ func TestS2GeneratedClientPathBindings(t *testing.T) {
 				return err
 			},
 		},
+	}
+	for _, invite := range []struct {
+		name, body string
+		options    *v1.SpaceInviteOptions
+	}{
+		{"default invite options", `{}`, nil},
+		{"minimum invite options", `{"maxUses":1,"ttlSeconds":1}`, &v1.SpaceInviteOptions{
+			MaxUses: proto.Uint32(1), TtlSeconds: proto.Uint32(1),
+		}},
+		{"maximum invite options", `{"maxUses":100,"ttlSeconds":3600}`, &v1.SpaceInviteOptions{
+			MaxUses: proto.Uint32(100), TtlSeconds: proto.Uint32(3600),
+		}},
+		{"explicit zero invite options", `{"maxUses":0,"ttlSeconds":0}`, &v1.SpaceInviteOptions{
+			MaxUses: proto.Uint32(0), TtlSeconds: proto.Uint32(0),
+		}},
+		{"invite options above maximum", `{"maxUses":101,"ttlSeconds":3601}`, &v1.SpaceInviteOptions{
+			MaxUses: proto.Uint32(101), TtlSeconds: proto.Uint32(3601),
+		}},
 	} {
+		tests = append(tests, bindingTest{
+			name: invite.name, method: http.MethodPost, target: "/v1/s2/spaces/space-1/invites", body: invite.body,
+			call: func(client v1.S2ControlPlaneServiceHTTPClient) error {
+				_, err := client.CreateSpaceInvite(ctx, &v1.CreateSpaceInviteRequest{SpaceId: "space-1", Options: invite.options})
+				return err
+			},
+		})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			requestCount := 0
 			transport := s2RoundTripper(func(request *http.Request) (*http.Response, error) {
