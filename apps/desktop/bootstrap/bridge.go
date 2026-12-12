@@ -41,6 +41,11 @@ type BootstrapBridge struct {
 	verification    *VerificationState
 	promptDismissed bool
 	recheck         chan struct{}
+	s2Config        S2Config
+	s2              *s2Session
+	s2Sessions      sync.WaitGroup
+	s2LogoutUnknown bool
+	s2Withdrawal    *s2ServiceWithdrawal
 }
 
 type Readiness struct {
@@ -95,9 +100,21 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 }
 
 func StartWithHelperOptions(ctx context.Context, helperPath string, options core.HelperOptions) (*BootstrapBridge, func()) {
+	return start(ctx, helperPath, options, S2Config{})
+}
+
+func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*BootstrapBridge, func()) {
+	return start(ctx, helperPath, core.HelperOptions{
+		RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
+	}, config)
+}
+
+func start(ctx context.Context, helperPath string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
 	endpoint, valid := controlPlaneURL(os.LookupEnv)
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := newBootstrapBridge(ctx, valid)
+	config.origin = endpoint
+	bridge.s2Config = config
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -121,7 +138,10 @@ func StartWithHelperOptions(ctx context.Context, helperPath string, options core
 		}
 	}()
 	return bridge, func() {
+		bridge.operations.Lock()
+		bridge.stopS2()
 		cancel()
+		bridge.operations.Unlock()
 		<-done
 	}
 }
@@ -167,6 +187,9 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 	probe := func() {
 		b.operations.Lock()
 		defer b.operations.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
 		b.mu.Lock()
 		b.diagnostics.Checking = true
 		b.mu.Unlock()
@@ -209,6 +232,9 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 		if caller, ok := active.(matrixCaller); ok && report.Rust.Status == core.StatusHealthy {
 			b.mu.Lock()
+			if native, ok := caller.(*core.Helper); ok && b.matrix != native {
+				go b.watchHelper(ctx, native)
+			}
 			b.matrix = caller
 			needsRestore := b.logout != logoutIdle
 			b.mu.Unlock()
@@ -238,6 +264,21 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		case <-b.recheck:
 			probe()
 		}
+	}
+}
+
+func (b *BootstrapBridge) watchHelper(ctx context.Context, helper *core.Helper) {
+	_ = helper.Wait(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.matrix == helper {
+		b.matrix = nil
+		b.logout = logoutNeedsRestore
+		b.setAccountLocked(nil)
+		b.requestProbeLocked()
 	}
 }
 

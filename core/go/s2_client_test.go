@@ -252,6 +252,69 @@ func TestS2ClientRegistrationSignedRequestsSSEAndFrozenAccount(t *testing.T) {
 	}
 }
 
+func TestS2PreparedServiceClosures(t *testing.T) {
+	rpc := makeTestBusinessRPC("PROVIDER", 2)
+	var signs, sends atomic.Int32
+	var logoutConfirmed atomic.Bool
+	var nonces sync.Map
+	rpc.onSign = func() {
+		if logoutConfirmed.Load() {
+			t.Error("service closure needed the business key after logout")
+		}
+		signs.Add(1)
+	}
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		sends.Add(1)
+		if !logoutConfirmed.Load() {
+			t.Error("service closure reached the control plane before logout")
+		}
+		if request.Method != http.MethodDelete {
+			t.Errorf("service closure used %s", request.Method)
+		}
+		checkS2RequestSignature(t, request, nil, rpc, &nonces)
+		switch request.URL.Path {
+		case "/v1/s2/services/first":
+			writer.WriteHeader(http.StatusConflict)
+			testWriteProto(t, writer, &v1.ErrorResponse{Code: 409, Reason: v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String()})
+		case "/v1/s2/services/second":
+			testWriteProto(t, writer, &v1.CloseServiceResponse{})
+		default:
+			t.Errorf("unexpected closure path %s", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})
+	identity := rpc.identity()
+	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
+		Device: &v1.RegisteredDevice{DeviceRef: "provider", Mxid: identity.MXID, DeviceId: identity.DeviceID, DevicePub: identity.DevicePub},
+	}}
+
+	ctx, discard := context.WithCancel(t.Context())
+	doNotSend, err := client.PrepareServiceClosures(ctx, "provider", []string{"abandoned"})
+	discard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := doNotSend(); !errors.Is(err, context.Canceled) || sends.Load() != 0 {
+		t.Fatalf("canceled logout closure: sends %d, error %v", sends.Load(), err)
+	}
+	if _, err := client.PrepareServiceClosures(t.Context(), "other-device", []string{"first"}); !errors.Is(err, errS2RegistrationChanged) {
+		t.Fatalf("mismatched registered device: %v", err)
+	}
+
+	send, err := client.PrepareServiceClosures(t.Context(), "provider", []string{"first", "second", "invalid/path"})
+	if !errors.Is(err, errInvalidS2Reference) || signs.Load() != 3 || sends.Load() != 0 {
+		t.Fatalf("prepared closures: signs %d, sends %d, error %v", signs.Load(), sends.Load(), err)
+	}
+	logoutConfirmed.Store(true)
+	var failure *HTTPError
+	if err := send(); !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String() || sends.Load() != 2 {
+		t.Fatalf("sent closures: sends %d, error %v", sends.Load(), err)
+	}
+	if err := send(); err == nil || sends.Load() != 2 {
+		t.Fatalf("reused closures: sends %d, error %v", sends.Load(), err)
+	}
+}
+
 func TestS2ClientRefusesForeignRegistrationAudienceBeforeSigning(t *testing.T) {
 	var signed atomic.Bool
 	rpc := makeTestBusinessRPC("DEV-A", 2)

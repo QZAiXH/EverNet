@@ -127,6 +127,17 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 			t.Errorf("missing Bridge binding for %s", method)
 		}
 	}
+	for _, method := range []string{
+		"GetS2Registration", "RegisterS2Device", "RevokeS2Device",
+		"ListSpaces", "CreateSpace", "CreateSpaceInvite", "JoinSpace",
+		"ListServices", "PublishService", "CloseService", "CreateSource", "RevokeSource",
+		"ListGrants", "RequestGrant", "ApproveGrant", "RevokeGrant",
+		"ConnectService", "DisconnectService", "GetNetworkStatus", "SetRelay",
+	} {
+		if !strings.Contains(string(source), "BootstrapBridge."+method) {
+			t.Errorf("missing S2 Bridge binding for %s", method)
+		}
+	}
 }
 
 func TestFrontendThemeRunsBeforeStyles(t *testing.T) {

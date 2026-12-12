@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ const (
 
 const (
 	matrixRequestFailed        = -32001
+	matrixNoSession            = -32002
 	matrixAuthenticationFailed = -32004
 	matrixLogoutCleanupPending = -32014
 )
@@ -285,12 +287,26 @@ func (b *BootstrapBridge) SignOut() error {
 	b.mu.Lock()
 	active := b.account != nil || b.logout != logoutIdle
 	cleanupPending := b.logout == logoutCleanupPending
+	session, withdrawal := b.s2, b.s2Withdrawal
+	generation := b.generation
 	b.mu.Unlock()
 	if restoreErr != nil && !cleanupPending {
 		return restoreErr
 	}
 	if !active {
 		return nil
+	}
+	if session != nil {
+		withdrawal = session.serviceWithdrawal()
+	}
+	var discard context.CancelFunc
+	var closeServices func() error
+	var preparationErr error
+	if withdrawal != nil {
+		var ctx context.Context
+		ctx, discard = context.WithCancel(b.ctx)
+		defer discard()
+		closeServices, preparationErr = withdrawal.client.PrepareServiceClosures(ctx, withdrawal.deviceRef, withdrawal.resources)
 	}
 	var result struct {
 		LoggedOut bool `json:"loggedOut"`
@@ -300,21 +316,40 @@ func (b *BootstrapBridge) SignOut() error {
 		err = core.ErrHelperProtocol
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	var rpc *core.HelperRPCError
+	rpc, _ := errors.AsType[*core.HelperRPCError](err)
+	cleanupPending = rpc != nil && rpc.Code == matrixLogoutCleanupPending
+	ended := err == nil || cleanupPending
+	b.s2LogoutUnknown = !ended
 	switch {
 	case err == nil:
 		b.logout = logoutIdle
-	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
+	case cleanupPending:
 		b.logout = logoutCleanupPending
 	case rpc != nil && (rpc.Code == matrixRequestFailed || rpc.Code == matrixAuthenticationFailed):
-		return err
 	default:
 		b.logout = logoutNeedsRestore
-		return err
 	}
-	b.endedGeneration = max(b.endedGeneration, b.generation)
-	b.setAccountLocked(nil)
+	if ended {
+		b.endedGeneration = max(b.endedGeneration, b.generation)
+		b.setAccountLocked(nil)
+	} else if b.account != nil && b.generation == generation {
+		b.s2Withdrawal = withdrawal
+	}
+	b.cancelS2Locked()
+	b.mu.Unlock()
+	if ended {
+		var closeErr error
+		if closeServices != nil {
+			closeErr = closeServices()
+		}
+		if preparationErr != nil || closeErr != nil {
+			slog.Warn("退出已确认，部分已发布服务未确认关闭")
+		}
+	}
+	if discard != nil {
+		discard()
+	}
+	b.s2Sessions.Wait()
 	return err
 }
 
@@ -500,7 +535,17 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	revision := b.sessionRevision
 	b.mu.Unlock()
 	var account matrixAccount
-	if err := b.callMatrix(method, params, &account); err != nil {
+	err := b.callMatrix(method, params, &account)
+	if method == "recovery.reset_identity" {
+		rpc, _ := errors.AsType[*core.HelperRPCError](err)
+		if rpc == nil || rpc.Code != matrixAuthenticationFailed {
+			b.mu.Lock()
+			b.cancelS2Locked()
+			b.mu.Unlock()
+			b.s2Sessions.Wait()
+		}
+	}
+	if err != nil {
 		return Account{}, err
 	}
 	b.mu.Lock()
@@ -540,11 +585,14 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID)
 	trustChanged := account != nil && !newSession && b.account.VerificationState != account.VerificationState
 	if newSession || trustChanged || (account == nil && b.account != nil) {
+		b.cancelS2Locked()
+		b.s2Withdrawal = nil
 		b.sessionRevision++
 	}
 	if account == nil || newSession {
 		b.promptDismissed = false
 		b.verification = nil
+		b.s2LogoutUnknown = false
 	}
 	if trustChanged && account.VerificationState != "verified" && b.verification != nil && b.verification.Stage == "done" {
 		b.verification = nil

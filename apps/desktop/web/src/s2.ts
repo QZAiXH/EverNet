@@ -130,12 +130,14 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
   const currentGrants = useRef<S2Grant[] | undefined>(undefined)
   const active = useRef<'change' | 'register' | undefined>(undefined)
   const writeRevision = useRef(0)
+  const relayRevision = useRef(0)
   const registrationVersion = useRef(0)
   const registrationEvidence = useRef<RegistrationEvidence>({})
   const registrationRead = useRef(0)
   const appliedRegistrationRead = useRef(0)
   const renderedRegistrationVersion = registrationVersion.current
   const renderedEvidence = registrationEvidence.current
+  const renderedRelayRevision = relayRevision.current
   const registrationState = registration?.state
   const deviceRef = registration?.state === 'registered' ? registration.deviceRef : undefined
 
@@ -451,6 +453,9 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
   }
 
   function validateConnection(grantId: string, connection: S2ServiceConnection) {
+    if (connection.path === 'relay' && renderedRelayRevision !== relayRevision.current) {
+      throw new Error('中继状态已更新，请重新连接。')
+    }
     const grant = requireApprovedGrant(grantId)
     if (connection.grantId !== grantId || connection.resourceRef !== grant.resourceRef) throw new Error(s2Error())
     const deadline = Math.min(Date.parse(connection.hardExp), Date.parse(grant.hardExp))
@@ -464,6 +469,27 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
       const hardExp = new Date(validateConnection(grantId, value)).toISOString()
       setConnections((items) => [...items.filter((entry) => entry.grantId !== grantId), { ...value, hardExp }])
     }, 'device')
+  }
+
+  function forgetRelayConnections() {
+    relayRevision.current++
+    setConnections((items) => items.filter((entry) => entry.path !== 'relay'))
+  }
+
+  function setRelay(url: string | null) {
+    return change(async (host) => {
+      if (url === null) forgetRelayConnections()
+      else relayRevision.current++
+      const result = await read(() => host.setRelay(url))
+      if (url !== null && (!result || (!result.ok && result.reason === 'REASON_UNAVAILABLE'))) {
+        forgetRelayConnections()
+      }
+      if (!result) throw new Error(s2Error())
+      return result
+    }, (value) => {
+      setNetwork(value)
+      setNetworkError('')
+    })
   }
 
   async function copy(check: () => string, evidence: object = renderedEvidence) {
@@ -507,7 +533,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     connect, validateConnection,
     disconnect: (grantId: string) => change((host) => host.disconnectService(grantId),
       () => setConnections((items) => items.filter((entry) => entry.grantId !== grantId))),
-    setRelay: (url: string | null) => change((host) => host.setRelay(url), (value) => { setNetwork(value); setNetworkError('') }),
+    setRelay,
   }
 }
 
