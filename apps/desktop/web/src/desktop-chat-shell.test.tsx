@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, BootstrapBridge, DeviceInfo, S2Bridge, S2Grant, S2NetworkStatus, S2Registration, S2Result, S2Service, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import type { S3Bridge, S3ChatAction, S3Operation, S3Result, S3Room, S3RoomMember, S3SpaceDeparture, S3TimelineItem } from '@evernet/shared-ts'
 import { App } from './app'
 import { AuthScreen } from './auth'
 import { readTheme } from './theme'
@@ -25,6 +26,4615 @@ const sample: WorkspaceData = {
     members: [{ id: 'a', name: '阿川', online: true }, { id: 'b', name: '阿青', online: false }] }],
   directMessages: [{ id: 'c', name: '好友', unread: true }],
 }
+
+const s3Unread = { unread_count: 0, last_read_event_id: null }
+const s3Group = { room_id: '!temporary', name: '临时山友', kind: 'temporary_group',
+  membership: 'joined', join_event_id: '$firstJoin', unread: s3Unread,
+  permissions: { can_invite: true }, send: { state: 'ready', send_generation: 'first' } } as const satisfies S3Room
+
+function s3Fixture() {
+  const host = {
+    room: s3Group as S3Room,
+    timeline: [] as S3TimelineItem[],
+    operations: [] as S3Operation[],
+    members: [] as S3RoomMember[],
+    departures: [] as S3SpaceDeparture[],
+    revision: 1,
+  }
+  const result = <Value,>(value: Value): S3Result<Value> => ({ ok: true, value, revision: host.revision, session_generation: 42 })
+  const page = <Item,>(items: Item[]) => result({ items: items.slice(), next_cursor: null })
+  const bridge = {
+    ...mockS2Bridge(),
+    getSnapshot: vi.fn(async () => ({ ...ready, account, sessionGeneration: 42 })),
+    listRooms: vi.fn<S3Bridge['listRooms']>(async () => page([host.room])),
+    listRoomMembers: vi.fn<S3Bridge['listRoomMembers']>(async () => page(host.members)),
+    listTimeline: vi.fn<S3Bridge['listTimeline']>(async () => page(host.timeline)),
+    listChatOperations: vi.fn<S3Bridge['listChatOperations']>(async () => page(host.operations)),
+    listSpaceDepartures: vi.fn<S3Bridge['listSpaceDepartures']>(async () => result(host.departures.slice())),
+    listSpaceMembers: vi.fn<S3Bridge['listSpaceMembers']>(async () => result([])),
+    listSpaceRooms: vi.fn<S3Bridge['listSpaceRooms']>(async () => result([])),
+    listSpaceInvites: vi.fn<S3Bridge['listSpaceInvites']>(async () => result([])),
+    createS3SpaceInvite: vi.fn<S3Bridge['createS3SpaceInvite']>(),
+    getContactCard: vi.fn<S3Bridge['getContactCard']>(),
+    inspectContactCard: vi.fn<S3Bridge['inspectContactCard']>(),
+    verifyContact: vi.fn<S3Bridge['verifyContact']>(),
+    startDirectChat: vi.fn<S3Bridge['startDirectChat']>(),
+    leaveSpace: vi.fn<S3Bridge['leaveSpace']>(),
+    removeSpaceMember: vi.fn<S3Bridge['removeSpaceMember']>(),
+    confirmSpaceDeparture: vi.fn<S3Bridge['confirmSpaceDeparture']>(),
+    acceptRoomInvite: vi.fn<S3Bridge['acceptRoomInvite']>(),
+    declineRoomInvite: vi.fn<S3Bridge['declineRoomInvite']>(),
+    revokeRoomInvite: vi.fn<S3Bridge['revokeRoomInvite']>(),
+    markReadPrivately: vi.fn<S3Bridge['markReadPrivately']>(async () => result(s3Unread)),
+    sendChatOperation: vi.fn<S3Bridge['sendChatOperation']>(),
+    retryChatOperation: vi.fn<S3Bridge['retryChatOperation']>(),
+    cancelChatOperation: vi.fn<S3Bridge['cancelChatOperation']>(),
+    clearRoomHistory: vi.fn<S3Bridge['clearRoomHistory']>(),
+    restoreRoomHistory: vi.fn<S3Bridge['restoreRoomHistory']>(),
+    leaveRoom: vi.fn<S3Bridge['leaveRoom']>(async () => result(null)),
+    removeRoomMember: vi.fn<S3Bridge['removeRoomMember']>(async () => result(null)),
+  }
+  return { host, bridge, result }
+}
+
+async function openS3Room() {
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: s3Group.name }))
+}
+
+function s3SpaceFixture() {
+  const fixture = s3Fixture()
+  const { host, bridge, result } = fixture
+  const room = { ...s3Group, kind: 'space_room', space_id: 'space-a', binding_id: 'binding-a' } as const
+  const own = { mxid: account.mxid, role: 'owner', membership_id: 'own-space' } as const
+  const peer = { mxid: '@peer:matrix.example', role: 'member', membership_id: 'peer-space' } as const
+  const binding = { matrix_room_id: room.room_id, name: room.name, creator_mxid: own.mxid,
+    binding_id: room.binding_id, send_generation: room.send.send_generation, frozen: false }
+  host.room = room
+  bridge.listSpaces.mockResolvedValue(ok([{ spaceId: room.space_id, name: '山脊空间' }]))
+  bridge.listSpaceMembers.mockImplementation(async () => result([own, peer]))
+  bridge.listSpaceRooms.mockImplementation(async () => result([binding]))
+  return { ...fixture, room, own, peer, binding }
+}
+
+async function openS3Space() {
+  fireEvent.click(await screen.findByRole('button', { name: '山脊空间' }))
+  fireEvent.click(await screen.findByRole('button', { name: s3Group.name }))
+}
+
+function observeS3Polling() {
+  const intervals = vi.spyOn(window, 'setInterval')
+  return async (milliseconds: 1000 | 2000 | 3000) => act(async () => {
+    const callbacks = intervals.mock.calls.filter(([, delay]) => delay === milliseconds)
+    expect(callbacks.length).toBeGreaterThan(0)
+    for (const [callback] of callbacks) if (typeof callback === 'function') callback()
+  })
+}
+
+function pendingS3<Value>() {
+  let finish!: (value: Value) => void
+  const promise = new Promise<Value>((resolve) => { finish = resolve })
+  return { promise, finish }
+}
+
+const offlineSnapshot = { ...ready, account, sessionGeneration: 42, service: 'error' } as const
+const unavailable = { ok: false, session_generation: 42, revision: 1, reason: 'REASON_UNAVAILABLE' } as const
+const queuedMessage = { room_id: s3Group.room_id, operation_id: 'before-page', state: 'failed',
+  action: { kind: 'text', text: '待重试' }, reason: 'REASON_UNAVAILABLE' } as const
+const currentMessage = { event_id: '$current', kind: 'message', text: '当前可读正文', sender_mxid: account.mxid,
+  timestamp_ms: 2, edited: false } as const
+
+function rejoinFixture(self: boolean) {
+  const fixture = s3SpaceFixture()
+  const { host, bridge, result, own, peer, binding, room } = fixture
+  const member = self ? { ...own, role: 'member' as const } : peer
+  const pendingRoom = { matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' } as const
+  const old = { space_id: room.space_id, departure_id: 'old-exit', mxid: member.mxid,
+    membership_id: member.membership_id, rooms: [pendingRoom] }
+  const latest = { ...old, membership_id: 'rejoined', departure_id: 'new-exit' }
+  const list = (membership_id: string) => self ? [{ ...member, membership_id }] : [own, { ...peer, membership_id }]
+  bridge.listSpaceMembers.mockImplementation(async () => result(list(member.membership_id)))
+  host.operations = [queuedMessage]
+  const poll = observeS3Polling()
+  async function rejoin() {
+    host.revision = 19
+    bridge.listSpaceMembers.mockImplementation(async () => result(list(latest.membership_id)))
+    bridge.listSpaceRooms.mockImplementation(async () => result([{ ...binding, send_generation: 'after' }]))
+    host.room = { ...room, send: { ...room.send, send_generation: 'after' } }
+    await poll(2000)
+  }
+  return { ...fixture, old, latest, poll, rejoin }
+}
+
+it.each(['先断网', '后断网', '已确认', '无关联房间', '同代'])('本人跨代撤权只返回另一房间，%s也不能沿用旧授权', async (scenario) => {
+  const { host, bridge, result, old, latest, poll } = rejoinFixture(true)
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceDepartures']>>>()
+  host.revision = 10
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+  fireEvent.change(field, { target: { value: '离线前的草稿' } })
+  bridge.listSpaceDepartures.mockImplementationOnce(() => delayed.promise)
+  await poll(2000)
+  const departure: S3SpaceDeparture = { ...(scenario === '同代' ? old : latest), rooms: scenario === '无关联房间' ? [] :
+    [{ matrix_room_id: '!other', binding_id: 'binding-b', status: scenario === '已确认' ? 'confirmed' : 'pending' }] }
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  if (scenario === '先断网') await poll(1000)
+  host.revision = 19
+  await act(async () => delayed.finish(result([departure])))
+  if (scenario !== '先断网') await poll(1000)
+  await act(async () => fireEvent.click(retry))
+  await act(async () => fireEvent.submit(field.closest('form')!))
+  expect([bridge.retryChatOperation.mock.calls.length, bridge.sendChatOperation.mock.calls.length]).toEqual([0, 0])
+  expect(field.matches(':disabled') && retry.matches(':disabled')).toBe(true)
+})
+
+it('本人跨代撤权晚于旧资格的重复快照到达，只有全新成员代次才能恢复', async () => {
+  const { host, bridge, result, latest, own, poll } = rejoinFixture(true)
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceDepartures']>>>()
+  host.revision = 10
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  bridge.listSpaceDepartures.mockImplementationOnce(() => delayed.promise)
+  await poll(2000)
+  host.revision = 21
+  await poll(2000)
+  await act(async () => delayed.finish({ ...result([{ ...latest, rooms: [] }]), revision: 19 }))
+  expect(field.matches(':disabled')).toBe(true)
+  host.revision++
+  await poll(2000)
+  expect(field.matches(':disabled')).toBe(true)
+  host.revision++
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ ...own, role: 'member', membership_id: 'third' }]))
+  await poll(2000)
+  expect(field.matches(':enabled')).toBe(true)
+})
+
+it.each(['先核实成员', '先核实绑定'])('本人跨代撤权后%s，旧成员、空页与未完成的复核均不能放行', async (order) => {
+  const { host, bridge, result, old, latest, poll, own, binding } = rejoinFixture(true)
+  const member = { ...own, role: 'member', membership_id: 'third' } as const
+  const delayed = pendingS3<void>()
+  host.revision = 10
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const blocked = () => expect(field.matches(':disabled') && retry.matches(':disabled')).toBe(true)
+  host.departures = [{ ...latest, rooms: [{ ...latest.rooms[0], status: 'confirmed' }] }]
+  bridge.listSpaceDepartures.mockResolvedValueOnce({ ...result(host.departures), revision: 19 })
+  await poll(2000)
+  blocked()
+  host.revision = 20
+  host.departures = []
+  bridge.listSpaceRooms.mockImplementationOnce(() => delayed.promise.then(() => result([binding])))
+  bridge.listSpaceMembers.mockResolvedValueOnce(result([{ ...member, membership_id: old.membership_id }]))
+  await poll(2000)
+  blocked()
+  host.revision++
+  bridge.listSpaceMembers.mockResolvedValueOnce(result([{ ...member, membership_id: latest.membership_id }]))
+  await poll(2000)
+  blocked()
+  host.revision++
+  if (order === '先核实成员') {
+    bridge.listSpaceMembers.mockImplementation(async () => result([member]))
+    await poll(2000)
+    blocked()
+    await act(async () => delayed.finish())
+  } else {
+    await act(async () => delayed.finish())
+    blocked()
+    bridge.listSpaceMembers.mockImplementation(async () => result([member]))
+    await poll(2000)
+  }
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+  host.revision++
+  host.departures = [old, latest]
+  await poll(2000)
+  expect(screen.queryByText('空间授权已撤，退群待处理')).toBeNull()
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...queuedMessage, state: 'sent', event_id: '$ok' }))
+  await act(async () => fireEvent.click(retry))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: queuedMessage.operation_id })
+})
+
+it('本人跨代撤权跨房间和空间切换仍生效，其他空间的本人及其他成员互不影响', async () => {
+  const { host, bridge, result, room, binding, latest, poll, own, peer } = rejoinFixture(true)
+  const sibling = { ...room, room_id: '!sibling', name: '同空间另一群', binding_id: 'sibling' }
+  const other = { ...room, space_id: 'space-b', room_id: '!other', name: '其他空间的群', binding_id: 'other' }
+  bridge.listSpaces.mockResolvedValue(ok([{ spaceId: room.space_id, name: '山脊空间' }, { spaceId: other.space_id, name: '山谷空间' }]))
+  bridge.listRooms.mockImplementation(async () => result({ items: [room, sibling, other], next_cursor: null }))
+  bridge.listSpaceRooms.mockImplementation(async ({ space_id }) =>
+    result([room, sibling, other].filter((entry) => entry.space_id === space_id).map((entry) =>
+      ({ ...binding, binding_id: entry.binding_id, matrix_room_id: entry.room_id }))))
+  bridge.listSpaceMembers.mockImplementation(async () => result([own, peer]))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const enabled = () => screen.getByRole('textbox', { name: '消息' }).matches(':enabled')
+  host.revision++
+  host.departures = [{ ...latest, mxid: peer.mxid, rooms: [{ matrix_room_id: sibling.room_id,
+    binding_id: sibling.binding_id, status: 'pending' }] }]
+  await poll(2000)
+  expect(enabled()).toBe(true)
+  host.revision++
+  host.departures = [{ ...latest, rooms: [] }]
+  await poll(2000)
+  expect(enabled()).toBe(false)
+  host.revision++
+  host.departures = []
+  await act(async () => click(sibling.name))
+  expect(enabled()).toBe(false)
+  await act(async () => click('山谷空间'))
+  expect(enabled()).toBe(true)
+  expect(screen.getByRole('button', { name: '创建关联群' })).toBeTruthy()
+  await act(async () => click('山脊空间'))
+  expect(enabled()).toBe(false)
+  expect(screen.queryByRole('button', { name: '创建关联群' })).toBeNull()
+})
+
+it.each(['本人', '其他成员'])('同绑定重入后不再接受%s旧代的迟到待办，断网仍能排队', async (who) => {
+  const { host, bridge, result, old, poll, rejoin } = rejoinFixture(who === '本人')
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceDepartures']>>>()
+  host.revision = 10
+  bridge.listSpaceDepartures.mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  await rejoin()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':enabled')).toBe(true)
+  await act(async () => late.finish({ ...result([old]), revision: 10 }))
+  const frozen = field.matches(':disabled')
+  const summary = screen.queryByText('空间授权已撤，退群待处理')
+  if (summary) {
+    summary.closest('details')!.open = true
+    await act(async () => click('重试退群'))
+  }
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  expect([bridge.confirmSpaceDeparture.mock.calls.length, Boolean(summary), frozen, field.matches(':disabled'),
+    screen.getByRole('button', { name: '重试发送' }).matches(':disabled')]).toEqual([0, false, false, false, false])
+})
+
+it('首次成员快照已是新代时按修订区分迟到的旧代和当前代待办', async () => {
+  const { host, bridge, result, old, latest, own, peer, poll } = rejoinFixture(false)
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceDepartures']>>>()
+  bridge.listSpaceDepartures.mockImplementationOnce(() => delayed.promise)
+  bridge.listSpaceMembers.mockImplementation(async () => result([own, { ...peer, membership_id: latest.membership_id }]))
+  host.revision = 19
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  await act(async () => delayed.finish({ ...result([old]), revision: 10 }))
+  await poll(2000)
+  expect(field.matches(':enabled')).toBe(true)
+  expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull()
+  host.revision++
+  host.departures = [latest]
+  await poll(2000)
+  expect(field.matches(':disabled')).toBe(true)
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  expect(screen.getAllByRole('button', { name: '重试退群' })).toHaveLength(1)
+  bridge.confirmSpaceDeparture.mockResolvedValueOnce(result({ ...latest, rooms: [{ ...latest.rooms[0], status: 'confirmed' }] }))
+  await act(async () => click('重试退群'))
+  expect(bridge.confirmSpaceDeparture.mock.calls[0][0].membership_id).toBe(latest.membership_id)
+  expect(field.matches(':enabled')).toBe(true)
+})
+
+it('轮换窗口只见到新代退出时，迟到的上代确认不能重新挂起旧代的其他房间', async () => {
+  const { host, bridge, result, old, latest, own, poll } = rejoinFixture(false)
+  const receipt = pendingS3<Awaited<ReturnType<S3Bridge['confirmSpaceDeparture']>>>()
+  bridge.listSpaceMembers.mockImplementation(async () => result([own]))
+  bridge.confirmSpaceDeparture.mockImplementationOnce(() => receipt.promise)
+  host.departures = [old]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  await act(async () => click('重试退群'))
+  host.revision = 20
+  host.departures = [latest]
+  await poll(2000)
+  host.departures = []
+  await act(async () => receipt.finish({ ...result({ ...old, rooms: [{ ...old.rooms[0], status: 'confirmed' as const },
+    { matrix_room_id: '!expired', binding_id: 'expired', status: 'pending' as const }] }), revision: 10 }))
+  expect(screen.queryByText('!expired · 退群待处理')).toBeNull()
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  expect(screen.getAllByRole('button', { name: '重试退群' })).toHaveLength(1)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+})
+
+it.each(['本人待确认', '移人已撤权'])('同绑定重入前发起的%s回执不能冻结新代', async (action) => {
+  const self = action === '本人待确认'
+  const { bridge, result, old, rejoin, poll } = rejoinFixture(self)
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['leaveSpace']>>>()
+  const submit = self ? bridge.leaveSpace : bridge.removeSpaceMember
+  submit.mockImplementationOnce(() => late.promise)
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: self ? '退出空间' : '移出空间' }))
+  await act(async () => click(self ? '确认退出空间' : '确认移出空间'))
+  expect(submit).toHaveBeenCalledTimes(1)
+  await rejoin()
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => late.finish({ ...result(self ?
+    { state: 'pending_commit' as const, space_id: old.space_id, membership_id: old.membership_id } :
+    { state: 'revoked' as const, departure: old }), revision: 10 }))
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':enabled')).toBe(true)
+  expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull()
+})
+
+it('同绑定重入后旧待办和在途确认不覆盖轮换窗口内的新待办，成员缺席也不复活旧代', async () => {
+  const { host, bridge, result, old, latest, own, rejoin, poll } = rejoinFixture(false)
+  const receipt = pendingS3<Awaited<ReturnType<S3Bridge['confirmSpaceDeparture']>>>()
+  host.departures = [old]
+  bridge.confirmSpaceDeparture.mockImplementationOnce(() => receipt.promise)
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  await act(async () => click('重试退群'))
+  host.departures = []
+  await rejoin()
+  expect(field.matches(':enabled')).toBe(true)
+  host.revision++
+  host.departures = [latest]
+  bridge.listSpaceMembers.mockImplementation(async () => result([own]))
+  await poll(2000)
+  host.revision++
+  host.departures = [old]
+  await act(async () => receipt.finish({ ...result({ ...old, rooms: [{ ...old.rooms[0], status: 'confirmed' as const },
+    { matrix_room_id: '!old', binding_id: 'old-binding', status: 'pending' as const }] }), revision: 10 }))
+  expect(field.matches(':disabled')).toBe(true)
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  expect(screen.getAllByRole('button', { name: '重试退群' })).toHaveLength(1)
+  bridge.confirmSpaceDeparture.mockResolvedValueOnce(result({ ...latest, rooms: [{ ...latest.rooms[0], status: 'confirmed' }] }))
+  await act(async () => click('重试退群'))
+  expect(bridge.confirmSpaceDeparture.mock.calls.map(([input]) => input.departure_id)).toEqual([old.departure_id, latest.departure_id])
+  expect(field.matches(':enabled')).toBe(true)
+  expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull()
+})
+
+it('绑定更替时不呈现旧绑定的退群操作，同一退出在另一绑定的待办仍可确认', async () => {
+  const { host, bridge, result, old, room, binding, poll } = rejoinFixture(false)
+  const other = { matrix_room_id: '!other', binding_id: 'other', status: 'pending' } as const
+  host.departures = [{ ...old, rooms: [...old.rooms, other] }]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  host.revision++
+  host.room = { ...room, binding_id: 'new-binding' }
+  bridge.listSpaceRooms.mockImplementation(async () => result([{ ...binding, binding_id: 'new-binding' }]))
+  await poll(2000)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':enabled')).toBe(true)
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  expect(screen.getAllByRole('button', { name: '重试退群' })).toHaveLength(1)
+  bridge.confirmSpaceDeparture.mockResolvedValueOnce(result({ ...old, rooms: [{ ...other, status: 'confirmed' }] }))
+  await act(async () => click('重试退群'))
+  expect(bridge.confirmSpaceDeparture.mock.calls[0][0].binding_id).toBe(other.binding_id)
+})
+
+const encryptedTarget = { event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2,
+  kind: 'undecryptable' } as const
+
+it.each(['直接', '切房后', '清理后'])('混合恢复%s按事件显示已解密正文，保留不可解密和撤回', async (mode) => {
+  const { host, bridge, result } = s3Fixture()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const missing = { ...encryptedTarget, event_id: '$missing' } as const
+  const withdrawn = { ...encryptedTarget, event_id: '$gone', kind: 'redacted' } as const
+  host.timeline = [encryptedTarget, missing, withdrawn]
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, boundary_event_id: currentMessage.event_id }))
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage, missing, { ...currentMessage, event_id: withdrawn.event_id, text: '撤回前正文' }]
+    return result({ room_id, key_recovery: 'missing_recovery_key', ciphertext_status: 'present_undecryptable', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  expect(await screen.findAllByText('消息暂无法解密')).toHaveLength(2)
+  if (mode === '清理后') {
+    click('清理本机历史')
+    await act(async () => click('确认清理'))
+    expect(screen.getByText('暂无消息')).toBeTruthy()
+  }
+  if (mode === '切房后') {
+    await act(async () => click(other.name))
+    await act(async () => click(s3Group.name))
+  }
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText('缺少恢复密钥')).toBeTruthy()
+  expect(screen.getByText('密文存在，暂无法解密')).toBeTruthy()
+  expect([screen.queryAllByText(currentMessage.text).length, screen.queryAllByText('消息暂无法解密').length,
+    screen.queryAllByText('消息已撤回').length, screen.queryAllByText('撤回前正文').length]).toEqual([1, 1, 1, 0])
+})
+
+it('混合恢复只认新时间线，旧页、未载入的事件和恢复后的新限制不能回填正文', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...encryptedTarget, event_id: '$later' } as const
+  const recovered = { ...currentMessage, text: '新时间线正文' }
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  const fresh = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  host.timeline = [encryptedTarget, other]
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, key_recovery: 'backup_unavailable',
+    ciphertext_status: 'present_undecryptable', next_cursor: 'next' }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  expect(await screen.findAllByText('消息暂无法解密')).toHaveLength(2)
+  bridge.listTimeline.mockImplementationOnce(() => delayed.promise).mockImplementation(() => fresh.promise)
+  await poll(2000)
+  host.revision = 8
+  await act(async () => click('恢复本机历史'))
+  await act(async () => delayed.finish({ ...result({ items: [currentMessage], next_cursor: null }), revision: 7 }))
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  host.revision = 9
+  await act(async () => fresh.finish(result({ items: [recovered], next_cursor: 'older' })))
+  expect(screen.queryByText(recovered.text)).toBeTruthy()
+  expect(screen.queryByText('消息暂无法解密')).toBeNull()
+  host.revision++
+  bridge.listTimeline.mockImplementation(async ({ cursor }) => cursor ?
+    result({ items: [other], next_cursor: null }) : result({ items: [recovered], next_cursor: 'older' }))
+  await act(async () => click('加载较早消息'))
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+  host.revision++
+  host.timeline = [recovered, { ...currentMessage, event_id: other.event_id, text: '未恢复的正文' }]
+  bridge.listTimeline.mockImplementation(async () => result({ items: host.timeline, next_cursor: null }))
+  await poll(2000)
+  expect(screen.queryByText('未恢复的正文')).toBeNull()
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+  await act(async () => click('继续恢复'))
+  expect(bridge.restoreRoomHistory.mock.calls.at(-1)?.[0].cursor).toBe('next')
+  expect(screen.getByText('未恢复的正文')).toBeTruthy()
+})
+
+it('恢复后未返回目标事件时保留限制，过期正文不能激活旧操作', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [encryptedTarget]
+  host.operations = [{ ...queuedMessage, action: { kind: 'edit', target_event_id: currentMessage.event_id, text: '旧编辑' } }]
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, key_recovery: 'local_present',
+    ciphertext_status: 'present_decrypted', next_cursor: null }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('消息暂无法解密')
+  host.revision = 8
+  host.timeline = []
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText('暂无消息')).toBeTruthy()
+  bridge.listTimeline.mockResolvedValueOnce({ ...result({ items: [currentMessage], next_cursor: null }), revision: 6 })
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.revision++
+  host.timeline = [currentMessage]
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+})
+
+const targetActions = [
+  ['编辑', { kind: 'edit', target_event_id: currentMessage.event_id, text: '原编辑' }],
+  ['回复', { kind: 'reply', target_event_id: currentMessage.event_id, text: '原回复' }],
+  ['撤回', { kind: 'redact', target_event_id: currentMessage.event_id }],
+] as const
+
+const verifiedDirect = { room_id: s3Group.room_id, name: s3Group.name, kind: 'dm', peer_mxid: '@peer:matrix.example',
+  membership: 'joined', join_event_id: '$self', unread: s3Unread,
+  trust: { state: 'verified', invite_event_id: '$invite', join_event_id: '$peer' } } as const satisfies S3Room
+
+it.each(['冻结', '离群', '换代', '移除房间', '同步成员', '换钥', '逐人核验', '私聊换根', '私聊重入', '会话失效',
+  '关联群冻结', '绑定冻结', '绑定移除', '绑定代次变化', '本人缺失', '空间撤权', '退群待办', '旧会话', '其他房间', '正常'])(
+  '等待空队列时同轮收到%s，提交前复核原授权', async (scenario) => {
+    const { host, bridge, result, room, binding, peer } = s3SpaceFixture()
+    const space = ['关联群冻结', '绑定冻结', '绑定移除', '绑定代次变化', '本人缺失', '空间撤权', '退群待办'].includes(scenario)
+    host.room = space ? room : scenario.startsWith('私聊') ? verifiedDirect : s3Group
+    const poll = observeS3Polling()
+    bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+      .mockImplementationOnce(async (input) => result({ ...input, state: 'sending' }))
+    render(<App bridge={bridge} />)
+    await (space ? openS3Space() : openS3Room())
+    await screen.findByText('暂无消息')
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '核对原操作' } })
+    await act(async () => click('发送消息'))
+    const original = bridge.sendChatOperation.mock.calls[0][0]
+    const access = pendingS3<void>()
+    const queue = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+    const frozen = { state: 'frozen', send_generation: 'first', departure_ids: ['pending'] } as const
+    host.revision = 8
+    if (scenario === '本人缺失' || scenario === '空间撤权') bridge.listSpaceMembers.mockImplementationOnce(async () => {
+      await access.promise
+      return scenario === '本人缺失' ? result([peer]) : { ...unavailable, revision: 8, reason: 'REASON_SPACE_MEMBERSHIP_REVOKED' }
+    })
+    else if (scenario.startsWith('绑定')) bridge.listSpaceRooms.mockImplementationOnce(async () => {
+      await access.promise
+      return result(scenario === '绑定移除' ? [] : [{ ...binding, frozen: scenario === '绑定冻结',
+        send_generation: scenario === '绑定代次变化' ? 'changed' : binding.send_generation }])
+    })
+    else if (scenario === '退群待办') bridge.listSpaceDepartures.mockImplementationOnce(async () => {
+      await access.promise
+      return result([{ ...peer, space_id: room.space_id, departure_id: 'departure',
+        rooms: [{ matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' as const }] }])
+    })
+    else bridge.listRooms.mockImplementationOnce(async () => {
+      await access.promise
+      if (scenario === '会话失效') return { ...unavailable, revision: 0, reason: 'stale_session' }
+      const restricted: S3Room = scenario === '私聊换根' ? { ...verifiedDirect, trust: { state: 'invalidated', reason: 'key_changed' } } :
+        scenario === '私聊重入' ? { ...verifiedDirect, trust: { ...verifiedDirect.trust, join_event_id: '$newPeer' } } :
+        scenario === '离群' ? { ...s3Group, membership: 'left' } :
+        scenario === '换代' ? { ...s3Group, join_event_id: '$newJoin' } :
+        scenario === '同步成员' ? { ...s3Group, send: { ...s3Group.send, state: 'syncing_members' } } :
+        scenario === '换钥' ? { ...s3Group, send: { ...s3Group.send, state: 'rotating_keys' } } :
+        scenario === '逐人核验' ? { ...s3Group, send: { ...s3Group.send, state: 'pending_verification',
+          pending_members: [{ mxid: peer.mxid, reason: 'key_changed' }] } } :
+        { ...(space ? room : s3Group), send: frozen }
+      const items = scenario === '其他房间' ? [host.room, { ...restricted, room_id: '!other' }] :
+        scenario === '正常' ? [host.room] : scenario === '移除房间' ? [] : [restricted]
+      return { ...result({ items, next_cursor: null }), session_generation: scenario === '旧会话' ? 41 : 42 }
+    })
+    bridge.listChatOperations.mockImplementationOnce(() => queue.promise)
+    await poll(2000)
+    const retry = screen.getByRole('button', { name: '重试发送' })
+    expect(retry.matches(':enabled')).toBe(true)
+    await act(async () => fireEvent.click(retry))
+    expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      access.finish()
+      await access.promise
+      queue.finish({ ...result({ items: [], next_cursor: null }), revision: 9 })
+    })
+    const permitted = ['正常', '其他房间', '旧会话'].includes(scenario)
+    expect(bridge.sendChatOperation.mock.calls.map(([input]) => input)).toEqual(permitted ? [original, original] : [original])
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  })
+
+it.each(['直接', '重试', '取消时已发送', '队列', '时间线'])('确认撤回来自%s时立即清除原文，迟到旧页和离线不能恢复', async (source) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const receipt = pendingS3<S3Result<S3Operation>>()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  const pending = { ...queuedMessage, action: targetActions[2][1] }
+  const reply = { ...currentMessage, event_id: '$other', sender_mxid: '@peer:matrix.example',
+    text: '> 5', reply_to_event_id: currentMessage.event_id } as const
+  host.timeline = [{ ...currentMessage, edited: true }, reply]
+  if (source === '重试' || source === '取消时已发送') host.operations = [pending]
+  bridge.sendChatOperation.mockImplementationOnce(() => receipt.promise)
+  bridge.retryChatOperation.mockImplementationOnce(() => receipt.promise)
+  bridge.cancelChatOperation.mockImplementationOnce(() => receipt.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  if (source === '直接') {
+    click('撤回')
+    await act(async () => click('确认撤回'))
+  } else if (host.operations.length) await act(async () => click(source === '重试' ? '重试发送' : '取消发送'))
+  click('编辑')
+  expect(screen.getByDisplayValue(currentMessage.text)).toBeTruthy()
+  const original = source === '直接' ? bridge.sendChatOperation.mock.calls[0][0] : pending
+  const sent = { ...original, state: 'sent', event_id: '$redaction' } as const
+  host.revision = 8
+  if (source === '时间线') {
+    bridge.listTimeline.mockResolvedValueOnce(result({ items: [{ ...encryptedTarget, kind: 'redacted' }, reply], next_cursor: null }))
+    await poll(2000)
+  } else {
+    bridge.listTimeline.mockImplementationOnce(() => delayed.promise)
+    if (source === '队列') {
+      host.operations = [sent]
+      await poll(2000)
+    } else await act(async () => receipt.finish(result(sent)))
+  }
+  function checkRedaction() {
+    expect(screen.queryByText(currentMessage.text)).toBeNull()
+    expect(screen.queryByDisplayValue(currentMessage.text)).toBeNull()
+    expect(screen.queryByText('已编辑')).toBeNull()
+    expect(screen.queryByText('正在编辑消息')).toBeNull()
+    expect(screen.getByText('消息已撤回')).toBeTruthy()
+    expect(screen.getByText(reply.text)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: '回复' })).toHaveLength(1)
+  }
+  checkRedaction()
+  await act(async () => delayed.finish({ ...result({ items: host.timeline, next_cursor: null }), revision: 7 }))
+  host.operations = []
+  host.revision++
+  await poll(2000)
+  checkRedaction()
+  bridge.listTimeline.mockResolvedValueOnce({ ...unavailable, revision: host.revision })
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  checkRedaction()
+})
+
+it.each(['failed', 'sending', 'reconciling', 'cancelled', '其他房间', '旧会话', '目标不符'] as const)(
+  '撤回证据为 %s 时不隐藏原文', async (state) => {
+    const { host, bridge, result } = s3Fixture()
+    const poll = observeS3Polling()
+    host.timeline = [currentMessage]
+    const pending = { ...queuedMessage, action: targetActions[2][1] }
+    const sent = { ...pending, state: 'sent', event_id: '$receipt' } as const
+    if (state === '目标不符') host.operations = [pending]
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    await screen.findByText(currentMessage.text)
+    host.revision++
+    if (state === '目标不符') {
+      bridge.retryChatOperation.mockResolvedValueOnce(result({ ...sent, action: { ...sent.action, target_event_id: '$wrong' } }))
+      await act(async () => click('重试发送'))
+    } else {
+      if (state === '旧会话') bridge.listChatOperations.mockResolvedValueOnce({
+        ...result({ items: [sent], next_cursor: null }), session_generation: 41,
+      })
+      else host.operations = [state === '其他房间' ? { ...sent, room_id: '!other' } : { ...pending, state }]
+      await poll(2000)
+    }
+    expect(screen.getByText(currentMessage.text)).toBeTruthy()
+    expect(screen.queryByText('消息已撤回')).toBeNull()
+  })
+
+it('同一事件的旧撤回页晚于更新的正文到达，切房后仍只隐藏原房间目标', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  host.revision = 10
+  host.timeline = [currentMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  bridge.listTimeline.mockImplementationOnce(() => delayed.promise)
+  await poll(2000)
+  await act(async () => click(other.name))
+  host.revision++
+  await act(async () => click(s3Group.name))
+  click('回复')
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '旧回复草稿' } })
+  await act(async () => delayed.finish({ ...result({ items: [{ ...encryptedTarget, kind: 'redacted' as const }], next_cursor: null }),
+    revision: 9 }))
+  expect(screen.queryByDisplayValue('旧回复草稿')).toBeNull()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  await act(async () => click(other.name))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  await act(async () => click(s3Group.name))
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+})
+
+it.each(['先见原操作', '同页先见撤回'])('不同操作共用确认事件时%s，保留正文并等待独立撤回证据', async (order) => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  const text = { ...queuedMessage, state: 'sent', event_id: '$same' } as const
+  const redact = { ...text, operation_id: 'redact', action: targetActions[2][1] }
+  host.timeline = [currentMessage]
+  if (order === '先见原操作') host.operations = [text]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  host.revision++
+  host.operations = [redact, text]
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.getByText('正在核对发送状态…')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '撤回' }).matches(':disabled')).toBe(true)
+  host.revision++
+  host.operations = [text, { ...redact, event_id: '$withdrawal' }]
+  await poll(2000)
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
+it.each(['文本', '编辑', '回复', '确认撤回', '重试', '取消', '移除目标', '更换发送者', '时间线拒绝', '账号切换', '核心失效', '登记冻结'])(
+  '重绘前%s也要复核当前会话、房间和目标', async (action) => {
+    const { host, bridge, result } = s3Fixture()
+    const poll = observeS3Polling()
+    const timeline = ['移除目标', '更换发送者', '时间线拒绝'].includes(action)
+    host.timeline = [currentMessage]
+    if (action === '重试' || action === '取消') host.operations = [queuedMessage]
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    await screen.findByText(currentMessage.text)
+    const field = screen.getByRole('textbox', { name: '消息' })
+    if (action === '编辑' || timeline) click('编辑')
+    if (action === '回复') click('回复')
+    if (action === '确认撤回') click('撤回')
+    const control = action === '确认撤回' ? screen.getByRole('button', { name: '确认撤回' }) :
+      action === '重试' || action === '取消' ? screen.getByRole('button', { name: `${action}发送` }) : undefined
+    if (!control) fireEvent.change(field, { target: { value: '未提交的内容' } })
+    const delayed = pendingS3<void>()
+    host.revision++
+    if (timeline) bridge.listTimeline.mockImplementationOnce(async () => {
+      await delayed.promise
+      if (action === '时间线拒绝') return { ...unavailable, revision: host.revision, reason: 'REASON_FORBIDDEN' }
+      return result({ items: action === '移除目标' ? [] : [{ ...currentMessage, sender_mxid: '@peer:matrix.example' }], next_cursor: null })
+    })
+    else if (action === '账号切换' || action === '核心失效') bridge.getSnapshot.mockImplementationOnce(async () => {
+      await delayed.promise
+      return action === '核心失效' ? { ...ready, account, sessionGeneration: 42, localCore: 'error' } :
+        { ...ready, account, sessionGeneration: 43 }
+    })
+    else if (action === '登记冻结') bridge.getS2Registration.mockImplementationOnce(async () => {
+      await delayed.promise
+      return { ok: false, reason: 'REASON_ACCOUNT_KEY_FROZEN' }
+    })
+    else bridge.listRooms.mockImplementationOnce(async () => {
+      await delayed.promise
+      const room: S3Room = action === '取消' ? { ...s3Group, join_event_id: '$newJoin' } :
+        { ...s3Group, send: { ...s3Group.send, state: 'syncing_members' } }
+      return result({ items: [room], next_cursor: null })
+    })
+    await poll(action === '登记冻结' ? 3000 : action === '账号切换' || action === '核心失效' ? 1000 : 2000)
+    await act(async () => {
+      delayed.finish()
+      for (let turn = 0; turn < 10; turn++) await Promise.resolve()
+      if (control) fireEvent.click(control)
+      else fireEvent.submit(field.closest('form')!)
+    })
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    expect(bridge.cancelChatOperation).not.toHaveBeenCalled()
+  })
+
+it.each(['临时群', '关联群', '私聊'])('新 JOIN 后%s的旧操作出现在宿主队列也只能按原 ID 核对或取消', async (kind) => {
+  const { host, bridge, result, room } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  host.room = kind === '私聊' ? verifiedDirect : kind === '临时群' ? s3Group : room
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await (kind === '关联群' ? openS3Space() : openS3Room())
+  await screen.findByText(currentMessage.text)
+  click('回复')
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '旧回复正文' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  host.revision++
+  host.room = { ...host.room, membership: 'joined', join_event_id: '$rejoined' }
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await poll(2000)
+  expect(screen.queryByText('旧回复正文')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.getByRole('button', { name: '回复' }).matches(':disabled')).toBe(true)
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(screen.getByRole('button', { name: '回复' }).matches(':enabled')).toBe(true)
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+async function rejoinWithPendingPage(action: S3ChatAction, order: '旧页先到' | '新页先到' | '旧页未到', paged = false) {
+  const fixture = s3Fixture()
+  const { host, bridge, result } = fixture
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const original = { ...queuedMessage, action }
+  const oldPage = result({ items: [original], next_cursor: null })
+  host.timeline = [currentMessage]
+  if (paged) bridge.listChatOperations.mockResolvedValueOnce(result({ items: [], next_cursor: 'last' }))
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  expect(bridge.listChatOperations).toHaveBeenCalledTimes(paged ? 2 : 1)
+  if (paged) expect(bridge.listChatOperations.mock.calls[1][0].cursor).toBe('last')
+  host.revision++
+  host.room = { ...s3Group, membership: 'left' }
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  if (order === '旧页先到') await act(async () => delayed.finish(oldPage))
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$rejoined' }
+  host.operations = [original]
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  if (order === '新页先到') await act(async () => delayed.finish(oldPage))
+  return { ...fixture, original, poll, oldPage, delayed }
+}
+
+for (const order of ['旧页先到', '新页先到'] as const) {
+  it.each(targetActions)(`跨 JOIN 宿主队列${order}，%s只允许核对和原 ID 取消`, async (label, action) => {
+    const { host, bridge, result, original, poll } = await rejoinWithPendingPage(action, order)
+    bridge.retryChatOperation.mockResolvedValueOnce(result(original))
+    const retry = screen.queryByRole('button', { name: '重试发送' })
+    if (retry) await act(async () => fireEvent.click(retry))
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    expect(retry).toBeNull()
+    host.revision++
+    await poll(2000)
+    await act(async () => click('核对发送状态'))
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    expect(screen.getByRole('button', { name: label }).matches(':disabled')).toBe(true)
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    await poll(2000)
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+    expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+    expect(screen.getByRole('button', { name: label }).matches(':enabled')).toBe(true)
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  })
+}
+
+it.each(['旧操作', '其他操作', '其他房间', '其他会话', '同代失效'])('跨 JOIN 宿主队列旧末页未返回，收到%s前后复核重试资格', async (scenario) => {
+  const { host, bridge, result, original, poll, delayed, oldPage } = await rejoinWithPendingPage(targetActions[1][1], '旧页未到', true)
+  host.revision++
+  await poll(2000)
+  bridge.retryChatOperation.mockResolvedValue(result({ ...original, state: 'sent', event_id: '$sent' }))
+  const retry = screen.queryByRole('button', { name: '重试发送' })
+  if (retry) await act(async () => fireEvent.click(retry))
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: '取消发送' }).matches(':enabled')).toBe(true)
+  await act(async () => delayed.finish(scenario === '同代失效' ? { ...unavailable, revision: 0, reason: 'stale_session' } :
+    scenario === '其他会话' ? { ...oldPage, session_generation: 41 } :
+    scenario === '其他房间' || scenario === '其他操作' ? { ...oldPage, ok: true, value: { items: [
+      scenario === '其他房间' ? { ...original, room_id: '!other' } : { ...queuedMessage, operation_id: 'other' },
+    ], next_cursor: null } } : oldPage))
+  if (scenario === '同代失效') {
+    expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消发送' })).toBeNull()
+  } else if (scenario === '旧操作') {
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    expect(screen.getByText(/上次加入时的操作仍未确认/)).toBeTruthy()
+  } else {
+    await act(async () => click('重试发送'))
+    expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+  }
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+const sentPage = Array.from({ length: 12 }, (_, index) => ({
+  ...queuedMessage, operation_id: `done-${index}`, state: 'sent', event_id: `$done-${index}`,
+} as const))
+
+async function holdQueuePage(action: S3ChatAction, page: '首页' | '中页' | '末页') {
+  const fixture = s3Fixture()
+  const { host, bridge, result } = fixture
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const original = { ...queuedMessage, action }
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const middle = sentPage.map((item) => ({ ...item, operation_id: `middle-${item.operation_id}`,
+    event_id: `$middle-${item.operation_id}` as const }))
+  host.revision = 2
+  host.timeline = [currentMessage]
+  host.operations = [original]
+  bridge.listRooms.mockImplementation(async () => result({ items: [host.room, other], next_cursor: null }))
+  bridge.listChatOperations.mockImplementation(async ({ cursor, room_id }) => {
+    if (room_id === other.room_id) return result({ items: [{ ...queuedMessage, room_id }], next_cursor: null })
+    if (!cursor) return result({ items: sentPage, next_cursor: '12' })
+    if (cursor === '12' && page !== '首页') return result({ items: middle, next_cursor: '24' })
+    return result({ items: host.operations, next_cursor: null })
+  })
+  if (page !== '首页') bridge.listChatOperations.mockResolvedValueOnce(result({ items: sentPage, next_cursor: '12' }))
+  if (page === '末页') bridge.listChatOperations.mockResolvedValueOnce(result({ items: middle, next_cursor: '24' }))
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  expect(bridge.listChatOperations.mock.calls.at(-1)?.[0].cursor).toBe(page === '首页' ? undefined : page === '中页' ? '12' : '24')
+  async function leave() {
+    host.revision++
+    host.room = { ...s3Group, membership: 'left' }
+    await poll(2000)
+    expect(screen.queryByText(currentMessage.text)).toBeNull()
+  }
+  async function changeJoin() {
+    host.revision++
+    host.room = { ...s3Group, join_event_id: '$rejoined' }
+    await poll(2000)
+    expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  }
+  const finish = (response: Awaited<typeof delayed.promise>) => act(async () => delayed.finish(response))
+  return { ...fixture, poll, original, other, leave, changeJoin, finish, middle }
+}
+
+for (const page of ['首页', '中页', '末页'] as const) {
+  it.each(targetActions)(`跨代队列旧${page}迟到，%s仍只核对和取消`, async (label, action) => {
+    const { host, bridge, poll, result, original, finish, changeJoin, middle } = await holdQueuePage(action, page)
+    const response = result(page === '末页' ? { items: [original], next_cursor: null } :
+      page === '首页' ? { items: sentPage, next_cursor: '12' } : { items: middle, next_cursor: '24' })
+    await changeJoin()
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    await finish(response)
+    host.revision++
+    await poll(2000)
+    bridge.retryChatOperation.mockResolvedValue(result(original))
+    const retry = screen.queryByRole('button', { name: '重试发送' })
+    if (retry) await act(async () => fireEvent.click(retry))
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    expect(retry).toBeNull()
+    await act(async () => click('核对发送状态'))
+    expect(screen.getByRole('button', { name: label }).matches(':disabled')).toBe(true)
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    await poll(2000)
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+    expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  })
+}
+
+for (const order of ['重入前', '重入后离线'] as const) {
+  it.each(['首页失败', '续页失败', '空页有游标', '重复游标', '末页过期', '完整末页'])(`跨代队列${order}收到%s，按完整性判断新操作`, async (scenario) => {
+    const { host, bridge, poll, result, original, finish, leave, changeJoin } = await holdQueuePage(targetActions[1][1],
+      scenario === '首页失败' ? '首页' : scenario.includes('末页') ? '末页' : '中页')
+    const complete = scenario === '完整末页'
+    const response = scenario.endsWith('失败') ? { ...unavailable, revision: 2 } : {
+      ...result({ items: [], next_cursor: scenario === '空页有游标' ? '24' : scenario === '重复游标' ? '12' : null }),
+      revision: scenario === '末页过期' ? 1 : 2,
+    }
+    if (order === '重入前') {
+      await leave()
+      if (scenario === '空页有游标') bridge.listChatOperations.mockResolvedValueOnce({ ...unavailable, revision: 2 })
+      await finish(response)
+    }
+    await changeJoin()
+    if (order === '重入后离线') {
+      bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+      await poll(1000)
+      await finish(response)
+    }
+    host.revision++
+    await poll(2000)
+    expect(screen.queryAllByRole('button', { name: '重试发送' })).toHaveLength(complete ? 1 : 0)
+    const input = { operation_id: original.operation_id, session_generation: 42 }
+    if (complete) {
+      bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$sent' }))
+      await act(async () => click('重试发送'))
+      expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    } else {
+      await act(async () => click('核对发送状态'))
+      bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+      await act(async () => click('取消发送'))
+      expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+      expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    }
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  })
+}
+
+it.each(['同代重读', '旧代已补齐', '另一房间', '本机新建', '本代完整扫描后新增'])('跨代队列中断不阻止%s的原 ID 重试', async (scenario) => {
+  const { host, bridge, result, other, leave, changeJoin, finish, original, poll } = await holdQueuePage(queuedMessage.action, '中页')
+  if (scenario !== '旧代已补齐' && scenario !== '同代重读') await leave()
+  await finish({ ...unavailable, revision: 2 })
+  if (scenario === '旧代已补齐') host.operations = []
+  if (scenario === '旧代已补齐' || scenario === '同代重读') await act(async () => click('重试读取队列'))
+  if (scenario === '旧代已补齐') await leave()
+  host.operations = [original]
+  if (scenario !== '同代重读') await changeJoin()
+  let expected: S3Operation = original
+  if (scenario === '另一房间') {
+    await act(async () => click(other.name))
+    expected = { ...original, room_id: other.room_id }
+  } else if (scenario === '本机新建' || scenario === '本代完整扫描后新增') {
+    host.revision++
+    if (scenario === '本机新建') {
+      bridge.sendChatOperation.mockImplementationOnce(async (input) => {
+        expected = { ...original, operation_id: input.operation_id, action: input.action }
+        host.operations.push(expected)
+        return result(expected)
+      })
+      fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '本次新发' } })
+      await act(async () => click('发送消息'))
+    } else {
+      expected = { ...original, operation_id: 'new' }
+      host.operations.push(expected)
+      await poll(2000)
+    }
+    expect(screen.getByRole('button', { name: '核对发送状态' })).toBeTruthy()
+  }
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...expected, state: 'sent', event_id: '$new' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: expected.operation_id, session_generation: 42 })
+})
+
+it.each(['完整补查先到', '完整补查后到', '补查发现原项', '补查仍有游标', '补查属于其他会话'])(
+  '跨代队列中断后原 JOIN %s，补查只覆盖已读完的范围', async (scenario) => {
+    const { host, bridge, result, original, finish, leave, changeJoin } = await holdQueuePage(targetActions[1][1], '中页')
+    await finish({ ...unavailable, revision: 2 })
+    const recheck = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+    const response = { ...result({ items: scenario === '补查发现原项' ? [original] : [],
+      next_cursor: scenario === '补查仍有游标' ? '12' : null }), session_generation: scenario === '补查属于其他会话' ? 41 : 42 }
+    bridge.listChatOperations.mockImplementationOnce(() => recheck.promise)
+    await act(async () => click('重试读取队列'))
+    await leave()
+    if (scenario === '完整补查先到') await act(async () => recheck.finish(response))
+    await changeJoin()
+    if (scenario !== '完整补查先到') {
+      expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+      await act(async () => recheck.finish(response))
+    }
+    const input = { operation_id: original.operation_id, session_generation: 42 }
+    if (scenario.startsWith('完整补查')) {
+      bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$new' }))
+      expect(screen.queryByRole('button', { name: '重试发送' })?.matches(':enabled')).toBe(true)
+      await act(async () => click('重试发送'))
+      expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    } else {
+      host.revision++
+      await act(async () => click('核对发送状态'))
+      expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+      bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+      await act(async () => click('取消发送'))
+      expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+      expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    }
+  })
+
+it.each(['清理前', '清理后'])('跨代队列在%s中断，清理后的完整空页不能证明恢复项属于新 JOIN', async (order) => {
+  const { host, bridge, result, original, finish, poll } = await holdQueuePage(targetActions[2][1], '中页')
+  bridge.clearRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.revision++
+    host.timeline = []
+    host.operations = []
+    return result({ room_id, boundary_event_id: currentMessage.event_id })
+  })
+  bridge.restoreRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    host.operations = [original]
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  if (order === '清理前') await finish({ ...unavailable, revision: 2 })
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  if (order === '清理后') await finish({ ...unavailable, revision: 2 })
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$new' }
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  await act(async () => click('核对发送状态'))
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['首页', '中页', '末页'] as const)('跨代队列新 JOIN 完整扫描后旧%s才返回，旧游标不再读取新操作', async (page) => {
+  const { host, bridge, result, finish, changeJoin, poll, middle } = await holdQueuePage(queuedMessage.action, page)
+  host.operations = []
+  await changeJoin()
+  const requests = bridge.listChatOperations.mock.calls.length
+  host.revision++
+  const added = { ...queuedMessage, operation_id: 'added-after-scan' }
+  host.operations = [added]
+  await finish(result(page === '末页' ? { items: [], next_cursor: null } :
+    page === '首页' ? { items: sentPage, next_cursor: '12' } : { items: middle, next_cursor: '24' }))
+  expect(bridge.listChatOperations).toHaveBeenCalledTimes(requests)
+  host.revision++
+  await poll(2000)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...added, state: 'sent', event_id: '$new' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: added.operation_id })
+})
+
+it.each(['新增先到', '末页先到', '原项已在队列', '同修订', '旧修订'])('跨代队列旧末页与完整新扫描交叉，%s时核实首次可见的修订', async (order) => {
+  const { host, bridge, result, original, finish, changeJoin, poll } = await holdQueuePage(targetActions[1][1], '末页')
+  if (order !== '原项已在队列') host.operations = []
+  await changeJoin()
+  const completed = host.revision
+  host.revision++
+  host.operations = [original]
+  const response = result({ items: [original], next_cursor: null })
+  if (order === '新增先到') {
+    host.revision++
+    await poll(2000)
+  }
+  await finish({ ...response, revision: order === '同修订' ? completed : order === '旧修订' ? completed - 1 : response.revision })
+  host.revision++
+  await poll(2000)
+  const input = { session_generation: 42, operation_id: original.operation_id }
+  if (order.endsWith('先到')) {
+    bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$reply' }))
+    await act(async () => click('重试发送'))
+    expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+  } else {
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  }
+})
+
+it.each(['清理后新增', '清理回执先到', '清理回执迟到', '恢复未返回', '尚未解密', '已解密后新增'])('跨代队列清理前中断，%s时只按已证明的可见范围放行', async (scenario) => {
+  const { host, bridge, result, original, finish, poll } = await holdQueuePage(queuedMessage.action, '中页')
+  await finish({ ...unavailable, revision: 2 })
+  const clearance = pendingS3<void>()
+  bridge.clearRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.revision++
+    host.timeline = []
+    host.operations = []
+    const response = result({ room_id, boundary_event_id: currentMessage.event_id })
+    if (scenario === '清理回执迟到') await clearance.promise
+    return response
+  })
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  if (scenario.startsWith('清理回执')) {
+    const requests = bridge.listChatOperations.mock.calls.length
+    host.revision++
+    await poll(2000)
+    expect(bridge.listChatOperations.mock.calls.length).toBeGreaterThan(requests)
+    await act(async () => clearance.finish())
+  }
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$new' }
+  await poll(2000)
+  const receipt = pendingS3<void>()
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    if (scenario === '恢复未返回') await receipt.promise
+    host.revision++
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  if (scenario === '尚未解密') {
+    bridge.restoreRoomHistory.mockResolvedValueOnce(result({ room_id: s3Group.room_id, key_recovery: 'missing_recovery_key',
+      ciphertext_status: 'present_undecryptable', next_cursor: 'next' }))
+    await act(async () => click('恢复本机历史'))
+    await poll(2000)
+  } else if (scenario === '恢复未返回' || scenario === '已解密后新增') await act(async () => click('恢复本机历史'))
+  host.revision++
+  host.operations = [original]
+  if (scenario === '尚未解密') await act(async () => click('继续恢复'))
+  else if (scenario.startsWith('清理回执')) await act(async () => click('恢复本机历史'))
+  else await poll(2000)
+  const input = { session_generation: 42, operation_id: original.operation_id }
+  if (scenario.endsWith('新增')) {
+    bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$new' }))
+    await act(async () => click('重试发送'))
+    expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+  } else {
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    await act(async () => receipt.finish())
+    await act(async () => click('核对发送状态'))
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  }
+})
+
+it('跨 JOIN 宿主队列旧页不能抢占本次加入后新建的操作', async () => {
+  const { host, bridge, result, delayed, oldPage } = await rejoinWithPendingPage(targetActions[0][1], '旧页未到')
+  bridge.sendChatOperation.mockImplementationOnce(async (input) => {
+    const failed = { ...input, state: 'failed', reason: 'REASON_UNAVAILABLE' } as const
+    host.operations.push(failed)
+    return result(failed)
+  })
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '本次加入后新发' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$new' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+  await act(async () => delayed.finish(oldPage))
+  expect(screen.getByText(/上次加入时的操作仍未确认/)).toBeTruthy()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText('本次加入后新发')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(original.operation_id).not.toBe(queuedMessage.operation_id)
+})
+
+it.each(['取消', '本人回显'])('跨 JOIN 宿主队列的文本先收到%s，迟到的失败页不能再开放操作', async (source) => {
+  const { host, bridge, result, original, poll, delayed, oldPage } = await rejoinWithPendingPage(queuedMessage.action, '旧页未到')
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.revision++
+  if (source === '取消') {
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+  } else {
+    host.timeline = [{ ...currentMessage, event_id: '$sent', operation_id: original.operation_id, text: '已确认的文本' }]
+    await poll(2000)
+    expect(screen.getByText('已确认的文本')).toBeTruthy()
+    expect(bridge.cancelChatOperation).not.toHaveBeenCalled()
+  }
+  await act(async () => delayed.finish(oldPage))
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('跨 JOIN 宿主队列返回前已点击重试，换代后旧回调不能提交', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('暂无消息')
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '仍在核对的文本' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  const oldPage = result({ items: [], next_cursor: null })
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  await poll(2000)
+  const retry = screen.getByRole('button', { name: '重试发送' })
+  expect(retry.matches(':enabled')).toBe(true)
+  await act(async () => fireEvent.click(retry))
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$new' }
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await poll(2000)
+  await act(async () => delayed.finish(oldPage))
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+})
+
+it.each(['恢复前', '恢复后'])('跨 JOIN 宿主队列旧页在%s到达，清理恢复不能重试旧回复', async (order) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const reply = { ...queuedMessage, action: targetActions[1][1] }
+  const oldPage = result({ items: [reply], next_cursor: null })
+  host.timeline = [currentMessage]
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  bridge.clearRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.revision++
+    host.timeline = []
+    return result({ room_id, boundary_event_id: currentMessage.event_id })
+  })
+  bridge.restoreRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    host.operations = [reply]
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$second' }
+  await poll(2000)
+  if (order === '恢复前') await act(async () => delayed.finish(oldPage))
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  await act(async () => click('恢复本机历史'))
+  if (order === '恢复后') await act(async () => delayed.finish(oldPage))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryAllByRole('button', { name: '重试发送' })).toHaveLength(0)
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...reply, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: reply.operation_id, session_generation: 42 })
+})
+
+it('同一 JOIN 的旧失败页不覆盖新对账，更新的失败仍可重试', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const reply = { ...queuedMessage, action: targetActions[1][1] }
+  const oldPage = result({ items: [reply], next_cursor: null })
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  host.timeline = [currentMessage]
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  await act(async () => click(other.name))
+  host.revision++
+  host.operations = [{ ...reply, state: 'reconciling' }]
+  await act(async () => click(s3Group.name))
+  await act(async () => delayed.finish(oldPage))
+  host.operations = [reply]
+  await poll(2000)
+  expect(screen.getByText('正在核对发送状态…')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.revision++
+  await poll(2000)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...reply, state: 'sent', event_id: '$reply' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: reply.operation_id, session_generation: 42 })
+})
+
+it.each(['直接确认', '时间线同步'])('原消息撤回经%s后，失败回复仍能按原 ID 核对和取消', async (source) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const reply = { ...queuedMessage, action: targetActions[1][1] }
+  host.timeline = [currentMessage]
+  host.operations = [reply]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('回复发送未确认')
+  host.revision++
+  if (source === '直接确认') {
+    bridge.sendChatOperation.mockImplementationOnce(async (input) => result({ ...input, state: 'sent', event_id: '$withdrawal' }))
+    click('撤回')
+    await act(async () => click('确认撤回'))
+  } else {
+    host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+    await poll(2000)
+  }
+  function checkPending() {
+    expect(screen.getByText('消息已撤回')).toBeTruthy()
+    expect(screen.queryByText(/当前可读正文|原回复|回复发送未确认|已取消发送/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '核对发送状态' })?.matches(':enabled')).toBe(true)
+    expect(screen.queryByRole('button', { name: '取消发送' })?.matches(':enabled')).toBe(true)
+  }
+  checkPending()
+  host.timeline = [currentMessage]
+  host.revision++
+  await poll(2000)
+  await act(async () => click('核对发送状态'))
+  checkPending()
+  bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: host.revision })
+    .mockResolvedValueOnce(result({ ...reply, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  checkPending()
+  host.room = { ...s3Group, join_event_id: '$rejoined' }
+  host.revision++
+  await poll(2000)
+  checkPending()
+  await act(async () => click('取消发送'))
+  await poll(2000)
+  const input = { operation_id: reply.operation_id, session_generation: 42 }
+  expect(bridge.cancelChatOperation.mock.calls).toEqual([[input], [input]])
+  expect(screen.getByText('已取消发送。')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(source === '直接确认' ? 1 : 0)
+})
+
+it.each(['本人回显', '已发回执', '已取消', '未受理'])('原消息撤回后丢回包的回复离线核对，收到%s才移除原操作', async (source) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '回复' }))
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '未确认的旧回复' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  const own = { ...currentMessage, event_id: '$own', operation_id: original.operation_id, text: '> 5',
+    reply_to_event_id: currentMessage.event_id } as const
+  host.revision++
+  host.timeline = [{ ...encryptedTarget, kind: 'redacted' }, { ...own, event_id: '$other', sender_mxid: '@peer:matrix.example' }]
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await poll(2000)
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.queryByText(/当前可读正文|未确认的旧回复|回复发送未确认/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '核对发送状态' })?.matches(':enabled')).toBe(true)
+  host.revision++
+  if (source === '本人回显') {
+    host.timeline = [own, currentMessage]
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+    await poll(1000)
+    expect(screen.getByText(own.text)).toBeTruthy()
+    expect(screen.queryByText(currentMessage.text)).toBeNull()
+  } else if (source === '未受理') {
+    bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: host.revision, reason: 'REASON_NOT_FOUND' })
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: original.operation_id, session_generation: 42 })
+  } else {
+    const terminal: S3Operation = source === '已发回执' ? { ...original, state: 'sent', event_id: '$sent' } : { ...original, state: 'cancelled' }
+    bridge.listChatOperations.mockResolvedValueOnce(result({ items: [], next_cursor: 'last' }))
+      .mockResolvedValueOnce(result({ items: [terminal], next_cursor: null }))
+    await act(async () => click('核对发送状态'))
+    expect(bridge.listChatOperations.mock.calls.at(-1)?.[0].cursor).toBe('last')
+  }
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.queryByText('已取消发送。')).toBeNull()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+function expectRedactedQueue(count: number) {
+  expect(screen.queryByText(/当前可读正文|原回复|原编辑|已编辑|未确认操作正文|撤回发送|回复发送/)).toBeNull()
+  expect(screen.queryByDisplayValue(/当前可读正文|原编辑|未确认操作正文/)).toBeNull()
+  expect(screen.queryByRole('button', { name: /^(回复|编辑|撤回|重试发送|排队重试)$/ })).toBeNull()
+  expect(screen.queryAllByRole('button', { name: '核对发送状态' })).toHaveLength(count)
+  const controls = screen.queryAllByRole('button', { name: '取消发送' })
+  expect(controls).toHaveLength(count)
+  for (const control of controls) expect(control.matches(':enabled')).toBe(true)
+}
+
+it.each(['failed', 'sending', 'reconciling'] as const)('异端撤回后本机 %s 撤回跨重入仍能核对和取消', async (state) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const pending = { ...queuedMessage, state, action: targetActions[2][1] }
+  host.timeline = [{ ...currentMessage, edited: true }]
+  host.operations = [pending]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '取消发送' })
+  click('编辑')
+  expect(screen.getByDisplayValue(currentMessage.text)).toBeTruthy()
+  host.revision++
+  host.timeline = [{ ...encryptedTarget, kind: 'redacted', operation_id: 'original-text' }]
+  await poll(2000)
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expectRedactedQueue(1)
+  await act(async () => click('核对发送状态'))
+  host.room = { ...s3Group, join_event_id: '$rejoined' }
+  host.timeline = [currentMessage]
+  host.revision++
+  await poll(2000)
+  bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: host.revision, reason: 'REASON_NOT_FOUND' })
+    .mockResolvedValueOnce(result({ ...pending, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(screen.queryByText('已取消发送。')).toBeNull()
+  expectRedactedQueue(1)
+  await act(async () => click('取消发送'))
+  await poll(2000)
+  const input = { session_generation: 42, operation_id: pending.operation_id }
+  expect(bridge.cancelChatOperation.mock.calls).toEqual([[input], [input]])
+  expect(screen.getByText('已取消发送。')).toBeTruthy()
+  expectRedactedQueue(0)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['时间线先到', '队列先到', '另一撤回先确认', '另一撤回后确认', '另一撤回本人回显'])(
+  '异端撤回同目标多个操作，%s只关闭已确认 ID，旧编辑不重现', async (order) => {
+    const { host, bridge, result } = s3Fixture()
+    const poll = observeS3Polling()
+    const reply = { ...queuedMessage, operation_id: 'reply', action: targetActions[1][1] }
+    const pending = { ...queuedMessage, operation_id: 'withdraw', action: targetActions[2][1] }
+    const edit = { ...queuedMessage, operation_id: 'edit', action: targetActions[0][1] }
+    const confirmed = { ...pending, operation_id: 'other-withdraw', state: 'sent', event_id: '$other-withdraw' } as const
+    const old = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+    const page = result({ items: [reply, pending, edit], next_cursor: null })
+    host.timeline = [currentMessage]
+    host.operations = [reply, pending, edit]
+    if (order === '时间线先到') bridge.listChatOperations.mockImplementationOnce(() => old.promise)
+    if (order === '另一撤回先确认') host.operations.unshift(confirmed)
+    if (order === '另一撤回后确认') host.operations.push(confirmed)
+    if (order === '另一撤回本人回显') host.operations.push({ ...pending, operation_id: confirmed.operation_id })
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    await screen.findByRole('list', { name: '聊天消息' })
+    host.revision++
+    if (order === '另一撤回本人回显') {
+      host.timeline = [{ ...encryptedTarget, event_id: confirmed.event_id, operation_id: confirmed.operation_id }, currentMessage]
+    } else if (order.startsWith('时间线') || order === '队列先到') {
+      host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+    }
+    await poll(2000)
+    if (order === '时间线先到') await act(async () => old.finish(page))
+    expect(screen.getByText('消息已撤回')).toBeTruthy()
+    expectRedactedQueue(2)
+    host.revision++
+    host.room = { ...s3Group, join_event_id: '$again' }
+    host.timeline = [currentMessage]
+    host.operations = [edit, reply, pending, { ...pending, operation_id: confirmed.operation_id }]
+    if (order === '时间线先到' || order === '队列先到') host.operations.pop()
+    await poll(2000)
+    expectRedactedQueue(2)
+    host.operations = [edit, reply, { ...pending, state: 'sent', event_id: '$withdraw' }]
+    await poll(2000)
+    expectRedactedQueue(1)
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...reply, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: reply.operation_id })
+    expectRedactedQueue(0)
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  })
+
+it.each(['未受理', '取消失败', '确认已发', '本人回显', '清理恢复'])('异端撤回时本机撤回丢回包，%s只处理原 ID', async (outcome) => {
+  const { host, bridge, result, original, poll } = await loseTargetOperation('撤回')
+  host.revision++
+  host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+  await poll(2000)
+  expectRedactedQueue(1)
+  const pending = { ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' } as const
+  const sent = { ...original, state: 'sent', event_id: '$accepted' } as const
+  if (outcome === '清理恢复') {
+    host.operations = [pending]
+    await poll(2000)
+    bridge.clearRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+      host.revision++
+      host.timeline = []
+      host.operations = []
+      return result({ room_id, boundary_event_id: currentMessage.event_id })
+    })
+    click('清理本机历史')
+    await act(async () => click('确认清理'))
+    expectRedactedQueue(0)
+    host.operations = [pending]
+    await act(async () => click('恢复本机历史'))
+    expectRedactedQueue(1)
+  }
+  if (outcome === '本人回显') {
+    host.timeline = [{ ...encryptedTarget, operation_id: original.operation_id, event_id: sent.event_id }, currentMessage]
+    await poll(2000)
+    expect(bridge.cancelChatOperation).not.toHaveBeenCalled()
+  } else {
+    bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+    await poll(1000)
+    if (outcome === '取消失败') {
+      bridge.cancelChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+      await act(async () => click('取消发送'))
+      expectRedactedQueue(1)
+    }
+    bridge.cancelChatOperation.mockResolvedValueOnce(outcome === '未受理' ?
+      { ...unavailable, reason: 'REASON_NOT_FOUND', revision: host.revision } :
+      result(outcome === '确认已发' ? sent : { ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenLastCalledWith({ session_generation: 42, operation_id: original.operation_id })
+    expect(screen.queryAllByText('已取消发送。')).toHaveLength(outcome === '取消失败' || outcome === '清理恢复' ? 1 : 0)
+  }
+  host.operations = [pending]
+  host.revision++
+  await poll(2000)
+  expectRedactedQueue(0)
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['本人回显', '宿主已发', '宿主已取消'])('异端撤回后取消未决撤回，%s优先于迟到的相反回执', async (outcome) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const receipt = pendingS3<S3Result<S3Operation>>()
+  const pending = { ...queuedMessage, action: targetActions[2][1] }
+  const sent = { ...pending, state: 'sent', event_id: '$sent' } as const
+  const cancelled = { ...pending, state: 'cancelled' } as const
+  host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+  host.operations = [pending]
+  bridge.cancelChatOperation.mockImplementationOnce(() => receipt.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('消息已撤回')
+  expectRedactedQueue(1)
+  await act(async () => click('取消发送'))
+  const late = result(outcome === '宿主已取消' ? sent : cancelled)
+  host.revision++
+  if (outcome === '本人回显') host.timeline.push({ ...encryptedTarget, event_id: sent.event_id, operation_id: pending.operation_id })
+  else host.operations = [outcome === '宿主已取消' ? cancelled : sent]
+  await poll(2000)
+  expectRedactedQueue(0)
+  await act(async () => receipt.finish(late))
+  expectRedactedQueue(0)
+  expect(screen.queryByText(/可在时间线上撤回/)).toBeNull()
+  expect(screen.queryAllByText('撤回已由服务确认。')).toHaveLength(outcome === '宿主已取消' ? 0 : 1)
+  expect(screen.queryAllByText('已取消发送。')).toHaveLength(outcome === '宿主已取消' ? 1 : 0)
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: pending.operation_id })
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+for (const [label, action] of targetActions.slice(1)) {
+  it.each(['已发', '已取消'])(`异端撤回后取消${label}先丢包，收到原操作%s才清除错误`, async (outcome) => {
+    const { host, bridge } = s3Fixture()
+    const poll = observeS3Polling()
+    const pending = { ...queuedMessage, action }
+    const other = { ...pending, operation_id: 'other' }
+    host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+    host.operations = [pending]
+    bridge.cancelChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    await screen.findByText('消息已撤回')
+    await act(async () => click('取消发送'))
+    host.revision++
+    host.operations = [pending, { ...other, state: 'sent', event_id: '$other' }]
+    await poll(2000)
+    expectRedactedQueue(1)
+    expect(screen.getByText('聊天操作暂未确认，请刷新后重试。')).toBeTruthy()
+    host.revision++
+    host.operations = [outcome === '已发' ? { ...pending, state: 'sent', event_id: '$sent' } :
+      { ...pending, state: 'cancelled' }]
+    await poll(2000)
+    expectRedactedQueue(0)
+    expect(screen.queryByText('聊天操作暂未确认，请刷新后重试。')).toBeNull()
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: pending.operation_id })
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  })
+
+  it.each(['已发', '已取消', '其他操作已发'])(`异端撤回后取消${label}丢回包，按原 ID 区分%s`, async (outcome) => {
+    const { host, bridge, result } = s3Fixture()
+    const poll = observeS3Polling()
+    const receipt = pendingS3<void>()
+    const pending = { room_id: s3Group.room_id, operation_id: 'pending', action,
+      state: outcome === '已发' ? 'sending' as const : 'reconciling' as const }
+    host.timeline = [{ ...encryptedTarget, kind: 'redacted' }]
+    host.operations = [pending]
+    bridge.cancelChatOperation.mockImplementationOnce(async () => {
+      await receipt.promise
+      if (outcome === '已取消') return { ...unavailable, reason: 'REASON_NOT_FOUND' }
+      throw new Error('lost IPC reply')
+    })
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    await screen.findByText('消息已撤回')
+    expectRedactedQueue(1)
+    await act(async () => click('取消发送'))
+    host.revision++
+    const sent = { ...pending, state: 'sent', event_id: '$sent' } as const
+    host.operations = outcome === '其他操作已发' ? [pending, { ...sent, operation_id: 'other' }] :
+      [outcome === '已发' ? sent : { ...pending, state: 'cancelled' }]
+    await poll(2000)
+    await act(async () => receipt.finish())
+    const input = { session_generation: 42, operation_id: pending.operation_id }
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    if (outcome === '其他操作已发') {
+      expectRedactedQueue(1)
+      expect(screen.getByText('聊天操作暂未确认，请刷新后重试。')).toBeTruthy()
+      bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...pending, state: 'cancelled' }))
+      await act(async () => click('取消发送'))
+      expect(bridge.cancelChatOperation).toHaveBeenLastCalledWith(input)
+    }
+    expectRedactedQueue(0)
+    expect(screen.queryByText(/聊天操作暂未确认|该项目已不存在/)).toBeNull()
+    const confirmed = label === '撤回' ? '撤回已由服务确认。' : '消息已由服务确认，可在时间线上撤回。'
+    expect(screen.getByText(outcome === '已发' ? confirmed : '已取消发送。')).toBeTruthy()
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+    expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  })
+}
+
+it.each(['原加入', '对方重新加入', '重新邀请'])('私聊本人 JOIN 未变，%s时按双方确认的事件隔离未决操作', async (scenario) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.room = verifiedDirect
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('回复')
+  const field = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '上次加入的回复' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  click('编辑')
+  fireEvent.change(field, { target: { value: '上次加入的编辑' } })
+  host.revision++
+  host.room = { ...verifiedDirect, trust: { state: 'invalidated', reason: 'key_changed' } }
+  await poll(2000)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':disabled')).toBe(true)
+  host.revision++
+  host.room = { ...verifiedDirect, trust: { ...verifiedDirect.trust,
+    invite_event_id: scenario === '重新邀请' ? '$newInvite' : verifiedDirect.trust.invite_event_id,
+    join_event_id: scenario === '对方重新加入' ? '$newJoin' : verifiedDirect.trust.join_event_id } }
+  await poll(2000)
+  if (scenario === '原加入') {
+    expect(screen.getByDisplayValue('上次加入的编辑')).toBeTruthy()
+    bridge.sendChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$confirmed' }))
+    await act(async () => click('重试发送'))
+    expect(bridge.sendChatOperation.mock.calls).toEqual([[original], [original]])
+  } else {
+    expect(screen.queryByDisplayValue('上次加入的编辑')).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    expect(screen.getByRole('button', { name: '回复' }).matches(':disabled')).toBe(true)
+    bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+    expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  }
+  expect(screen.getByRole('button', { name: '回复' }).matches(':enabled')).toBe(true)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['本地核心异常', '设备冻结', '会话失效', '关联群已移除', '关联群绑定冻结', '私聊换根', '原操作回显', '授权不变'])(
+  '队列先释放，同轮%s时按最新证据处理原 ID 重试', async (reason) => {
+    const { host, result, bridge, binding } = s3SpaceFixture()
+    const space = reason.startsWith('关联群')
+    if (!space) host.room = reason === '私聊换根' ? verifiedDirect : s3Group
+    const poll = observeS3Polling()
+    const queue = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+    const room = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+    const bindings = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceRooms']>>>()
+    const timeline = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+    const registration = pendingS3<S2Result<S2Registration>>()
+    const snapshot = pendingS3<Awaited<ReturnType<typeof bridge.getSnapshot>>>()
+    bridge.sendChatOperation.mockRejectedValue(new Error('lost IPC reply'))
+    render(<App bridge={bridge} />)
+    await (space ? openS3Space() : openS3Room())
+    await screen.findByText('暂无消息')
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '等待核对' } })
+    await act(async () => click('发送消息'))
+    const original = bridge.sendChatOperation.mock.calls[0][0]
+    if (reason === '本地核心异常') {
+      bridge.getSnapshot.mockImplementationOnce(() => snapshot.promise)
+      await poll(1000)
+    } else if (reason === '设备冻结') {
+      bridge.getS2Registration.mockImplementationOnce(() => registration.promise)
+      await poll(3000)
+    } else if (reason === '原操作回显') bridge.listTimeline.mockImplementationOnce(() => timeline.promise)
+    else if (reason === '关联群绑定冻结') bridge.listSpaceRooms.mockImplementationOnce(() => bindings.promise)
+    else bridge.listRooms.mockImplementationOnce(() => room.promise)
+    bridge.listChatOperations.mockImplementationOnce(() => queue.promise)
+    await poll(2000)
+    expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+    await act(async () => click('重试发送'))
+    expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+    host.revision = 8
+    await act(async () => {
+      queue.finish({ ...result({ items: [], next_cursor: null }), revision: 9 })
+      if (reason === '本地核心异常') snapshot.finish({ ...ready, account, sessionGeneration: 42, localCore: 'error' })
+      else if (reason === '设备冻结') registration.finish({ ok: false, reason: 'REASON_ACCOUNT_KEY_FROZEN' })
+      else if (reason === '原操作回显') timeline.finish(result({ items: [{ ...currentMessage, operation_id: original.operation_id }], next_cursor: null }))
+      else if (reason === '关联群绑定冻结') bindings.finish(result([{ ...binding, frozen: true }]))
+      else if (reason === '授权不变') room.finish(result({ items: [host.room], next_cursor: null }))
+      else room.finish(reason === '会话失效' ? { ...unavailable, reason: 'stale_session', revision: 0 } :
+        result({ items: reason === '关联群已移除' ? [] : [{ ...verifiedDirect, trust: { state: 'invalidated' as const, reason: 'key_changed' as const } }],
+          next_cursor: null }))
+    })
+    expect(bridge.sendChatOperation.mock.calls).toEqual(reason === '授权不变' ? [[original], [original]] : [[original]])
+    expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  })
+
+it.each(['核对', '取消', '目标不可解密'])('新 JOIN 后原文本或回复未决，%s时只处理原 ID', async (mode) => {
+  const { host, result, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  if (mode === '目标不可解密') click('回复')
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '先前未确认的内容' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$newJoin' }
+  host.timeline = [encryptedTarget]
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByText('先前未确认的内容')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  if (mode === '核对') {
+    host.operations = [{ ...original, state: 'sent', event_id: '$done' }]
+    await act(async () => click('核对发送状态'))
+    expect(bridge.cancelChatOperation).not.toHaveBeenCalled()
+  } else {
+    bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: host.revision, reason: 'REASON_NOT_FOUND' })
+    await act(async () => click('取消发送'))
+    expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+    expect(screen.queryByText('已取消发送。')).toBeNull()
+  }
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it.each(['房间消失', '成员撤权', '房间冻结', '原操作回显', '其他房间'])('队列返回后仍在处理分页时收到%s，桥接调用前按已到达的证据判定', async (scenario) => {
+  const { host, bridge, result, peer, room } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const queue = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const access = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  const members = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceMembers']>>>()
+  const timeline = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  bridge.sendChatOperation.mockRejectedValue(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  await screen.findByText('暂无消息')
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '等待读完队列' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  if (scenario === '成员撤权') bridge.listSpaceMembers.mockImplementationOnce(() => members.promise)
+  else if (scenario === '原操作回显') bridge.listTimeline.mockImplementationOnce(() => timeline.promise)
+  else bridge.listRooms.mockImplementationOnce(() => access.promise)
+  bridge.listChatOperations.mockImplementationOnce(() => queue.promise)
+  await poll(2000)
+  await act(async () => click('重试发送'))
+  const frozen: S3Room = { ...room, send: { ...room.send, state: 'frozen', departure_ids: ['pending'] } }
+  const items = scenario === '其他房间' ? [room, { ...frozen, room_id: '!other' }] : scenario === '房间消失' ? [] : [frozen]
+  host.revision = 8
+  await act(async () => {
+    queue.finish({ ...result({ items: [], next_cursor: null }), revision: 9 })
+    await queue.promise
+    await Promise.resolve()
+    expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+    if (scenario === '成员撤权') members.finish(result([peer]))
+    else if (scenario === '原操作回显') timeline.finish(result({ items: [{ ...currentMessage, operation_id: original.operation_id }], next_cursor: null }))
+    else access.finish(result({ items, next_cursor: null }))
+  })
+  expect(bridge.sendChatOperation.mock.calls).toEqual(scenario === '其他房间' ? [[original], [original]] : [[original]])
+})
+
+it.each(['本人回显', '他人同 ID', '原撤回被取消', '末页失败'])('时间线与队列交叉确认撤回时只采信同房间的有效证据，%s', async (scenario) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('撤回')
+  await act(async () => click('确认撤回'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  host.revision++
+  if (scenario === '末页失败') {
+    bridge.listChatOperations.mockResolvedValueOnce(result({ items: [{ ...original, state: 'sent', event_id: '$receipt' }], next_cursor: 'last' }))
+      .mockResolvedValueOnce({ ...unavailable, revision: host.revision })
+  } else if (scenario === '原撤回被取消') host.operations = [{ ...original, state: 'cancelled' }]
+  else host.timeline = [{ ...encryptedTarget, event_id: '$receipt', operation_id: original.operation_id,
+    sender_mxid: scenario === '本人回显' ? account.mxid : '@peer:matrix.example' }, currentMessage]
+  await poll(2000)
+  const confirmed = scenario === '本人回显' || scenario === '末页失败'
+  expect(screen.queryAllByText('消息已撤回')).toHaveLength(confirmed ? 1 : 0)
+  expect(screen.queryAllByText(currentMessage.text)).toHaveLength(confirmed ? 0 : 1)
+  expect(screen.queryAllByRole('button', { name: '重试发送' })).toHaveLength(scenario === '他人同 ID' ? 1 : 0)
+})
+
+it.each(['匹配', '事件不同', '未确认', '已取消'])('宿主撤回先收到本人回显，再收到%s的队列记录', async (scenario) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const echo = { ...encryptedTarget, event_id: '$receipt', operation_id: 'remote-redact' } as const
+  const operation = { room_id: s3Group.room_id, operation_id: echo.operation_id, action: targetActions[2][1] }
+  host.timeline = [echo, currentMessage]
+  if (scenario === '已取消') host.operations = [{ ...operation, state: 'cancelled' }]
+  else bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  expect(await screen.findByText(currentMessage.text)).toBeTruthy()
+  host.revision++
+  host.operations = [scenario === '未确认' ? { ...operation, state: 'reconciling' } :
+    { ...operation, state: 'sent', event_id: scenario === '事件不同' ? '$other' : echo.event_id }]
+  if (scenario === '已取消') await poll(2000)
+  else await act(async () => delayed.finish(result({ items: host.operations, next_cursor: null })))
+  await poll(2000)
+  expect(screen.queryAllByText(currentMessage.text)).toHaveLength(scenario === '匹配' ? 0 : 1)
+  expect(screen.queryAllByText('消息已撤回')).toHaveLength(scenario === '匹配' ? 1 : 0)
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+})
+
+it.each(['退群', '移人', '撤邀', '解绑'])('等待成员复核时冻结关联群，原%s确认不得再提交', async (action) => {
+  const { host, bridge, result, own, room, peer, binding } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<void>()
+  const leaving = action === '退群'
+  const self = { ...own, role: leaving ? 'member' as const : 'owner' as const }
+  bridge.listSpaceMembers.mockImplementation(async () => result([self, peer]))
+  host.members = [{ mxid: own.mxid, membership: 'joined', join_event_id: room.join_event_id, can_remove: false }]
+  if (action === '移人') host.members.push({ mxid: peer.mxid, membership: 'joined', join_event_id: '$otherJoin', can_remove: true })
+  if (action === '撤邀') host.members.push({ mxid: peer.mxid, membership: 'invited', invite_event_id: '$otherInvite', can_revoke_invite: true })
+  const unbindSpaceRoom = vi.fn<S3Bridge['unbindSpaceRoom']>(async () => result(null))
+  render(<App bridge={{ ...bridge, unbindSpaceRoom }} />)
+  await openS3Space()
+  if (!leaving) {
+    click('空间信息')
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  }
+  const opener = leaving ? '退出群聊' : action === '移人' ? '移出群聊' : action === '撤邀' ? '撤销群邀请' : '解绑关联群'
+  fireEvent.click(await screen.findByRole('button', { name: opener }))
+  if (leaving) bridge.listSpaceMembers.mockClear().mockImplementationOnce(async () => {
+    await delayed.promise
+    return result([self, peer])
+  })
+  else bridge.listRoomMembers.mockClear().mockImplementationOnce(async () => {
+    await delayed.promise
+    return result({ items: host.members, next_cursor: null })
+  })
+  await act(async () => click(leaving ? '确认退群' : action === '解绑' ? '确认解绑' : `确认${opener}`))
+  expect(leaving ? bridge.listSpaceMembers : bridge.listRoomMembers).toHaveBeenCalledTimes(1)
+  host.revision++
+  bridge.listSpaceRooms.mockImplementation(async () => result([{ ...binding, frozen: true }]))
+  await poll(2000)
+  await act(async () => delayed.finish())
+  expect(bridge.leaveRoom).not.toHaveBeenCalled()
+  expect(bridge.removeRoomMember).not.toHaveBeenCalled()
+  expect(bridge.revokeRoomInvite).not.toHaveBeenCalled()
+  expect(unbindSpaceRoom).not.toHaveBeenCalled()
+})
+
+it.each(['创建关联群', '生成邀请', '撤销邀请', '重发邀请'])('所有者资格失效后，旧表单不能继续%s', async (action) => {
+  const { host, bridge, result, peer } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const createSpaceRoom = vi.fn<S3Bridge['createSpaceRoom']>()
+  const revokeSpaceInvite = vi.fn<S3Bridge['revokeSpaceInvite']>()
+  const revoke = pendingS3<S3Result<null>>()
+  const access = pendingS3<void>()
+  const invite = { invite_id: 'active', max_uses: 1, used_count: 0, created_at: '2026-01-01T00:00:00Z',
+    expires_at: '2099-01-01T00:00:00Z', status: 'active' } as const
+  bridge.listSpaceInvites.mockResolvedValue(result([invite]))
+  revokeSpaceInvite.mockImplementationOnce(() => revoke.promise)
+  render(<App bridge={{ ...bridge, createSpaceRoom, revokeSpaceInvite }} />)
+  await openS3Space()
+  const group = action === '创建关联群'
+  const resend = action === '重发邀请'
+  const title = group ? action : '空间邀请'
+  await act(async () => click(title))
+  const dialog = within(screen.getByRole('dialog', { name: title }))
+  if (group) fireEvent.change(dialog.getByLabelText('群名称'), { target: { value: '新群' } })
+  else if (action !== '撤销邀请') fireEvent.click(dialog.getByRole('button', { name: resend ? action : '创建空间邀请' }))
+  const submit = dialog.getByRole('button', { name: group ? '创建群聊' : action === '撤销邀请' ? action : '生成邀请' })
+  if (resend) {
+    await act(async () => fireEvent.click(submit))
+    expect(revokeSpaceInvite).toHaveBeenCalledTimes(1)
+  }
+  host.revision++
+  bridge.listSpaceMembers.mockImplementationOnce(async () => { await access.promise; return result([peer]) })
+  await poll(2000)
+  await act(async () => {
+    access.finish()
+    for (let turn = 0; turn < 5; turn++) await Promise.resolve()
+    if (resend) revoke.finish(result(null))
+    else fireEvent.click(submit)
+  })
+  expect(createSpaceRoom).not.toHaveBeenCalled()
+  expect(bridge.createS3SpaceInvite).not.toHaveBeenCalled()
+  expect(revokeSpaceInvite).toHaveBeenCalledTimes(resend ? 1 : 0)
+})
+
+it.each(['移出群聊', '撤销群邀请', '解绑关联群'])('成员复核与轮询同轮完成，%s提交前必须看到最新事件', async (action) => {
+  const { host, bridge, result, own, room, peer } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const unbindSpaceRoom = vi.fn<S3Bridge['unbindSpaceRoom']>()
+  const revoke = action === '撤销群邀请'
+  const unbind = action === '解绑关联群'
+  const self = { mxid: own.mxid, membership: 'joined', join_event_id: room.join_event_id, can_remove: false } as const
+  const previous: S3RoomMember = revoke ? { mxid: peer.mxid, membership: 'invited', invite_event_id: '$oldInvite', can_revoke_invite: true } :
+    { mxid: peer.mxid, membership: 'joined', join_event_id: '$oldJoin', can_remove: true }
+  const next: S3RoomMember = revoke ? { mxid: peer.mxid, membership: 'invited', invite_event_id: '$newInvite', can_revoke_invite: true } :
+    { mxid: peer.mxid, membership: 'joined', join_event_id: '$newJoin', can_remove: true }
+  host.members = unbind ? [self] : [self, previous]
+  render(<App bridge={{ ...bridge, unbindSpaceRoom }} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: action }))
+  const check = pendingS3<Awaited<ReturnType<S3Bridge['listRoomMembers']>>>()
+  const refresh = pendingS3<Awaited<ReturnType<S3Bridge['listRoomMembers']>>>()
+  bridge.listRoomMembers.mockClear().mockImplementationOnce(() => check.promise).mockImplementationOnce(() => refresh.promise)
+  await act(async () => click(unbind ? '确认解绑' : `确认${action}`))
+  await poll(2000)
+  expect(bridge.listRoomMembers).toHaveBeenCalledTimes(2)
+  await act(async () => {
+    host.revision++
+    check.finish(result({ items: host.members, next_cursor: null }))
+    host.revision++
+    host.members = [self, next]
+    refresh.finish(result({ items: host.members, next_cursor: null }))
+  })
+  expect(bridge.removeRoomMember).not.toHaveBeenCalled()
+  expect(bridge.revokeRoomInvite).not.toHaveBeenCalled()
+  expect(unbindSpaceRoom).not.toHaveBeenCalled()
+})
+
+it('所有者可创建关联群，复核仅剩自己后可按原绑定解绑', async () => {
+  const { host, bridge, result, own, room } = s3SpaceFixture()
+  host.members = [{ mxid: own.mxid, membership: 'joined', join_event_id: room.join_event_id, can_remove: false }]
+  const createSpaceRoom = vi.fn<S3Bridge['createSpaceRoom']>(async () => result(room))
+  const unbindSpaceRoom = vi.fn<S3Bridge['unbindSpaceRoom']>(async () => result(null))
+  render(<App bridge={{ ...bridge, createSpaceRoom, unbindSpaceRoom }} />)
+  await openS3Space()
+  click('创建关联群')
+  fireEvent.change(screen.getByLabelText('群名称'), { target: { value: room.name } })
+  await act(async () => click('创建群聊'))
+  expect(createSpaceRoom).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, space_id: room.space_id, name: room.name })
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: '解绑关联群' }))
+  await act(async () => click('确认解绑'))
+  expect(unbindSpaceRoom).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, space_id: room.space_id,
+    matrix_room_id: room.room_id, binding_id: room.binding_id })
+})
+
+it.each(['原成员', '已退出', '同账号重新加入'])('等待邀请入群时复核已选择的空间成员，%s', async (scenario) => {
+  const { host, bridge, result, own, peer, room } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const check = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  const inviteToRoom = vi.fn<S3Bridge['inviteToRoom']>(async () => result({ room_id: room.room_id,
+    invite_event_id: '$invite' as const, inviter_mxid: own.mxid, invitee_mxid: peer.mxid }))
+  host.members = [{ mxid: own.mxid, membership: 'joined', join_event_id: room.join_event_id, can_remove: false }]
+  render(<App bridge={{ ...bridge, inviteToRoom }} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  await screen.findByText(`${own.mxid} · 已入群`)
+  const picker = screen.getByRole('combobox', { name: '邀请账号' })
+  const option = within(picker).getByRole<HTMLOptionElement>('option', { name: peer.mxid })
+  fireEvent.change(picker, { target: { value: option.value } })
+  const access = pendingS3<void>()
+  bridge.listSpaceMembers.mockImplementation(async () => {
+    await access.promise
+    return result(scenario === '已退出' ? [own] : [own, scenario === '原成员' ? peer : { ...peer, membership_id: 'next' }])
+  })
+  await poll(2000)
+  bridge.listRooms.mockClear().mockImplementationOnce(() => check.promise)
+  await act(async () => click('邀请入群'))
+  expect(bridge.listRooms).toHaveBeenCalledTimes(1)
+  host.revision++
+  await act(async () => access.finish())
+  host.revision++
+  await act(async () => check.finish(result({ items: [room], next_cursor: null })))
+  if (scenario === '原成员') {
+    expect(inviteToRoom).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, room_id: room.room_id, mxid: peer.mxid })
+  } else {
+    expect(inviteToRoom).not.toHaveBeenCalled()
+    expect(picker).toHaveProperty('value', '')
+  }
+})
+
+it.each(targetActions)('新 JOIN 后丢回包的%s保留原 ID 取消入口，终态后才解锁', async (label) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click(label)
+  if (label === '撤回') await act(async () => click('确认撤回'))
+  else {
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '离开前的正文' } })
+    await act(async () => click('发送消息'))
+  }
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  host.revision++
+  host.room = { ...s3Group, membership: 'left' }
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  host.revision++
+  host.room = { ...s3Group, join_event_id: '$rejoined' }
+  await poll(2000)
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByText('离开前的正文')).toBeNull()
+  expect(screen.queryByDisplayValue('离开前的正文')).toBeNull()
+  expect(screen.getByRole('button', { name: label }).matches(':disabled')).toBe(true)
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: host.revision })
+    .mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(screen.getByRole('button', { name: label }).matches(':disabled')).toBe(true)
+  await act(async () => click('取消发送'))
+  const input = { operation_id: original.operation_id, session_generation: 42 }
+  expect(bridge.cancelChatOperation.mock.calls).toEqual([[input], [input]])
+  expect(screen.getByRole('button', { name: label }).matches(':enabled')).toBe(true)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(targetActions)('宿主已有%s，恢复时队列延迟、失败和空页均不能换 ID', async (label, action) => {
+  const { host, bridge, result } = s3Fixture()
+  const pending = { room_id: s3Group.room_id, operation_id: 'host', state: 'reconciling', action } as const
+  const last = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  host.operations = [pending]
+  host.timeline = [encryptedTarget]
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('消息暂无法解密')
+  bridge.listChatOperations.mockImplementationOnce(async () => result({ items: [], next_cursor: 'last' }))
+    .mockImplementationOnce(() => last.promise)
+  await act(async () => click('恢复本机历史'))
+  const button = screen.getByRole('button', { name: label })
+  const during = button.matches(':disabled')
+  await act(async () => last.finish({ ...unavailable, revision: host.revision }))
+  const failed = button.matches(':disabled')
+  host.operations = []
+  await act(async () => click('重试读取队列'))
+  fireEvent.click(button)
+  if (label === '撤回') {
+    const confirm = screen.queryByRole('button', { name: '确认撤回' })
+    if (confirm) await act(async () => fireEvent.click(confirm))
+  } else {
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '重复操作' } })
+    if (screen.queryByText(label === '编辑' ? '正在编辑消息' : '正在回复消息')) await act(async () => click('发送消息'))
+  }
+  expect([during, failed, button.matches(':disabled'), bridge.sendChatOperation.mock.calls.length]).toEqual([true, true, true, 0])
+  expect(screen.getByRole('button', { name: label === '编辑' ? '回复' : '编辑' }).matches(':enabled')).toBe(true)
+})
+
+it('宿主已有撤回在确认框打开后出现，旧确认框不能再提交', async () => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '撤回' }))
+  const confirm = screen.getByRole('button', { name: '确认撤回' })
+  host.operations = [{ room_id: s3Group.room_id, operation_id: 'host', state: 'reconciling', action: targetActions[2][1] }]
+  host.revision++
+  await poll(2000)
+  await act(async () => fireEvent.click(confirm))
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog', { name: '撤回消息' })).toBeNull()
+})
+
+it('宿主撤回已发出但时间线未更新时，旧确认框不能发起第二次撤回', async () => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '撤回' }))
+  const confirm = screen.getByRole('button', { name: '确认撤回' })
+  host.revision++
+  host.operations = [{ room_id: s3Group.room_id, operation_id: 'withdrawn', state: 'sent',
+    event_id: '$receipt', action: targetActions[2][1] }]
+  await poll(2000)
+  await act(async () => fireEvent.click(confirm))
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog', { name: '撤回消息' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '撤回' })?.matches(':enabled')).not.toBe(true)
+})
+
+it.each(['reconciling', 'sending'] as const)('重试回执为 %s 时立即收起重试，旧队列不得重新开放', async (state) => {
+  const { host, bridge, result } = s3Fixture()
+  const next = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  bridge.listChatOperations.mockImplementationOnce(() => next.promise)
+  host.revision = 9
+  bridge.retryChatOperation.mockResolvedValue(result({ ...queuedMessage, state }))
+  await act(async () => fireEvent.click(retry))
+  await act(async () => fireEvent.click(retry))
+  expect(bridge.retryChatOperation).toHaveBeenCalledTimes(1)
+  const status = state === 'reconciling' ? '正在核对发送状态…' : '消息发送中…'
+  expect(screen.getByText(status)).toBeTruthy()
+  await act(async () => next.finish({ ...result({ items: [queuedMessage], next_cursor: null }), revision: 8 }))
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.getByText(status)).toBeTruthy()
+})
+
+it.each(targetActions)('首次挂载等到完整队列才开放%s，翻页失败仍保留宿主身份', async (label, action) => {
+  const { host, bridge, result } = s3Fixture()
+  const first = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  const pending = { room_id: s3Group.room_id, operation_id: 'before-restart', state: 'failed',
+    action, reason: 'REASON_UNAVAILABLE' } as const
+  host.timeline = [currentMessage]
+  bridge.listChatOperations.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(unavailable)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const button = await screen.findByRole('button', { name: label })
+  expect(button.matches(':disabled')).toBe(true)
+  await act(async () => first.finish(result({ items: [pending], next_cursor: 'last' })))
+  expect(button.matches(':disabled')).toBe(true)
+  expect(screen.queryByRole('button', { name: '重试发送' })?.matches(':enabled')).not.toBe(true)
+  await act(async () => click('重试读取队列'))
+  expect(button.matches(':disabled')).toBe(true)
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.queryByText(/原回复|原编辑/)).toBeNull()
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...pending, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: pending.operation_id, session_generation: 42 })
+  expect(button.matches(':enabled')).toBe(true)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(targetActions.slice(0, 2))('编辑器打开后出现宿主%s，旧草稿按 Enter 不生成新操作', async (label, action) => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: label }))
+  const input = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(input, { target: { value: '未提交的草稿' } })
+  host.revision++
+  host.operations = [{ operation_id: 'host', room_id: host.room.room_id, state: 'sending', action }]
+  await poll(2000)
+  expect(screen.getByRole('button', { name: '发送消息' }).matches(':disabled')).toBe(true)
+  fireEvent.keyDown(input, { key: 'Enter' })
+  fireEvent.submit(input.closest('form')!)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it('未决操作只阻止同房间同目标同类动作，切回后仍核对原 ID', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const second = { ...currentMessage, event_id: '$second', text: '第二条' } as const
+  const delayed = pendingS3<S3Result<S3Operation>>()
+  host.timeline = [currentMessage, second]
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.sendChatOperation.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  const control = (text: string, name: string) => within(screen.getByText(text).closest('li')!).getByRole('button', { name })
+  fireEvent.click(control(currentMessage.text, '撤回'))
+  await act(async () => click('确认撤回'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(control(currentMessage.text, '撤回').matches(':disabled')).toBe(true)
+  expect(control(currentMessage.text, '回复').matches(':enabled')).toBe(true)
+  expect(control(second.text, '撤回').matches(':enabled')).toBe(true)
+  await act(async () => click(other.name))
+  expect(control(currentMessage.text, '撤回').matches(':enabled')).toBe(true)
+  await act(async () => click(s3Group.name))
+  expect(control(currentMessage.text, '撤回').matches(':disabled')).toBe(true)
+  host.revision++
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await act(async () => delayed.finish(result(host.operations[0])))
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$sent' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it.each(targetActions)('清理后恢复宿主未决%s，保留身份直到明确终态', async (label, action) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const pending = { ...queuedMessage, action }
+  host.timeline = [currentMessage]
+  host.operations = [pending]
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = []
+    host.operations = []
+    return result({ room_id, boundary_event_id: currentMessage.event_id })
+  })
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '重试发送' })
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByRole('button', { name: label }).matches(':disabled')).toBe(true)
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.operations = [pending]
+  host.revision++
+  await poll(2000)
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...pending, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: pending.operation_id, session_generation: 42 })
+  expect(screen.getByRole('button', { name: label }).matches(':enabled')).toBe(true)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['重试', '取消'])('%s期间切房，重新挂载的失败投影不能越过在途操作和对账回执', async (label) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const delayed = pendingS3<S3Result<S3Operation>>()
+  const pending = { ...queuedMessage, action: targetActions[0][1] }
+  host.timeline = [currentMessage]
+  host.operations = [pending]
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  const update = label === '重试' ? bridge.retryChatOperation : bridge.cancelChatOperation
+  update.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: `${label}发送` }))
+  await act(async () => click(other.name))
+  await act(async () => click(s3Group.name))
+  for (const name of ['重试发送', '取消发送', '编辑']) {
+    expect(screen.queryByRole('button', { name })?.matches(':enabled')).not.toBe(true)
+  }
+  host.revision = 8
+  bridge.listChatOperations.mockResolvedValueOnce({ ...result({ items: [pending], next_cursor: null }), revision: 7 })
+  await act(async () => delayed.finish(result({ ...pending, state: 'reconciling' })))
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.getByText('正在核对发送状态…')).toBeTruthy()
+  host.revision++
+  await poll(2000)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+  expect(update).toHaveBeenCalledTimes(1)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['sending', 'reconciling'] as const)('重试直接回执 %s 与队列逆序，同修订的旧失败不能重开，更新的失败可重试', async (state) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<S3Result<S3Operation>>()
+  const pending = { ...queuedMessage, action: targetActions[1][1] }
+  host.operations = [pending]
+  host.timeline = [currentMessage]
+  bridge.retryChatOperation.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '重试发送' }))
+  host.revision = 10
+  await poll(2000)
+  host.revision = 12
+  await act(async () => delayed.finish(result({ ...pending, state })))
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.getByText(state === 'sending' ? '回复发送中…' : '正在核对发送状态…')).toBeTruthy()
+  host.revision++
+  await poll(2000)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...pending, state: 'sent', event_id: '$ok' }))
+  await act(async () => click('重试发送'))
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.retryChatOperation.mock.calls.map(([input]) => input.operation_id)).toEqual([pending.operation_id, pending.operation_id])
+})
+
+it.each(['重试', '取消'])('%s的旧失败回执不得覆盖队列更新的对账状态，终态也不被旧页复活', async (label) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const delayed = pendingS3<S3Result<S3Operation>>()
+  const pending = { ...queuedMessage, action: targetActions[2][1] }
+  host.operations = [pending]
+  host.timeline = [currentMessage]
+  const update = label === '重试' ? bridge.retryChatOperation : bridge.cancelChatOperation
+  update.mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: `${label}发送` }))
+  host.revision = 10
+  host.operations = [{ ...pending, state: 'reconciling' }]
+  await poll(2000)
+  const last = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  bridge.listChatOperations.mockImplementationOnce(() => last.promise)
+  await act(async () => delayed.finish({ ...result(pending), revision: 8 }))
+  expect(screen.getByText('正在核对发送状态…')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.revision++
+  await act(async () => last.finish(result({ items: [{ ...pending, state: 'cancelled' }], next_cursor: null })))
+  host.revision++
+  host.operations = [pending]
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.getByRole('button', { name: '撤回' }).matches(':enabled')).toBe(true)
+  expect(update).toHaveBeenCalledTimes(1)
+})
+
+it.each(['重试', '取消'])('%s丢回包后相同修订的失败快照不能证明操作未发，等新修订才可重试', async (label) => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  const update = label === '重试' ? bridge.retryChatOperation : bridge.cancelChatOperation
+  update.mockRejectedValueOnce(new Error('lost IPC reply'))
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: `${label}发送` })
+  await act(async () => click(`${label}发送`))
+  expect(screen.queryByRole('button', { name: '重试发送' })?.matches(':enabled')).not.toBe(true)
+  host.revision++
+  await poll(2000)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+  expect(update).toHaveBeenCalledTimes(1)
+})
+
+it.each(['发送中', '对账中', '已发送', '已取消', '读取失败'])('本机文本切房后点击原重试，等待队列返回%s后不再重提', async (status) => {
+  const { bridge, result } = s3Fixture()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '未确认文本' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  await act(async () => click(other.name))
+  bridge.listChatOperations.mockImplementationOnce(() => delayed.promise)
+  await act(async () => click(s3Group.name))
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  const item: S3Operation = status === '已发送' ? { ...original, state: 'sent', event_id: '$sent' } :
+    { ...original, state: status === '已取消' ? 'cancelled' : status === '发送中' ? 'sending' : 'reconciling' }
+  await act(async () => delayed.finish(status === '读取失败' ? unavailable : result({ items: [item], next_cursor: null })))
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: '重试发送' })?.matches(':enabled')).not.toBe(true)
+})
+
+async function loseTargetOperation(label: '编辑' | '回复' | '撤回') {
+  const fixture = s3Fixture()
+  const { host, bridge, result } = fixture
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    return result({ room_id, key_recovery: 'restored_from_backup', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click(label)
+  if (label === '撤回') await act(async () => click('确认撤回'))
+  else {
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '未确认操作正文' } })
+    await act(async () => click('发送消息'))
+  }
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(screen.getByRole('button', { name: '重试发送' })).toBeTruthy()
+  host.revision++
+  host.timeline = [encryptedTarget]
+  await poll(2000)
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.queryByDisplayValue(/未确认操作正文|当前可读正文/)).toBeNull()
+  expect(screen.queryByText(/未确认操作正文|当前可读正文/)).toBeNull()
+  return { ...fixture, poll, original }
+}
+
+it.each(['编辑', '撤回', '回复'] as const)('丢回包的%s暂不可解密，恢复并核对空队列后按原 ID 重试', async (label) => {
+  const { bridge, original, result } = await loseTargetOperation(label)
+  bridge.listChatOperations.mockClear()
+  bridge.sendChatOperation.mockImplementationOnce(async (input) => result({ ...input, state: 'sent', event_id: '$done' }))
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(bridge.listChatOperations).toHaveBeenCalled()
+  expect(screen.queryByText('未确认操作正文')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeTruthy()
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation.mock.calls.map(([input]) => input)).toEqual([original, original])
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
+it.each(['sent', 'cancelled', 'failed', 'reconciling', 'sending'] as const)(
+  '恢复原编辑后等队列末页核对 %s，拒绝重复提交和旧回包', async (state) => {
+    const { host, bridge, result, original, poll } = await loseTargetOperation('编辑')
+    const last = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+    const projection: S3Operation = state === 'sent' ? { ...original, state, event_id: '$done' } :
+      state === 'failed' ? { ...original, state, reason: 'REASON_UNAVAILABLE' } : { ...original, state }
+    bridge.listChatOperations.mockImplementation(async ({ cursor }) =>
+      cursor ? last.promise : result({ items: [], next_cursor: 'last' }))
+    await act(async () => click('恢复本机历史'))
+    expect(screen.getByText(currentMessage.text)).toBeTruthy()
+    expect(bridge.listChatOperations.mock.calls.at(-1)?.[0].cursor).toBe('last')
+    expect(screen.getByRole('button', { name: '编辑' }).matches(':disabled')).toBe(true)
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消发送' })).toBeNull()
+    await act(async () => last.finish(result({ items: [projection], next_cursor: null })))
+    expect(screen.queryByText('未确认操作正文')).toBeNull()
+    expect(screen.queryByDisplayValue('未确认操作正文')).toBeNull()
+    const input = { operation_id: original.operation_id, session_generation: 42 }
+    if (state === 'failed') {
+      bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$sent' }))
+      await act(async () => click('重试发送'))
+      expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    } else if (state === 'reconciling' || state === 'sending') {
+      expect(screen.getByText(state === 'reconciling' ? '正在核对发送状态…' : '编辑发送中…')).toBeTruthy()
+      expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+      bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+      await act(async () => click('取消发送'))
+      expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith(input)
+    }
+    host.revision++
+    bridge.listChatOperations.mockImplementation(async () =>
+      result({ items: [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }], next_cursor: null }))
+    await poll(2000)
+    expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+    expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  })
+
+it('恢复原撤回后读取队列失败不能换 ID，复核后允许按原 ID 取消', async () => {
+  const { bridge, result, original } = await loseTargetOperation('撤回')
+  bridge.listChatOperations.mockResolvedValueOnce({ ...unavailable, revision: 3 })
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByRole('button', { name: '撤回' }).matches(':disabled')).toBe(true)
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '取消发送' })).toBeNull()
+  await act(async () => click('重试读取队列'))
+  bridge.cancelChatOperation.mockResolvedValueOnce(result({ ...original, state: 'cancelled' }))
+  await act(async () => click('取消发送'))
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
+it('空队列下取消原回复，宿主明确未找到才移除本机未确认项', async () => {
+  const { bridge, original, poll } = await loseTargetOperation('回复')
+  bridge.cancelChatOperation.mockResolvedValueOnce({ ...unavailable, revision: 3 })
+    .mockResolvedValueOnce({ ...unavailable, revision: 3, reason: 'REASON_NOT_FOUND' })
+  await act(async () => click('恢复本机历史'))
+  await act(async () => click('取消发送'))
+  expect(screen.getByText('回复发送未确认')).toBeTruthy()
+  await act(async () => click('取消发送'))
+  await poll(2000)
+  expect(bridge.cancelChatOperation.mock.calls.map(([input]) => input.operation_id))
+    .toEqual([original.operation_id, original.operation_id])
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.queryByText('已取消发送。')).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it.each(['队列', '时间线'])('恢复后切房期间迟到的%s终态也能按原 ID 停止重试', async (source) => {
+  const { bridge, result, original, host, poll } = await loseTargetOperation('回复')
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  await poll(2000)
+  const delayed = pendingS3<void>()
+  if (source === '队列') bridge.listChatOperations.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...result({ items: [{ ...original, state: 'sent' as const, event_id: '$echo' as const }], next_cursor: null }), revision: 4 }
+  })
+  else bridge.listTimeline.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...result({ items: [{ ...currentMessage, event_id: '$echo' as const, operation_id: original.operation_id }],
+      next_cursor: null }), revision: 4 }
+  })
+  await act(async () => click('恢复本机历史'))
+  await act(async () => click(other.name))
+  host.revision = 8
+  await act(async () => click(s3Group.name))
+  await act(async () => delayed.finish())
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it('已在隐藏期间受理的操作等恢复后重新核对，投影缺失也不再重提原正文', async () => {
+  const { bridge, result, original, host, poll } = await loseTargetOperation('编辑')
+  host.operations = [{ ...original, state: 'reconciling' }]
+  await poll(2000)
+  const queue = pendingS3<Awaited<ReturnType<S3Bridge['listChatOperations']>>>()
+  bridge.listChatOperations.mockImplementationOnce(() => queue.promise)
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByRole('button', { name: '编辑' }).matches(':disabled')).toBe(true)
+  await act(async () => queue.finish(result({ items: [], next_cursor: null })))
+  expect(screen.queryByText('未确认操作正文')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.getByRole('button', { name: '编辑' }).matches(':disabled')).toBe(true)
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await poll(2000)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...original, state: 'sent', event_id: '$done' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it('恢复原回复时先切房，目标未加载时不重试，加载后只重提原动作', async () => {
+  const { bridge, result, original, host, poll } = await loseTargetOperation('回复')
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.listTimeline.mockImplementation(async ({ room_id, cursor }) => room_id === other.room_id || cursor ?
+    result({ items: [currentMessage], next_cursor: null }) : result({ items: [], next_cursor: 'older' }))
+  await poll(2000)
+  await act(async () => click(other.name))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  await act(async () => click(s3Group.name))
+  await act(async () => click('恢复本机历史'))
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  host.revision++
+  await act(async () => click('加载较早消息'))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  bridge.sendChatOperation.mockImplementationOnce(async (input) => result({ ...input, state: 'sent', event_id: '$done' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation.mock.calls.map(([input]) => input)).toEqual([original, original])
+})
+
+it.each(['清理', '撤回', '回显'])('暂不可解密期间收到%s后，恢复不再开放丢回包的原操作', async (transition) => {
+  const { bridge, result, original, host, poll } = await loseTargetOperation('编辑')
+  host.revision++
+  if (transition === '清理') {
+    bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, boundary_event_id: currentMessage.event_id }))
+    click('清理本机历史')
+    await act(async () => click('确认清理'))
+  } else {
+    host.timeline = transition === '回显' ? [{ ...encryptedTarget, operation_id: original.operation_id }] :
+      [{ ...encryptedTarget, kind: 'redacted' }]
+    await poll(2000)
+  }
+  await act(async () => click('恢复本机历史'))
+  expect(screen.queryAllByText(currentMessage.text)).toHaveLength(transition === '撤回' ? 0 : 1)
+  expect(screen.queryByText('未确认操作正文')).toBeNull()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it.each(['成员撤权', '本人缺失', '绑定冻结', '退群待办'])('队列修订先到时仍采纳空间%s，断网后禁止发送和重试', async (restriction) => {
+  const { host, bridge, result, binding, peer, room } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+  fireEvent.change(field, { target: { value: '授权已变更' } })
+  const delayed = pendingS3<void>()
+  host.revision = 9
+  if (restriction === '成员撤权') bridge.listSpaceMembers.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...unavailable, reason: 'REASON_SPACE_MEMBERSHIP_REVOKED', revision: 9 }
+  })
+  if (restriction === '本人缺失') bridge.listSpaceMembers.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...result([peer]), revision: 9 }
+  })
+  if (restriction === '绑定冻结') bridge.listSpaceRooms.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...result([{ ...binding, frozen: true }]), revision: 9 }
+  })
+  if (restriction === '退群待办') bridge.listSpaceDepartures.mockImplementationOnce(async () => {
+    await delayed.promise
+    return { ...result([{ space_id: room.space_id, departure_id: 'pending', mxid: peer.mxid, membership_id: peer.membership_id,
+      rooms: [{ matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' as const }] }]), revision: 9 }
+  })
+  bridge.listChatOperations.mockResolvedValueOnce({ ...result({ items: host.operations, next_cursor: null }), revision: 15 })
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => delayed.finish())
+  await act(async () => fireEvent.click(retry))
+  await act(async () => fireEvent.submit(field.closest('form')!))
+  expect([bridge.retryChatOperation.mock.calls.length, bridge.sendChatOperation.mock.calls.length]).toEqual([0, 0])
+  expect(field.matches(':disabled') && retry.matches(':disabled')).toBe(true)
+  if (restriction === '退群待办') expect(screen.getByText('空间授权已撤，退群待处理')).toBeTruthy()
+  if (restriction === '绑定冻结') expect(screen.getByText(/此群已冻结/)).toBeTruthy()
+})
+
+it.each(['redacted', 'undecryptable'] as const)('队列修订先到时仍隐藏迟到的 %s 正文、编辑内容和回复重试', async (kind) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  host.operations = [{ ...queuedMessage, action: { kind: 'reply', target_event_id: currentMessage.event_id, text: '原回复' } }]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('编辑')
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  expect(field.value).toBe(currentMessage.text)
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  bridge.listTimeline.mockImplementationOnce(() => late.promise)
+  bridge.listChatOperations.mockResolvedValueOnce({ ...result({ items: host.operations, next_cursor: null }), revision: 11 })
+  await poll(2000)
+  const hidden = { kind, event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2 }
+  await act(async () => late.finish({ ...result({ items: [hidden], next_cursor: null }), revision: 9 }))
+  const retry = screen.queryByRole('button', { name: '重试发送' })
+  if (retry) await act(async () => fireEvent.click(retry))
+  expect([screen.queryAllByText(currentMessage.text).length, field.value, bridge.retryChatOperation.mock.calls.length])
+    .toEqual([0, '', 0])
+  expect(screen.getByText(kind === 'redacted' ? '消息已撤回' : '消息暂无法解密')).toBeTruthy()
+  expect(screen.queryByText('正在编辑消息')).toBeNull()
+  expect(retry).toBeNull()
+})
+
+it.each(['成员', '绑定', '待办', '房间'])('队列定时器先完成再开始其他轮询，按各自修订采纳%s限制和撤回', async (source) => {
+  const { host, bridge, result, binding, room, peer } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  click('编辑')
+  bridge.listChatOperations.mockResolvedValueOnce({ ...result({ items: host.operations, next_cursor: null }), revision: 15 })
+  await poll(2000)
+  expect(field.value).toBe(currentMessage.text)
+  host.revision = 9
+  host.timeline = [{ kind: 'redacted', event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2 }]
+  if (source === '成员') bridge.listSpaceMembers.mockResolvedValueOnce(result([peer]))
+  if (source === '绑定') bridge.listSpaceRooms.mockResolvedValueOnce(result([{ ...binding, frozen: true }]))
+  if (source === '待办') host.departures = [{ space_id: room.space_id, departure_id: 'pending', mxid: peer.mxid,
+    membership_id: peer.membership_id, rooms: [{ matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' }] }]
+  if (source === '房间') host.room = { ...room, send: { state: 'syncing_members', send_generation: room.send.send_generation } }
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  expect([field.disabled, retry.matches(':disabled'), field.value, screen.queryAllByText(currentMessage.text).length])
+    .toEqual([true, true, '', 0])
+  host.revision = 12
+  host.timeline = [currentMessage]
+  host.room = room
+  host.departures = []
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(field.disabled).toBe(true)
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('早于同一事件已确认正文的旧不可解密状态不覆盖新正文', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.revision = 12
+  host.timeline = [currentMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  const old = { kind: 'undecryptable', event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2 } as const
+  bridge.listTimeline.mockResolvedValueOnce({ ...result({ items: [old], next_cursor: null }), revision: 9 })
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByText('消息暂无法解密')).toBeNull()
+})
+
+it('同一空间按成员和绑定各自的修订复核，旧授权、旧代撤权和断网后的放宽均不生效', async () => {
+  const { host, bridge, result, own, peer, binding } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const old = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceMembers']>>>()
+  bridge.listSpaceMembers.mockImplementationOnce(() => old.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  host.revision = 10
+  bridge.listSpaceMembers.mockResolvedValueOnce({ ...result([peer]), revision: 7 })
+  bridge.listSpaceRooms.mockResolvedValueOnce({ ...result([binding]), revision: 8 })
+  await poll(1000)
+  await act(async () => old.finish({ ...result([own, peer]), revision: 6 }))
+  expect(field.matches(':disabled') && retry.matches(':disabled')).toBe(true)
+  const allow = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceMembers']>>>()
+  bridge.listSpaceMembers.mockImplementationOnce(() => allow.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => allow.finish({ ...result([own, peer]), revision: 12 }))
+  expect(field.matches(':disabled') && retry.matches(':disabled')).toBe(true)
+  host.revision = 16
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  bridge.listSpaceMembers.mockResolvedValueOnce({ ...result([own, peer]), revision: 13 })
+  bridge.listSpaceRooms.mockResolvedValueOnce({ ...result([binding]), revision: 14 })
+  await poll(1000)
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+  bridge.listSpaceMembers.mockResolvedValueOnce({ ...unavailable, reason: 'REASON_FORBIDDEN', session_generation: 41, revision: 999 })
+  bridge.listSpaceRooms.mockResolvedValueOnce({ ...result([{ ...binding, frozen: true }]), revision: 8 })
+  await poll(2000)
+  expect(field.matches(':enabled') && retry.matches(':enabled')).toBe(true)
+})
+
+it('并发复核时早先请求携带更新的冻结，不能回退到先返回的旧绑定，其他房间不受影响', async () => {
+  const { host, bridge, result, room, binding } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const other = { ...room, room_id: '!other', name: '同空间另一群', binding_id: 'other' }
+  const otherBinding = { ...binding, matrix_room_id: other.room_id, binding_id: other.binding_id }
+  bridge.listRooms.mockImplementation(async () => result({ items: [room, other], next_cursor: null }))
+  bridge.listSpaceRooms.mockImplementation(async () => result([binding, otherBinding]))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceRooms']>>>()
+  bridge.listSpaceRooms.mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision = 5
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  host.revision = 15
+  await act(async () => late.finish({ ...result([{ ...binding, frozen: true }, otherBinding]), revision: 9 }))
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  click(other.name)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':enabled')).toBe(true)
+  click(room.name)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  await poll(2000)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':enabled')).toBe(true)
+})
+
+it('本人退出回执晚于本机队列仍撤销原成员资格，待办空列表不算重新入群', async () => {
+  const { host, bridge, result, room, own } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const member = { ...own, role: 'member' } as const
+  const receipt = pendingS3<Awaited<ReturnType<S3Bridge['leaveSpace']>>>()
+  bridge.listSpaceMembers.mockImplementation(async () => result([member]))
+  bridge.leaveSpace.mockImplementationOnce(() => receipt.promise)
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: '退出空间' }))
+  await act(async () => click('确认退出空间'))
+  expect(bridge.leaveSpace).toHaveBeenCalledTimes(1)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision = 15
+  await poll(2000)
+  await act(async () => receipt.finish({ ...result({ state: 'revoked' as const, departure: { space_id: room.space_id,
+    departure_id: 'mine', mxid: member.mxid, membership_id: member.membership_id, rooms: [] } }), revision: 9 }))
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+})
+
+it('轮换的退群待办按原成员和绑定合并，后批先到不吞掉前批，逐房确认不回退', async () => {
+  const { host, bridge, result, room, binding, peer, own } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const other = { ...room, room_id: '!other', name: '另一批的群', binding_id: 'binding-b' }
+  const first = { matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' } as const
+  const second = { matrix_room_id: other.room_id, binding_id: other.binding_id, status: 'pending' } as const
+  const departure = { space_id: room.space_id, departure_id: 'rotating', mxid: peer.mxid, membership_id: peer.membership_id }
+  bridge.listRooms.mockImplementation(async () => result({ items: [room, other], next_cursor: null }))
+  bridge.listSpaceRooms.mockImplementation(async () => result([binding, { ...binding, matrix_room_id: other.room_id,
+    binding_id: other.binding_id }]))
+  bridge.listSpaceMembers.mockImplementation(async () => result([own]))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const delayed = pendingS3<Awaited<ReturnType<S3Bridge['listSpaceDepartures']>>>()
+  bridge.listSpaceDepartures.mockImplementationOnce(() => delayed.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision = 15
+  host.departures = [{ ...departure, rooms: [second] }]
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':enabled')).toBe(true)
+  await act(async () => delayed.finish({ ...result([{ ...departure, rooms: [first] }]), revision: 9 }))
+  expect(field.matches(':disabled')).toBe(true)
+  screen.getByText('空间授权已撤，退群待处理').closest('details')!.open = true
+  const row = screen.getByText(`${room.name} · 退群待处理`).closest('li')!
+  bridge.confirmSpaceDeparture.mockImplementation(async () =>
+    result({ ...departure, rooms: [{ ...first, status: 'confirmed' }] }))
+  host.departures = [{ ...departure, rooms: [first, second] }]
+  host.revision++
+  await act(async () => fireEvent.click(within(row).getByRole('button', { name: '重试退群' })))
+  await poll(2000)
+  expect(field.matches(':enabled')).toBe(true)
+  expect(screen.getByText(`${room.name} · 退群已确认`)).toBeTruthy()
+  click(other.name)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+})
+
+it('队列先回时仍处理完整房间列表中已消失的会话', async () => {
+  const { bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const rooms = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockImplementationOnce(() => rooms.promise)
+  bridge.listChatOperations.mockResolvedValueOnce({ ...result({ items: [], next_cursor: null }), revision: 11 })
+  await poll(2000)
+  await act(async () => rooms.finish({ ...result({ items: [], next_cursor: null }), revision: 9 }))
+  expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull()
+  expect(screen.queryByRole('button', { name: s3Group.name })).toBeNull()
+})
+
+it.each(['redacted', 'undecryptable'] as const)('跨页的 %s 在切房后到达，只清除原房间原事件及未确认的编辑', async (kind) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const second = { ...currentMessage, text: '其他房间同号事件' }
+  const reply = { ...currentMessage, text: '回复自己的正文', event_id: '$reply', reply_to_event_id: currentMessage.event_id } as const
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  bridge.listTimeline.mockImplementation(async ({ room_id, cursor }) => {
+    if (room_id === other.room_id) return result({ items: [second], next_cursor: null })
+    return cursor ? late.promise : result({ items: [reply, currentMessage], next_cursor: 'older' })
+  })
+  bridge.sendChatOperation.mockRejectedValue(new Error('lost reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const original = (await screen.findByText(currentMessage.text)).closest('li')!
+  fireEvent.click(within(original).getByRole('button', { name: '编辑' }))
+  await act(async () => click('发送消息'))
+  await screen.findByRole('button', { name: '重试发送' })
+  await act(async () => click('加载较早消息'))
+  expect(bridge.listTimeline.mock.calls.at(-1)?.[0].cursor).toBe('older')
+  host.revision = 11
+  await act(async () => click(other.name))
+  const hidden = { kind, event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2 }
+  await act(async () => late.finish({ ...result({ items: [hidden], next_cursor: null }), revision: 9 }))
+  expect(screen.getByText(second.text)).toBeTruthy()
+  await act(async () => click(s3Group.name))
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.getByText(reply.text)).toBeTruthy()
+  expect(screen.getByText(kind === 'redacted' ? '消息已撤回' : '消息暂无法解密')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+})
+
+it('同一事件跨页重复时隐藏正文和正在撰写的回复，清理后只恢复确已解密的消息', async () => {
+  const { bridge, result, host } = s3Fixture()
+  const encrypted = { ...currentMessage, event_id: '$encrypted', text: '恢复密钥后才可读' } as const
+  const hidden = [
+    { event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2, kind: 'redacted' as const },
+    { event_id: encrypted.event_id, sender_mxid: account.mxid, timestamp_ms: 1, kind: 'undecryptable' as const },
+  ]
+  bridge.listTimeline.mockImplementation(async ({ cursor }) => cursor ? result({ items: hidden, next_cursor: null }) :
+    result({ items: [currentMessage, encrypted], next_cursor: 'older' }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const original = (await screen.findByText(currentMessage.text)).closest('li')!
+  fireEvent.click(within(original).getByRole('button', { name: '回复' }))
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '引用原消息的草稿' } })
+  host.revision++
+  await act(async () => click('加载较早消息'))
+  expect(field.value).toBe('')
+  expect(screen.queryByText('正在回复消息')).toBeNull()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByText(encrypted.text)).toBeNull()
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, boundary_event_id: currentMessage.event_id }))
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  expect(screen.getByText('暂无消息')).toBeTruthy()
+  host.revision++
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, key_recovery: 'restored_from_backup',
+    ciphertext_status: 'present_decrypted', next_cursor: null }))
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText(encrypted.text)).toBeTruthy()
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(field.value).toBe('')
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it('恢复回执只能解除此前的不可解密状态，之后观察到的限制仍有效', async () => {
+  const { bridge, result, host } = s3Fixture()
+  const poll = observeS3Polling()
+  const earlier = { ...currentMessage, event_id: '$earlier', text: '本次恢复的消息' } as const
+  const recovery = pendingS3<Awaited<ReturnType<S3Bridge['restoreRoomHistory']>>>()
+  const hidden = { kind: 'undecryptable', sender_mxid: account.mxid, timestamp_ms: 1 } as const
+  host.timeline = [currentMessage, { ...hidden, event_id: earlier.event_id }]
+  bridge.restoreRoomHistory.mockImplementationOnce(() => recovery.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('恢复本机历史')
+  host.revision = 12
+  host.timeline = [{ ...hidden, event_id: currentMessage.event_id }]
+  await poll(2000)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  host.timeline = [currentMessage, earlier]
+  await act(async () => recovery.finish({ ...result({ room_id: s3Group.room_id, key_recovery: 'restored_from_backup' as const,
+    ciphertext_status: 'present_decrypted' as const, next_cursor: null }), revision: 9 }))
+  expect(screen.getByText('已从备份恢复密钥')).toBeTruthy()
+  expect(screen.getByText(earlier.text)).toBeTruthy()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+})
+
+it.each(['redacted', 'undecryptable'] as const)('切回原房间后仍采纳在途的 %s 并关闭旧确认框，另一会话代的限制无效', async (kind) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...s3Group, room_id: '!other', name: '另一间' }
+  const hidden = { kind, event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2 }
+  const page = result({ items: [hidden], next_cursor: null })
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  host.timeline = [currentMessage]
+  bridge.listRooms.mockImplementation(async () => result({ items: [s3Group, other], next_cursor: null }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  bridge.listTimeline.mockResolvedValueOnce({ ...page, revision: 999, session_generation: 41 })
+    .mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  await poll(2000)
+  host.revision = 11
+  await act(async () => click(other.name))
+  await act(async () => click(s3Group.name))
+  click('撤回')
+  const confirm = await screen.findByRole('button', { name: '确认撤回' })
+  await act(async () => late.finish({ ...page, revision: 9 }))
+  fireEvent.click(confirm)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog', { name: '撤回消息' })).toBeNull()
+  expect(screen.getByText(kind === 'redacted' ? '消息已撤回' : '消息暂无法解密')).toBeTruthy()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+})
+
+it.each(['发送', '重试', '取消'])('其他快照先到时按原房间和操作 ID 采纳迟到的%s终态，不再开放重试', async (action) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const receipt = pendingS3<S3Result<S3Operation>>()
+  if (action !== '发送') host.operations = [queuedMessage]
+  bridge.sendChatOperation.mockImplementationOnce(() => receipt.promise)
+  bridge.retryChatOperation.mockImplementationOnce(() => receipt.promise)
+  bridge.cancelChatOperation.mockImplementationOnce(() => receipt.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  if (action === '发送') {
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '原操作' } })
+    click('发送消息')
+  } else fireEvent.click(await screen.findByRole('button', { name: `${action}发送` }))
+  const original = action === '发送' ? bridge.sendChatOperation.mock.calls[0][0] : queuedMessage
+  const terminal: S3Operation = action === '取消' ? { ...original, state: 'cancelled' } :
+    { ...original, state: 'sent', event_id: '$ack' }
+  host.revision = 15
+  await poll(2000)
+  await act(async () => receipt.finish({ ...result(terminal), revision: 9 }))
+  await poll(2000)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(action === '发送' ? 1 : 0)
+  expect(bridge.retryChatOperation).toHaveBeenCalledTimes(action === '重试' ? 1 : 0)
+  expect(bridge.cancelChatOperation).toHaveBeenCalledTimes(action === '取消' ? 1 : 0)
+})
+
+it('断网后首页才给出游标时停止远程续页，仍读取本机队列后页并允许原房间排队', async () => {
+  const { bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const first = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockClear().mockImplementationOnce(() => first.promise)
+    .mockResolvedValue({ ...unavailable, reason: 'REASON_FORBIDDEN' })
+  bridge.listChatOperations.mockImplementation(async ({ cursor }) => cursor ?
+    result({ items: [queuedMessage], next_cursor: null }) : result({ items: [], next_cursor: 'local' }))
+  bridge.sendChatOperation.mockImplementation(async (input) => result({ ...input, state: 'sending' }))
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => first.finish(result({ items: [s3Group], next_cursor: 'remote' })))
+  bridge.listChatOperations.mockClear()
+  await poll(2000)
+  expect(bridge.listRooms).toHaveBeenCalledTimes(1)
+  expect(bridge.listChatOperations.mock.calls.map(([input]) => input.cursor)).toEqual([undefined, 'local'])
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':enabled')).toBe(true)
+  fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '本机入队' } })
+  await act(async () => click('发送消息'))
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.listRooms).toHaveBeenCalledTimes(1)
+})
+
+it.each(['frozen', 'left', 'syncing_members'] as const)('分页先观察到 %s 后立即禁止发送和重试，断网续页失败不恢复旧授权', async (state) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  fireEvent.change(field, { target: { value: '拦截此消息' } })
+  const restricted: S3Room = state === 'left' ? { ...s3Group, membership: 'left' } :
+    { ...s3Group, send: { state, send_generation: 'first', departure_ids: ['departure'] } }
+  const next = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  host.revision++
+  bridge.listRooms.mockClear().mockResolvedValueOnce(result({ items: [restricted], next_cursor: 'second' }))
+    .mockImplementationOnce(() => next.promise)
+  await poll(2000)
+  expect(bridge.listRooms.mock.calls.map(([input]) => input.cursor)).toEqual([undefined, 'second'])
+  const blockedImmediately = !field.isConnected || (field.matches(':disabled') && retry.matches(':disabled'))
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => next.finish({ ...unavailable, revision: ++host.revision }))
+  fireEvent.submit(field.closest('form')!)
+  fireEvent.click(retry)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(blockedImmediately).toBe(true)
+  if (state === 'left') expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull()
+  else {
+    expect(field.matches(':disabled')).toBe(true)
+    expect(retry.matches(':disabled')).toBe(true)
+    expect(screen.getByText(state === 'frozen' ? /此群已冻结/ : /正在同步成员/)).toBeTruthy()
+  }
+})
+
+it.each(['加载较早消息', '清理失败'])('离线%s保留当前正文、草稿和原操作，不空等远程时间线', async (action) => {
+  const { bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  bridge.listTimeline.mockResolvedValue(result({ items: [currentMessage], next_cursor: 'older' }))
+  bridge.clearRoomHistory.mockResolvedValue(unavailable)
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+    .mockImplementation(async (input) => result({ ...input, state: 'sent', event_id: '$sent' }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '已提交' } })
+  await act(async () => click('发送消息'))
+  fireEvent.change(field, { target: { value: '未提交' } })
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  bridge.listTimeline.mockClear()
+  if (action === '加载较早消息') click(action)
+  else {
+    click('清理本机历史')
+    await act(async () => click('确认清理'))
+    const dialog = within(screen.getByRole('dialog', { name: '清理本机历史' }))
+    expect(dialog.getByRole('alert')).toBeTruthy()
+    fireEvent.click(dialog.getByRole('button', { name: '取消' }))
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '清理本机历史' }))
+  }
+  expect(screen.queryByText(currentMessage.text)).toBeTruthy()
+  expect(screen.queryByText('正在读取消息…')).toBeNull()
+  expect(bridge.listTimeline).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: '加载较早消息' }).matches(':disabled')).toBe(true)
+  click('恢复本机历史')
+  expect(bridge.restoreRoomHistory).not.toHaveBeenCalled()
+  expect(field.value).toBe('未提交')
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(2)
+  expect(bridge.sendChatOperation.mock.calls[1]).toEqual(bridge.sendChatOperation.mock.calls[0])
+})
+
+it.each(['末页不可用', '末页过期', '重复游标'] as const)('中间页冻结后%s只限制该房间，完整复核后才按原 ID 重试', async (failure) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const other = { ...s3Group, room_id: '!other', name: '独立群' }
+  const frozen = { ...s3Group, send: { state: 'frozen', send_generation: 'first', departure_ids: ['pending'] } } as const
+  host.operations = [queuedMessage]
+  bridge.listRooms.mockResolvedValue(result({ items: [s3Group, other], next_cursor: null }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '重试发送' })
+  host.revision++
+  bridge.listRooms.mockClear().mockImplementation(async ({ cursor }) => {
+    if (!cursor) return result({ items: [other], next_cursor: 'middle' })
+    if (cursor === 'middle') return result({ items: [frozen], next_cursor: 'last' })
+    if (failure === '重复游标') return result({ items: [], next_cursor: 'middle' })
+    if (failure === '末页过期') return { ...result({ items: [], next_cursor: null }), revision: 1 }
+    return { ...unavailable, revision: host.revision }
+  })
+  await poll(2000)
+  expect(bridge.listRooms.mock.calls.map(([input]) => input.cursor)).toEqual([undefined, 'middle', 'last'])
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  expect(screen.getByText(/此群已冻结/)).toBeTruthy()
+  click('重试发送')
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  click(other.name)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':enabled')).toBe(true)
+  click(s3Group.name)
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const last = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  host.revision++
+  bridge.listRooms.mockImplementation(async ({ cursor }) => cursor ? last.promise : result({ items: [s3Group], next_cursor: 'end' }))
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  await act(async () => last.finish(result({ items: [other], next_cursor: null })))
+  expect(field.matches(':enabled')).toBe(true)
+  bridge.retryChatOperation.mockResolvedValue(result({ ...queuedMessage, state: 'sent', event_id: '$confirmed' }))
+  await act(async () => fireEvent.click(retry))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: queuedMessage.operation_id })
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['冻结', '撤权'] as const)('重连后并发刷新发现%s，未完成的就绪页和迟到的旧末页都不能放行', async (restriction) => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockClear().mockResolvedValueOnce(result({ items: [s3Group], next_cursor: 'old' }))
+    .mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision++
+  const blocked = { ...s3Group, send: { state: 'frozen', departure_ids: ['blocked'], send_generation: 'first' } } as const
+  bridge.listRooms.mockResolvedValueOnce(result({ items: [blocked], next_cursor: 'new' }))
+    .mockResolvedValueOnce({ ...unavailable, revision: host.revision,
+      reason: restriction === '撤权' ? 'REASON_SPACE_MEMBERSHIP_REVOKED' : 'REASON_UNAVAILABLE' })
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(screen.getByText(/此群已冻结/)).toBeTruthy()
+  const abandoned = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockImplementationOnce(() => abandoned.promise)
+    .mockResolvedValueOnce(result({ items: [s3Group], next_cursor: 'partial' }))
+    .mockResolvedValueOnce({ ...unavailable, revision: host.revision })
+  await act(async () => click('重试读取会话'))
+  await act(async () => click('重试读取会话'))
+  await act(async () => {
+    late.finish(result({ items: [], next_cursor: null }))
+    abandoned.finish(result({ items: [s3Group], next_cursor: 'abandoned' }))
+  })
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  expect(bridge.listRooms.mock.calls.map(([input]) => input.cursor)).toEqual([undefined, 'old', undefined, 'new', undefined, undefined, 'partial'])
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  expect(screen.getByText(/此群已冻结/)).toBeTruthy()
+  fireEvent.click(retry)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['REASON_FORBIDDEN', 'REASON_SPACE_MEMBERSHIP_REVOKED'] as const)('本机队列先到不吞掉仍比房间授权新的 %s，离线重查失败仍禁发', async (reason) => {
+  const { host, bridge } = s3Fixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const denied = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockImplementationOnce(() => denied.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision = 3
+  await poll(2000)
+  await act(async () => denied.finish({ ...unavailable, revision: 2, reason }))
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  bridge.listRooms.mockResolvedValueOnce({ ...unavailable, revision: 4 })
+  await act(async () => click('重试读取会话'))
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+})
+
+it('末页明确拒绝后，离线重查的就绪页不能恢复权限，完整在线复核才能放行', async () => {
+  const { bridge, result, host } = s3Fixture()
+  const poll = observeS3Polling()
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const last = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockResolvedValueOnce(result({ items: [s3Group], next_cursor: 'last' })).mockImplementationOnce(() => last.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => last.finish({ ...unavailable, reason: 'REASON_FORBIDDEN' }))
+  expect(retry.matches(':disabled')).toBe(true)
+  await act(async () => click('重试读取会话'))
+  expect(retry.matches(':disabled')).toBe(true)
+  expect(field.matches(':disabled')).toBe(true)
+  host.revision++
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(field.matches(':enabled')).toBe(true)
+  expect(retry.matches(':enabled')).toBe(true)
+})
+
+it('私聊换根页晚于队列到达，旧代回包忽略，同代换根立即禁止原操作重试', async () => {
+  const { bridge, result, host } = s3Fixture()
+  const poll = observeS3Polling()
+  const direct = { room_id: s3Group.room_id, kind: 'dm', name: s3Group.name, peer_mxid: '@peer:matrix.example',
+    membership: 'joined', join_event_id: '$self', unread: s3Unread } as const
+  host.room = { ...direct, trust: { state: 'verified', invite_event_id: '$invite', join_event_id: '$peer' } }
+  host.operations = [queuedMessage]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const changed: S3Room = { ...direct, trust: { state: 'invalidated', reason: 'key_changed' } }
+  const page = result({ items: [changed], next_cursor: 'older' })
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listRooms']>>>()
+  bridge.listRooms.mockClear().mockResolvedValueOnce({ ...page, revision: 999, session_generation: 41 })
+    .mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  expect(field.matches(':enabled')).toBe(true)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  host.revision = 3
+  await poll(2000)
+  await act(async () => late.finish({ ...page, revision: 2 }))
+  expect(bridge.listRooms).toHaveBeenCalledTimes(2)
+  expect(screen.getByText(/对方主公钥已变更/)).toBeTruthy()
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('翻页首批已收到撤回，后页断网失败也不回显旧编辑或开放原回复重试', async () => {
+  const { bridge, result, host } = s3Fixture()
+  const poll = observeS3Polling()
+  host.operations = [{ ...queuedMessage, action: { kind: 'reply', target_event_id: currentMessage.event_id, text: '原回复' } }]
+  bridge.listTimeline.mockResolvedValueOnce(result({ items: [currentMessage], next_cursor: 'older' }))
+  const last = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('编辑')
+  const withdrawn = { event_id: currentMessage.event_id, kind: 'redacted', sender_mxid: account.mxid, timestamp_ms: 2 } as const
+  host.revision++
+  bridge.listTimeline.mockResolvedValueOnce(result({ items: [withdrawn], next_cursor: 'older' })).mockImplementationOnce(() => last.promise)
+  await act(async () => click('加载较早消息'))
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => last.finish({ ...unavailable, revision: host.revision }))
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByDisplayValue(currentMessage.text)).toBeNull()
+  expect(screen.getByText('消息已撤回')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('清理成功使此前正在加载的时间线游标失效，不续查旧水位', async () => {
+  const { bridge, result } = s3Fixture()
+  const first = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  const page = result({ items: [currentMessage], next_cursor: 'before-clear' })
+  bridge.listTimeline.mockResolvedValueOnce(page).mockImplementationOnce(() => first.promise)
+  bridge.clearRoomHistory.mockResolvedValue(result({ room_id: s3Group.room_id, boundary_event_id: currentMessage.event_id }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('加载较早消息')
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  await screen.findByText('暂无消息')
+  await act(async () => first.finish(page))
+  expect(bridge.listTimeline.mock.calls.some(([input]) => input.cursor === 'before-clear')).toBe(false)
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+})
+
+it('加载前页时断网保留正文，重连后接续，清理后迟到分页和水位以前的正文不回填', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const older = { ...currentMessage, event_id: '$older', text: '早期正文', timestamp_ms: 1 } as const
+  const first = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  const page = result({ items: [currentMessage], next_cursor: 'older' })
+  bridge.listTimeline.mockResolvedValueOnce(page).mockImplementationOnce(() => first.promise)
+    .mockImplementation(async ({ cursor }) => cursor ? result({ items: [older], next_cursor: null }) : page)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click('加载较早消息')
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  await act(async () => first.finish(page))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(bridge.listTimeline.mock.calls.map(([input]) => input.cursor)).toEqual([undefined, undefined])
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(screen.getByText(older.text)).toBeTruthy()
+  const late = pendingS3<Awaited<ReturnType<S3Bridge['listTimeline']>>>()
+  bridge.listTimeline.mockImplementationOnce(() => late.promise)
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    return result({ room_id, boundary_event_id: currentMessage.event_id })
+  })
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByText(older.text)).toBeNull()
+  expect(screen.queryByText('正在读取消息…')).toBeNull()
+  const newer = { ...currentMessage, event_id: '$newer', text: '清理后的新消息', timestamp_ms: 3 } as const
+  bridge.listTimeline.mockClear().mockResolvedValue(result({ items: [newer, currentMessage, older], next_cursor: 'past' }))
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  await act(async () => late.finish(result({ items: [older], next_cursor: 'stale' })))
+  expect(screen.getByText(newer.text)).toBeTruthy()
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(screen.queryByText(older.text)).toBeNull()
+  expect(screen.queryByRole('button', { name: '加载较早消息' })).toBeNull()
+  expect(bridge.listTimeline).toHaveBeenCalledTimes(1)
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, key_recovery: 'local_present',
+    ciphertext_status: 'present_decrypted', next_cursor: null }))
+  await act(async () => click('恢复本机历史'))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(screen.getByText(older.text)).toBeTruthy()
+})
+
+it('清理成功回包晚于更新的本机队列也清除旧正文和草稿，但绝不接受旧代成功', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  const cleared = { ...result({ room_id: s3Group.room_id, boundary_event_id: currentMessage.event_id }), revision: 2 }
+  const delayed = pendingS3<typeof cleared>()
+  bridge.clearRoomHistory.mockResolvedValueOnce({ ...cleared, session_generation: 41, revision: 999 })
+    .mockImplementationOnce(() => delayed.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '待清草稿' } })
+  bridge.getSnapshot.mockResolvedValue(offlineSnapshot)
+  await poll(1000)
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  expect(screen.getByText(currentMessage.text)).toBeTruthy()
+  expect(field.value).toBe('待清草稿')
+  click('确认清理')
+  host.revision = 3
+  await poll(2000)
+  await act(async () => delayed.finish(cleared))
+  expect(screen.queryByText(currentMessage.text)).toBeNull()
+  expect(field.value).toBe('')
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: '清理本机历史' }))
+})
+
+it.each(['temporary_group', 'space_room'] as const)('换钥时禁止直接发送，空队列首条操作先入队再轮换出站 %s', async (kind) => {
+  const { host, bridge, result, room } = s3SpaceFixture()
+  const selected = kind === 'space_room' ? room : s3Group
+  const generation = selected.send.send_generation
+  const events: string[] = []
+  let rotated: string | undefined
+  bridge.listRooms.mockImplementation(async () => result({ items: [{
+    ...selected, send: { state: rotated === generation ? 'ready' : 'rotating_keys', send_generation: generation },
+  }], next_cursor: null }))
+  let resume!: () => void
+  const worker = new Promise<void>((resolve) => { resume = resolve })
+  bridge.sendChatOperation.mockImplementation(async (input) => {
+    events.push(`enqueue:${input.operation_id}`)
+    host.operations.push({ ...input, state: 'sending' })
+    await worker
+    rotated = generation
+    events.push(`rotate:${rotated}`, `send:${input.operation_id}`)
+    host.operations = [{ ...input, state: 'sent', event_id: '$first' }]
+    host.timeline = [{ event_id: '$first', operation_id: input.operation_id, kind: 'message',
+      text: input.action.text!, sender_mxid: account.mxid, timestamp_ms: 1, edited: false }]
+    host.revision++
+    return result(host.operations[0])
+  })
+  render(<App bridge={bridge} />)
+  if (kind === 'space_room') await openS3Space()
+  else await openS3Room()
+  expect(await screen.findByText('正在更换群密钥，完成后可重试。')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect(screen.getByRole('button', { name: '发送消息' }).matches(':disabled')).toBe(true)
+  expect(host.operations).toHaveLength(0)
+  click('撰写待发消息')
+  const field = screen.getByRole('textbox', { name: '待发消息' })
+  expect(document.activeElement).toBe(field)
+  fireEvent.change(field, { target: { value: '换钥后首条消息' } })
+  fireEvent.keyDown(field, { key: 'Enter' })
+  await screen.findByText('消息发送中…')
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  const operation = host.operations[0]
+  expect(operation).toMatchObject({ operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/), room_id: selected.room_id,
+    action: { kind: 'text', text: '换钥后首条消息' } })
+  expect(events).toEqual([`enqueue:${operation.operation_id}`])
+  expect(screen.queryByText('换钥后首条消息')).toBeNull()
+  await act(async () => resume())
+  await screen.findByText('换钥后首条消息')
+  expect(events).toEqual([`enqueue:${operation.operation_id}`, `rotate:${generation}`, `send:${operation.operation_id}`])
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(false)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
+it('换钥时重试只能按原 ID 排队，成员同步未完成时连排队也禁止', async () => {
+  const { host, bridge, result } = s3Fixture()
+  host.room = { ...s3Group, send: { state: 'rotating_keys', send_generation: 'next' } }
+  host.operations = [{ room_id: s3Group.room_id, operation_id: 'pending-key', state: 'failed',
+    action: { kind: 'text', text: '待换钥' }, reason: 'REASON_UNAVAILABLE' }]
+  bridge.retryChatOperation.mockImplementation(async () => {
+    host.room = { ...s3Group, send: { state: 'syncing_members', send_generation: 'later' } }
+    host.revision++
+    return result(host.operations[0])
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  expect(retry.matches(':disabled')).toBe(true)
+  fireEvent.click(retry)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  click('排队重试')
+  await screen.findByText('正在同步成员，完成后可重试。')
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: 'pending-key' })
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: '排队重试' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '撰写待发消息' })).toBeNull()
+  expect(retry.matches(':disabled')).toBe(true)
+})
+
+it.each(['成员缺失', '绑定缺失', '代次不一致', '仍在加载'])('关联群%s时阻止发送和重试，刷新授权后恢复', async (scenario) => {
+  const { host, bridge, result, own, peer, binding } = s3SpaceFixture()
+  host.operations = [{ room_id: host.room.room_id, operation_id: 'failed', action: { kind: 'text', text: '原消息' },
+    state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  if (scenario === '成员缺失') bridge.listSpaceMembers.mockResolvedValue(result([peer]))
+  if (scenario === '绑定缺失') bridge.listSpaceRooms.mockResolvedValue(result([]))
+  if (scenario === '代次不一致') bridge.listSpaceRooms.mockResolvedValue(result([{ ...binding, send_generation: 'other' }]))
+  if (scenario === '仍在加载') bridge.listSpaceMembers.mockImplementationOnce(() => new Promise(() => {}))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const field = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '禁止提交' } })
+  fireEvent.submit(field.closest('form')!)
+  fireEvent.click(retry)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  bridge.listSpaceMembers.mockResolvedValue(result([own, peer]))
+  bridge.listSpaceRooms.mockResolvedValue(result([binding]))
+  click('重新核实授权')
+  await waitFor(() => expect(field.matches(':disabled')).toBe(false))
+  expect(retry.matches(':disabled')).toBe(false)
+})
+
+it('服务离线但本地核心健康时按原 ID 入队，重新打开后只恢复同一项', async () => {
+  const { host, bridge, result } = s3Fixture()
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42, service: 'degraded' })
+  bridge.sendChatOperation.mockImplementation(async (input) => {
+    host.operations = [{ ...input, state: 'sending' }]
+    return result(host.operations[0])
+  })
+  const first = render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':disabled')).toBe(false)
+  fireEvent.change(field, { target: { value: '离线写入' } })
+  click('发送消息')
+  await screen.findByText('消息发送中…')
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(original.operation_id).toMatch(/^[a-f0-9-]{36}$/)
+  first.unmount()
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  bridge.retryChatOperation.mockImplementation(async ({ operation_id }) => {
+    host.operations = [{ ...original, state: 'sent', event_id: '$received' }]
+    host.timeline = [{ kind: 'message', operation_id, event_id: '$received', sender_mxid: account.mxid,
+      text: '离线写入', edited: false, timestamp_ms: 1 }]
+    return result(host.operations[0])
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '重试发送' }))
+  await screen.findByText('离线写入')
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(screen.getAllByText('离线写入')).toHaveLength(1)
+})
+
+it.each(['error', 'unconfigured'] as const)('本地核心为 %s 时即使服务离线也禁止入队', async (localCore) => {
+  const { bridge } = s3Fixture()
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42, service: 'degraded', localCore })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['temporary_group', 'space_room'] as const)('中途断网后暂停远程轮询，跨多轮本机入队并在重连核实后按原 ID 重试 %s', async (kind) => {
+  const { host, bridge, result, room } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  const selected = kind === 'space_room' ? room : s3Group
+  host.room = selected
+  bridge.sendChatOperation.mockImplementation(async (input) => {
+    host.operations.push({ ...input, state: 'sending' })
+    return result(host.operations[0])
+  })
+  render(<App bridge={bridge} />)
+  if (kind === 'space_room') await openS3Space()
+  else await openS3Room()
+  await screen.findByText('暂无消息')
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':disabled')).toBe(false)
+  const remote = [bridge.listRooms, bridge.listTimeline, bridge.listSpaceMembers, bridge.listSpaceRooms, bridge.listSpaceDepartures]
+  const before = remote.map((request) => request.mock.calls.length)
+  const localReads = bridge.listChatOperations.mock.calls.length
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42, service: 'error' })
+  await poll(1000)
+  const admissionFailure = { ok: false, session_generation: 42, revision: host.revision, reason: 'REASON_FORBIDDEN' } as const
+  bridge.listRooms.mockResolvedValue(admissionFailure)
+  bridge.listTimeline.mockResolvedValue(admissionFailure)
+  await poll(2000)
+  await poll(2000)
+  expect(field.matches(':disabled')).toBe(false)
+  fireEvent.change(field, { target: { value: '断网期间的消息' } })
+  await act(async () => click('发送消息'))
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(original).toMatchObject({ room_id: selected.room_id, operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/) })
+  host.operations = [{ ...original, state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  await poll(2000)
+  expect(bridge.listChatOperations.mock.calls.length).toBeGreaterThan(localReads)
+  expect(remote.map((request) => request.mock.calls.length)).toEqual(before)
+  expect(screen.getByText('已离线，消息会在本机排队，重连并核验后发出。')).toBeTruthy()
+  const retry = screen.getByRole('button', { name: '重试发送' })
+  let resolveCheck!: () => void
+  const check = new Promise<void>((resolve) => { resolveCheck = resolve })
+  bridge.listRooms.mockImplementation(async () => {
+    await check
+    return result({ items: [selected], next_cursor: null })
+  })
+  bridge.listTimeline.mockImplementation(async () => result({ items: host.timeline, next_cursor: null }))
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(bridge.listRooms).toHaveBeenCalledTimes(before[0] + 1)
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  fireEvent.click(retry)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  await act(async () => resolveCheck())
+  expect(field.matches(':disabled')).toBe(false)
+  bridge.retryChatOperation.mockImplementation(async ({ operation_id }) => {
+    host.operations = [{ ...original, state: 'sent', event_id: '$reconnected' }]
+    host.timeline = [{ kind: 'message', operation_id, event_id: '$reconnected', sender_mxid: account.mxid,
+      text: '断网期间的消息', edited: false, timestamp_ms: 1 }]
+    return result(host.operations[0])
+  })
+  fireEvent.click(retry)
+  await screen.findByText('断网期间的消息')
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: original.operation_id })
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
+it('同代 revision 为零的 stale_session 立即停止离线提交，旧代失效回包不影响新会话', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  host.revision = 12
+  host.operations = [{ room_id: host.room.room_id, operation_id: 'original', action: { kind: 'text', text: '原消息' },
+    state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  const field = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '未发送草稿' } })
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42, service: 'degraded' })
+  await poll(1000)
+  const stale = { ok: false, session_generation: 42, revision: 0, reason: 'stale_session' } as const
+  bridge.listChatOperations.mockResolvedValueOnce({ ...stale, session_generation: 41 }).mockResolvedValueOnce(stale)
+  await poll(2000)
+  expect(field.matches(':disabled')).toBe(false)
+  const previousReads = bridge.getSnapshot.mock.calls.length
+  await poll(2000)
+  fireEvent.submit(field.closest('form')!)
+  fireEvent.click(retry)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(bridge.getSnapshot.mock.calls.length).toBeGreaterThan(previousReads)
+  expect(screen.getByText(/聊天会话已失效/)).toBeTruthy()
+  expect(screen.queryByText(/消息会在本机排队/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull()
+  const reads = bridge.listChatOperations.mock.calls.length
+  await poll(2000)
+  expect(bridge.listChatOperations).toHaveBeenCalledTimes(reads)
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 43 })
+  bridge.listRooms.mockResolvedValue({ ...result({ items: [host.room], next_cursor: null }), session_generation: 43 })
+  bridge.listChatOperations.mockResolvedValue({ ...result({ items: [], next_cursor: null }), session_generation: 43 })
+  await poll(1000)
+  await openS3Room()
+  const next = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  expect(next.value).toBe('')
+  expect(next.matches(':disabled')).toBe(false)
+  bridge.listRooms.mockResolvedValueOnce(stale)
+  await poll(2000)
+  expect(next.matches(':disabled')).toBe(false)
+  expect(screen.queryByText(/聊天会话已失效/)).toBeNull()
+})
+
+it.each(['拒绝准入', '成员资格撤销', '绑定冻结'])('重连等待关联群逐项复核，%s后再次离线也不能提交', async (reason) => {
+  const { host, bridge, result, peer, binding } = s3SpaceFixture()
+  const poll = observeS3Polling()
+  host.operations = [{ room_id: host.room.room_id, operation_id: 'failed', action: { kind: 'text', text: '原消息' },
+    state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  const retry = await screen.findByRole('button', { name: '重试发送' })
+  fireEvent.change(field, { target: { value: '不能发出' } })
+  const offline = { ...ready, account, sessionGeneration: 42, service: 'error' } as const
+  bridge.getSnapshot.mockResolvedValue(offline)
+  await poll(1000)
+  expect(field.matches(':disabled')).toBe(false)
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  if (reason === '拒绝准入') bridge.listRooms.mockImplementation(async () => {
+    await pending
+    return { ok: false, session_generation: 42, revision: host.revision, reason: 'REASON_FORBIDDEN' }
+  })
+  if (reason === '成员资格撤销') bridge.listSpaceMembers.mockImplementation(async () => {
+    await pending
+    return result([peer])
+  })
+  if (reason === '绑定冻结') bridge.listSpaceRooms.mockImplementation(async () => {
+    await pending
+    return result([{ ...binding, frozen: true }])
+  })
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+  await poll(1000)
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  await act(async () => finish())
+  expect(field.matches(':disabled')).toBe(true)
+  bridge.getSnapshot.mockResolvedValue(offline)
+  await poll(1000)
+  await poll(2000)
+  expect(field.matches(':disabled')).toBe(true)
+  expect(retry.matches(':disabled')).toBe(true)
+  fireEvent.submit(field.closest('form')!)
+  fireEvent.click(retry)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('离线期间只允许沿用网络暂不可用前的会话，授权失效后不再沿用', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const poll = observeS3Polling()
+  const offline = { ok: false, session_generation: 42, revision: 1, reason: 'REASON_UNAVAILABLE' } as const
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  bridge.listRooms.mockResolvedValueOnce(result({ items: [host.room], next_cursor: null }))
+    .mockImplementationOnce(async () => { await pending; return offline })
+    .mockResolvedValueOnce({ ...offline, reason: 'REASON_FORBIDDEN' }).mockResolvedValue(offline)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  await poll(2000)
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42, service: 'degraded' })
+  await poll(1000)
+  await act(async () => finish())
+  await screen.findByRole('button', { name: '重试读取会话' }, { timeout: 3500 })
+  expect(field.matches(':disabled')).toBe(false)
+  await act(async () => click('重试读取会话'))
+  expect(field.matches(':disabled')).toBe(true)
+  await act(async () => click('重试读取会话'))
+  expect(field.matches(':disabled')).toBe(true)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+})
+
+it('先检查并确认同一名片，再发私聊邀请，双向确认前保留禁发', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const peer = '@peer:matrix.example'
+  const card = { mxid: peer, master_key_fingerprint: 'independent-fingerprint' }
+  const uri = 'evernet://contact?v=1&mxid=%40peer%3Amatrix.example&mk=independent-fingerprint'
+  bridge.inspectContactCard.mockImplementation(async () => result(card))
+  bridge.verifyContact.mockImplementation(async () => result(null))
+  bridge.startDirectChat.mockImplementation(async () => {
+    host.room = { room_id: '!dm', kind: 'dm', name: '新私聊', peer_mxid: peer,
+      membership: 'joined', join_event_id: '$ownJoin', trust: { state: 'pending_join', invite_event_id: '$peerInvite' },
+      unread: s3Unread }
+    host.revision++
+    return result({ room_id: '!dm', invite_event_id: '$peerInvite', inviter_mxid: account.mxid, invitee_mxid: peer })
+  })
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  click('名片与私聊')
+  const contact = within(await screen.findByRole('dialog', { name: '名片与私聊' }))
+  fireEvent.change(contact.getByLabelText('对方名片链接'), { target: { value: uri } })
+  fireEvent.click(contact.getByRole('button', { name: '查看指纹' }))
+  expect(await contact.findByText(card.master_key_fingerprint)).toBeTruthy()
+  expect(bridge.verifyContact).not.toHaveBeenCalled()
+  expect(bridge.startDirectChat).not.toHaveBeenCalled()
+  fireEvent.click(contact.getByRole('button', { name: '确认指纹一致' }))
+  fireEvent.click(await contact.findByRole('button', { name: '发送私聊邀请' }))
+  expect(await screen.findByText('等待对方接受私聊邀请。')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect(bridge.inspectContactCard).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, uri })
+  expect(bridge.verifyContact).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, contact: card })
+  expect(bridge.startDirectChat).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, mxid: peer })
+  if (host.room.kind !== 'dm') throw new Error('Expected a direct room')
+  host.room = { ...host.room, trust: { state: 'verified', invite_event_id: '$peerInvite', join_event_id: '$peerJoin' } }
+  host.revision++
+  await waitFor(() => expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(false), { timeout: 3000 })
+})
+
+it('等待入群时用本次核验回执放行接受，换邀请后回到核验前', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const peer = '@peer:matrix.example'
+  const invited = (invite_event_id: '$oldDirect' | '$newDirect'): S3Room => ({
+    room_id: '!peer-dm', kind: 'dm', name: '待核验私聊', peer_mxid: peer, membership: 'invited',
+    invite_event_id, unread: s3Unread, trust: { state: 'pending_verification', local_verified: false, peer_confirmed: false, invite_event_id },
+  })
+  host.room = invited('$oldDirect')
+  bridge.inspectContactCard.mockImplementation(async () => result({ mxid: peer, master_key_fingerprint: 'fresh-fingerprint' }))
+  bridge.verifyContact.mockImplementation(async () => result(null))
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /待核验私聊/ }))
+  const accept = screen.getByRole('button', { name: '接受邀请' })
+  expect(accept.matches(':disabled')).toBe(true)
+  click('核验对方名片')
+  const contact = within(await screen.findByRole('dialog', { name: '核验名片' }))
+  fireEvent.change(contact.getByLabelText('对方名片链接'), { target: { value: 'evernet://contact?v=1&mxid=peer&mk=fixture' } })
+  fireEvent.click(contact.getByRole('button', { name: '查看指纹' }))
+  fireEvent.click(await contact.findByRole('button', { name: '确认指纹一致' }))
+  fireEvent.click(await contact.findByRole('button', { name: '完成' }))
+  expect(accept.matches(':disabled')).toBe(false)
+  host.room = invited('$newDirect')
+  host.revision++
+  fireEvent.click(accept)
+  expect(await screen.findByText(/所选邀请已变更/)).toBeTruthy()
+  expect(bridge.acceptRoomInvite).not.toHaveBeenCalled()
+  fireEvent.click(await screen.findByRole('button', { name: '选择当前邀请' }))
+  expect(screen.getByRole('button', { name: '接受邀请' }).matches(':disabled')).toBe(true)
+})
+
+it.each(['关闭事件前', '关闭事件后'])('Esc 关闭核验名片，%s移到接受邀请都不会被下一帧抢走焦点', async (timing) => {
+  const { host, bridge, result } = s3Fixture()
+  const invite = { room_id: verifiedDirect.room_id, invite_event_id: verifiedDirect.trust.invite_event_id }
+  host.room = { ...invite, name: '向导私聊', kind: 'dm', peer_mxid: verifiedDirect.peer_mxid, membership: 'invited',
+    unread: s3Unread, trust: { state: 'pending_verification', local_verified: false, peer_confirmed: false } }
+  bridge.inspectContactCard.mockResolvedValue(result({ mxid: verifiedDirect.peer_mxid, master_key_fingerprint: 'fixture' }))
+  bridge.verifyContact.mockResolvedValue(result(null))
+  bridge.acceptRoomInvite.mockResolvedValue(result(verifiedDirect))
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /向导私聊/ }))
+  const trigger = screen.getByRole('button', { name: '核验对方名片' })
+  const accept = screen.getByRole('button', { name: '接受邀请' })
+  trigger.focus()
+  fireEvent.click(trigger)
+  const dialog = screen.getByRole<HTMLDialogElement>('dialog', { name: '核验名片' })
+  fireEvent.change(within(dialog).getByLabelText('对方名片链接'), { target: { value: 'evernet://contact?v=1&mxid=peer&mk=fixture' } })
+  await act(async () => click('查看指纹'))
+  await act(async () => click('确认指纹一致'))
+  expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: '完成' }))
+  const closed = new Promise((resolve) => dialog.addEventListener('close', resolve, { once: true }))
+  act(() => escapeDialog(dialog))
+  expect(document.activeElement).toBe(trigger)
+  if (timing === '关闭事件前') accept.focus()
+  await act(async () => { await closed })
+  if (timing === '关闭事件后') accept.focus()
+  await new Promise(requestAnimationFrame)
+  expect(document.activeElement).toBe(accept)
+  await act(async () => fireEvent.click(accept))
+  expect(bridge.acceptRoomInvite).toHaveBeenCalledExactlyOnceWith({ ...invite, session_generation: 42 })
+})
+
+it('接受私聊后等到房间同步确认才可发送，换根后再次禁发', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const direct = { room_id: '!dm', kind: 'dm', name: '向导私聊', peer_mxid: '@peer:matrix.example', unread: s3Unread } as const
+  const events = { invite_event_id: '$invite', join_event_id: '$join' } as const
+  const joined = { ...direct, membership: 'joined', join_event_id: events.join_event_id } as const
+  host.room = { ...direct, membership: 'invited', invite_event_id: events.invite_event_id,
+    trust: { state: 'pending_verification', local_verified: true, peer_confirmed: false } }
+  bridge.acceptRoomInvite.mockImplementation(async () => {
+    host.room = { ...joined, trust: { state: 'pending_join_confirmation', ...events } }
+    host.revision++
+    return result(host.room)
+  })
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /向导私聊/ }))
+  click('接受邀请')
+  const waiting = '等待双方完成名片核验和加入确认。'
+  await screen.findByText(waiting)
+  const input = screen.getByRole('textbox', { name: '消息' })
+  expect(input.matches(':disabled')).toBe(true)
+  const reads = bridge.listRooms.mock.calls.length
+  host.room = { ...joined, trust: { state: 'verified', ...events } }
+  host.revision++
+  await waitFor(() => expect(screen.queryByText(waiting)).toBeNull(), { timeout: 3500 })
+  expect(bridge.listRooms.mock.calls.length).toBeGreaterThan(reads)
+  expect(input.matches(':enabled')).toBe(true)
+  host.room = { ...joined, trust: { state: 'invalidated', reason: 'key_changed' } }
+  host.revision++
+  await screen.findByText('对方主公钥已变更，请重新双向核验名片。', {}, { timeout: 3500 })
+  expect(input.matches(':disabled')).toBe(true)
+}, 7500)
+
+it('空间邀请链接和二维码有独立标签，页面二维码可序列化为合法 SVG', async () => {
+  const { bridge, result } = s3Fixture()
+  const space = { spaceId: 'space-a', name: '雪线空间' }
+  bridge.listSpaces.mockResolvedValue(ok([space]))
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ mxid: account.mxid, membership_id: 'mine', role: 'owner' }]))
+  bridge.createS3SpaceInvite.mockImplementation(async () => result({
+    invite_id: 'created', code: 'other-code', max_uses: 1, created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 604_800_000).toISOString(),
+  }))
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: space.name }))
+  fireEvent.click(await screen.findByRole('button', { name: '空间邀请' }))
+  const dialog = within(screen.getByRole('dialog', { name: '空间邀请' }))
+  fireEvent.click(dialog.getByRole('button', { name: '创建空间邀请' }))
+  fireEvent.click(dialog.getByRole('button', { name: '生成邀请' }))
+  const image = await dialog.findByRole('img', { name: '空间邀请链接二维码' })
+  expect(bridge.createS3SpaceInvite).toHaveBeenCalledExactlyOnceWith({
+    session_generation: 42, space_id: space.spaceId, options: { max_uses: 1, ttl_seconds: 604800 },
+  })
+  expect(dialog.getByRole('textbox', { name: '空间邀请链接' })).toHaveProperty('value', 'evernet://space-invite?v=1&code=other-code')
+  const svg = new XMLSerializer().serializeToString(image)
+  const parsed = new DOMParser().parseFromString(svg, 'image/svg+xml')
+  expect(parsed.documentElement.localName).toBe('svg')
+  expect(parsed.documentElement.namespaceURI).toBe('http://www.w3.org/2000/svg')
+  expect(parsed.querySelector('path')?.getAttribute('d')).toBe(image.querySelector('path')!.getAttribute('d'))
+})
+
+it('四种操作丢回包时重提原 ID 与原动作，回显后只显示权威时间线', async () => {
+  const { host, bridge, result } = s3Fixture()
+  host.timeline = [{ event_id: '$target', kind: 'message', text: '原消息', edited: false, sender_mxid: account.mxid, timestamp_ms: 1 }]
+  bridge.sendChatOperation.mockImplementation(async (input) => {
+    const previous = bridge.sendChatOperation.mock.calls.filter(([call]) => call.operation_id === input.operation_id).length
+    if (previous === 1) throw new Error('lost IPC reply')
+    host.revision++
+    return result({ ...input, state: 'sent', event_id: '$sent' })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText('原消息')
+  const expected: S3ChatAction[] = [
+    { kind: 'text', text: '文字' },
+    { kind: 'reply', target_event_id: '$target', text: '回复正文' },
+    { kind: 'edit', target_event_id: '$target', text: '编辑正文' },
+    { kind: 'redact', target_event_id: '$target' },
+  ]
+  for (const action of expected) {
+    if (action.kind === 'reply') click('回复')
+    if (action.kind === 'edit') click('编辑')
+    if (action.kind === 'redact') {
+      click('撤回')
+      fireEvent.click(within(await screen.findByRole('dialog', { name: '撤回消息' })).getByRole('button', { name: '确认撤回' }))
+    } else {
+      fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: action.text } })
+      click('发送消息')
+    }
+    fireEvent.click(await screen.findByRole('button', { name: '重试发送' }))
+    await waitFor(() => expect(bridge.sendChatOperation.mock.calls.filter(([call]) => call.action.kind === action.kind)).toHaveLength(2))
+    const [first, second] = bridge.sendChatOperation.mock.calls.filter(([call]) => call.action.kind === action.kind).map(([call]) => call)
+    expect(first).toMatchObject({ session_generation: 42, action, room_id: s3Group.room_id, operation_id: expect.any(String) })
+    expect(second).toEqual(first)
+    await waitFor(() => expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull())
+  }
+  expect(new Set(bridge.sendChatOperation.mock.calls.map(([input]) => input.operation_id)).size).toBe(4)
+  expect(screen.getAllByText('原消息')).toHaveLength(1)
+})
+
+it('清理失败时保留草稿和丢回包的原操作，仍可用同一 ID 重试', async () => {
+  const { host, bridge, result } = s3Fixture()
+  host.timeline = [{ event_id: '$original', kind: 'message', text: '已确认正文', sender_mxid: account.mxid, timestamp_ms: 1, edited: false }]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply')).mockImplementation(async (input) =>
+    result({ ...input, state: 'sent', event_id: '$sent' }))
+  bridge.clearRoomHistory.mockResolvedValue({ ok: false, reason: 'REASON_FORBIDDEN', session_generation: 42, revision: host.revision })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  fireEvent.change(field, { target: { value: '丢失回包' } })
+  click('发送消息')
+  await screen.findByRole('button', { name: '重试发送' })
+  fireEvent.change(field, { target: { value: '下一条草稿' } })
+  click('清理本机历史')
+  click('确认清理')
+  const dialog = within(screen.getByRole('dialog', { name: '清理本机历史' }))
+  await dialog.findByRole('alert')
+  fireEvent.click(dialog.getByRole('button', { name: '取消' }))
+  await screen.findByText('已确认正文')
+  expect(field.value).toBe('下一条草稿')
+  click('重试发送')
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(2)
+  expect(bridge.sendChatOperation.mock.calls[1]).toEqual(bridge.sendChatOperation.mock.calls[0])
+  await waitFor(() => expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull())
+})
+
+it.each(['成功', '失败'])('清理未完成时切房再返回仍锁定原房间，迟到的%s回包不影响其他房间和后续操作', async (outcome) => {
+  const { bridge, result } = s3Fixture()
+  const second = { ...s3Group, room_id: '!second', name: '另一间群聊' }
+  bridge.listRooms.mockResolvedValue(result({ items: [s3Group, second], next_cursor: null }))
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => {
+    await pending
+    return outcome === '成功' ? result({ room_id, boundary_event_id: null }) :
+      { ok: false, reason: 'REASON_FORBIDDEN', revision: 1, session_generation: 42 }
+  })
+  bridge.sendChatOperation.mockRejectedValue(new Error('lost IPC reply'))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const field = () => screen.getByRole<HTMLTextAreaElement>('textbox', { name: '消息' })
+  const write = (value: string) => fireEvent.change(field(), { target: { value } })
+  write('清理前的操作')
+  await act(async () => click('发送消息'))
+  write('清理前的草稿')
+  click('清理本机历史')
+  click('确认清理')
+  click('取消')
+  click(second.name)
+  expect(field().matches(':disabled')).toBe(false)
+  write('其他房间的操作')
+  await act(async () => click('发送消息'))
+  write('其他房间的草稿')
+  click(s3Group.name)
+  expect(field().matches(':disabled')).toBe(true)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':disabled')).toBe(true)
+  expect(screen.getByRole('button', { name: '清理本机历史' }).matches(':disabled')).toBe(true)
+  fireEvent.submit(field().closest('form')!)
+  click('恢复本机历史')
+  expect(bridge.restoreRoomHistory).not.toHaveBeenCalled()
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(2)
+  await act(async () => finish())
+  expect(field().matches(':disabled')).toBe(false)
+  expect(bridge.clearRoomHistory).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, room_id: s3Group.room_id })
+  if (outcome === '成功') {
+    expect(field().value).toBe('')
+    expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+    write('清理后的操作')
+    await act(async () => click('发送消息'))
+    write('清理后的草稿')
+  } else {
+    expect(field().value).toBe('清理前的草稿')
+  }
+  click(second.name)
+  expect(field().value).toBe('其他房间的草稿')
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation.mock.calls.at(-1)).toEqual(bridge.sendChatOperation.mock.calls[1])
+  click(s3Group.name)
+  expect(field().value).toBe(outcome === '成功' ? '清理后的草稿' : '清理前的草稿')
+  await act(async () => click('重试发送'))
+  expect(bridge.sendChatOperation.mock.calls.at(-1)).toEqual(bridge.sendChatOperation.mock.calls[outcome === '成功' ? 2 : 0])
+})
+
+it('失败回复的目标在下一页时可先取消，核实可读前不能重试', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const earlier = { event_id: '$earlier', kind: 'message', text: '上一页正文', edited: false,
+    timestamp_ms: 1, sender_mxid: account.mxid } as const
+  host.operations = ['cancel', 'retry'].map((operation_id) => ({ room_id: s3Group.room_id, operation_id,
+    action: { kind: 'reply', target_event_id: earlier.event_id, text: '未核实回复正文' }, state: 'failed', reason: 'REASON_UNAVAILABLE' }))
+  bridge.listTimeline.mockImplementation(async ({ cursor }) => cursor === 'older' ?
+    result({ items: [earlier], next_cursor: null }) : result({ items: [], next_cursor: 'older' }))
+  bridge.cancelChatOperation.mockImplementation(async () => result({ ...host.operations[0], state: 'cancelled', event_id: undefined }))
+  bridge.retryChatOperation.mockImplementation(async () => result({ ...host.operations[1], state: 'sent', event_id: '$sent' }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '加载较早消息' })
+  expect(screen.queryByText('未核实回复正文')).toBeNull()
+  const cancel = screen.getAllByRole('button', { name: '取消发送' })
+  expect(cancel).toHaveLength(2)
+  const retry = screen.getAllByRole('button', { name: '重试发送' })
+  expect(retry.every((button) => button.matches(':disabled'))).toBe(true)
+  fireEvent.click(retry[1])
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  fireEvent.click(cancel[0])
+  await screen.findByText('已取消发送。')
+  expect(bridge.cancelChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: 'cancel', session_generation: 42 })
+  click('加载较早消息')
+  await screen.findByText('上一页正文')
+  expect(bridge.listTimeline).toHaveBeenCalledWith({ cursor: 'older', room_id: s3Group.room_id,
+    limit: 12, max_bytes: 96 * 1024, session_generation: 42 })
+  click('重试发送')
+  await waitFor(() => expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ operation_id: 'retry', session_generation: 42 }))
+  expect(screen.queryByText('未核实回复正文')).toBeNull()
+})
+
+it('Esc 取消清理后立即重开，前一次的关闭事件不影响新的确认框', async () => {
+  const { bridge } = s3Fixture()
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const clear = screen.getByRole('button', { name: '清理本机历史' })
+  clear.focus()
+  fireEvent.click(clear)
+  const first = screen.getByRole<HTMLDialogElement>('dialog', { name: '清理本机历史' })
+  expect(document.activeElement).toBe(within(first).getByRole('button', { name: '取消' }))
+  const closed = new Promise((resolve) => first.addEventListener('close', resolve, { once: true }))
+  act(() => escapeDialog(first))
+  expect(document.activeElement).toBe(clear)
+  fireEvent.click(clear)
+  await act(async () => { await closed })
+  const reopened = screen.getByRole('dialog', { name: '清理本机历史' })
+  expect(document.activeElement).toBe(within(reopened).getByRole('button', { name: '取消' }))
+  expect(bridge.clearRoomHistory).not.toHaveBeenCalled()
+})
+
+it('确认清理后焦点回到触发按钮，下一帧不会抢走恢复按钮的焦点', async () => {
+  const { bridge, result } = s3Fixture()
+  bridge.clearRoomHistory.mockImplementation(async ({ room_id }) => result({ room_id, boundary_event_id: null }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const clear = screen.getByRole('button', { name: '清理本机历史' })
+  const restore = screen.getByRole('button', { name: '恢复本机历史' })
+  clear.focus()
+  fireEvent.click(clear)
+  await act(async () => click('确认清理'))
+  expect(bridge.clearRoomHistory).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, room_id: s3Group.room_id })
+  expect(document.activeElement).toBe(clear)
+  restore.focus()
+  await new Promise(requestAnimationFrame)
+  expect(document.activeElement).toBe(restore)
+})
+
+it('设备 A 同步设备 B 的撤回后，清理并重启仅恢复另一条授权消息', async () => {
+  const deviceA = s3Fixture()
+  const deviceB = s3Fixture()
+  deviceB.bridge.getSnapshot.mockResolvedValue({ ...ready, account: { ...account, deviceId: 'DEVICE_B' }, sessionGeneration: 42 })
+  const withdrawn = { event_id: '$withdrawn', sender_mxid: account.mxid, timestamp_ms: 2 } as const
+  const legitimate = { event_id: '$legitimate', sender_mxid: account.mxid, timestamp_ms: 1,
+    kind: 'message', edited: false, text: '另一条授权消息' } as const
+  const original = { ...withdrawn, kind: 'message', text: '旧原文', edited: false } as const
+  const edited = { ...original, text: '旧编辑', edited: true }
+  deviceA.host.timeline = [edited, legitimate]
+  deviceB.host.timeline = [edited, legitimate]
+  deviceB.bridge.sendChatOperation.mockImplementation(async ({ operation_id, room_id, action }) => {
+    const redacted = { ...withdrawn, kind: 'redacted' } as const
+    deviceB.host.timeline = [redacted, legitimate]
+    deviceA.host.timeline = [redacted, legitimate]
+    deviceB.host.revision++
+    deviceA.host.revision++
+    return deviceB.result({ operation_id, room_id, action, state: 'sent', event_id: '$withdrawal' })
+  })
+  deviceA.bridge.clearRoomHistory.mockImplementation(async () => {
+    deviceA.host.timeline = []
+    deviceA.host.revision++
+    return deviceA.result({ room_id: s3Group.room_id, boundary_event_id: '$withdrawn' })
+  })
+  const first = render(<App bridge={deviceA.bridge} />)
+  await openS3Room()
+  expect(await within(first.container).findByText('旧编辑')).toBeTruthy()
+  const second = render(<App bridge={deviceB.bridge} />)
+  const other = within(second.container)
+  fireEvent.click(await other.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await other.findByRole('button', { name: s3Group.name }))
+  const deviceBMessage = (await other.findByText('旧编辑')).closest('li')!
+  fireEvent.click(within(deviceBMessage).getByRole('button', { name: '撤回' }))
+  fireEvent.click(within(await other.findByRole('dialog', { name: '撤回消息' })).getByRole('button', { name: '确认撤回' }))
+  await waitFor(() => expect(deviceB.bridge.sendChatOperation).toHaveBeenCalledWith(expect.objectContaining({
+    action: { kind: 'redact', target_event_id: '$withdrawn' },
+  })))
+  second.unmount()
+  expect(await screen.findByText('消息已撤回', {}, { timeout: 3500 })).toBeTruthy()
+  click('清理本机历史')
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '清理本机历史' })).getByRole('button', { name: '确认清理' }))
+  await waitFor(() => expect(screen.queryByText(legitimate.text)).toBeNull())
+  first.unmount()
+
+  const restarted = s3Fixture()
+  restarted.host.operations = [
+    { operation_id: 'old-text', room_id: s3Group.room_id, state: 'sent', event_id: '$withdrawn', action: { kind: 'text', text: '旧原文' } },
+    { operation_id: 'old-edit', room_id: s3Group.room_id, state: 'failed', reason: 'REASON_FORBIDDEN',
+      action: { kind: 'edit', target_event_id: '$withdrawn', text: '旧编辑' } },
+  ]
+  restarted.bridge.restoreRoomHistory.mockImplementation(async () => {
+    restarted.host.timeline = [legitimate]
+    restarted.host.revision++
+    return restarted.result({ room_id: s3Group.room_id, key_recovery: 'restored_from_backup',
+      ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={restarted.bridge} />)
+  await openS3Room()
+  click('恢复本机历史')
+  expect(await screen.findByText('已从备份恢复密钥')).toBeTruthy()
+  expect(screen.getByText('密文存在且已解密')).toBeTruthy()
+  expect(await screen.findByText(legitimate.text)).toBeTruthy()
+  expect(screen.queryByText(/旧原文|旧编辑/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+}, 10_000)
+
+it('邀请事件缺失时不允许接受或拒绝，补齐后须重新选择', async () => {
+  const { host, bridge } = s3Fixture()
+  host.room = { ...s3Group, membership: 'invited', invite_event_id: '$incomplete' }
+  Reflect.deleteProperty(host.room, 'invite_event_id')
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /临时山友/ }))
+  expect(screen.queryByRole('button', { name: '接受邀请' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '拒绝邀请' })).toBeNull()
+  host.room = { ...s3Group, membership: 'invited', invite_event_id: '$confirmed' }
+  host.revision++
+  const select = await screen.findByRole('button', { name: '选择当前邀请' }, { timeout: 3000 })
+  expect(bridge.acceptRoomInvite).not.toHaveBeenCalled()
+  expect(bridge.declineRoomInvite).not.toHaveBeenCalled()
+  fireEvent.click(select)
+  expect(screen.getByRole('button', { name: '接受邀请' }).matches(':disabled')).toBe(false)
+})
+
+it('缺少本人 JOIN 事件时不允许退群或发送', async () => {
+  const { host, bridge } = s3Fixture()
+  host.room = { ...s3Group }
+  Reflect.deleteProperty(host.room, 'join_event_id')
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  expect(screen.queryByRole('button', { name: '退出群聊' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '发送消息' })).toBeNull()
+  expect(bridge.listTimeline).not.toHaveBeenCalled()
+})
+
+it('成员抽屉只允许操作具备原 JOIN 或邀请事件的成员', async () => {
+  const { host, bridge } = s3Fixture()
+  host.members = [
+    { mxid: '@joined:matrix.example', membership: 'joined', join_event_id: '$joined', can_remove: true },
+    { mxid: '@invited:matrix.example', membership: 'invited', invite_event_id: '$invited', can_revoke_invite: true },
+    { mxid: '@other:matrix.example', membership: 'joined', join_event_id: '$other', can_remove: true },
+  ]
+  Reflect.deleteProperty(host.members[0], 'join_event_id')
+  Reflect.deleteProperty(host.members[1], 'invite_event_id')
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  const valid = (await screen.findByText('@other:matrix.example · 已入群')).closest('li')!
+  expect(within(valid).getByRole('button', { name: '移出群聊' })).toBeTruthy()
+  expect(screen.getAllByRole('button', { name: '移出群聊' })).toHaveLength(1)
+  expect(screen.queryByRole('button', { name: '撤销群邀请' })).toBeNull()
+})
+
+it.each(['退群', '移人'])('迟到的%s始终携带原 JOIN ID，重入后须重新选择', async (action) => {
+  const { host, bridge } = s3Fixture()
+  const otherMxid = '@companion:matrix.example'
+  host.members = [{ mxid: otherMxid, membership: 'joined', join_event_id: '$oldMember', can_remove: true }]
+  const leaving = action === '退群'
+  const target = leaving ? bridge.leaveRoom : bridge.removeRoomMember
+  let release!: () => void
+  target.mockImplementationOnce(() => new Promise((resolve) => {
+    release = () => resolve({ ok: false, reason: 'REASON_NOT_FOUND', session_generation: 42, revision: host.revision })
+  }))
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  if (!leaving) {
+    click('空间信息')
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  }
+  const opener = leaving ? '退出群聊' : '移出群聊'
+  const confirm = leaving ? '确认退群' : '确认移出群聊'
+  fireEvent.click(await screen.findByRole('button', { name: opener }))
+  const dialog = await screen.findByRole('dialog', { name: opener })
+  expect(within(dialog).getByRole('button', { name: '取消' })).toBe(document.activeElement)
+  fireEvent.click(within(dialog).getByRole('button', { name: confirm }))
+  const originalId = leaving ? '$firstJoin' : '$oldMember'
+  await waitFor(() => expect(target).toHaveBeenCalledWith(expect.objectContaining({ join_event_id: originalId })))
+
+  host.revision++
+  if (leaving) host.room = { ...s3Group, join_event_id: '$newJoin' }
+  else host.members = [{ ...host.members[0], membership: 'joined', join_event_id: '$newMember', can_remove: true }]
+  await act(async () => release())
+  expect(await within(dialog).findByRole('alert')).toBeTruthy()
+  fireEvent.click(within(dialog).getByRole('button', { name: confirm }))
+  expect(await within(dialog).findByText(/所选入群记录已变更/)).toBeTruthy()
+  expect(target).toHaveBeenCalledTimes(1)
+  fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+  fireEvent.click(await screen.findByRole('button', { name: opener }))
+  fireEvent.click(within(await screen.findByRole('dialog', { name: opener })).getByRole('button', { name: confirm }))
+  await waitFor(() => expect(target).toHaveBeenLastCalledWith(expect.objectContaining({
+    session_generation: 42, room_id: s3Group.room_id, join_event_id: leaving ? '$newJoin' : '$newMember',
+  })))
+  expect(target).toHaveBeenCalledTimes(2)
+})
+
+it.each(['接受', '拒绝', '撤销'])('重邀后旧邀请的%s不会改用新 ID', async (action) => {
+  const { host, bridge, result } = s3Fixture()
+  const otherMxid = '@companion:matrix.example'
+  const incoming = action !== '撤销'
+  const inviteRoom = (id: '$oldInvite' | '$newInvite'): S3Room => ({
+    ...s3Group, membership: 'invited', invite_event_id: id,
+  })
+  if (incoming) host.room = inviteRoom('$oldInvite')
+  else host.members = [{ mxid: otherMxid, membership: 'invited', invite_event_id: '$oldInvite', can_revoke_invite: true }]
+  bridge.acceptRoomInvite.mockImplementation(async () => result(s3Group))
+  bridge.declineRoomInvite.mockImplementation(async () => result(null))
+  bridge.revokeRoomInvite.mockImplementation(async () => result(null))
+  const invocation = action === '接受' ? bridge.acceptRoomInvite : action === '拒绝' ? bridge.declineRoomInvite : bridge.revokeRoomInvite
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /临时山友/ }))
+  if (!incoming) {
+    click('空间信息')
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+    fireEvent.click(await screen.findByRole('button', { name: '撤销群邀请' }))
+  }
+  host.revision++
+  if (incoming) host.room = inviteRoom('$newInvite')
+  else host.members = [{ mxid: otherMxid, membership: 'invited', invite_event_id: '$newInvite', can_revoke_invite: true }]
+  const submitLabel = incoming ? `${action}邀请` : '确认撤销群邀请'
+  click(submitLabel)
+  await screen.findByText(/所选邀请.*已变更/)
+  expect(invocation).not.toHaveBeenCalled()
+  if (incoming) fireEvent.click(await screen.findByRole('button', { name: '选择当前邀请' }))
+  else {
+    click('取消')
+    fireEvent.click(await screen.findByRole('button', { name: '撤销群邀请' }))
+  }
+  click(submitLabel)
+  await waitFor(() => expect(invocation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    session_generation: 42, room_id: s3Group.room_id, invite_event_id: '$newInvite',
+  })))
+})
+
+it('只写私密读标记，旧修订和旧会话的回包不能恢复未读角标', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const latest = { event_id: '$visible', sender_mxid: '@other:matrix.example', kind: 'message',
+    timestamp_ms: 1, text: '可读消息', edited: false } as const
+  host.room = { ...s3Group, unread: { unread_count: 2, last_read_event_id: null } }
+  host.timeline = [latest]
+  const oldRooms = result({ items: [host.room], next_cursor: null })
+  let release!: (data: typeof oldRooms) => void
+  bridge.listRooms.mockResolvedValueOnce(oldRooms).mockImplementationOnce(() => new Promise((resolve) => { release = resolve }))
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  bridge.markReadPrivately.mockImplementation(async () => {
+    host.revision++
+    return result({ unread_count: 0, last_read_event_id: latest.event_id })
+  })
+  render(<App bridge={bridge} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '私聊' }).hasAttribute('aria-describedby')).toBe(true))
+  fireEvent.click(screen.getByRole('button', { name: '私聊' }))
+  await screen.findByText(latest.text)
+  await waitFor(() => expect(bridge.markReadPrivately).toHaveBeenCalledExactlyOnceWith({
+    session_generation: 42, room_id: s3Group.room_id, event_id: latest.event_id,
+  }))
+  await waitFor(() => expect(screen.queryByLabelText('2 条未读')).toBeNull())
+  await waitFor(() => expect(release).toBeTypeOf('function'))
+  await act(async () => release({ ...oldRooms, session_generation: 41, revision: 999 }))
+  expect(screen.queryByLabelText('2 条未读')).toBeNull()
+  bridge.listRooms.mockResolvedValue(oldRooms)
+  await waitFor(() => expect(bridge.listRooms).toHaveBeenCalledTimes(3), { timeout: 3000 })
+  expect(screen.queryByLabelText('2 条未读')).toBeNull()
+}, 7500)
+
+it.each(['temporary_group', 'space_room'] as const)('只显示实际入群区间内的消息：%s', async (kind) => {
+  const { host, bridge, result } = s3Fixture()
+  const associated = kind === 'space_room'
+  const named = { ...s3Group, name: '在群区间' }
+  const firstRoom: S3Room = associated ? { ...named, kind, space_id: 'space-a', binding_id: 'binding-a' } : named
+  const message = (event_id: '$141' | '$142' | '$143', text: string): S3TimelineItem =>
+    ({ event_id, kind: 'message', timestamp_ms: Number(event_id.slice(1)), text, edited: false, sender_mxid: account.mxid })
+  const before = message('$141', '第一次在群')
+  const absent = message('$142', '缺席期间')
+  const after = message('$143', '第二次在群')
+  host.room = { ...firstRoom, membership: 'invited', invite_event_id: '$initialInvite' }
+  if (associated) {
+    bridge.listSpaces.mockResolvedValue(ok([{ spaceId: 'space-a', name: '区间空间' }]))
+    bridge.listSpaceMembers.mockImplementation(async () => result([{ mxid: account.mxid, membership_id: 'space-member', role: 'member' }]))
+    bridge.listSpaceRooms.mockImplementation(async () => result([{ matrix_room_id: firstRoom.room_id, name: firstRoom.name,
+      creator_mxid: '@owner:matrix.example', binding_id: 'binding-a', send_generation: 'first', frozen: false }]))
+  }
+  const servicesTimeline = [before, absent, after]
+  let joinedTwice = false
+  bridge.acceptRoomInvite.mockImplementation(async () => {
+    const joined = { ...firstRoom, membership: 'joined', join_event_id: joinedTwice ? '$secondJoin' : '$firstJoin' } as const
+    host.room = joined
+    host.timeline = (joinedTwice ? [servicesTimeline[2], servicesTimeline[0]] : [servicesTimeline[0]])
+    host.revision++
+    return result(joined)
+  })
+  bridge.leaveRoom.mockImplementation(async () => {
+    joinedTwice = true
+    host.timeline = []
+    host.room = { ...firstRoom, membership: 'invited', invite_event_id: '$returnInvite' }
+    host.operations = [
+      { room_id: firstRoom.room_id, operation_id: 'stale-reply', state: 'failed', reason: 'REASON_FORBIDDEN',
+        action: { kind: 'reply', target_event_id: absent.event_id, text: '引用缺席时的消息' } },
+    ]
+    host.revision++
+    return result(null)
+  })
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: associated ? '区间空间' : '私聊' }))
+  fireEvent.click(await screen.findByRole('button', { name: /在群区间/ }))
+  expect(bridge.listTimeline).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: '发送消息' })).toBeNull()
+  click('接受邀请')
+  expect(await screen.findByText('第一次在群')).toBeTruthy()
+  expect(screen.queryByText('缺席期间')).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: '退出群聊' }))
+  fireEvent.click(within(await screen.findByRole('dialog', { name: '退出群聊' })).getByRole('button', { name: '确认退群' }))
+  fireEvent.click(await screen.findByRole('button', { name: '选择当前邀请' }))
+  expect(screen.queryByText('第一次在群')).toBeNull()
+  click('接受邀请')
+  expect(await screen.findByText('第二次在群')).toBeTruthy()
+  expect(screen.getByText('第一次在群')).toBeTruthy()
+  expect(screen.queryByText('缺席期间')).toBeNull()
+  expect(screen.queryByText('引用缺席时的消息')).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试发送' })).toBeNull()
+  expect(screen.queryByText(/分享群历史|入群背景/)).toBeNull()
+})
+
+it.each(['member', 'owner'] as const)('空间操作按所有者权限显示：%s', async (role) => {
+  const { host, bridge, result } = s3Fixture()
+  const peer = { mxid: '@peer:matrix.example', role: 'member', membership_id: 'peer-space' } as const
+  host.room = { ...s3Group, kind: 'space_room', space_id: 'space-a', binding_id: 'binding-a' }
+  host.members = [{ mxid: account.mxid, membership: 'joined', join_event_id: '$firstJoin', can_remove: false }]
+  bridge.listSpaces.mockResolvedValue(ok([{ spaceId: 'space-a', name: '山脊空间' }]))
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ mxid: account.mxid, membership_id: 'own-space', role }, peer]))
+  bridge.listSpaceRooms.mockImplementation(async () => result([{ matrix_room_id: s3Group.room_id, name: s3Group.name,
+    creator_mxid: account.mxid, binding_id: 'binding-a', send_generation: 'first', frozen: false }]))
+  bridge.removeSpaceMember.mockImplementation(async () =>
+    result({ state: 'pending_commit', space_id: 'space-a', membership_id: peer.membership_id }))
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '山脊空间' }))
+  fireEvent.click(await screen.findByRole('button', { name: s3Group.name }))
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  await screen.findByText(`${account.mxid} · ${role === 'owner' ? '所有者' : '成员'}`)
+  if (role === 'owner') {
+    expect(screen.getByRole('button', { name: '创建关联群' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '空间邀请' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '移出空间' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: '解绑关联群' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '退出群聊' })).toBeNull()
+    click('移出空间')
+    const dialog = within(await screen.findByRole('dialog', { name: '移出空间' }))
+    expect(dialog.getByRole('button', { name: '取消' })).toBe(document.activeElement)
+    fireEvent.click(dialog.getByRole('button', { name: '确认移出空间' }))
+    expect(await screen.findByText('退出待确认')).toBeTruthy()
+    expect(screen.queryByText('空间授权已撤，退群待处理')).toBeNull()
+    expect(bridge.removeSpaceMember).toHaveBeenCalledExactlyOnceWith({
+      session_generation: 42, space_id: 'space-a', membership_id: 'peer-space', mxid: peer.mxid,
+    })
+  } else {
+    for (const label of ['创建关联群', '空间邀请', '移出空间', '解绑关联群', '邀请入群']) {
+      expect(screen.queryByRole('button', { name: label })).toBeNull()
+    }
+    expect(screen.getByRole('button', { name: '退出群聊' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '退出空间' })).toBeTruthy()
+  }
+})
+
+it.each(['member', 'owner'] as const)('关联群绑定冻结时仍可按空间身份确认退出或移人 %s', async (role) => {
+  const { host, bridge, result, room, own, peer, binding } = s3SpaceFixture()
+  const owner = role === 'owner'
+  host.members = [{ mxid: own.mxid, membership: 'joined', join_event_id: '$firstJoin', can_remove: false }]
+  host.operations = [{ room_id: room.room_id, operation_id: 'frozen', action: { kind: 'text', text: '禁发' },
+    state: 'failed', reason: 'REASON_UNAVAILABLE' }]
+  bridge.listSpaceRooms.mockResolvedValue(result([{ ...binding, frozen: true }]))
+  bridge.listSpaceMembers.mockResolvedValue(result([{ ...own, role }, peer]))
+  const space_id = room.space_id
+  const membership_id = owner ? peer.membership_id : own.membership_id
+  const receipt = result({ state: 'pending_commit', space_id, membership_id } as const)
+  bridge.leaveSpace.mockResolvedValue(receipt)
+  bridge.removeSpaceMember.mockResolvedValue(receipt)
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  await screen.findByText('此群已冻结，等待退群处理完成。')
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  await screen.findByText(`${peer.mxid} · 成员`)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect(screen.getByRole('button', { name: '重试发送' }).matches(':disabled')).toBe(true)
+  for (const label of ['解绑关联群', '邀请入群', owner ? '退出空间' : '移出空间']) {
+    expect(screen.queryByRole('button', { name: label })).toBeNull()
+  }
+  const label = owner ? '移出空间' : '退出空间'
+  click(label)
+  expect(bridge.leaveSpace).not.toHaveBeenCalled()
+  expect(bridge.removeSpaceMember).not.toHaveBeenCalled()
+  click(`确认${label}`)
+  await screen.findByText('退出待确认')
+  const input = { session_generation: 42, space_id, membership_id }
+  if (owner) {
+    expect(bridge.removeSpaceMember).toHaveBeenCalledExactlyOnceWith({ ...input, mxid: peer.mxid })
+    expect(bridge.leaveSpace).not.toHaveBeenCalled()
+  } else {
+    expect(bridge.leaveSpace).toHaveBeenCalledExactlyOnceWith(input)
+    expect(bridge.removeSpaceMember).not.toHaveBeenCalled()
+  }
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it.each(['pending_commit', 'revoked'] as const)('空间移人返回 %s 后逐房确认，待办清空和重入不会恢复旧冻结', async (state) => {
+  const { host, bridge, result, room, peer, own } = s3SpaceFixture()
+  const departure = { space_id: room.space_id, departure_id: 'exit-a', mxid: peer.mxid, membership_id: peer.membership_id,
+    rooms: [{ matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' }] } as const
+  bridge.removeSpaceMember.mockImplementation(async () => state === 'revoked' ? result({ state, departure }) :
+    result({ state, space_id: room.space_id, membership_id: peer.membership_id }))
+  bridge.confirmSpaceDeparture.mockImplementation(async () => {
+    host.departures = []
+    host.revision++
+    bridge.listSpaceMembers.mockImplementation(async () => result([own]))
+    return result({ ...departure, rooms: [{ ...departure.rooms[0], status: 'confirmed' }] })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: '移出空间' }))
+  click('确认移出空间')
+  if (state === 'pending_commit') {
+    await screen.findByText('退出待确认')
+    host.departures = [departure]
+    host.revision++
+  }
+  const summary = await screen.findByText('空间授权已撤，退群待处理', {}, { timeout: 3500 })
+  expect(screen.queryByText('退出待确认')).toBeNull()
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':disabled')).toBe(true)
+  summary.closest('details')!.open = true
+  click('重试退群')
+  await waitFor(() => expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull())
+  expect(bridge.confirmSpaceDeparture).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, space_id: room.space_id,
+    departure_id: departure.departure_id, membership_id: peer.membership_id, matrix_room_id: room.room_id, binding_id: room.binding_id })
+  expect(field.matches(':disabled')).toBe(false)
+  bridge.listSpaceMembers.mockImplementation(async () => result([own, { ...peer, membership_id: 'rejoined' }]))
+  host.revision++
+  await screen.findByRole('button', { name: '移出空间' }, { timeout: 3500 })
+  expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull()
+  expect(field.matches(':disabled')).toBe(false)
+  expect(bridge.removeSpaceMember).toHaveBeenCalledTimes(1)
+}, 8000)
+
+it('退出待确认的重试复查所有者，不能将旧操作转移到重新入空间的成员', async () => {
+  const { host, bridge, result, room, peer, own } = s3SpaceFixture()
+  bridge.removeSpaceMember.mockImplementation(async () =>
+    result({ state: 'pending_commit', space_id: room.space_id, membership_id: peer.membership_id }))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: '移出空间' }))
+  click('确认移出空间')
+  await screen.findByText('退出待确认')
+  host.revision++
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ ...own, role: 'member' }, peer]))
+  await act(async () => click('重新确认退出'))
+  expect(bridge.removeSpaceMember).toHaveBeenCalledTimes(1)
+  expect(screen.getByText('退出待确认')).toBeTruthy()
+  host.revision++
+  bridge.listSpaceMembers.mockImplementation(async () => result([own, { ...peer, membership_id: 'new-membership' }]))
+  await act(async () => click('重新确认退出'))
+  expect(bridge.removeSpaceMember).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText('退出待确认')).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(false)
+})
+
+it('本人退出后不能使用仍缓存的原空间成员资格，重新加入须有新代次', async () => {
+  const { host, bridge, result, room, own } = s3SpaceFixture()
+  const member = { ...own, role: 'member' } as const
+  bridge.listSpaceMembers.mockImplementation(async () => result([member]))
+  bridge.leaveSpace.mockImplementation(async () => result({ state: 'revoked', departure: { space_id: room.space_id,
+    departure_id: 'mine', mxid: member.mxid, membership_id: member.membership_id, rooms: [] } }))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  click('空间信息')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '成员' }), { button: 0 })
+  fireEvent.click(await screen.findByRole('button', { name: '退出空间' }))
+  await act(async () => click('确认退出空间'))
+  expect(bridge.leaveSpace).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, space_id: room.space_id, membership_id: member.membership_id })
+  const field = screen.getByRole('textbox', { name: '消息' })
+  expect(field.matches(':disabled')).toBe(true)
+  host.revision++
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ ...member, membership_id: 'rejoined' }]))
+  host.room = { ...room, join_event_id: '$rejoined' }
+  await act(async () => click('重新核实授权'))
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(false)
+  expect(bridge.leaveSpace).toHaveBeenCalledTimes(1)
+})
+
+it('待办列表清空后按原绑定核实，拒绝错误成员代次、退出和绑定的回执', async () => {
+  const { host, bridge, result, room, peer } = s3SpaceFixture()
+  const departure = { space_id: room.space_id, departure_id: 'exit-a', mxid: peer.mxid, membership_id: peer.membership_id,
+    rooms: [{ matrix_room_id: room.room_id, binding_id: room.binding_id, status: 'pending' }] } as const
+  const confirmed = { ...departure, rooms: [{ ...departure.rooms[0], status: 'confirmed' }] } as const
+  host.departures = [departure]
+  const wrong = [{ ...confirmed, membership_id: 'new-member' }, { ...confirmed, departure_id: 'exit-b' },
+    { ...confirmed, rooms: [{ ...confirmed.rooms[0], binding_id: 'binding-b' }] }, { ...confirmed, rooms: [] }]
+  for (const receipt of wrong) bridge.confirmSpaceDeparture.mockResolvedValueOnce(result(receipt))
+  bridge.confirmSpaceDeparture.mockResolvedValue(result(confirmed))
+  render(<App bridge={bridge} />)
+  await openS3Space()
+  const status = await screen.findByText('空间授权已撤，退群待处理')
+  status.closest('details')!.open = true
+  const field = screen.getByRole('textbox', { name: '消息' })
+  host.departures = []
+  for (const receipt of wrong) {
+    await act(async () => click('重试退群'))
+    expect(field.matches(':disabled'), JSON.stringify(receipt)).toBe(true)
+    expect(screen.getByRole('region', { name: '空间退群待办' }).contains(status)).toBe(true)
+    expect(screen.getByText('请检查输入后重试。')).toBeTruthy()
+  }
+  await act(async () => click('重试退群'))
+  expect(field.matches(':disabled')).toBe(false)
+  expect(screen.queryByRole('region', { name: '空间退群待办' })).toBeNull()
+  expect(bridge.confirmSpaceDeparture.mock.calls.every(([input]) => input.binding_id === room.binding_id &&
+    input.membership_id === peer.membership_id && input.departure_id === departure.departure_id)).toBe(true)
+})
+
+it('空间授权已撤时只恢复已确认的房间，并禁止冻结房间发信和重试', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const first = { ...s3Group, kind: 'space_room', space_id: 'space-a', binding_id: 'binding-a' } as const
+  const second = { ...first, room_id: '!second', binding_id: 'binding-b', name: '仍冻结的群' }
+  const departure = { space_id: 'space-a', departure_id: 'departure-a', mxid: '@peer:matrix.example', membership_id: 'peer-space',
+    rooms: [{ matrix_room_id: first.room_id, binding_id: first.binding_id, status: 'pending' },
+      { matrix_room_id: second.room_id, binding_id: second.binding_id, status: 'pending' }] } as const
+  host.departures = [departure]
+  host.operations = [first, second].map((room) => ({
+    action: { kind: 'text', text: '队列正文' }, room_id: room.room_id, operation_id: `failed-${room.room_id}`,
+    state: 'failed', reason: 'REASON_FORBIDDEN',
+  }))
+  bridge.listSpaces.mockResolvedValue(ok([{ spaceId: 'space-a', name: '山脊空间' }]))
+  bridge.listRooms.mockImplementation(async () => result({ items: [first, second], next_cursor: null }))
+  bridge.listSpaceMembers.mockImplementation(async () => result([{ mxid: account.mxid, role: 'owner', membership_id: 'own-space' }]))
+  bridge.listSpaceRooms.mockImplementation(async () => result([first, second].map((entry) => ({
+    matrix_room_id: entry.room_id, name: entry.name, creator_mxid: account.mxid,
+    binding_id: entry.binding_id, send_generation: entry.send.send_generation, frozen: false,
+  }))))
+  bridge.listChatOperations.mockImplementation(async ({ room_id }) =>
+    result({ items: host.operations.filter((entry) => entry.room_id === room_id), next_cursor: null }))
+  bridge.confirmSpaceDeparture.mockImplementation(async () => {
+    const updated = { ...departure, rooms: [{ ...departure.rooms[0], status: 'confirmed' }, departure.rooms[1]] } as const
+    host.departures = [updated]
+    host.revision++
+    return result(updated)
+  })
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '山脊空间' }))
+  fireEvent.click(await screen.findByRole('button', { name: first.name }))
+  expect(await screen.findByText('此群已冻结，等待退群处理完成。')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect((await screen.findByRole('button', { name: '重试发送' })).matches(':disabled')).toBe(true)
+  const summary = screen.getByText('空间授权已撤，退群待处理')
+  summary.closest('details')!.open = true
+  const firstDeparture = (await screen.findByText(`${first.name} · 退群待处理`)).closest('li')!
+  fireEvent.click(within(firstDeparture).getByRole('button', { name: '重试退群' }))
+  expect(await screen.findByText(`${first.name} · 退群已确认`)).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(false)
+  click(second.name)
+  expect(screen.getByRole('textbox', { name: '消息' }).matches(':disabled')).toBe(true)
+  expect((await screen.findByRole('button', { name: '重试发送' })).matches(':disabled')).toBe(true)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+  expect(bridge.confirmSpaceDeparture).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, space_id: 'space-a',
+    departure_id: 'departure-a', membership_id: 'peer-space', matrix_room_id: first.room_id, binding_id: first.binding_id })
+})
 
 function mockBridge(initial: Partial<Snapshot> = {}) {
   const snapshot = { ...ready, ...initial }

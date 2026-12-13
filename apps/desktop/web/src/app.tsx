@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { clientVersion, connectionState, measuredLatency } from '@evernet/shared-ts'
-import type { BootstrapBridge, Diagnostics, Preferences, S2Bridge, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import type { BootstrapBridge, Diagnostics, Preferences, S2Bridge, S3Bridge, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import { AuthScreen, SessionGate } from './auth'
 import { isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
@@ -148,6 +148,13 @@ function useBootstrap(bridge: BootstrapBridge) {
     return session !== undefined && lifetime.current?.bridge === bridge && current.current?.verifiedSession === session
   }
 
+  function chatAvailable(online: boolean) {
+    const latest = current.current?.snapshot
+    if (!latest || latest.configuration !== 'valid' || latest.serverConfigInvalid || latest.helperUnreaped ||
+      latest.localCore !== 'healthy') return false
+    return connectionState(latest) === (online ? 'online' : 'offline')
+  }
+
   async function verifySession(session: VerifiedSession | undefined) {
     if (!isVerifiedSession(session)) return false
     let observed = await refresh(true)
@@ -156,11 +163,11 @@ function useBootstrap(bridge: BootstrapBridge) {
   }
 
   const rendered = projection?.bridge === bridge ? projection : undefined
-  return { snapshot: rendered?.snapshot, verifiedSession: rendered?.verifiedSession, change, refresh, verifySession, isVerifiedSession, busy }
+  return { snapshot: rendered?.snapshot, verifiedSession: rendered?.verifiedSession, change, refresh, verifySession, isVerifiedSession, chatAvailable, busy }
 }
 
-export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge; data?: WorkspaceData }) {
-  const { snapshot, verifiedSession, change, refresh, verifySession, isVerifiedSession, busy } = useBootstrap(bridge)
+export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge | S3Bridge; data?: WorkspaceData }) {
+  const { snapshot, verifiedSession, change, refresh, verifySession, isVerifiedSession, chatAvailable, busy } = useBootstrap(bridge)
   const [preferences, setPreferences] = useState(readPreferences)
   const readiness = snapshot ?? unavailable
   const account = snapshot?.sessionState === 'ready' ? snapshot.account : null
@@ -249,7 +256,9 @@ export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge; data
   }
 
   return <Workspace key={verifiedSession?.id} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+    localCoreHealthy={readiness.localCore === 'healthy' && !readiness.helperUnreaped}
     s2Bridge={'getS2Registration' in bridge ? bridge : undefined}
+    s3Bridge={'listRooms' in bridge ? bridge : undefined} sessionGeneration={snapshot?.sessionGeneration} chatAvailable={chatAvailable}
     serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
     latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
     setPreferences={setPreferences} signOut={signOut} security={security} flow={snapshot?.activeVerification}

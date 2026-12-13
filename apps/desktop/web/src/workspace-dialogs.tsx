@@ -4,6 +4,7 @@ import type { S2Space, S2SpaceInvite } from '@evernet/shared-ts'
 import { atDeadline, formatDeadline, s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Dialog, Field, submitOnEnter, Tabs } from './ui'
+import { QrInput, spaceInviteCode } from './s3-invitations'
 
 export interface Destination {
   key: string
@@ -58,24 +59,33 @@ export function QuickJump({ destinations, onClose }: { destinations: Destination
   </Dialog>
 }
 
-function SpaceForm({ mode, onClose, s2, select }: {
-  mode: 'create' | 'join'; onClose(): void; s2: S2Workspace; select(space: S2Space): void
+function SpaceForm({ mode, onClose, s2, select, readQr }: {
+  mode: 'create' | 'join'; onClose(): void; s2: S2Workspace; select(space: S2Space): void; readQr?: boolean
 }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const creating = mode === 'create'
-  const label = creating ? '空间名称' : '邀请码'
+  const label = creating ? '空间名称' : readQr ? '空间邀请链接或加入码' : '邀请码'
+  const fieldRef = useRef<HTMLInputElement>(null)
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (s2.busy || submitting) return
     const field = event.currentTarget.elements.namedItem('space') as HTMLInputElement
-    const value = field.value.trim()
+    let value = field.value.trim()
     if (!value) {
       setError(`请输入${label}`)
       requestAnimationFrame(() => field.focus())
       return
+    }
+    if (!creating && readQr) {
+      try { value = spaceInviteCode(value) }
+      catch (failure) {
+        setError((failure as Error).message)
+        field.focus()
+        return
+      }
     }
     if (!s2.available) {
       setNotice(creating ? '空间创建将在空间功能上线后开放。' : '邀请码将在空间功能上线后可用。')
@@ -107,8 +117,16 @@ function SpaceForm({ mode, onClose, s2, select }: {
   }
 
   return <form className="space-form" noValidate onSubmit={submit} onKeyDown={submitOnEnter}>
-    <Field label={label} name="space" autoComplete="off" required maxLength={100} error={error}
+    <Field ref={fieldRef} label={label} name="space" autoComplete="off" required maxLength={!creating && readQr ? 200 : 100} error={error}
       onChange={() => { setError(''); setNotice('') }} />
+    {!creating && readQr && <QrInput disabled={submitting} onValue={(value) => {
+      const field = fieldRef.current
+      if (!field) return
+      field.value = value
+      setError('')
+      setNotice('')
+      field.focus()
+    }} />}
     <p className={error ? 'sr-only' : 'dialog-note'} role="status">{error || notice}</p>
     <div className="flex justify-end gap-2">
       <Button onClick={onClose}>取消</Button>
@@ -117,7 +135,9 @@ function SpaceForm({ mode, onClose, s2, select }: {
   </form>
 }
 
-export function SpaceDialog({ onClose, s2, select }: { onClose(): void; s2: S2Workspace; select(space: S2Space): void }) {
+export function SpaceDialog({ onClose, s2, select, readQr }: {
+  onClose(): void; s2: S2Workspace; select(space: S2Space): void; readQr?: boolean
+}) {
   return <Dialog title="创建或加入空间" onClose={onClose} className="space-dialog">
     <Tabs.Root defaultValue="create">
       <Tabs.List className="horizontal-tabs" aria-label="空间操作">
@@ -125,7 +145,7 @@ export function SpaceDialog({ onClose, s2, select }: { onClose(): void; s2: S2Wo
         <Tabs.Trigger value="join">加入</Tabs.Trigger>
       </Tabs.List>
       <Tabs.Content value="create"><SpaceForm mode="create" onClose={onClose} s2={s2} select={select} /></Tabs.Content>
-      <Tabs.Content value="join"><SpaceForm mode="join" onClose={onClose} s2={s2} select={select} /></Tabs.Content>
+      <Tabs.Content value="join"><SpaceForm mode="join" onClose={onClose} s2={s2} select={select} readQr={readQr} /></Tabs.Content>
     </Tabs.Root>
   </Dialog>
 }

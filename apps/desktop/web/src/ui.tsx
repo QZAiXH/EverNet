@@ -56,6 +56,7 @@ export function Field({ label, error, announceError, 'aria-describedby': descrip
 
 export function submitOnEnter(event: KeyboardEvent<HTMLFormElement>) {
   if (!(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) ||
+      (event.target instanceof HTMLInputElement && event.target.type === 'file') ||
       event.key !== 'Enter' || (event.target instanceof HTMLTextAreaElement && event.shiftKey)) return
   event.preventDefault()
   if (event.nativeEvent.isComposing || event.keyCode === 229) return
