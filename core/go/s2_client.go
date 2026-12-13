@@ -141,6 +141,10 @@ func (client *S2Client) signed(ctx context.Context, method, path string, input, 
 	if err != nil {
 		return err
 	}
+	if session, ok := ctx.Value(s3SessionKey{}).(*s3Session); ok &&
+		(device.GetMxid() != session.mxid || device.GetDeviceId() != session.deviceID) {
+		return errS3StaleSession
+	}
 	return client.do(ctx, method, path, input, output, device)
 }
 
@@ -229,11 +233,18 @@ func (client *S2Client) doRequest(request *http.Request, output proto.Message, d
 		return err
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPBodyBytes+1))
+	limit := maxHTTPBodyBytes
+	switch output.(type) {
+	case *v1.ListSpaceRoomsResponse, *v1.ListSpaceMembersResponse, *v1.ListSpaceInvitesResponse:
+		limit = maxS3SpaceListBytes
+	case *v1.ListSpaceDeparturesResponse:
+		limit = maxS3DepartureListBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		return httpIOError(request.Context(), err, response.StatusCode, HTTPInvalidResponse)
 	}
-	if len(data) > maxHTTPBodyBytes {
+	if len(data) > limit {
 		return &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode}
 	}
 	if err := decodeS2Response(data, output); err != nil {

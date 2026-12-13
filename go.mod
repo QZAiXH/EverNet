@@ -3,7 +3,7 @@ module github.com/QZAiXH/EverNet
 go 1.27.4
 
 require (
-	github.com/QZAiXH/EverNet/protocol v0.3.0
+	github.com/QZAiXH/EverNet/protocol v0.4.0
 	github.com/egoist/mygo v0.11.1
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.11

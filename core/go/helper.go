@@ -56,6 +56,7 @@ type HelperCapabilities struct {
 	IPCProtocolVersion string   `json:"ipcProtocolVersion"`
 	Methods            []string `json:"methods"`
 	BusinessMethods    []string `json:"businessMethods,omitempty"`
+	MessagingMethods   []string `json:"messagingMethods,omitempty"`
 	SQLCipherVersion   string   `json:"sqlcipherVersion"`
 	SecretStore        string   `json:"secretStore"`
 }
@@ -262,7 +263,8 @@ func (h *Helper) probe(ctx context.Context, method string, result any) error {
 }
 
 func (h *Helper) Call(ctx context.Context, method string, params any, result any) error {
-	if (!slices.Contains(helperMethods, method) && !slices.Contains(helperBusinessMethods, method)) || method == shutdownMethod {
+	if method == shutdownMethod || (!slices.Contains(helperMethods, method) &&
+		!slices.Contains(helperBusinessMethods, method) && !slices.Contains(s3HelperMethods, method)) {
 		return ErrHelperProtocol
 	}
 	if _, set := ctx.Deadline(); !set {

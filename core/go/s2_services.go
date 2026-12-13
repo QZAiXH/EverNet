@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,13 @@ func (client *S2Client) CreateSpaceInvite(ctx context.Context, spaceID string, o
 
 func (client *S2Client) JoinSpace(ctx context.Context, input *v1.JoinSpaceRequest) (*v1.JoinSpaceResponse, error) {
 	result := new(v1.JoinSpaceResponse)
+	if input != nil && strings.Contains(input.GetCode(), "://") {
+		code, err := spaceInviteCode(input.GetCode())
+		if err != nil {
+			return result, err
+		}
+		input = &v1.JoinSpaceRequest{Code: code}
+	}
 	return result, client.signed(ctx, http.MethodPost, "/v1/s2/spaces:join", input, result)
 }
 

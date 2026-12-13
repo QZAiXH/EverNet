@@ -232,7 +232,6 @@ func (state *RevocationSync) expireProof() {
 
 func (state *RevocationSync) resetLocked() {
 	state.scanned, state.head, state.wanted = 0, 0, 0
-	clear(state.revoked)
 	state.invalidateLocked()
 }
 
