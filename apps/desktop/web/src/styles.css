@@ -593,6 +593,30 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .quick-dialog .dialog-note { padding: 0 12px 14px; }
 .space-form { display: grid; gap: 10px; padding: 12px; }
 .space-form .dialog-note:empty { position: absolute; }
+
+.s3-sidebar-actions, .s3-form, .s3-share, .s3-member-panel { display: grid; gap: 8px; }
+.s3-sidebar-actions:not(:empty) { padding: 6px 0; }
+.s3-room-badge { flex: none; margin-inline-start: auto; color: var(--muted); font-size: 12px; }
+.s3-room-status, .s3-history, .s3-departures { padding: 8px 16px; overflow-wrap: anywhere; }
+.s3-room-status:has(> p:only-child:empty) { padding: 0; }
+.s3-room-status > p:empty, .s3-share > p:empty { margin: 0; }
+.s3-room-status, .s3-history { border-block-end: 1px solid var(--border); }
+.s3-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.composer .s3-actions button { inline-size: auto; padding-inline: 10px; }
+.s3-list, .s3-checks, .s3-queue { display: grid; gap: 6px; list-style: none; padding: 0; margin: 6px 0; }
+.s3-list li, .s3-checks li { overflow-wrap: anywhere; }
+.s3-list > li, .s3-checks > li { padding-block: 4px; }
+.s3-list > li > button, .s3-checks > li > button { margin-inline-start: 6px; }
+.s3-queue li > span:first-child { display: inline-flex; align-items: center; gap: 4px; }
+.s3-messages { flex: 1; min-block-size: 0; overflow: auto; padding: 4px 16px; }
+.s3-messages .message-list { padding-inline: 0; overflow: visible; }
+.s3-recovery { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; margin: 6px 0 0; }
+.s3-recovery dt { color: var(--muted); }
+.s3-recovery dd { margin: 0; overflow-wrap: anywhere; }
+.s3-qr { background: white; inline-size: min(100%, 11.5rem); block-size: auto; }
+.s3-member-panel select { display: block; max-inline-size: 100%; min-block-size: 32px; background: var(--canvas); }
+.s3-departures { background: var(--surface); border-block-end: 1px solid var(--border); }
+.s3-departures summary { cursor: pointer; }
 @media (width < 460px) {
   .settings-layout { grid-template-columns: 108px minmax(0, 1fr); }
   .settings-panel { padding-inline: 10px; }

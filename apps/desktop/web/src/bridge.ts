@@ -1,4 +1,4 @@
-import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S2Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
+import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
@@ -16,12 +16,30 @@ type Method = 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'ListGrants' | 'RequestGrant' | 'ApproveGrant' | 'RevokeGrant' | 'ConnectService' | 'DisconnectService' |
   'GetNetworkStatus' | 'SetRelay'
 
-function call<T>(method: Method, ...args: unknown[]): Promise<T> {
+const messagingMethods = [
+  'listRooms', 'listRoomMembers', 'listTimeline', 'markReadPrivately',
+  'getContactCard', 'inspectContactCard', 'verifyContact', 'startDirectChat',
+  'createTemporaryRoom', 'createSpaceRoom', 'inviteToRoom', 'listRoomInvites',
+  'acceptRoomInvite', 'declineRoomInvite', 'revokeRoomInvite', 'leaveRoom', 'removeRoomMember',
+  'sendChatOperation', 'listChatOperations', 'retryChatOperation', 'cancelChatOperation',
+  'clearRoomHistory', 'restoreRoomHistory', 'createS3SpaceInvite', 'listSpaceInvites', 'revokeSpaceInvite',
+  'listSpaceMembers', 'listSpaceRooms', 'unbindSpaceRoom', 'leaveSpace', 'removeSpaceMember',
+  'listSpaceDepartures', 'confirmSpaceDeparture',
+] as const satisfies readonly (keyof S3Bridge)[]
+
+type MessagingMethod = typeof messagingMethods[number]
+
+function call<T>(method: Method | Capitalize<MessagingMethod>, ...args: unknown[]): Promise<T> {
   if (!runtime) return Promise.reject(new Error('桌面服务暂不可用'))
   return runtime.call<T>(`BootstrapBridge.${method}`, ...args)
 }
 
-export const desktopBridge: S2Bridge = {
+const messaging = Object.fromEntries(messagingMethods.map((name) => [
+  name, (input: unknown) => call(`${name[0].toUpperCase()}${name.slice(1)}` as Capitalize<MessagingMethod>, input),
+])) as Pick<S3Bridge, MessagingMethod>
+
+export const desktopBridge: S3Bridge = {
+  ...messaging,
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),
   getSanitizedDiagnostics: () => call<Diagnostics>('GetSanitizedDiagnostics'),

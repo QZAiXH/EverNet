@@ -513,6 +513,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
 
   return {
     available: Boolean(bridge), registration,
+    canQueueChat: () => current.current?.state !== 'frozen' && current.current?.state !== 'unregistered',
     registrationEvidence: renderedEvidence,
     registrationCheckError: registrationFailure?.message,
     registrationError: registrationFailure?.readFailed && !registration ? '' : registrationFailure?.message ?? '',

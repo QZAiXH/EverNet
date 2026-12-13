@@ -1,8 +1,8 @@
 import { Hash, MessageCircle, PanelLeft, PanelRight, Plus, Search, Send, Settings as SettingsIcon, X } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
-import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, S2Bridge, S2Space, SharedFile, VerificationState, WorkspaceData } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, ConnectionState, Conversation, DrawerTab, Member, Preferences, S2Bridge, S2Space, S3Bridge, S3DepartureResult, S3MatrixEventId, S3Room, SharedFile, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import { ConnectionBanner } from './connection-banner'
 import { DeviceVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
@@ -16,18 +16,27 @@ import type { S2Workspace } from './s2'
 import { FrozenAccountDialog, QuickJump, RegistrationNotice, SpaceDialog, SpaceInviteDialog } from './workspace-dialogs'
 import { ConnectionPopover, TransfersPopover } from './workspace-popovers'
 import { S2Services } from './workspace-services'
+import { S3RoomStage } from './s3-chat'
+import type { PrivateReadReceipt } from './s3-chat'
+import { ContactDialog, GroupCreateDialog, SpaceInvitations } from './s3-invitations'
+import { MembersPanel, SpaceDepartures, useSpaceDepartures } from './s3-members'
+import { readMessagingPages, roomScope, useAccessList, useMessagingQuery, useMessagingSession } from './s3-session'
+import type { ReactNode } from 'react'
 
 const emptyWorkspace: WorkspaceData = { spaces: [], directMessages: [] }
 
-type Selection = { mode: 'space'; spaceId?: string; channelId?: string; s2SpaceId?: string } | { mode: 'dm'; channelId?: string }
-type Modal = 'settings' | 'quick' | 'space' | 'invite' | 'frozen'
+type Selection = ({ mode: 'space'; spaceId?: string; s2SpaceId?: string } | { mode: 'dm' }) & {
+  channelId?: string; inviteId?: S3MatrixEventId
+}
+type Modal = 'settings' | 'quick' | 'space' | 'invite' | 'frozen' | 'contact' | 'group' | 'space-invites'
 const drawerWidth = 1080
 const compactWidth = 420
 
-export function Workspace({ account, connection, invalidConfig, serverConfigInvalid, bridge, s2Bridge, retry, preferences, setPreferences, signOut,
-  clientVersion, latencyMillis, data = emptyWorkspace, security, flow, verifyKeySession, isVerifiedSession }: {
-  account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; invalidConfig: boolean
+export function Workspace({ account, connection, localCoreHealthy, invalidConfig, serverConfigInvalid, bridge, s2Bridge, s3Bridge, sessionGeneration, retry, preferences, setPreferences, signOut,
+  clientVersion, latencyMillis, data = emptyWorkspace, security, flow, verifyKeySession, isVerifiedSession, chatAvailable }: {
+  account: Account; clientVersion: string; latencyMillis?: number; connection: ConnectionState; localCoreHealthy: boolean; invalidConfig: boolean
   serverConfigInvalid: boolean; bridge: BootstrapBridge; s2Bridge?: S2Bridge; retry(): void
+  s3Bridge?: S3Bridge; sessionGeneration?: number; chatAvailable(online: boolean): boolean
   preferences: Preferences; setPreferences(value: Preferences): void; signOut(): Promise<void>; data?: WorkspaceData
   security: SecurityActions; flow?: VerificationState | null; verifyKeySession(): Promise<boolean>; isVerifiedSession(): boolean
 }) {
@@ -44,6 +53,10 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const sidebarOpen = compact ? compactSidebarOpen : !collapsed
   const unreadDescription = useId()
   const [modal, setModal] = useState<Modal | null>(null)
+  const [contact, setContact] = useState<{ mxid?: string; invitationScope?: string }>({})
+  const [verifiedInvitations, setVerifiedInvitations] = useState(new Set<string>())
+  const [groupSpaceId, setGroupSpaceId] = useState<string>()
+  const [readReceipts, setReadReceipts] = useState(new Map<string, PrivateReadReceipt>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const deviceList = useDeviceList(security, modal === 'settings' && settingsTab === 'security')
   const [signOutStatus, setSignOutStatus] = useState<SignOutStatus>('idle')
@@ -62,20 +75,67 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
   const restoreSidebarFocus = useRef(false)
   const modalOpener = useRef<HTMLElement | null>(null)
   const dm = selection.mode === 'dm'
-  const activeDrawer = dm && drawer === 'members' ? 'services' : drawer
+  const s2SpaceId = dm ? undefined : selection.s2SpaceId
+  const connected = connection === 'online' && !invalidConfig && !serverConfigInvalid
+  const offline = connection === 'offline' && localCoreHealthy && !invalidConfig && !serverConfigInvalid
+  const { session: messaging, stale, roomIndex } = useMessagingSession(s3Bridge, sessionGeneration, connected,
+    isVerifiedSession, (online) => chatAvailable(online) && s2.canQueueChat())
+  const invitationIndex = useMessagingQuery(messaging, s3Bridge?.listRoomInvites ? 'room-invites' : undefined,
+    (session) => readMessagingPages(session, (input) => session.bridge.listRoomInvites(input), { resource: 'room-invites' }))
+  const spaceMembers = useAccessList(messaging, s2SpaceId, messaging?.members)
+  const spaceBindings = useAccessList(messaging, s2SpaceId, messaging?.bindings)
+  const { index: departureIndex, items: departures, pending, record } = useSpaceDepartures(messaging)
+  const ownSpaceMember = spaceMembers.rechecking ? undefined :
+    spaceMembers.value?.find((entry) => entry.mxid === account.mxid && entry.membership_id?.trim())
+  const ownSpaceRole = ownSpaceMember?.role
+  const spaceOwner = ownSpaceRole === 'owner'
+  const rooms = roomIndex.value?.items.map((entry) => {
+    const receipt = messaging && readReceipts.get(messaging.rooms.chatScope(entry))
+    return receipt && receipt.revision >= (roomIndex.value?.revisions.get(entry.room_id) ?? Infinity)
+      ? { ...entry, unread: receipt.value } : entry
+  }) ?? []
+  const scopedRooms = rooms.filter((entry) => entry.membership !== 'left' &&
+    (dm ? entry.kind !== 'space_room' : entry.kind === 'space_room' && entry.space_id === s2SpaceId))
+  const room = selection.channelId ? scopedRooms.find((entry) => entry.room_id === selection.channelId) : scopedRooms[0]
+  const directRoom = messaging ? room?.kind === 'dm' : dm
+  const activeDrawer = directRoom && drawer === 'members' ? 'services' : drawer
   // Keep the selected drawer tab while another dialog owns the top layer.
   const visibleDrawer = overlay && modal !== null ? null : activeDrawer
   const overlayOpen = overlay && visibleDrawer !== null
-  const s2SpaceId = dm ? undefined : selection.s2SpaceId
   const s2 = useS2(s2Bridge, s2SpaceId, visibleDrawer === 'services', verifyKeySession, isVerifiedSession)
   const s2Space = s2.spaces.find(({ spaceId }) => spaceId === s2SpaceId)
+  const access = room?.kind === 'space_room' ? messaging?.spaceAccess(room, account.mxid) : undefined
+  const binding = spaceBindings.value && access?.binding
+  const authorized = room?.kind !== 'space_room' || Boolean(access?.authorized && ownSpaceRole && binding &&
+    !spaceBindings.error && !spaceBindings.rechecking && departureIndex.value && !departureIndex.error && !departureIndex.rechecking)
+  const roomVerified = authorized && !roomIndex.rechecking && !roomIndex.value?.denied &&
+    !(room && roomIndex.value?.pending.has(room.room_id))
+  const roomConnected = connected && roomVerified && !roomIndex.error
+  const canQueueOffline = offline && roomVerified && (!roomIndex.error || roomIndex.unavailable === true)
+  const canQueue = (roomConnected || canQueueOffline) &&
+    s2.registration?.state !== 'frozen' && s2.registration?.state !== 'unregistered'
+  const frozen = access?.frozen
   const space = dm || s2Space ? undefined : data.spaces.find(({ id }) => id === selection.spaceId) ?? data.spaces[0]
   const conversations = dm ? data.directMessages : space?.channels ?? []
   const conversation = conversations.find(({ id }) => id === selection.channelId) ?? conversations[0]
   const files = conversation?.files ?? space?.files ?? []
-  const hasUnread = data.directMessages.some(({ unread }) => unread)
+  const hasUnread = messaging ? rooms.some((entry) => entry.kind !== 'space_room' && entry.membership === 'joined' && entry.unread.unread_count > 0)
+    : data.directMessages.some(({ unread }) => unread)
   const draftKey = JSON.stringify([selection.mode, space?.id, s2Space?.spaceId, conversation?.id])
-  const title = conversation?.name ?? (dm ? '私聊' : s2Space?.name ?? space?.name ?? '聊天')
+  const title = (messaging ? room && roomName(room) : conversation?.name) || (dm ? '私聊' : s2Space?.name ?? space?.name ?? '聊天')
+  const onPrivateRead = useCallback((receipt: PrivateReadReceipt) => {
+    setReadReceipts((current) => (current.get(receipt.scope)?.revision ?? -1) > receipt.revision ?
+      current : new Map(current).set(receipt.scope, receipt))
+  }, [])
+
+  useEffect(() => {
+    if (stale) void verifyKeySession()
+  }, [stale])
+
+  useEffect(() => {
+    if (stale && (modal === 'contact' || modal === 'group' || modal === 'space-invites')) closeModal()
+    else if ((modal === 'space-invites' || (modal === 'group' && groupSpaceId)) && !spaceOwner) closeModal()
+  }, [modal, groupSpaceId, spaceOwner, stale])
 
   useLayoutEffect(() => {
     const element = frame.current!
@@ -140,6 +200,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
     setModal(null)
     if (overlay && activeDrawer) return
     requestAnimationFrame(() => {
+      if (modal === 'contact' && document.activeElement !== document.body) return
       const opener = modalOpener.current?.isConnected ? modalOpener.current : modal === 'frozen' ? chatHeading.current : sidebarToggle.current
       opener?.focus({ preventScroll: true })
     })
@@ -161,7 +222,8 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
-      if (modal || recoveryDialog || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (modal || recoveryDialog || document.querySelector('dialog[open]:not(.drawer-overlay)') ||
+        event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape') {
         const openPopover = 'showPopover' in HTMLElement.prototype
           ? '.capsule-popover:popover-open' : '.capsule-popover[data-open="true"]'
@@ -204,10 +266,47 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
       if (document.activeElement?.closest('.conversation-sidebar')) closeCompactSidebar()
       else setCompactSidebar(false)
     }
-    if (next.mode === 'dm') setDrawer((tab) => tab === 'members' ? 'services' : tab)
+    if (!messaging && next.mode === 'dm') setDrawer((tab) => tab === 'members' ? 'services' : tab)
   }
 
-  const destinations = [
+  function selectRoom(entry: S3Room) {
+    const target = { channelId: entry.room_id, inviteId: entry.membership === 'invited' ? entry.invite_event_id : undefined }
+    selectMode(entry.kind === 'space_room' ? { mode: 'space', s2SpaceId: entry.space_id, ...target } : { mode: 'dm', ...target })
+  }
+
+  function showContact(mxid: string | undefined, control: HTMLElement) {
+    setContact({ mxid, invitationScope: room?.kind === 'dm' && room.membership === 'invited' && room.peer_mxid === mxid
+      ? roomScope(room) : undefined })
+    openModal('contact', control)
+  }
+
+  function showGroup(spaceId: string | undefined, control: HTMLElement) {
+    setGroupSpaceId(spaceId)
+    openModal('group', control)
+  }
+
+  function checkOwner(spaceId: string) {
+    messaging!.checkSpaceOwner(spaceId, account.mxid, s2SpaceId === spaceId ? ownSpaceMember?.membership_id : undefined)
+  }
+
+  function showDeparture(result: S3DepartureResult, mxid: string, revision: number) {
+    record(result, mxid, revision)
+    if (result.state === 'revoked') s2.refresh()
+  }
+
+  const drawerName = directRoom ? '联机与文件' : '空间信息'
+  const contextTab = visibleDrawer
+  const messagingMembers = messaging && <MembersPanel key={JSON.stringify([s2SpaceId, room?.room_id])}
+    session={messaging} room={room} mxid={account.mxid} spaceId={s2Space?.spaceId} spaceMembers={spaceMembers.value}
+    binding={binding} owner={spaceOwner} spaceConnected={connected && Boolean(ownSpaceRole)}
+    roomConnected={roomConnected} frozen={Boolean(frozen || (room && room.kind !== 'dm' && room.send.state === 'frozen'))}
+    onDeparture={showDeparture} />
+  const destinations = messaging ? rooms.filter((entry) => entry.membership !== 'left').map((entry) => ({
+    key: entry.room_id, label: roomName(entry),
+    context: entry.kind === 'space_room' ? s2.spaces.find(({ spaceId }) => spaceId === entry.space_id)?.name ?? '关联群' :
+      entry.kind === 'dm' ? '私聊' : '临时群',
+    select: () => selectRoom(entry),
+  })) : [
     ...data.spaces.flatMap((entry) => entry.channels.map((channel) => ({
       key: `space-${entry.id}-${channel.id}`, label: channel.name, context: entry.name,
       select: () => selectMode({ mode: 'space', spaceId: entry.id, channelId: channel.id }),
@@ -263,13 +362,32 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
           <Button className="quick-trigger" onClick={(event) => openModal('quick', event.currentTarget)}>
             <Search aria-hidden /><span>快速跳转</span><kbd>⌘K</kbd>
           </Button>
-          {s2Space && <Button className="space-invite-trigger" onClick={(event) => openModal('invite', event.currentTarget)}>生成加入码</Button>}
+          {s2Space && !messaging && !stale && <Button className="space-invite-trigger" onClick={(event) => openModal('invite', event.currentTarget)}>生成加入码</Button>}
           {s2.spacesError && !dm && <div className="sidebar-empty">
             <p role="alert">读取空间失败。{s2.spacesError}</p>
             <Button onClick={s2.refresh}>重试加载空间</Button>
           </div>}
-          <h3>{dm ? '好友' : '频道'}</h3>
-          {conversations.length === 0 ? <p className="sidebar-empty">{dm ? '暂无私聊会话' : '暂无频道'}</p> :
+          {stale ? null : messaging ? <>
+            <div className="s3-sidebar-actions">
+              {dm && <>
+                <Button onClick={(event) => showContact(undefined, event.currentTarget)}>名片与私聊</Button>
+                <Button disabled={!connected} onClick={(event) => showGroup(undefined, event.currentTarget)}>创建临时群</Button>
+              </>}
+              {s2Space && spaceOwner && <>
+                <Button disabled={!connected} onClick={(event) => openModal('space-invites', event.currentTarget)}>空间邀请</Button>
+                <Button disabled={!connected} onClick={(event) => showGroup(s2Space.spaceId, event.currentTarget)}>创建关联群</Button>
+              </>}
+            </div>
+            {roomIndex.error && <p className="sidebar-empty" role="alert">{roomIndex.error} <Button onClick={roomIndex.refresh}>重试读取会话</Button></p>}
+            {s2Space && spaceMembers.error && <p className="sidebar-empty" role="alert">{spaceMembers.error}
+              <Button onClick={spaceMembers.refresh}>重试读取空间成员</Button></p>}
+            {dm ? <>
+              <RoomList title="私聊会话" rooms={scopedRooms.filter((entry) => entry.kind === 'dm')} selected={room} select={selectRoom} />
+              <RoomList title="临时群" rooms={scopedRooms.filter((entry) => entry.kind === 'temporary_group')} selected={room} select={selectRoom} />
+            </> : <RoomList title="关联群" rooms={scopedRooms} selected={room} select={selectRoom} />}
+          </> : <>
+            <h3>{dm ? '好友' : '频道'}</h3>
+            {conversations.length === 0 ? <p className="sidebar-empty">{dm ? '暂无私聊会话' : '暂无频道'}</p> :
             <ul className="conversation-list">{conversations.map((entry) => <li key={entry.id}>
               <Button variant="ghost" aria-current={conversation?.id === entry.id ? 'true' : undefined}
                 aria-describedby={dm && entry.unread ? unreadDescription : undefined}
@@ -278,6 +396,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
                 {dm && entry.unread && <span className="unread-dot" aria-hidden />}
               </Button>
             </li>)}</ul>}
+          </>}
         </aside>}
         <main className="chat-stage" inert={compactSidebarOpen}>
           <header className="chat-heading">
@@ -287,7 +406,7 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
             <h1 className="truncate" ref={chatHeading} tabIndex={-1}>{title}</h1>
             <Button ref={drawerToggle} onClick={() => activeDrawer ? closeDrawer() : setDrawer('services')}
               aria-expanded={visibleDrawer !== null} aria-controls={visibleDrawer ? 'context-drawer' : undefined}>
-              <PanelRight aria-hidden />{dm ? '联机与文件' : '空间信息'}
+              <PanelRight aria-hidden />{drawerName}
             </Button>
           </header>
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
@@ -317,7 +436,23 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
               </p>
             </section>}
           </div>
-          {conversation?.messages?.length ? <ol className="message-list" aria-label="聊天消息">
+          {messaging && <SpaceDepartures session={messaging} mxid={account.mxid} items={departures} pending={pending}
+            connected={connected} onDeparture={showDeparture}
+            error={departureIndex.error} refresh={departureIndex.refresh}
+            labels={new Map(rooms.map((entry) => [entry.room_id, roomName(entry)]))} />}
+          {stale ? <div className="chat-empty">
+            <p role="alert">聊天会话已失效，正在重新核实账号和设备。</p>
+            <Button onClick={() => void verifyKeySession()}>重新核实会话</Button>
+          </div> : messaging ? room ? <S3RoomStage key={room.room_id} room={room} session={messaging} mxid={account.mxid}
+            invitation={invitationIndex.value?.items.find((entry) => entry.room_id === room.room_id)}
+            selectedInvitation={selection.inviteId} selectInvitation={() => selectRoom(room)}
+            verifiedInvitation={verifiedInvitations.has(roomScope(room))}
+            connected={roomConnected} offline={!connected} canQueue={canQueue} authorized={authorized}
+            frozen={Boolean(frozen)} readVisible={roomConnected && !overlayOpen && !modal && !compactSidebarOpen}
+            mayLeave={room.kind === 'temporary_group' || (room.kind === 'space_room' && ownSpaceRole === 'member')}
+            openContact={showContact} onPrivateRead={onPrivateRead} getChatHeading={() => chatHeading.current} /> : <div className="chat-empty">
+            <MessageCircle size={28} aria-hidden /><h2>{roomIndex.value ? '选择会话' : connected ? '正在读取会话…' : '重连后可读取会话。'}</h2>
+          </div> : <>{conversation?.messages?.length ? <ol className="message-list" aria-label="聊天消息">
             {conversation.messages.map((message) => <li key={message.id}>
               <div><strong>{message.author}</strong>{message.time && <span>{message.time}</span>}</div>
               <p>{message.text}</p>
@@ -329,32 +464,66 @@ export function Workspace({ account, connection, invalidConfig, serverConfigInva
           </div>}
           <Composer key={draftKey} conversation={conversation} initialDraft={drafts.current.get(draftKey) ?? ''}
             onDraftChange={(value) => drafts.current.set(draftKey, value)} />
+          </>}
         </main>
       </div>
-      {visibleDrawer && (overlay ? <Dialog title={dm ? '联机与文件' : '空间信息'} className="drawer-overlay drawer-container" onClose={closeDrawer}>
-        <div id="context-drawer"><DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
-          files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} /></div>
-      </Dialog> : <aside id="context-drawer" className="context-drawer drawer-container" aria-label={dm ? '联机与文件' : '空间信息'}>
-        <header><h2>{dm ? '联机与文件' : '空间信息'}</h2><Button variant="icon" aria-label="关闭抽屉" onClick={closeDrawer}><X aria-hidden /></Button></header>
-        <DrawerPanels dm={dm} tab={visibleDrawer} setTab={setDrawer} members={space?.members ?? []}
-          files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
+      {contextTab && (overlay ? <Dialog title={drawerName} className="drawer-overlay drawer-container" onClose={closeDrawer}>
+        <div id="context-drawer"><DrawerPanels dm={directRoom} tab={contextTab} setTab={setDrawer} members={space?.members ?? []}
+          messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} /></div>
+      </Dialog> : <aside id="context-drawer" className="context-drawer drawer-container" aria-label={drawerName}>
+        <header><h2>{drawerName}</h2><Button variant="icon" aria-label="关闭抽屉" onClick={closeDrawer}><X aria-hidden /></Button></header>
+        <DrawerPanels dm={directRoom} tab={contextTab} setTab={setDrawer} members={space?.members ?? []}
+          messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
       </aside>)}
     </div>
     {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}
-    {modal === 'space' && <SpaceDialog onClose={closeModal} s2={s2}
+    {modal === 'space' && <SpaceDialog onClose={closeModal} s2={s2} readQr={Boolean(messaging)}
       select={(entry) => selectMode({ mode: 'space', s2SpaceId: entry.spaceId })} />}
     {modal === 'invite' && <SpaceInviteDialog space={s2Space} s2={s2} onClose={closeModal} />}
     {modal === 'frozen' && <FrozenAccountDialog s2={s2} onClose={closeModal} />}
+    {messaging && modal === 'contact' && <ContactDialog session={messaging} expectedMxid={contact.mxid} onClose={closeModal}
+      onVerified={(mxid) => {
+        const invitationScope = contact.invitationScope
+        if (invitationScope && mxid === contact.mxid) setVerifiedInvitations((current) => new Set(current).add(invitationScope))
+      }}
+      onDirect={contact.mxid ? undefined : (roomId) => { selectMode({ mode: 'dm', channelId: roomId }); closeModal() }} />}
+    {messaging && modal === 'group' && (!groupSpaceId || spaceOwner) && <GroupCreateDialog session={messaging} spaceId={groupSpaceId} checkOwner={checkOwner} onClose={closeModal}
+      onCreate={(roomId) => { selectMode(groupSpaceId ? { mode: 'space', s2SpaceId: groupSpaceId, channelId: roomId } :
+        { mode: 'dm', channelId: roomId }); closeModal() }} />}
+    {messaging && modal === 'space-invites' && spaceOwner && s2Space && <SpaceInvitations key={s2Space.spaceId}
+      session={messaging} spaceId={s2Space.spaceId} checkOwner={checkOwner} onClose={closeModal} />}
     {recoveryDialog && <RecoveryKeyDialog mode={recoveryDialog} security={security} verifySession={verifyKeySession}
       lock={recoveryLock} onClose={closeRecovery} />}
   </div>
 }
 
-function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel, s2, space, openFrozen }: {
+function roomName(room: S3Room) {
+  return room.name || (room.kind === 'dm' ? room.peer_mxid : room.room_id)
+}
+
+function RoomList({ rooms, selected, title, select }: { rooms: readonly S3Room[]; selected?: S3Room; title: string; select(room: S3Room): void }) {
+  return <>
+    <h3>{title}</h3>
+    {!rooms.length ? <p className="sidebar-empty">暂无{title}</p> : <ul className="conversation-list">
+      {rooms.map((entry) => <li key={entry.room_id}>
+        <Button variant="ghost" aria-current={selected?.room_id === entry.room_id ? 'true' : undefined}
+          onClick={() => select(entry)}>
+          {entry.kind === 'dm' ? <MessageCircle aria-hidden /> : <Hash aria-hidden />}
+          <span className="truncate">{roomName(entry)}</span>
+          {entry.membership === 'invited' ? <span className="s3-room-badge">待接受</span> :
+            entry.unread.unread_count > 0 && <span className="s3-room-badge" aria-label={`${entry.unread.unread_count} 条未读`}>{entry.unread.unread_count}</span>}
+        </Button>
+      </li>)}
+    </ul>}
+  </>
+}
+
+function DrawerPanels({ dm, tab, setTab, members, messagingMembers, files, connection, statusLabel, s2, space, openFrozen }: {
   dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; files: SharedFile[]; connection: ConnectionState; statusLabel?: string
+  messagingMembers?: ReactNode
   s2: S2Workspace; space?: S2Space; openFrozen(control: HTMLElement): void
 }) {
   return <Tabs.Root className="drawer-tabs" value={tab} onValueChange={(value) => setTab(value as DrawerTab)}>
@@ -373,9 +542,9 @@ function DrawerPanels({ dm, tab, setTab, members, files, connection, statusLabel
       </li>)}</ul> : <p>暂无共享文件</p>}
     </Tabs.Content>
     {!dm && <Tabs.Content className="drawer-panel" value="members">
-      {members.length === 0 ? <p>暂无成员</p> : <ul className="member-list">{members.map((member) => <li key={member.id}>
+      {messagingMembers || (members.length === 0 ? <p>暂无成员</p> : <ul className="member-list">{members.map((member) => <li key={member.id}>
         <span>{member.name}</span><span className="member-state" data-presence={member.online ? 'online' : 'offline'}>{member.online ? '在线' : '离线'}</span>
-      </li>)}</ul>}
+      </li>)}</ul>)}
     </Tabs.Content>}
   </Tabs.Root>
 }

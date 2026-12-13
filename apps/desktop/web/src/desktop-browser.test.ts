@@ -13,11 +13,23 @@ import { chromium } from 'playwright-core'
 import type { Browser, Locator, Page, ViewportSize } from 'playwright-core'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Service, S2Space, S2SpaceInvite, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
+import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    messagingFixture: {
+      calls: { method: string; input: Record<string, unknown> }[]
+      setTrust(trust: S3DirectTrust): void
+      requireVerification(): void
+      groupEvents: string[]
+      setDeparture(): void
+      loadFailedReply(): void
+      syncRedaction(): void
+      rejoinTemporary(): void
+      sendMode: 'drop' | 'queue' | 'sent' | 'unaccepted'
+    }
     browserFixture: {
       setReadiness(value: Partial<Readiness>): void
       setSession(state: Snapshot['sessionState'], verification?: 'verified' | 'unverified'): void
@@ -81,6 +93,447 @@ const populatedWorkspace: WorkspaceData = {
     files: [{ id: 'f1', name: '路线.gpx', size: '4 KB' }],
   }],
 }
+
+const s3Browser = { s2: 'registered', s3: true } as const
+
+it('S3 键盘核验私聊邀请，双方确认前禁止发送，换根后重新核验', async () => {
+  await withDesktop({ width: 1024, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: /向导私聊/ }).press('Enter')
+    await page.getByText('接受邀请后才能发送消息。').waitFor()
+    expect(await page.getByRole('button', { name: '接受邀请' }).isDisabled()).toBe(true)
+    expect(await page.getByRole('button', { name: '发送消息' }).count()).toBe(0)
+    const trigger = page.getByRole('button', { name: '核验对方名片' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '核验名片' })
+    const field = dialog.getByLabel('对方名片链接')
+    await expectFocus(field)
+    await field.fill('evernet://contact?v=1&mxid=%40xiangdao%3Arecommended.example&mk=fixture')
+    await field.press('Enter')
+    await dialog.getByText('pUXZR7CNXRu07/fFPkNQ8dVbVbkPnrDB5Y4AJzbN/nk').waitFor()
+    const confirm = dialog.getByRole('button', { name: '确认指纹一致' })
+    await expectFocus(confirm)
+    await page.keyboard.press('Enter')
+    await expectFocus(dialog.getByRole('button', { name: '完成' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    const accept = page.getByRole('button', { name: '接受邀请' })
+    await expect.poll(() => accept.isEnabled()).toBe(true)
+    await page.keyboard.press('Tab')
+    await page.evaluate(() => new Promise(requestAnimationFrame))
+    await expectFocus(accept)
+    await accept.press('Enter')
+    const waiting = page.getByText('等待双方完成名片核验和加入确认。')
+    await waiting.waitFor()
+    expect(await page.getByRole('textbox', { name: '消息' }).isDisabled()).toBe(true)
+    await page.evaluate(() => window.messagingFixture.setTrust({ state: 'verified', invite_event_id: '$invite-dm', join_event_id: '$join-dm' }))
+    await waiting.waitFor({ state: 'detached', timeout: 4000 })
+    await expect.poll(() => page.getByRole('textbox', { name: '消息' }).isEnabled()).toBe(true)
+    const message = page.getByRole('textbox', { name: '消息' })
+    await message.fill('上山')
+    await message.press('Shift+Enter')
+    await page.keyboard.insertText('见面')
+    await message.press('Enter')
+    await page.getByText('上山\n见面').waitFor()
+    expect(await page.evaluate(() => window.messagingFixture.calls.find(({ method }) =>
+      method === 'SendChatOperation')?.input.action)).toEqual({ kind: 'text', text: '上山\n见面' })
+    await page.evaluate(() => window.messagingFixture.setTrust({ state: 'invalidated', reason: 'key_changed' }))
+    await page.getByText('对方主公钥已变更，请重新双向核验名片。').waitFor({ timeout: 4000 })
+    expect(await message.isDisabled()).toBe(true)
+    expect(await page.getByText(/已送达|已读|正在输入|最后在线/).count()).toBe(0)
+    expect(await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['VerifyContact', 'AcceptRoomInvite', 'SendChatOperation'].includes(method)).map(({ method, input }) =>
+      [method, input.session_generation]))).toEqual([['VerifyContact', 41], ['AcceptRoomInvite', 41], ['SendChatOperation', 41]])
+  }, s3Browser)
+}, 15_000)
+
+it('S3 快速跳转至临时群，丢回包后按原 ID 重试并取消未确认发送', async () => {
+  await withDesktop({ width: 390, height: 760 }, async (page) => {
+    await page.getByRole('button', { name: '展开会话栏' }).focus()
+    await page.keyboard.press('Control+k')
+    const jump = page.getByRole('dialog', { name: '快速跳转' })
+    const search = jump.getByRole('combobox')
+    await expectFocus(search)
+    await search.fill('临时路线')
+    await jump.getByRole('option', { name: /临时路线/ }).waitFor()
+    await search.press('Enter')
+    await page.getByRole('heading', { name: '临时路线', level: 1 }).waitFor()
+    await expectFocus(page.getByRole('button', { name: '展开会话栏' }))
+    const input = page.getByRole('textbox', { name: '消息' })
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'drop' })
+    await input.fill('发送回包丢失')
+    await input.press('Enter')
+    await page.getByText('消息发送未确认').waitFor()
+    await page.getByRole('button', { name: '重试发送' }).press('Enter')
+    await page.getByText('发送回包丢失', { exact: true }).waitFor()
+    expect(await page.getByText('发送回包丢失', { exact: true }).count()).toBe(1)
+    const receipt = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['SendChatOperation', 'RetryChatOperation'].includes(method)).map(({ input }) => input.operation_id))
+    expect(receipt).toHaveLength(2)
+    expect(receipt[0]).toMatch(/^[a-f0-9-]{36}$/)
+    expect(receipt[1]).toBe(receipt[0])
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'queue' })
+    await input.fill('这条会取消')
+    await input.press('Enter')
+    const cancel = page.getByRole('button', { name: '取消发送' })
+    await expect.poll(() => cancel.isEnabled()).toBe(true)
+    await cancel.press('Enter')
+    await page.getByText('已取消发送。').waitFor()
+    expect(await page.getByText('这条会取消', { exact: true }).count()).toBe(0)
+  }, s3Browser)
+})
+
+it('S3 键盘回复丢回包，混合恢复只开放可读目标的原 ID 重试', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    await page.getByRole('button', { name: '回复' }).press('Enter')
+    const input = page.getByRole('textbox', { name: '消息' })
+    await expectFocus(input)
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'unaccepted' })
+    await input.fill('原回复正文')
+    await input.press('Enter')
+    const encrypted = page.getByText('消息暂无法解密', { exact: true })
+    await expect.poll(() => encrypted.count()).toBe(2)
+    expect(await input.inputValue()).toBe('')
+    expect(await page.getByText('原回复正文', { exact: true }).count()).toBe(0)
+    const retry = page.getByRole('button', { name: '重试发送' })
+    expect(await retry.count()).toBe(0)
+    const restore = page.getByRole('button', { name: '恢复本机历史' })
+    await restore.press('Enter')
+    await page.getByText('密文存在，暂无法解密').waitFor()
+    await page.getByText('另一条已授权消息').waitFor()
+    await expectFocus(restore)
+    expect(await encrypted.count()).toBe(1)
+    expect(await page.getByRole('button', { name: '回复' }).isDisabled()).toBe(true)
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'sent' })
+    await retry.press('Enter')
+    await page.getByText('原回复正文', { exact: true }).waitFor()
+    const sends = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      method === 'SendChatOperation').map(({ input }) => input))
+    expect(sends).toHaveLength(2)
+    expect(sends[1]).toEqual(sends[0])
+    expect(sends[0]).toMatchObject({ operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      action: { kind: 'reply', target_event_id: '$old', text: '原回复正文' } })
+    expect(await encrypted.count()).toBe(1)
+  }, s3Browser)
+})
+
+it('S3 键盘恢复宿主未决回复，队列迟到时不能重复提交或提前重试', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.evaluate(() => window.messagingFixture.loadFailedReply())
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    await page.getByText('消息暂无法解密', { exact: true }).waitFor()
+    const restore = page.getByRole('button', { name: '恢复本机历史' })
+    await restore.press('Enter')
+    await expectHeldS2(page, 'ListChatOperations')
+    await page.getByText('另一条已授权消息').waitFor()
+    await expectFocus(restore)
+    const reply = page.getByRole('button', { name: '回复', exact: true })
+    const retry = page.getByRole('button', { name: '重试发送' })
+    expect(await reply.isDisabled()).toBe(true)
+    expect(await retry.count()).toBe(0)
+    await page.evaluate(() => window.browserFixture.finishS2.ListChatOperations())
+    await expect.poll(() => retry.isEnabled()).toBe(true)
+    await retry.press('Enter')
+    await expectHeldS2(page, 'ListChatOperations')
+    await page.getByText('正在核对发送状态…', { exact: true }).waitFor()
+    expect(await retry.count()).toBe(0)
+    expect(await reply.isDisabled()).toBe(true)
+    expect(await page.getByText('宿主原回复', { exact: true }).count()).toBe(0)
+    await page.evaluate(() => window.browserFixture.finishS2.ListChatOperations())
+    const cancel = page.getByRole('button', { name: '取消发送' })
+    await expect.poll(() => cancel.isEnabled()).toBe(true)
+    await cancel.press('Enter')
+    await page.getByText('已取消发送。').waitFor()
+    await expect.poll(() => reply.isEnabled()).toBe(true)
+    expect(await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['SendChatOperation', 'RetryChatOperation', 'CancelChatOperation'].includes(method)).map(({ method, input }) =>
+      [method, input.session_generation, input.operation_id]))).toEqual([
+      ['RetryChatOperation', 41, 'host-reply'], ['CancelChatOperation', 41, 'host-reply'],
+    ])
+  }, s3Browser)
+})
+
+it('S3 键盘撤回立即遮住迟到原文，新 JOIN 后按原 ID 取消旧回复', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const input = page.getByRole('textbox', { name: '消息' })
+    await input.fill('待撤回的正文')
+    await input.press('Enter')
+    await page.getByText('待撤回的正文', { exact: true }).waitFor()
+    const redact = page.getByRole('button', { name: '撤回', exact: true })
+    await expect.poll(() => redact.isEnabled()).toBe(true)
+    await redact.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '撤回消息' })
+    await expectFocus(dialog.getByRole('button', { name: '取消', exact: true }))
+    await page.keyboard.press('Tab')
+    await expectFocus(dialog.getByRole('button', { name: '确认撤回' }))
+    await page.keyboard.press('Enter')
+    await expectClosed(dialog, input)
+    await page.getByText('消息已撤回', { exact: true }).waitFor()
+    expect(await page.getByText('待撤回的正文', { exact: true }).count()).toBe(0)
+    await page.getByText('另一条已授权消息', { exact: true }).waitFor()
+    const reply = page.getByRole('button', { name: '回复', exact: true })
+    await expect.poll(() => reply.isEnabled()).toBe(true)
+    await reply.press('Enter')
+    await expectFocus(input)
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'drop' })
+    await input.fill('上次加入的未确认回复')
+    await input.press('Enter')
+    await page.getByText('回复发送未确认', { exact: true }).waitFor()
+    await page.evaluate(() => window.messagingFixture.rejoinTemporary())
+    await page.getByText(/上次加入时的操作仍未确认/).waitFor({ timeout: 5000 })
+    expect(await page.getByRole('button', { name: '重试发送' }).count()).toBe(0)
+    expect(await page.getByText('上次加入的未确认回复', { exact: true }).count()).toBe(0)
+    expect(await reply.isDisabled()).toBe(true)
+    const cancel = page.getByRole('button', { name: '取消发送' })
+    await expect.poll(() => cancel.isEnabled()).toBe(true)
+    await cancel.press('Enter')
+    await page.getByText('已取消发送。').waitFor()
+    await expect.poll(() => reply.isEnabled()).toBe(true)
+    expect(await page.getByText('待撤回的正文', { exact: true }).count()).toBe(0)
+    const calls = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['SendChatOperation', 'RetryChatOperation', 'CancelChatOperation'].includes(method)))
+    expect(calls.map(({ method }) => method)).toEqual(['SendChatOperation', 'SendChatOperation', 'SendChatOperation', 'CancelChatOperation'])
+    expect(calls[3].input.operation_id).toBe(calls[2].input.operation_id)
+    expect(new Set(calls.map(({ input }) => input.operation_id)).size).toBe(3)
+  }, s3Browser)
+}, 15_000)
+
+it('S3 键盘撤回原消息后仍可核对和取消失败回复', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const input = page.getByRole('textbox', { name: '消息' })
+    await input.fill('回复的目标')
+    await input.press('Enter')
+    const original = page.getByRole('listitem').filter({ has: page.getByText('回复的目标', { exact: true }) })
+    const reply = original.getByRole('button', { name: '回复' })
+    await expect.poll(() => reply.isEnabled()).toBe(true)
+    await reply.press('Enter')
+    await expectFocus(input)
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'drop' })
+    await input.fill('尚未发出的回复')
+    await input.press('Enter')
+    await page.getByText('回复发送未确认', { exact: true }).waitFor()
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'sent' })
+    const redact = original.getByRole('button', { name: '撤回' })
+    await expect.poll(() => redact.isEnabled()).toBe(true)
+    await redact.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '撤回消息' })
+    await dialog.getByRole('button', { name: '确认撤回' }).press('Enter')
+    await expectClosed(dialog, input)
+    await page.getByText('消息已撤回', { exact: true }).waitFor()
+    const check = page.getByRole('button', { name: '核对发送状态' })
+    await expect.poll(() => check.isEnabled()).toBe(true)
+    await check.press('Enter')
+    const cancel = page.getByRole('button', { name: '取消发送' })
+    await expect.poll(() => cancel.isEnabled()).toBe(true)
+    expect(await page.getByText(/回复的目标|尚未发出的回复|回复发送未确认/).count()).toBe(0)
+    expect(await page.getByRole('button', { name: '重试发送' }).count()).toBe(0)
+    await cancel.press('Enter')
+    await page.getByText('已取消发送。').waitFor()
+    expect(await page.getByRole('list', { name: '发送队列' }).count()).toBe(0)
+    const calls = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['SendChatOperation', 'RetryChatOperation', 'CancelChatOperation'].includes(method)))
+    expect(calls.map(({ method }) => method)).toEqual(['SendChatOperation', 'SendChatOperation', 'SendChatOperation', 'CancelChatOperation'])
+    expect(calls[3].input.operation_id).toBe(calls[1].input.operation_id)
+  }, s3Browser)
+})
+
+it('S3 键盘核对并取消另一设备撤回后仍未确认的本机撤回', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const input = page.getByRole('textbox', { name: '消息' })
+    await input.fill('另一设备将撤回的消息')
+    await input.press('Enter')
+    const redact = page.getByRole('button', { name: '撤回', exact: true })
+    await expect.poll(() => redact.isEnabled()).toBe(true)
+    await page.evaluate(() => { window.messagingFixture.sendMode = 'drop' })
+    await redact.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '撤回消息' })
+    await dialog.getByRole('button', { name: '确认撤回' }).press('Enter')
+    await expectClosed(dialog, input)
+    await page.getByText('撤回发送未确认', { exact: true }).waitFor()
+    await page.evaluate(() => window.messagingFixture.syncRedaction())
+    await page.clock.runFor(2000)
+    await page.getByText('消息已撤回', { exact: true }).waitFor()
+    const check = page.getByRole('button', { name: '核对发送状态' })
+    const cancel = page.getByRole('button', { name: '取消发送' })
+    await expect.poll(() => check.isEnabled()).toBe(true)
+    await check.focus()
+    await page.keyboard.press('Tab')
+    await expectFocus(cancel)
+    await page.keyboard.press('Shift+Tab')
+    await expectFocus(check)
+    await page.keyboard.press('Enter')
+    await expect.poll(() => cancel.isEnabled()).toBe(true)
+    expect(await page.getByText(/另一设备将撤回的消息|撤回发送未确认/).count()).toBe(0)
+    expect(await page.getByRole('button', { name: /^(撤回|编辑|重试发送)$/ }).count()).toBe(0)
+    await cancel.press('Enter')
+    await page.getByText('已取消发送。').waitFor()
+    await expectFocus(page.getByLabel('会话时间线'))
+    const calls = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      ['SendChatOperation', 'RetryChatOperation', 'CancelChatOperation'].includes(method)))
+    expect(calls.map(({ method }) => method)).toEqual(['SendChatOperation', 'SendChatOperation', 'CancelChatOperation'])
+    expect(calls[2].input).toEqual({ session_generation: 41, operation_id: calls[1].input.operation_id })
+  }, { ...s3Browser, controlS2Clock: true })
+})
+
+it('S3 创建空间邀请，真实识别 SVG 和 PNG，再从粘贴链接与裸码加入', async () => {
+  await withDesktop({ width: 1050, height: 840 }, async (page) => {
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    const trigger = page.getByRole('button', { name: '空间邀请', exact: true })
+    await trigger.press('Enter')
+    const invite = page.getByRole('dialog', { name: '空间邀请', exact: true })
+    const create = invite.getByRole('button', { name: '创建空间邀请' })
+    await expectFocus(create)
+    await page.keyboard.press('Enter')
+    const uses = invite.getByRole('spinbutton', { name: '使用次数' })
+    await expectFocus(uses)
+    expect(await uses.inputValue()).toBe('1')
+    expect(await invite.getByRole('spinbutton', { name: '有效分钟数' }).inputValue()).toBe('10080')
+    await invite.getByRole('button', { name: '生成邀请' }).press('Enter')
+    const image = invite.getByRole('img', { name: '空间邀请链接二维码' })
+    await image.waitFor()
+    const svg = await image.evaluate((node) => new XMLSerializer().serializeToString(node))
+    const png = await image.screenshot()
+    const link = await invite.getByLabel('空间邀请链接', { exact: true }).inputValue()
+    expect(link).toBe('evernet://space-invite?v=1&code=other-code')
+    await invite.getByRole('button', { name: '撤销邀请' }).waitFor()
+    expect(await invite.getByRole('list', { name: '空间邀请列表' }).getByRole('button').allTextContents()).toEqual(['撤销邀请', '重发邀请'])
+    await invite.getByRole('button', { name: '重发邀请' }).press('Enter')
+    await uses.fill('100')
+    await invite.getByRole('spinbutton', { name: '有效分钟数' }).fill('10')
+    await invite.getByRole('button', { name: '生成邀请' }).press('Enter')
+    await expect.poll(() => page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      method === 'CreateS3SpaceInvite').map(({ input }) => input.options))).toEqual([
+      { max_uses: 1, ttl_seconds: 604800 }, { max_uses: 100, ttl_seconds: 600 },
+    ])
+    await page.keyboard.press('Escape')
+    await expectClosed(invite, trigger)
+    const add = page.getByRole('button', { name: '创建或加入空间' })
+    for (const source of [{ name: 'invite.svg', mimeType: 'image/svg+xml', buffer: Buffer.from(svg) },
+      { name: 'invite.png', mimeType: 'image/png', buffer: png }, link, 'other-code']) {
+      await add.press('Enter')
+      const dialog = page.getByRole('dialog', { name: '创建或加入空间' })
+      await expectFocus(dialog.getByRole('tab', { name: '创建' }))
+      await page.keyboard.press('ArrowRight')
+      const field = dialog.getByLabel('空间邀请链接或加入码')
+      await field.waitFor()
+      if (typeof source === 'string') await field.fill(source)
+      else {
+        await dialog.getByLabel('导入二维码图片').setInputFiles(source)
+        await dialog.getByText('已读取二维码。').waitFor()
+        await expectFocus(field)
+        expect(await field.inputValue()).toBe(link)
+      }
+      await field.press('Enter')
+      await expectClosed(dialog, add)
+    }
+    expect(await page.evaluate(() => window.browserFixture.s2Calls.filter(({ method }) => method === 'JoinSpace')
+      .map(({ args }) => args))).toEqual([['other-code'], ['other-code'], ['other-code'], ['other-code']])
+  }, s3Browser)
+}, 20_000)
+
+it('S3 关联群冻结后逐房核对，换钥和逐人核验完成才恢复发送', async () => {
+  await withDesktop({ width: 1040, height: 820 }, async (page) => {
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    await page.getByRole('button', { name: '关联营地' }).press('Enter')
+    const toggle = page.getByRole('button', { name: '空间信息' })
+    await toggle.press('Enter')
+    const drawer = page.getByRole('dialog', { name: '空间信息' })
+    await expectFocus(drawer.getByRole('tab', { name: '联机服务' }))
+    await page.keyboard.press('ArrowRight')
+    await expectFocus(drawer.getByRole('tab', { name: '文件', selected: true }))
+    await page.keyboard.press('ArrowRight')
+    await expectFocus(drawer.getByRole('tab', { name: '成员' }))
+    await drawer.getByRole('heading', { name: '群成员' }).waitFor()
+    expect(await drawer.getByText(/分享历史|入群背景/).count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await expectClosed(drawer, toggle)
+    await page.evaluate(() => window.messagingFixture.setDeparture())
+    await page.getByText('此群已冻结，等待退群处理完成。').waitFor({ timeout: 4500 })
+    const input = page.getByRole('textbox', { name: '消息' })
+    expect(await input.isDisabled()).toBe(true)
+    await page.getByText('空间授权已撤，退群待处理', { exact: true }).press('Enter')
+    await page.getByRole('button', { name: '重试退群' }).press('Enter')
+    await page.getByText('正在更换群密钥，完成后可重试。').waitFor()
+    expect(await input.isDisabled()).toBe(true)
+    expect(await page.getByText('空间授权已撤，退群待处理').count()).toBe(0)
+    await page.evaluate(() => window.messagingFixture.requireVerification())
+    await page.getByText('@xiangdao:recommended.example · 主公钥已变更').waitFor({ timeout: 4500 })
+    expect(await input.isDisabled()).toBe(true)
+    expect(await page.getByRole('button', { name: '撰写待发消息' }).count()).toBe(0)
+    await page.getByRole('button', { name: '核验 @xiangdao:recommended.example' }).press('Enter')
+    const contact = page.getByRole('dialog', { name: '核验名片' })
+    const card = contact.getByLabel('对方名片链接')
+    await expectFocus(card)
+    await card.fill('evernet://contact?v=1&mxid=%40xiangdao%3Arecommended.example&mk=fixture')
+    await card.press('Enter')
+    await expectFocus(contact.getByRole('button', { name: '确认指纹一致' }))
+    await page.keyboard.press('Enter')
+    await expectFocus(contact.getByRole('button', { name: '完成' }))
+    await page.getByText('正在更换群密钥，完成后可重试。').waitFor()
+    await page.keyboard.press('Enter')
+    await expectClosed(contact, page.getByRole('button', { name: '收起会话栏' }))
+    await page.getByText('正在更换群密钥，完成后可重试。').waitFor()
+    expect(await input.isDisabled()).toBe(true)
+    expect(await page.evaluate(() => window.messagingFixture.groupEvents)).toEqual([])
+    await page.getByRole('button', { name: '撰写待发消息' }).press('Enter')
+    const queued = page.getByRole('textbox', { name: '待发消息' })
+    await expectFocus(queued)
+    await queued.fill('换钥后的第一条消息')
+    await queued.press('Enter')
+    await page.getByText('换钥后的第一条消息', { exact: true }).waitFor()
+    await page.getByText('正在更换群密钥，完成后可重试。').waitFor({ state: 'detached', timeout: 4500 })
+    await expect.poll(() => input.isEnabled(), { timeout: 4500 }).toBe(true)
+    const submitted = await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) => method === 'SendChatOperation'))
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0].input).toMatchObject({ room_id: '!linked', operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      action: { kind: 'text', text: '换钥后的第一条消息' } })
+    expect(await page.evaluate(() => window.messagingFixture.groupEvents)).toEqual([
+      `enqueue:${submitted[0].input.operation_id}`, 'rotate:2', `send:${submitted[0].input.operation_id}`,
+    ])
+    expect(await page.evaluate(() => window.messagingFixture.calls.find(({ method }) => method === 'ConfirmSpaceDeparture')?.input))
+      .toMatchObject({ session_generation: 41, space_id: 's3-space', departure_id: 'departure', membership_id: 'peer-member',
+        matrix_room_id: '!linked', binding_id: 'binding' })
+  }, s3Browser)
+}, 15_000)
+
+it('S3 清理确认从取消开始，恢复播报密钥与密文两层状态', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    await page.getByText('另一条已授权消息').waitFor()
+    const clear = page.getByRole('button', { name: '清理本机历史' })
+    await clear.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '清理本机历史' })
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, clear)
+    await clear.press('Enter')
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    expect(await page.evaluate(() => window.messagingFixture.calls.some(({ method }) => method === 'ClearRoomHistory'))).toBe(false)
+    await dialog.getByRole('button', { name: '确认清理' }).press('Enter')
+    await page.getByText('另一条已授权消息').waitFor({ state: 'detached' })
+    await expectClosed(dialog, clear)
+    const restore = page.getByRole('button', { name: '恢复本机历史' })
+    await page.keyboard.press('Tab')
+    await expectFocus(restore)
+    await restore.press('Enter')
+    await page.getByText('本机已有密钥').waitFor()
+    await page.getByText('密文存在且已解密').waitFor()
+    await page.getByText('另一条已授权消息').waitFor()
+    expect(await page.evaluate(() => window.messagingFixture.calls.filter(({ method }) =>
+      method === 'ClearRoomHistory' || method === 'RestoreRoomHistory').map(({ method, input }) =>
+      [method, input.session_generation, input.room_id]))).toEqual([['ClearRoomHistory', 41, '!temp'], ['RestoreRoomHistory', 41, '!temp']])
+  }, s3Browser)
+})
 
 function findChromiumPaths(): string[] {
   const chromeInApp = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
@@ -1000,6 +1453,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   registrationMode?: Snapshot['homeserver']['registrationMode']
   holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
+  s3?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -1011,7 +1465,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -1030,7 +1484,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         account: loggedOut ? null : account, sessionState: sessionState ?? 'ready', activeVerification: null,
         homeserver: { defaultUrl, effectiveUrl: defaultUrl, customUrl: '', displayName: '',
           accountRecoveryGuidance: '', registrationMode: registrationMode ?? 'open' },
-        ...readiness,
+        ...readiness, ...(s3 ? { sessionGeneration: 41 } : {}),
       }
       function changeServer(customUrl: string) {
         snapshot.homeserver = { ...snapshot.homeserver, defaultUrl, customUrl, effectiveUrl: customUrl || defaultUrl,
@@ -1047,6 +1501,208 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       const spaces: S2Space[] = []
       const services: S2Service[] = []
       const grants: S2Grant[] = []
+      const unread = { unread_count: 0, last_read_event_id: null }
+      const peer = '@xiangdao:recommended.example'
+      const inviteEvent = '$invite-dm'
+      const joinEvent = '$join-dm'
+      const fingerprint = 'pUXZR7CNXRu07/fFPkNQ8dVbVbkPnrDB5Y4AJzbN/nk'
+      const s3Rooms: S3Room[] = [
+        { room_id: '!dm', name: '向导私聊', kind: 'dm', peer_mxid: peer, unread,
+          membership: 'invited', invite_event_id: inviteEvent,
+          trust: { state: 'pending_verification', peer_confirmed: false, local_verified: false, invite_event_id: inviteEvent } },
+        { room_id: '!temp', name: '临时路线', kind: 'temporary_group', unread, membership: 'joined',
+          join_event_id: '$first-temp', permissions: { can_invite: true }, send: { state: 'ready', send_generation: '1' } },
+        { room_id: '!linked', name: '关联营地', kind: 'space_room', space_id: 's3-space', binding_id: 'binding', unread,
+          membership: 'joined', join_event_id: '$first-linked', permissions: { can_invite: true }, send: { state: 'ready', send_generation: '1' } },
+      ]
+      const operations = new Map<string, S3Operation>()
+      const s3Timeline: Record<string, S3TimelineItem[]> = { '!temp': [{
+        event_id: '$old', kind: 'message', text: '另一条已授权消息', timestamp_ms: 1, sender_mxid: peer, edited: false,
+      }] }
+      const originalTimeline = s3Timeline['!temp'].slice()
+      let s3Revision = 1
+      let departure: S3SpaceDeparture | undefined
+      let generation = '1'
+      let rotated = generation
+      let needsVerification = false
+      const s3Invites: S3SpaceInvite[] = []
+      window.messagingFixture = {
+        calls: [],
+        groupEvents: [],
+        sendMode: 'sent',
+        setTrust(trust) {
+          const room = s3Rooms[0]
+          if (room.kind === 'dm') s3Rooms[0] = { ...room, trust }
+          s3Revision++
+        },
+        requireVerification() {
+          needsVerification = true
+          s3Revision++
+        },
+        setDeparture() {
+          departure = { space_id: 's3-space', departure_id: 'departure', mxid: peer, membership_id: 'peer-member',
+            rooms: [{ matrix_room_id: '!linked', binding_id: 'binding', status: 'pending' }] }
+          s3Revision++
+        },
+        loadFailedReply() {
+          operations.set('host-reply', { operation_id: 'host-reply', room_id: '!temp', state: 'failed', reason: 'REASON_UNAVAILABLE',
+            action: { kind: 'reply', target_event_id: '$old', text: '宿主原回复' } })
+          s3Timeline['!temp'] = [{ event_id: '$old', kind: 'undecryptable', timestamp_ms: 1, sender_mxid: peer }]
+        },
+        syncRedaction() {
+          const { event_id, operation_id, timestamp_ms, sender_mxid } = s3Timeline['!temp'][0]
+          s3Timeline['!temp'][0] = { kind: 'redacted', event_id, operation_id, timestamp_ms, sender_mxid }
+          s3Revision++
+        },
+        rejoinTemporary() {
+          s3Rooms[1] = { ...s3Rooms[1], membership: 'joined', join_event_id: '$next-temp' }
+          s3Revision++
+        },
+      }
+      if (s3) spaces.push({ spaceId: 's3-space', name: '雪线空间' })
+      function s3Call(method: string, input: Record<string, unknown>) {
+        if (typeof input.max_bytes === 'number' && input.max_bytes > 96 * 1024) throw new Error('RPC page byte limit exceeded')
+        const roomId = String(input.room_id)
+        const response = (value: unknown) => ({ ok: true, value: structuredClone(value), session_generation: 41, revision: ++s3Revision })
+        const page = (items: unknown[]) => response({ items, next_cursor: null })
+        function complete(operation: S3Operation) {
+          const eventId = `$message-${operation.operation_id}` as const
+          const state = { ...operation, state: 'sent', event_id: eventId } as const
+          operations.set(operation.operation_id, state)
+          if (operation.action.kind === 'redact') return response(state)
+          s3Timeline[operation.room_id] = [{
+            event_id: eventId, kind: 'message', text: operation.action.text ?? '', edited: false, timestamp_ms: 2,
+            operation_id: operation.operation_id, sender_mxid: account.mxid,
+          }, ...(s3Timeline[operation.room_id] ?? [])]
+          s3Revision++
+          return response(state)
+        }
+        switch (method) {
+          case 'ListRooms': return page(s3Rooms.map((room) => room.kind !== 'space_room' ? room : {
+            ...room, send: needsVerification ?
+              { state: 'pending_verification', send_generation: generation, pending_members: [{ mxid: peer, reason: 'key_changed' }] } :
+              { state: rotated === generation ? 'ready' : 'rotating_keys', send_generation: generation },
+          }))
+          case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
+            [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
+          case 'ListTimeline': return page(s3Timeline[roomId] ?? [])
+          case 'ListChatOperations': return page([...operations.values()].filter((operation) => operation.room_id === roomId))
+          case 'MarkReadPrivately': return response(unread)
+          case 'ListRoomMembers': return page([{ mxid: account.mxid, membership: 'joined', join_event_id: '$own', can_remove: false }])
+          case 'ListSpaceMembers': return response([{ mxid: account.mxid, role: 'owner', membership_id: 'own-space' },
+            { mxid: peer, role: 'member', membership_id: 'peer-member' }])
+          case 'ListSpaceRooms': return response([{ matrix_room_id: '!linked', name: '关联营地', creator_mxid: account.mxid,
+            binding_id: 'binding', send_generation: generation, frozen: departure?.rooms[0].status === 'pending' }])
+          case 'ListSpaceDepartures': return response(departure ? [departure] : [])
+          case 'ConfirmSpaceDeparture': {
+            if (!departure || input.departure_id !== departure.departure_id || input.binding_id !== 'binding') throw new Error('Stale departure')
+            const receipt = { ...departure, rooms: [{ ...departure.rooms[0], status: 'confirmed' }] }
+            departure = undefined
+            generation = '2'
+            s3Revision++
+            return response(receipt)
+          }
+          case 'GetContactCard': return response(`evernet://contact?v=1&mxid=${encodeURIComponent(account.mxid)}&mk=${encodeURIComponent(fingerprint)}`)
+          case 'InspectContactCard': return response({ mxid: peer, master_key_fingerprint: fingerprint })
+          case 'VerifyContact':
+            if ((input.contact as { mxid: string }).mxid === peer) needsVerification = false
+            s3Revision++
+            return response(null)
+          case 'AcceptRoomInvite': {
+            if (input.invite_event_id !== inviteEvent) throw new Error('Stale invitation')
+            const { room_id, name, unread } = s3Rooms[0]
+            s3Rooms[0] = { room_id, name, unread, kind: 'dm', peer_mxid: peer, membership: 'joined', join_event_id: joinEvent,
+              trust: { state: 'pending_join_confirmation', invite_event_id: inviteEvent, join_event_id: joinEvent } }
+            s3Revision++
+            return response(s3Rooms[0])
+          }
+          case 'SendChatOperation': {
+            const operation = { operation_id: String(input.operation_id), room_id: roomId, action: input.action as S3ChatAction }
+            if (roomId === '!linked') {
+              const events = window.messagingFixture.groupEvents
+              const pending = { ...operation, state: 'sending' } as const
+              operations.set(operation.operation_id, pending)
+              events.push(`enqueue:${operation.operation_id}`)
+              s3Revision++
+              queueMicrotask(() => {
+                if (departure || needsVerification || operations.get(operation.operation_id) !== pending) return
+                if (rotated !== generation) {
+                  rotated = generation
+                  events.push(`rotate:${rotated}`)
+                }
+                events.push(`send:${operation.operation_id}`)
+                complete(pending)
+              })
+              return response(pending)
+            }
+            if (window.messagingFixture.sendMode === 'unaccepted') {
+              s3Timeline[roomId] = [
+                { event_id: '$old', kind: 'undecryptable', timestamp_ms: 1, sender_mxid: peer },
+                { event_id: '$missing', kind: 'undecryptable', timestamp_ms: 0, sender_mxid: peer },
+              ]
+              s3Revision++
+              throw new Error('Lost reply before local acceptance')
+            }
+            if (window.messagingFixture.sendMode === 'drop') {
+              operations.set(operation.operation_id, { ...operation, state: 'failed', reason: 'REASON_UNAVAILABLE' })
+              s3Revision++
+              throw new Error('Lost send receipt')
+            }
+            if (window.messagingFixture.sendMode === 'queue') {
+              const pending = { ...operation, state: 'sending' } as const
+              operations.set(operation.operation_id, pending)
+              s3Revision++
+              return response(pending)
+            }
+            return complete({ ...operation, state: 'sending' })
+          }
+          case 'RetryChatOperation': {
+            const operation = operations.get(String(input.operation_id))!
+            if (operation.operation_id !== 'host-reply') return complete(operation)
+            const pending = { ...operation, state: 'reconciling', event_id: undefined } as const
+            operations.set(operation.operation_id, pending)
+            window.browserFixture.holdS2.push('ListChatOperations')
+            return response(pending)
+          }
+          case 'CancelChatOperation': {
+            const operation = { ...operations.get(String(input.operation_id))!, state: 'cancelled' } as S3Operation
+            operations.set(operation.operation_id, operation)
+            s3Revision++
+            return response(operation)
+          }
+          case 'ClearRoomHistory':
+            s3Timeline[roomId] = []
+            s3Revision++
+            return response({ room_id: roomId, boundary_event_id: '$old' })
+          case 'RestoreRoomHistory':
+            if (operations.has('host-reply')) window.browserFixture.holdS2.push('ListChatOperations')
+            if (window.messagingFixture.sendMode === 'unaccepted') {
+              s3Timeline[roomId] = [...originalTimeline, s3Timeline[roomId][1]]
+              s3Revision++
+              return response({ room_id: roomId, key_recovery: 'missing_recovery_key',
+                ciphertext_status: 'present_undecryptable', next_cursor: null })
+            }
+            s3Timeline[roomId] = originalTimeline
+            s3Revision++
+            return response({ room_id: roomId, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+          case 'ListSpaceInvites': return response(s3Invites)
+          case 'CreateS3SpaceInvite': {
+            const options = input.options as { max_uses: number; ttl_seconds: number }
+            const created = { invite_id: `invite-${s3Invites.length + 1}`, created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + options.ttl_seconds * 1000).toISOString(), max_uses: options.max_uses }
+            s3Invites.push({ ...created, used_count: 0, status: 'active' })
+            s3Revision++
+            return response({ ...created, code: 'other-code' })
+          }
+          case 'RevokeSpaceInvite': {
+            const invitation = s3Invites.find((entry) => entry.invite_id === input.invite_id)!
+            invitation.status = 'revoked'
+            s3Revision++
+            return response(null)
+          }
+          default: return undefined
+        }
+      }
       window.browserFixture = {
         setReadiness: (value) => { Object.assign(snapshot, value) },
         setSession: (state, verificationState) => {
@@ -1198,6 +1854,16 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 devices = devices.filter((device) => device.deviceId !== args[0])
                 return devices.slice()
               default:
+                if (s3 && typeof args[0] === 'object' && args[0] !== null && 'session_generation' in args[0]) {
+                  const name = method.replace('BootstrapBridge.', '')
+                  const input = args[0] as Record<string, unknown>
+                  window.messagingFixture.calls.push({ method: name, input })
+                  if (input.session_generation !== 41) throw new Error('Wrong messaging session')
+                  const value = s3Call(name, input)
+                  const held = holdBridgeCall(name)
+                  if (held) await held
+                  if (value) return value
+                }
                 if (s2) {
                   const name = method.replace('BootstrapBridge.', '')
                   const fixture = window.browserFixture
@@ -1230,7 +1896,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                     case 'JoinSpace': {
                       if (args[0] !== 'other-code') return { ok: false, reason: 'REASON_SPACE_INVITE_EXPIRED' }
                       const space = { spaceId: 'space-2', name: '朋友空间' }
-                      spaces.push(space)
+                      if (!s3 || !spaces.some(({ spaceId }) => spaceId === space.spaceId)) spaces.push(space)
                       services.push({
                         name: '朋友服务', resourceRef: 'their-service', providerDeviceRef: 'their-device',
                         sources: [{ kind: 'space_service', spaceId: space.spaceId, sourceId: 'their-source', resourceRef: 'their-service' }],
@@ -1296,7 +1962,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
-      s2: options.s2, failRegistration: options.failRegistration,
+      s2: options.s2, failRegistration: options.failRegistration, s3: options.s3,
     })
     if (options.data || options.bootstrapOnly) {
       // The shipped entry starts with an empty workspace. Seed App through its
