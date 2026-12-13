@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,28 @@ func TestGoRustSubprocess(t *testing.T) {
 		logs := helper.Logs()
 		if len(logs) != 2 || logs[0].Event != "started" || logs[1].Event != "shutdown" {
 			t.Fatalf("logs = %+v", logs)
+		}
+	})
+	t.Run("s3_methods_reach_real_helper_and_require_session", func(t *testing.T) {
+		helper := startRustHelper(t, binary, core.HelperOptions{})
+		capabilities, err := helper.Capabilities(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status json.RawMessage
+		if err := helper.Call(t.Context(), "session.status", nil, &status); err != nil || string(status) != "null" {
+			t.Fatal("expected null status without an active session", err)
+		}
+		for _, method := range []string{"matrix.capabilities", "contact.card", "room.invites", "room.confirm_members", "room.restore_local", "message.status"} {
+			if !slices.Contains(capabilities.MessagingMethods, method) {
+				t.Fatalf("missing real Helper capability %s", method)
+			}
+			var reply json.RawMessage
+			err := helper.Call(t.Context(), method, map[string]any{"session_generation": 1}, &reply)
+			var rejected *core.HelperRPCError
+			if !errors.As(err, &rejected) || rejected.Code != -32002 || len(reply) != 0 {
+				t.Fatalf("%s without a session = %s, %v", method, reply, err)
+			}
 		}
 	})
 	t.Run("homeserver_probe_roundtrip", func(t *testing.T) {
