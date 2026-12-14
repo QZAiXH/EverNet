@@ -18,7 +18,7 @@ import (
 var fallback embed.FS
 
 const frontendURL = "mygo://localhost/"
-const frontendCSP = "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+const frontendCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'"
 
 var launchDesktop = run
 
@@ -41,6 +41,10 @@ func run() error {
 }
 
 func runWindow(options mygo.WindowOptions, onReady func(*mygo.Page)) error {
+	return runWindowWithBindings(options, onReady, nil)
+}
+
+func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page), bindAdditional func(*bootstrap.BootstrapBridge)) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -61,6 +65,9 @@ func runWindow(options mygo.WindowOptions, onReady func(*mygo.Page)) error {
 	}
 	// MyGo v0.11.1 supplies its own mygo:window chrome controls when creating a page.
 	mygo.Bind(bridge)
+	if bindAdditional != nil {
+		bindAdditional(bridge)
+	}
 	mygo.App.WhenReady(func() {
 		window := mygo.NewWindow(options)
 		page := window.Page()

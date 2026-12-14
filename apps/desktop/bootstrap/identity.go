@@ -267,6 +267,7 @@ func (b *BootstrapBridge) authenticate(intended *string, method, username, passw
 		return Account{}, errMatrixSessionEnded
 	}
 	b.logout = logoutIdle
+	b.startS3Locked()
 	return account.Account, nil
 }
 
@@ -296,6 +297,10 @@ func (b *BootstrapBridge) SignOut() error {
 	if !active {
 		return nil
 	}
+	b.mu.Lock()
+	b.s3Suspended = true
+	b.endS3Locked()
+	b.mu.Unlock()
 	if session != nil {
 		withdrawal = session.serviceWithdrawal()
 	}
@@ -320,6 +325,7 @@ func (b *BootstrapBridge) SignOut() error {
 	cleanupPending = rpc != nil && rpc.Code == matrixLogoutCleanupPending
 	ended := err == nil || cleanupPending
 	b.s2LogoutUnknown = !ended
+	b.s3Suspended = false
 	switch {
 	case err == nil:
 		b.logout = logoutIdle
@@ -370,6 +376,7 @@ func (b *BootstrapBridge) restoreSession() error {
 	case err == nil:
 		if b.setAccountLocked(account) {
 			b.logout = logoutIdle
+			b.startS3Locked()
 		}
 	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
 		b.logout = logoutCleanupPending
@@ -377,6 +384,7 @@ func (b *BootstrapBridge) restoreSession() error {
 		b.setAccountLocked(nil)
 	default:
 		b.logout = logoutNeedsRestore
+		b.endS3Locked()
 	}
 	return err
 }
@@ -533,16 +541,35 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	revision := b.sessionRevision
+	resetting := method == "recovery.reset_identity"
+	if resetting {
+		b.s3Suspended = true
+		b.endS3Locked()
+	}
 	b.mu.Unlock()
+	if resetting {
+		defer func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.s3Suspended = false
+			b.startS3Locked()
+		}()
+	}
 	var account matrixAccount
 	err := b.callMatrix(method, params, &account)
-	if method == "recovery.reset_identity" {
+	if resetting {
 		rpc, _ := errors.AsType[*core.HelperRPCError](err)
 		if rpc == nil || rpc.Code != matrixAuthenticationFailed {
 			b.mu.Lock()
 			b.cancelS2Locked()
 			b.mu.Unlock()
 			b.s2Sessions.Wait()
+		}
+		if err != nil && (rpc == nil || rpc.Code != matrixAuthenticationFailed) {
+			b.mu.Lock()
+			b.logout = logoutNeedsRestore
+			b.requestProbeLocked()
+			b.mu.Unlock()
 		}
 	}
 	if err != nil {
@@ -582,7 +609,8 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	}
 	previousURL := b.effectiveHomeserverLocked()
 	newSession := account != nil && (b.account == nil || b.generation != account.Generation ||
-		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID)
+		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID ||
+		b.account.HomeserverURL != account.HomeserverURL)
 	trustChanged := account != nil && !newSession && b.account.VerificationState != account.VerificationState
 	if newSession || trustChanged || (account == nil && b.account != nil) {
 		b.cancelS2Locked()
@@ -610,6 +638,7 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	if previousURL != b.effectiveHomeserverLocked() {
 		b.clearHomeserverProbeLocked()
 	}
+	b.startS3Locked()
 	return true
 }
 
@@ -627,6 +656,10 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 		if json.Unmarshal(event.Params, &state) != nil {
 			return
 		}
+		if b.s3 != nil {
+			b.s3Core.ObserveHelperNotification(b.s3.generation, event)
+		}
+		affectsS3 := b.s3 != nil && b.generation != 0 && state.Generation >= b.generation
 		if state.LoggedOut {
 			if state.Generation > b.endedGeneration {
 				b.endedGeneration = state.Generation
@@ -634,11 +667,18 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 					if b.logout == logoutIdle {
 						b.logout = logoutNeedsRestore
 					}
-					if b.generation == state.Generation {
+					if b.generation == state.Generation || affectsS3 {
 						b.setAccountLocked(nil)
+					}
+					if affectsS3 {
+						b.requestProbeLocked()
 					}
 				}
 			}
+		} else if b.s3 != nil && state.Generation > b.generation {
+			b.logout = logoutNeedsRestore
+			b.setAccountLocked(nil)
+			b.requestProbeLocked()
 		} else if b.account != nil && state.Generation == b.generation &&
 			state.DeviceID == b.account.DeviceID && state.MXID == b.account.MXID {
 			b.setAccountLocked(&state.matrixAccount)
