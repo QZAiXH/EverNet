@@ -22,3 +22,19 @@
 - `matrix-sdk/src/encryption/mod.rs:1682` 的重置入口会先上传待替换的交叉签名公钥，再返回可带密码的句柄。Helper 通过 `matrix-sdk-crypto/src/machine/mod.rs` 的 `OlmMachine::reset_cross_signing` 和 `UncommittedCrossSigningReset::commit` 控制同一 `OlmMachine` 的提交顺序。实际替换请求始终携带密码。四个 SQLite store 沿用 SDK builder 的构造方式。为共享 `OlmMachine` 使用 `matrix-sdk/src/client/builder/mod.rs:544` 的 `base_client` 注入点。该入口被 SDK 标为测试用，升级 SDK 时须复核。
 - 探测删除时，空设备数组在通过 UIAA 后仍不会删除设备。探测重置时，Synapse `v1.167.0` 先为不同的公钥请求密码，再拒绝缺少 `user_id`、`usage` 和 `keys` 的无效主密钥。用探测会话完成探测请求，再向实际请求提交密码并开启独立 UIAA 会话。实际请求与探测的参数不同，须保留各自的会话边界。
 - Synapse `v1.167.0` 的 `validate_user_via_ui_auth` 在允许复用且令牌刚校验过时会忽略 `auth`。删除设备允许复用，已初始化的交叉签名重置禁止复用。严格密码部署须配置 `ui_auth.session_timeout: 0`。正超时由验真使用合成账号和空设备数组复现。
+
+## S3 发送事务与入群边界
+
+- `local.rs` 的 `LocalStore::enqueue` 在同一个 `IMMEDIATE` 事务中按 `(mxid, device, operation_id)` 保存房间、动作及目标、负载摘要、`queued` 状态和已核实的本人 `sender_join_event_id`，`txn_id` 固定为 `operation_id`。同房同摘要返回原项，换房或换负载返回冲突。离线入队可用本机已记录的 JOIN，原 JOIN 缺失的记录保持未绑定。提交后才返回受理并唤醒发送任务。S3 使用这张队列表和 SDK `OlmMachine`，消息和撤回通过带原事务 ID 的 Matrix `PUT` 发送。
+- `identity/messaging/sending.rs` 在消息出站前持久化 `in_flight`、请求体、发送代次和信任摘要。重启或丢回包时，`reconcile` 按原账号、设备、房间、事务 ID、方法、路径、请求体摘要和代次核对入口回执。取得匹配的 `event_id` 后持久化 `sent`，时间线按同房间已确认事件关联原操作。尚未准备出站的排队项可直接取消，进入 `in_flight` 后须由入口确认 `not_received` 才可取消或继续发送。继续发送须匹配本人原 JOIN，复核当前准入与信任，按需换钥重新加密，并沿用原 ID。结果未明时保留待核对状态。
+- 原 JOIN 缺失或与当前 JOIN 不符时，拒绝继续发送。房间准入读取更新已核实的 JOIN，队列读取可在发送任务复核前识别已换 JOIN 的排队项。Helper 投影 `sender_join_expired`，Go 映射为 `REASON_INVALID_REQUEST`，桌面只显示失效状态，提供核对与安全取消。
+- 建群固定 `history_visibility=joined`，`storage.rs` 显式关闭 `enable_share_history_on_invite`。每次准备新的群消息密文前核对当前 JOIN 成员与逐人信任，轮换出站 Megolm 会话，仅向当前成员的可信设备分钥。`timeline.rs` 按事件发生时的本人 JOIN 状态筛选消息与未读，回复和编辑还核对当前接收者在目标事件时的成员状态。
+- `send_worker_reconciles_lost_responses_before_retries_cancellation_or_rotation` 覆盖丢回包后的核对、取消与换代。`temporary_group_preserves_only_actual_join_intervals` 和 `space_group_preserves_only_actual_join_intervals` 用受控传输和真实 SDK 加解密验证入群前、离群期间及重入后的可读边界。
+
+## S3 本机清理与恢复
+
+- `storage.rs` 将第五个库 `evernet-local.sqlite3` 纳入 Profile 密钥的路径白名单。沿用 Keychain、`cipher_version` 核验、`secure_delete=ON`、`temp_store=MEMORY`、Unix `0o600` 和关闭时注销密钥。发送队列和清理水位使用该库，配置 WAL 和 `synchronous=FULL`。
+- `timeline.rs` 的 `clear_local` 按账号、设备和房间持久化分页水位、边界事件、当前 JOIN ID 及本机操作位置，同时废弃该房间旧游标。常规翻页和未读扫描受水位限制，水位内操作的 RPC 投影隐藏动作。同步与读取发现的撤回证据按账号和房间保存，已确认的本机撤回也参与过滤。
+- `storage.rs` 配置 SDK `BackupDownloadStrategy::OneShot`，用恢复密钥启用匹配备份时尝试整批导入会话密钥。`restore_local` 先查本机，已有密钥（含整批导入的密钥）计为 `local_present`。缺钥时尝试 `download_room_key`，按房间和 Megolm 会话补取，并在本机确认取得相关密钥后报告 `restored_from_backup`。补取未成功时，已确认服务端有备份且本机缺恢复密钥则报告 `missing_recovery_key`，其余报告 `backup_unavailable`。整批导入与单会话补取都只处理密钥。
+- `restore_local` 按事件复核实际 JOIN 区间、撤回证据和设备信任，分别返回 `key_recovery` 与 `ciphertext_status`。缺乏密钥证据时该字段可为空。分页恢复至少取得一条获准且已解密的消息才解除水位，单事件核查保留水位。常规解密要求 `CrossSigned`，已导入的备份会话若被 SDK 判为来源不可信，须满足备份会话条件并用当前可信设备公钥核验正文签名。
+- `business_rpc_persists_through_crash_and_clean_restart_and_isolates_profiles` 在强制退出与正常关闭后扫描数据库和 WAL 中的测试标记。`remote_redaction_survives_restart_and_restore_of_another_message` 与 `verified_sender_is_readable_after_backup_import` 分别覆盖跨设备撤回持久性和备份导入后的授权恢复。
