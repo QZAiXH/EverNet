@@ -18,6 +18,7 @@ use crate::network::{NetworkError, authenticated_http_client};
 
 const HOST: &str = "matrix.invalid";
 const PRIVATE_HEADER: &str = "evernet-local";
+pub(super) const LIST_HEADER: &str = "evernet-local-room-list";
 const HEADER_LIMIT: usize = 32 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
@@ -174,7 +175,7 @@ impl Upstream {
         let request = tokio::time::timeout(Duration::from_secs(5), self.read_request(stream))
             .await
             .map_err(|_| ())?;
-        let Ok(request) = request else {
+        let Ok((request, room_list)) = request else {
             return reply(
                 stream,
                 StatusCode::FORBIDDEN,
@@ -182,10 +183,31 @@ impl Upstream {
             )
             .await;
         };
-        let mut result = request.send().await.map_err(|_| ())?;
+        let mut result = match request.send().await {
+            Ok(response) => response,
+            Err(error) if room_list && upstream_unavailable(&error) => {
+                return reply(
+                    stream,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    br#"{"errcode":"M_UNAVAILABLE","error":"upstream unavailable"}"#,
+                )
+                .await;
+            }
+            Err(_) => return Err(()),
+        };
         let status = result.status();
-        if status.is_redirection() {
+        if status.is_redirection()
+            || result
+                .content_length()
+                .is_some_and(|size| size > RESPONSE_LIMIT as u64)
+        {
             return Err(());
+        }
+        if room_list {
+            let header = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
         }
         let mut bytes = Zeroizing::new(Vec::new());
         while let Some(chunk) = result.chunk().await.map_err(|_| ())? {
@@ -194,13 +216,18 @@ impl Upstream {
             }
             bytes.extend_from_slice(&chunk);
         }
-        reply(stream, status, &bytes).await
+        if room_list {
+            stream.write_all(&bytes).await.map_err(|_| ())?;
+            stream.shutdown().await.map_err(|_| ())
+        } else {
+            reply(stream, status, &bytes).await
+        }
     }
 
     async fn read_request(
         &self,
         stream: &mut (impl AsyncRead + Unpin),
-    ) -> Result<reqwest::RequestBuilder, ()> {
+    ) -> Result<(reqwest::RequestBuilder, bool), ()> {
         let mut bytes = Zeroizing::new(vec![0; HEADER_LIMIT]);
         let mut used = 0;
         let end = loop {
@@ -334,8 +361,37 @@ impl Upstream {
         if let Some(body) = body {
             request = request.body(body.to_vec());
         }
-        Ok(request)
+        Ok((
+            request,
+            fields.get(LIST_HEADER).is_some_and(|value| value == "1"),
+        ))
     }
+}
+
+fn upstream_unavailable(error: &reqwest::Error) -> bool {
+    use std::{error::Error, io::ErrorKind};
+
+    if error.is_timeout() {
+        return true;
+    }
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if let Some(error) = source.downcast_ref::<std::io::Error>() {
+            return matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+            );
+        }
+        cause = source.source();
+    }
+    false
 }
 
 async fn reply(
@@ -603,6 +659,7 @@ mod tests {
         upstream
             .read_request(&mut frame.as_slice())
             .await?
+            .0
             .build()
             .map_err(|_| ())
     }
@@ -679,6 +736,7 @@ mod tests {
             upstream
                 .read_request(&mut frame.as_bytes())
                 .await?
+                .0
                 .build()
                 .map_err(|_| ())
         };

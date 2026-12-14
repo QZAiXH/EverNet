@@ -458,6 +458,197 @@ func TestS3LateHelperRevisionCannotReplaceCurrentState(t *testing.T) {
 	}
 }
 
+func TestS3RoomScanKeepsCursorEvidenceAndChecksRoomOrder(t *testing.T) {
+	for _, lookup := range []bool{false, true} {
+		var calls int
+		client, _ := newS3SessionTestClientWithRoomScan(t, nil, func(_ context.Context, method string, params, result any) error {
+			cursor, _ := params.(map[string]any)["cursor"].(string)
+			calls++
+			if method != "rooms.list" {
+				t.Fatal(method)
+			}
+			page := map[string]any{"items": []any{}}
+			switch calls {
+			case 1:
+				if cursor != "observe:" {
+					t.Fatalf("background lookup used the foreground scan %q", cursor)
+				}
+				page["next_cursor"] = "observe:denied:!a:test"
+			case 2:
+				if cursor != "observe:denied:!a:test" {
+					t.Fatalf("lost scan evidence %q", cursor)
+				}
+				page["items"] = []any{map[string]any{"room_id": "!b:test"}}
+				page["next_cursor"] = "observe:denied:!b:test"
+			case 3:
+				page["next_cursor"] = "observe:denied:!a:test"
+			default:
+				t.Fatal("scan loop")
+			}
+			return s3SessionTestReply(result, uint64(calls), page)
+		})
+		session := &s3Session{client: client, ctx: t.Context(), helperGeneration: 1, serial: make(chan struct{}, 1)}
+		if lookup {
+			room, err := session.findRoom(t.Context(), "!b:test")
+			if err != nil || room.RoomID != "!b:test" || calls != 2 {
+				t.Fatal(room.RoomID, err, calls)
+			}
+			continue
+		}
+		cursor := ""
+		for _, want := range []string{"observe:denied:!a:test", "observe:denied:!b:test"} {
+			next, _, err := session.refreshDirectConfirmations(t.Context(), cursor)
+			if err != nil || next != want {
+				t.Fatal(next, err)
+			}
+			cursor = next
+		}
+		if _, _, err := session.refreshDirectConfirmations(t.Context(), cursor); !errors.Is(err, ErrHelperProtocol) {
+			t.Fatal("accepted a backwards scan")
+		}
+	}
+}
+
+func TestS3ListRoomsPreservesAdmissionErrorsAndMixedRestrictions(t *testing.T) {
+	var calls atomic.Int32
+	client, identity := newS3SessionTestClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		noS3Departures(t, writer, request)
+	}, func(_ context.Context, method string, params, result any) error {
+		switch method {
+		case "rooms.list":
+			switch calls.Add(1) {
+			case 1:
+				return &HelperRPCError{Code: -32001}
+			case 2:
+				return &HelperRPCError{Code: -32016}
+			}
+			return s3SessionTestReply(result, 1, map[string]any{"items": []map[string]any{
+				{"room_id": "!a:test", "kind": "dm", "peer_mxid": "@peer:test", "membership": "joined",
+					"join_event_id": "$join", "send_generation": "1", "send": map[string]any{"state": "syncing_members"}},
+				{"room_id": "!b:test", "kind": "temporary_group", "membership": "joined", "join_event_id": "$group",
+					"send_generation": "2", "frozen": true, "permissions": map[string]any{},
+					"send": map[string]any{"state": "frozen", "send_generation": "2", "departure_ids": []string{"depart"}}},
+				{"room_id": "!c:test", "kind": "dm", "peer_mxid": "@other:test", "membership": "left", "send_generation": "3"},
+			}, "next_cursor": "!c:test"})
+		case "room.members":
+			return &HelperRPCError{Code: -32016}
+		default:
+			t.Error("unexpected helper method", method)
+			return ErrHelperProtocol
+		}
+	})
+	var core S3Core
+	generation := startS3TestSession(t, &core, client, identity)
+	var revision uint64
+	for _, reason := range []string{"REASON_UNAVAILABLE", "REASON_FORBIDDEN"} {
+		page := core.ListRooms(t.Context(), generation, S3PageRequest{})
+		if page.OK || page.Value != nil || page.Reason != reason || page.SessionGeneration != generation || page.Revision <= revision {
+			t.Fatalf("expected %s, got %s", reason, page.Reason)
+		}
+		revision = page.Revision
+	}
+	page := core.ListRooms(t.Context(), generation, S3PageRequest{})
+	if !page.OK || page.SessionGeneration != generation || page.Revision <= revision || len(page.Value.Items) != 3 ||
+		page.Value.NextCursor == nil || *page.Value.NextCursor != "!c:test" {
+		t.Fatal("lost mixed room page or continuation")
+	}
+	items := page.Value.Items
+	if items[0].Trust.State != "pending_verification" || items[1].Send.State != "frozen" ||
+		items[2].Membership != "left" || items[2].Trust.State != "invalidated" {
+		t.Fatal("member lookup changed another room's restrictions")
+	}
+}
+
+func TestS3ListRoomsDirectMemberInterruption(t *testing.T) {
+	for _, scenario := range []string{"outage", "timeout", "denied", "verified", "invitee", "rejoin", "changed", "mixed"} {
+		t.Run(scenario, func(t *testing.T) {
+			var revision, lookups atomic.Uint64
+			client, identity := newS3SessionTestClient(t, func(writer http.ResponseWriter, request *http.Request) {
+				noS3Departures(t, writer, request)
+			}, func(_ context.Context, method string, params, result any) error {
+				switch method {
+				case "rooms.list":
+					direct := map[string]any{"room_id": "!a:test", "kind": "dm", "peer_mxid": "@peer:test",
+						"membership": "joined", "join_event_id": "$join", "send_generation": "2",
+						"send": map[string]any{"state": "rotating_keys", "send_generation": "2"}}
+					items := []map[string]any{direct}
+					switch scenario {
+					case "verified":
+						direct["trust"] = S3DirectTrust{State: "verified", InviteEventID: "$invite", JoinEventID: "$peer"}
+					case "invitee", "rejoin":
+						direct["invite_event_id"] = "$invite"
+						direct["trust"] = S3DirectTrust{State: "verified", InviteEventID: "$invite", JoinEventID: "$join"}
+						if scenario == "rejoin" {
+							direct["join_event_id"] = "$other"
+						}
+					case "changed":
+						direct["trust"] = S3DirectTrust{State: "verified", InviteEventID: "$invite", JoinEventID: "$peer"}
+						direct["send"] = S3RoomSendState{State: "pending_verification", SendGeneration: "2",
+							PendingMembers: []S3PendingMember{{MXID: "@peer:test", Reason: "key_changed"}}}
+					}
+					if scenario == "mixed" {
+						items = append(items, map[string]any{
+							"room_id": "!b:test", "kind": "temporary_group", "membership": "joined", "join_event_id": "$join",
+							"send_generation": "2", "permissions": map[string]any{}, "frozen": true,
+							"send": map[string]any{"state": "frozen", "send_generation": "2"},
+						}, map[string]any{
+							"room_id": "!c:test", "kind": "dm", "peer_mxid": "@peer:test", "membership": "joined",
+							"join_event_id": "$join", "send_generation": "2",
+							"send": map[string]any{"state": "pending_verification", "send_generation": "2",
+								"pending_members": []S3PendingMember{{MXID: "@peer:test", Reason: "key_changed"}}},
+						})
+					}
+					return s3SessionTestReply(result, revision.Add(1), map[string]any{"items": items, "next_cursor": "!c:test"})
+				case "room.members":
+					lookups.Add(1)
+					if scenario == "denied" {
+						return &HelperRPCError{Code: -32016}
+					}
+					if scenario == "timeout" {
+						return context.DeadlineExceeded
+					}
+					return &HelperRPCError{Code: -32001}
+				}
+				return ErrHelperProtocol
+			})
+			var core S3Core
+			generation := startS3TestSession(t, &core, client, identity)
+			page := core.ListRooms(t.Context(), generation, S3PageRequest{})
+			switch scenario {
+			case "outage", "timeout":
+				if page.OK || page.Reason != "REASON_UNAVAILABLE" || page.Value != nil {
+					t.Fatal("member transport failure became a trust change")
+				}
+			case "denied":
+				if !page.OK || page.Value.Items[0].Trust.State != "pending_verification" {
+					t.Fatal("explicit member denial was lost")
+				}
+				members := core.ListRoomMembers(t.Context(), generation, "!a:test", S3PageRequest{})
+				if members.OK || members.Reason != "REASON_FORBIDDEN" {
+					t.Fatal("independent member denial was reclassified")
+				}
+			case "verified", "invitee":
+				if !page.OK || page.Value.Items[0].Trust.State != "verified" || lookups.Load() != 0 {
+					t.Fatal("the verified admission was fetched again")
+				}
+			case "rejoin":
+				if !page.OK || page.Value.Items[0].Trust.State == "verified" || lookups.Load() != 0 {
+					t.Fatal("a verified invitation was reused after rejoin")
+				}
+			case "changed":
+				if !page.OK || page.Value.Items[0].Trust.Reason != "key_changed" || lookups.Load() != 0 {
+					t.Fatal("the projected trust overrode an explicit restriction")
+				}
+			case "mixed":
+				if !page.OK || len(page.Value.Items) != 3 || page.Value.NextCursor == nil || *page.Value.NextCursor != "!c:test" ||
+					page.Value.Items[1].Send.State != "frozen" || page.Value.Items[2].Trust.Reason != "key_changed" {
+					t.Fatal("member transport failure erased a known restriction")
+				}
+			}
+		})
+	}
+}
+
 func TestS3TrustFreezeAndRecoveryProjections(t *testing.T) {
 	const dm, group, temporary = "!dm:matrix", "!space:matrix", "!temporary:matrix"
 	const peer = "@peer:matrix"

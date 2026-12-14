@@ -19,6 +19,7 @@ use matrix_sdk::{
 };
 use reqwest::{Method, Response, StatusCode, Url};
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::strict_json;
@@ -32,10 +33,61 @@ pub(crate) enum TransportError {
 
 tokio::task_local! {
     static REQUESTS_LEFT: Cell<usize>;
+    static ROOM_LIST_DEADLINE: Instant;
+    static ROOM_LIST_FAILURES: Cell<RoomListFailures>;
 }
 
-pub(crate) async fn with_request_limit<T>(limit: usize, work: impl Future<Output = T>) -> T {
-    REQUESTS_LEFT.scope(Cell::new(limit), work).await
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RoomListFailures {
+    pub(crate) outage: bool,
+    rejected: bool,
+}
+
+impl RoomListFailures {
+    pub(crate) fn only_outage(self) -> bool {
+        self.outage && !self.rejected
+    }
+}
+
+pub(crate) async fn room_list_outcome<T>(work: impl Future<Output = T>) -> (T, RoomListFailures) {
+    ROOM_LIST_FAILURES
+        .scope(Cell::default(), async {
+            (work.await, ROOM_LIST_FAILURES.with(Cell::get))
+        })
+        .await
+}
+
+pub(crate) async fn room_list_check<T>(work: impl Future<Output = T>) -> Option<T> {
+    let (result, failures) = room_list_outcome(work).await;
+    (!failures.only_outage()).then_some(result)
+}
+
+fn record_room_list_outage() {
+    let _ = ROOM_LIST_FAILURES.try_with(|observed| {
+        observed.update(|prior| RoomListFailures {
+            outage: true,
+            ..prior
+        });
+    });
+}
+
+fn record_room_list_rejection() {
+    let _ = ROOM_LIST_FAILURES.try_with(|observed| {
+        observed.update(|prior| RoomListFailures {
+            rejected: true,
+            ..prior
+        });
+    });
+}
+
+pub(crate) async fn with_room_list_budget<T>(
+    limit: usize,
+    deadline: Instant,
+    work: impl Future<Output = T>,
+) -> T {
+    ROOM_LIST_DEADLINE
+        .scope(deadline, REQUESTS_LEFT.scope(Cell::new(limit), work))
+        .await
 }
 
 pub(crate) fn requests_left() -> usize {
@@ -295,20 +347,71 @@ async fn request_bytes(
         assert_eq!(&checked, request.url());
         server(&request)
     }) {
-        let (status, value) = response?;
+        let (status, value) = response.inspect_err(|error| match error {
+            TransportError::Unavailable => record_room_list_outage(),
+            _ => record_room_list_rejection(),
+        })?;
         let body = serde_json::to_vec(&value).map_err(|_| TransportError::Unavailable)?;
         let response = http::Response::builder()
             .status(status)
             .body(body)
             .map_err(|_| TransportError::Unavailable)?;
-        return Ok((status, read_json(response.into()).await?));
+        return read_response(response.into()).await;
+    }
+    if let Ok(deadline) = ROOM_LIST_DEADLINE.try_with(|deadline| *deadline) {
+        if Instant::now() >= deadline {
+            return Err(TransportError::Unavailable);
+        }
+        let invalid_response = || {
+            record_room_list_rejection();
+            TransportError::Unavailable
+        };
+        let response = timeout_at(deadline, request.header(gateway::LIST_HEADER, "1").send())
+            .await
+            .map_err(|_| {
+                record_room_list_outage();
+                TransportError::Unavailable
+            })?
+            .map_err(|_| invalid_response())?;
+        return timeout_at(deadline, read_response(response))
+            .await
+            .map_err(|_| invalid_response())?;
     }
     let response = request
         .send()
         .await
         .map_err(|_| TransportError::Unavailable)?;
+    read_response(response).await
+}
+
+async fn read_response(response: Response) -> Result<(StatusCode, Value), TransportError> {
     let status = response.status();
-    Ok((status, read_json(response).await?))
+    let gateway_error = matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    );
+    if !status.is_success() && !gateway_error {
+        record_room_list_rejection();
+    }
+    let body = read_json(response)
+        .await
+        .inspect_err(|_| record_room_list_rejection())?;
+    if gateway_error {
+        if body.as_object().is_some_and(|object| {
+            object
+                .keys()
+                .all(|key| matches!(key.as_str(), "errcode" | "error"))
+                && object.get("error").is_none_or(Value::is_string)
+                && object
+                    .get("errcode")
+                    .is_none_or(|code| matches!(code.as_str(), Some("M_UNKNOWN" | "M_UNAVAILABLE")))
+        }) {
+            record_room_list_outage();
+        } else {
+            record_room_list_rejection();
+        }
+    }
+    Ok((status, body))
 }
 
 async fn read_json(mut response: Response) -> Result<Value, TransportError> {

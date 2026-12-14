@@ -267,9 +267,9 @@ impl Messaging {
         let scope = self.scope();
         let room = &params.room_id;
         let id = &params.operation_id;
-        let needs_join = || {
+        let enqueue_known = || {
             self.local
-                .needs_queue_membership(&scope, id, room.as_str())
+                .try_enqueue(&scope, id, room.as_str(), &params.action, true)
                 .map_err(local)
         };
         let persist = || {
@@ -277,11 +277,17 @@ impl Messaging {
                 .enqueue(&scope, id, room.as_str(), &params.action)
                 .map_err(local)
         };
-        let stored = if !self.account.needs_validation.load(Ordering::Acquire) && needs_join()? {
+        let stored = if self.account.needs_validation.load(Ordering::Acquire) {
+            persist()?
+        } else if let Some(stored) = enqueue_known()? {
+            stored
+        } else {
             let first_enqueue = async {
                 let _guard = self.lock_admission(room).await?;
-                if needs_join()?
-                    && let Ok(Some(state)) = self.fetch_room_state(room).await
+                if let Some(stored) = enqueue_known()? {
+                    return Ok(stored);
+                }
+                if let Ok(Some(state)) = self.fetch_room_state(room).await
                     && !state.frozen
                 {
                     self.record_queue_membership(room, Some(&state))?;
@@ -291,8 +297,6 @@ impl Messaging {
             tokio::time::timeout(Duration::from_secs(2), first_enqueue)
                 .await
                 .unwrap_or_else(|_| persist())?
-        } else {
-            persist()?
         };
         self.wake.notify_one();
         Ok(operation_projection(&stored))
@@ -416,30 +420,51 @@ impl Messaging {
 
     pub(super) async fn confirm_members(&self, room: &RoomId) -> RpcResult {
         let _guard = self.mutation_lock().await?;
-        let state = self.admission(room).await?;
+        let state = self.current_admission(room).await?;
         let trusted = self.check_trust(&state).await?;
         Ok(json!({"room_id": room, "pending_users": trusted.pending.keys().collect::<Vec<_>>()}))
     }
 
-    pub(super) async fn room_send_state(&self, state: &Admission) -> Value {
+    pub(super) async fn room_send_state(&self, state: &Admission) -> RpcResult {
+        use crate::matrix_transport::room_list_check;
+
         let generation = &state.generation;
         if state.frozen {
             if let Ok(mut rotations) = self.rotations.lock() {
                 rotations.remove(&state.room_id);
             }
-            return json!({"state":"frozen","send_generation":generation,"departure_ids":state.departure_ids});
+            return Ok(
+                json!({"state":"frozen","send_generation":generation,"departure_ids":state.departure_ids}),
+            );
         }
         let syncing = json!({"state":"syncing_members","send_generation":generation});
         if !state.joined.contains_key(self.olm.user_id())
-            || self.check_joined_members(state).await.is_err()
+            || matches!(state.kind, RoomKind::Dm { .. }) && state.joined.len() != 2
         {
-            return syncing;
+            return Ok(syncing);
         }
-        let Ok(trusted) = self.room_trust(state, false).await else {
-            return syncing;
+        let trust = room_list_check(async {
+            self.check_joined_members(state).await?;
+            self.room_trust(state, false).await
+        })
+        .await
+        .ok_or(MATRIX_ERROR)?;
+        let Ok(trusted) = trust else {
+            return Ok(syncing);
         };
-        if self.same_admission(state).await.is_err() {
-            return syncing;
+        match room_list_check(self.fetch_room_state(&state.room_id)).await {
+            Some(Ok(current)) => {
+                if !current
+                    .as_ref()
+                    .is_some_and(|current| state.matches_send_state(current))
+                {
+                    self.observe_membership(&state.room_id, current.as_ref())?;
+                    return Err(ADMISSION_REQUIRED);
+                }
+            }
+            Some(Err(_)) => return Ok(syncing),
+            None if trusted.pending.is_empty() => return Err(MATRIX_ERROR),
+            _ => {}
         }
         if !trusted.pending.is_empty() {
             let members = trusted
@@ -447,17 +472,19 @@ impl Messaging {
                 .iter()
                 .map(|(user, reason)| json!({"mxid":user,"reason":reason}))
                 .collect::<Vec<_>>();
-            return json!({"state":"pending_verification","send_generation":generation,"pending_members":members});
+            return Ok(
+                json!({"state":"pending_verification","send_generation":generation,"pending_members":members}),
+            );
         }
         let Ok(digest) = trusted.digest(state) else {
-            return syncing;
+            return Ok(syncing);
         };
         let ready = self.rotations.lock().is_ok_and(|rotations| {
             rotations
                 .get(&state.room_id)
                 .is_some_and(|(previous, trust)| previous == generation && trust == &digest)
         });
-        json!({"state":if ready {"ready"} else {"rotating_keys"},"send_generation":generation})
+        Ok(json!({"state":if ready {"ready"} else {"rotating_keys"},"send_generation":generation}))
     }
 
     async fn check_trust(&self, state: &Admission) -> Result<TrustedRoom, RpcError> {
@@ -607,7 +634,7 @@ impl Messaging {
 
     async fn reply_to_proof(&self, received: ReceivedProof) -> Result<(), RpcError> {
         let proof = received.proof;
-        let state = self.admission(&proof.room_id).await?;
+        let state = self.current_admission(&proof.room_id).await?;
         if state.generation != proof.generation
             || state.joined.get(&proof.sender) != Some(&proof.sender_membership)
             || state.joined.get(&proof.recipient) != Some(&proof.recipient_membership)
@@ -780,7 +807,7 @@ impl Messaging {
         }
         let state = match operation.sender_join_for_send() {
             Some(original_join) => {
-                let state = self.admission(&room).await?;
+                let state = self.current_admission(&room).await?;
                 state
                     .joined
                     .get(self.olm.user_id())
@@ -937,13 +964,8 @@ impl Messaging {
     }
 
     pub(super) async fn same_admission(&self, state: &Admission) -> Result<Admission, RpcError> {
-        let current = self.admission(&state.room_id).await?;
-        if current.generation != state.generation
-            || current.joined != state.joined
-            || current.owner != state.owner
-            || current.kind != state.kind
-            || current.permissions != state.permissions
-        {
+        let current = self.current_admission(&state.room_id).await?;
+        if !state.matches_send_state(&current) {
             return Err(ADMISSION_REQUIRED);
         }
         Ok(current)

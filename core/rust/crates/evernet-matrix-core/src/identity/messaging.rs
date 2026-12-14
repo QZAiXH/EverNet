@@ -134,6 +134,17 @@ struct Admission {
     invited: std::collections::BTreeMap<OwnedUserId, Invite>,
 }
 
+impl Admission {
+    fn matches_send_state(&self, current: &Admission) -> bool {
+        !current.frozen
+            && current.generation == self.generation
+            && current.joined == self.joined
+            && current.owner == self.owner
+            && current.kind == self.kind
+            && current.permissions == self.permissions
+    }
+}
+
 #[derive(Deserialize, PartialEq, Eq)]
 struct RoomPermissions {
     can_invite: bool,
@@ -687,7 +698,11 @@ impl Messaging {
                 params.membership_id.as_deref(),
             );
         }
-        let current = self.room_state(room).await?;
+        let _guard = self.lock_admission(room).await?;
+        let current = self
+            .observe_room_state(room)
+            .await?
+            .ok_or(ADMISSION_REQUIRED)?;
         if current.kind != admission.kind || current.owner != admission.owner {
             return Err(ADMISSION_REQUIRED);
         }
@@ -707,6 +722,7 @@ impl Messaging {
             {
                 return Err(ADMISSION_REQUIRED);
             }
+            self.record_queue_membership(room, Some(&current))?;
             result["join_event_id"] = json!(joined.join_event_id);
         } else if current.joined.contains_key(own)
             || current.invited.contains_key(own)
@@ -749,9 +765,33 @@ impl Messaging {
 
     async fn lookup_room_state(&self, room: &RoomId) -> Result<Option<Admission>, RpcError> {
         let _guard = self.lock_admission(room).await?;
+        self.observe_room_state(room).await
+    }
+
+    async fn observe_room_state(&self, room: &RoomId) -> Result<Option<Admission>, RpcError> {
         let state = self.fetch_room_state(room).await?;
-        self.record_queue_membership(room, state.as_ref())?;
+        if !self.observe_membership(room, state.as_ref())?
+            && state
+                .as_ref()
+                .is_some_and(|value| value.joined.contains_key(self.olm.user_id()))
+        {
+            self.record_queue_membership(room, state.as_ref())?;
+        }
         Ok(state)
+    }
+
+    fn observe_membership(
+        &self,
+        room: &RoomId,
+        state: Option<&Admission>,
+    ) -> Result<bool, RpcError> {
+        let Some(member) = state.and_then(|state| state.joined.get(self.olm.user_id())) else {
+            self.record_queue_membership(room, None)?;
+            return Ok(false);
+        };
+        self.local
+            .observe_join(&self.scope(), room.as_str(), &member.join_event_id)
+            .map_err(local)
     }
 
     fn record_queue_membership(
@@ -862,6 +902,19 @@ impl Messaging {
     }
 
     async fn admission(&self, room: &RoomId) -> Result<Admission, RpcError> {
+        let _guard = self.lock_admission(room).await?;
+        let state = self
+            .observe_room_state(room)
+            .await?
+            .ok_or(ADMISSION_REQUIRED)?;
+        if state.frozen {
+            return Err(ADMISSION_REQUIRED);
+        }
+        self.record_queue_membership(room, Some(&state))?;
+        Ok(state)
+    }
+
+    async fn current_admission(&self, room: &RoomId) -> Result<Admission, RpcError> {
         let state = self.room_state(room).await?;
         if state.frozen {
             return Err(ADMISSION_REQUIRED);
@@ -1041,11 +1094,22 @@ mod tests {
         mxid: &str,
         device: &str,
     ) -> (Messaging, crate::storage::MatrixStorage) {
+        stored_messaging_at(root, secrets, mxid, device, "http://127.0.0.1:1").await
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn stored_messaging_at(
+        root: &std::path::Path,
+        secrets: &crate::secrets::MemorySecretStore,
+        mxid: &str,
+        device: &str,
+        origin: &str,
+    ) -> (Messaging, crate::storage::MatrixStorage) {
         use matrix_sdk::{
             SessionMeta, SessionTokens, authentication::matrix::MatrixSession, ruma::UserId,
         };
         let profile = crate::profile::Profile::open(root, &device.to_ascii_lowercase()).unwrap();
-        let store = crate::storage::MatrixStorage::open(profile, "http://127.0.0.1:1", secrets)
+        let store = crate::storage::MatrixStorage::open(profile, origin, secrets)
             .await
             .unwrap();
         store

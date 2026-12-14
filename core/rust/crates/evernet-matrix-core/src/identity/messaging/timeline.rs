@@ -67,7 +67,7 @@ impl Unread {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoomList {
-    cursor: Option<OwnedRoomId>,
+    cursor: Option<String>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
 }
@@ -182,23 +182,42 @@ impl Messaging {
     }
 
     pub(super) async fn rooms(&self, query: RoomList) -> RpcResult {
-        matrix_transport::with_request_limit(
+        let deadline = Instant::now() + ROOM_LIST_TIMEOUT;
+        matrix_transport::with_room_list_budget(
             ROOM_LIST_REQUEST_LIMIT,
-            Box::pin(self.list_rooms(query, false)),
+            deadline,
+            Box::pin(self.list_rooms(query, false, deadline)),
         )
         .await
     }
 
     pub(super) async fn room_invites(&self, query: RoomList) -> RpcResult {
-        Box::pin(self.list_rooms(query, true)).await
+        Box::pin(self.list_rooms(query, true, Instant::now() + ROOM_LIST_TIMEOUT)).await
     }
 
-    async fn list_rooms(&self, query: RoomList, invitations: bool) -> RpcResult {
+    async fn list_rooms(&self, query: RoomList, invitations: bool, deadline: Instant) -> RpcResult {
         let limit = match query.limit {
             Some(limit @ 1..=64) => limit,
             None => 32,
             _ => return Err(INVALID_PARAMS),
         };
+        let mut cursor = query.cursor.as_deref();
+        let mut observing = false;
+        let mut omitted = false;
+        if !invitations {
+            if let Some(rest) = cursor.and_then(|value| value.strip_prefix("observe:")) {
+                observing = true;
+                cursor = (!rest.is_empty()).then_some(rest);
+            }
+            if let Some(rest) = cursor.and_then(|value| value.strip_prefix("denied:")) {
+                omitted = true;
+                cursor = Some(rest);
+            }
+        }
+        let cursor = cursor
+            .map(RoomId::parse)
+            .transpose()
+            .map_err(|_| INVALID_PARAMS)?;
         let mut rooms = self.client.rooms();
         rooms.sort_unstable_by(|left, right| left.room_id().cmp(right.room_id()));
         let cap = page_bytes(query.max_bytes)?;
@@ -206,17 +225,23 @@ impl Messaging {
             .iter()
             .filter(|room| {
                 (!invitations || room.state() == RoomState::Invited)
-                    && query
-                        .cursor
-                        .as_ref()
-                        .is_none_or(|cursor| room.room_id() > cursor.as_ref())
+                    && cursor.as_deref().is_none_or(|after| room.room_id() > after)
             })
             .peekable();
         let mut items = Vec::new();
         let mut bytes = 0;
         let mut last = None;
+        let finish = |items: &[Value], next: Option<&RoomId>, denied: bool| {
+            let scope = if observing { "observe:" } else { "" };
+            let evidence = if !invitations && denied {
+                "denied:"
+            } else {
+                ""
+            };
+            let next = next.map(|room| format!("{scope}{evidence}{room}"));
+            Ok(json!({"items":items,"next_cursor":next}))
+        };
         let scan_limit = if invitations { limit * 4 } else { limit };
-        let deadline = Instant::now() + ROOM_LIST_TIMEOUT;
         for _ in 0..scan_limit {
             if items.len() == limit {
                 break;
@@ -232,18 +257,30 @@ impl Messaging {
                 break;
             };
             let room_id = room.room_id();
-            let state = if invitations {
-                self.lookup_room_state(room_id).await?
+            let interrupted = || match last {
+                _ if omitted => Err(ADMISSION_REQUIRED),
+                Some(cursor) => finish(&items, Some(cursor), false),
+                None => Err(MATRIX_ERROR),
+            };
+            let _guard;
+            let (state, changed_join) = if invitations {
+                (self.lookup_room_state(room_id).await?, false)
             } else {
-                match timeout_at(deadline, self.lookup_room_state(room_id)).await {
-                    Ok(result) => result?,
-                    Err(_) if last.is_some() => {
-                        return Ok(json!({"items":items,"next_cursor":last}));
-                    }
-                    Err(_) => return Err(MATRIX_ERROR),
-                }
+                _guard = match timeout_at(deadline, self.lock_admission(room_id)).await {
+                    Ok(guard) => guard?,
+                    Err(_) => return interrupted(),
+                };
+                let check = matrix_transport::room_list_check(self.fetch_room_state(room_id));
+                let state = match timeout_at(deadline, check).await {
+                    Ok(Some(result)) => result?,
+                    Ok(None) => return interrupted(),
+                    Err(_) => return Err(ADMISSION_REQUIRED),
+                };
+                let changed = self.observe_membership(room_id, state.as_ref())?;
+                (state, changed)
             };
             let Some(state) = state else {
+                omitted = true;
                 last = Some(room_id);
                 continue;
             };
@@ -272,13 +309,34 @@ impl Messaging {
                     "invite_event_id": invite.invite_event_id,
                 })
             } else {
-                let send = timeout_at(deadline, self.room_send_state(&state))
-                    .await
-                    .unwrap_or_else(
-                        |_| json!({"state":"syncing_members","send_generation":state.generation}),
-                    );
+                let syncing =
+                    || json!({"state":"syncing_members","send_generation":state.generation});
+                let mut send = match timeout_at(deadline, self.room_send_state(&state)).await {
+                    Ok(Err(MATRIX_ERROR)) if !changed_join => return interrupted(),
+                    Ok(Err(MATRIX_ERROR)) | Err(_) => syncing(),
+                    Ok(result) => result?,
+                };
                 let unread = if joined {
-                    self.list_unread(room_id, deadline).await?
+                    let read = self.list_unread(room_id, deadline);
+                    let (result, failures) = matrix_transport::room_list_outcome(read).await;
+                    match result {
+                        Err(error) if error != MATRIX_ERROR => return Err(error),
+                        Ok(value) if !failures.outage => value,
+                        _ if !failures.only_outage() => return Err(ADMISSION_REQUIRED),
+                        _ if changed_join => {
+                            if send["state"] == "ready" || send["state"] == "rotating_keys" {
+                                send = syncing();
+                            }
+                            Unread::default().projection()
+                        }
+                        _ if send["state"] == "ready"
+                            || send["state"] == "rotating_keys"
+                                && matches!(state.kind, RoomKind::Dm { .. }) =>
+                        {
+                            return interrupted();
+                        }
+                        _ => Unread::default().projection(),
+                    }
                 } else {
                     json!({"unread_count":0,"last_read_event_id":null})
                 };
@@ -297,17 +355,38 @@ impl Messaging {
                     "join_event_id":state.joined.get(own).map(|member|&member.join_event_id),
                 })
             };
+            let verified = matches!(
+                item["send"]["state"].as_str(),
+                Some("ready" | "rotating_keys")
+            );
             if !invitations {
-                match state.kind {
+                match &state.kind {
                     RoomKind::Dm {
                         direct_invitee_mxid,
                     } => {
                         item["kind"] = json!("dm");
-                        item["peer_mxid"] = json!(if &direct_invitee_mxid == own {
+                        item["peer_mxid"] = json!(if direct_invitee_mxid == own {
                             &state.owner
                         } else {
-                            &direct_invitee_mxid
+                            direct_invitee_mxid
                         });
+                        if joined {
+                            item["trust"] = if let Some(invite) =
+                                state.invited.get(direct_invitee_mxid)
+                            {
+                                json!({"state":"pending_join","invite_event_id":invite.invite_event_id})
+                            } else if let Some(member) = state.joined.get(direct_invitee_mxid)
+                                && state.joined.len() == 2
+                                && let Some(invite) = &member.invite_event_id
+                            {
+                                json!({
+                                    "state":if verified {"verified"} else {"pending_join_confirmation"},
+                                    "invite_event_id":invite,"join_event_id":member.join_event_id,
+                                })
+                            } else {
+                                json!({"state":"pending_verification","local_verified":false,"peer_confirmed":false})
+                            };
+                        }
                     }
                     RoomKind::TemporaryGroup => item["kind"] = json!("temporary_group"),
                     RoomKind::SpaceRoom {
@@ -322,13 +401,23 @@ impl Messaging {
             }
             bytes += serde_json::to_vec(&item).map_err(|_| MATRIX_ERROR)?.len() + 1;
             if bytes > cap {
-                return Ok(json!({"items": items, "next_cursor": last.ok_or(INVALID_PARAMS)?}));
+                return finish(
+                    &items,
+                    Some(last.ok_or(INVALID_PARAMS)?),
+                    omitted || changed_join || !verified,
+                );
+            }
+            if !invitations && !observing && joined && (!changed_join || verified) {
+                self.record_queue_membership(room_id, Some(&state))?;
             }
             last = Some(room_id);
             items.push(item);
+            if changed_join && verified && !observing {
+                break;
+            }
         }
         let next = rooms.peek().and(last);
-        Ok(json!({"items": items, "next_cursor": next}))
+        finish(&items, next, omitted)
     }
 
     pub(super) async fn room_members(&self, query: MemberList) -> RpcResult {
@@ -1580,6 +1669,837 @@ mod tests {
                     .is_redacted(&account.scope(), ROOM, target)
                     .unwrap()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn room_list_fixture() -> (Messaging, crate::storage::MatrixStorage, tempfile::TempDir) {
+        room_list_at("http://127.0.0.1:1").await
+    }
+
+    #[cfg(unix)]
+    async fn room_list_at(
+        origin: &str,
+    ) -> (Messaging, crate::storage::MatrixStorage, tempfile::TempDir) {
+        use super::super::tests::stored_messaging_at;
+        use matrix_sdk::ruma::{
+            api::{IncomingResponseExt, client::sync::sync_events},
+            exports::http,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let secrets = crate::secrets::MemorySecretStore::default();
+        let (account, store) =
+            stored_messaging_at(root.path(), &secrets, "@viewer:test", "VIEWER", origin).await;
+        let joined = json!({"type":"m.room.member","state_key":"@viewer:test","event_id":"$join",
+            "sender":"@viewer:test","origin_server_ts":1,"content":{"membership":"join"}});
+        let sync = json!({"next_batch":"rooms","rooms":{"join":{
+            "!a:test":{"state":{"events":[joined]}},
+            "!b:test":{"state":{"events":[joined]}},
+        }}});
+        store
+            .test_base_client()
+            .receive_sync_response(
+                sync_events::v3::Response::try_from_http_response(http::Response::new(
+                    serde_json::to_vec(&sync).unwrap().as_slice(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        (account, store, root)
+    }
+
+    #[cfg(unix)]
+    fn list_admission(join: &str) -> Value {
+        json!({
+            "room_id":"!a:test","kind":"temporary_group","owner":"@viewer:test",
+            "generation":"2","encrypted":true,"history_visibility":"joined",
+            "frozen":false,"joined":{"@viewer:test":{"join_event_id":join}},
+            "invited":{},"permissions":{"can_invite":false,"can_kick":false},
+        })
+    }
+
+    #[cfg(unix)]
+    async fn list_with_join(
+        account: &Messaging,
+        join: &'static str,
+        cursor: Option<&str>,
+        limit: usize,
+        failure: Option<&'static str>,
+    ) -> RpcResult {
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        let mut keys = json!({"failures":{}});
+        crate::identity::tests::add_contact_keys(&account.olm, &mut keys).await;
+        TEST_SERVER
+            .scope(
+                Box::new(move |request| {
+                    let path = request.url().path();
+                    let mut state = list_admission(join);
+                    let response = match path.rsplit('/').next().unwrap() {
+                        "admission"
+                            if failure == Some("deny-first") && path.contains("/!a:test/") =>
+                        {
+                            return Ok((StatusCode::FORBIDDEN, json!({})));
+                        }
+                        "admission"
+                            if failure == Some("reject-second") && path.contains("/!b:test/") =>
+                        {
+                            return Ok((StatusCode::UNAUTHORIZED, json!({})));
+                        }
+                        "admission" if path.contains("/!c:test/") => {
+                            return Err(TransportError::Unavailable);
+                        }
+                        "admission" => {
+                            state["room_id"] = json!(path.split('/').nth_back(1).unwrap());
+                            state
+                        }
+                        "joined_members" if failure == Some("members") => {
+                            return Err(TransportError::Unavailable);
+                        }
+                        "joined_members" => json!({"joined":state["joined"]}),
+                        "messages" => json!({"start":"empty","chunk":[]}),
+                        "query" => keys.clone(),
+                        _ => panic!("unexpected list request"),
+                    };
+                    Ok((StatusCode::OK, response))
+                }),
+                account.call(
+                    "rooms.list",
+                    &json!({"session_generation":1,"limit":limit,"cursor":cursor}),
+                ),
+            )
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_interleaved_scans_keep_independent_denials() {
+        use matrix_sdk::ruma::{
+            api::{IncomingResponseExt, client::sync::sync_events},
+            exports::http,
+        };
+
+        let (account, store, _root) = room_list_fixture().await;
+        let sync = json!({"next_batch":"third","rooms":{"join":{"!c:test":{"state":{"events":[
+            {"type":"m.room.member","state_key":"@viewer:test","event_id":"$third",
+             "sender":"@viewer:test","origin_server_ts":3,"content":{"membership":"join"}}
+        ]}}}}});
+        store
+            .test_base_client()
+            .receive_sync_response(
+                sync_events::v3::Response::try_from_http_response(http::Response::new(
+                    serde_json::to_vec(&sync).unwrap().as_slice(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let first = list_with_join(&account, "$join", None, 1, None)
+            .await
+            .unwrap();
+        let scan = async |denied: bool| {
+            let (start, limit, failure) = if denied {
+                (None, 2, Some("deny-first"))
+            } else {
+                (first["next_cursor"].as_str(), 1, None)
+            };
+            let page = list_with_join(&account, "$join", start, limit, failure)
+                .await
+                .unwrap();
+            assert_eq!(page["items"][0]["room_id"], "!b:test");
+            assert_eq!(page["items"][0]["send"]["state"], "rotating_keys");
+            page["next_cursor"].as_str().unwrap().to_owned()
+        };
+        for first_denied in [true, false] {
+            for reverse in [false, true] {
+                let mut scans = [
+                    (first_denied, scan(first_denied).await),
+                    (!first_denied, scan(!first_denied).await),
+                ];
+                if reverse {
+                    scans.reverse();
+                }
+                for (denied, cursor) in scans.iter().cycle().take(4) {
+                    let result = list_with_join(&account, "$join", Some(cursor), 1, None).await;
+                    let expected = if *denied {
+                        ADMISSION_REQUIRED
+                    } else {
+                        MATRIX_ERROR
+                    };
+                    assert_eq!(result.err(), Some(expected));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_passive_rejoin_cannot_rebind_stale_enqueues_or_retries() {
+        use matrix_transport::TEST_SERVER;
+        use reqwest::StatusCode;
+
+        for method in [
+            "room.timeline",
+            "room.members",
+            "room.confirm_members",
+            "background",
+        ] {
+            let (account, _store, _root) = room_list_fixture().await;
+            let room = json!({"session_generation":1,"room_id":"!a:test"});
+            let enqueue = async |id: &str| {
+                let input = json!({"session_generation":1,"room_id":"!a:test","operation_id":id,
+                    "action":{"kind":"text","text":id}});
+                let result = account.call("message.enqueue", &input).await.unwrap();
+                assert_eq!(result["txn_id"], id);
+                assert!(result.get("sender_join_event_id").is_none());
+                account.local.get(&account.scope(), id).unwrap()
+            };
+            let first = list_with_join(&account, "$first", None, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(first["items"][0]["send"]["state"], "rotating_keys");
+            let offline = list_with_join(&account, "$first", None, 1, Some("members")).await;
+            assert_eq!(offline, Err(MATRIX_ERROR));
+            assert_eq!(enqueue("old").await.sender_join_for_send(), Some("$first"));
+            if method == "background" {
+                let page = list_with_join(&account, "$second", Some("observe:"), 1, None)
+                    .await
+                    .unwrap();
+                assert_eq!(page["next_cursor"], "observe:!a:test");
+                assert_eq!(page["items"][0]["send"]["state"], "rotating_keys");
+            } else {
+                let result = TEST_SERVER
+                    .scope(
+                        Box::new(|request| {
+                            let response = match request.url().path().rsplit('/').next().unwrap() {
+                                "admission" => list_admission("$second"),
+                                "messages" => json!({"start":"empty","chunk":[]}),
+                                "query" => {
+                                    return Err(matrix_transport::TransportError::Unavailable);
+                                }
+                                _ => panic!("unexpected passive request"),
+                            };
+                            Ok((StatusCode::OK, response))
+                        }),
+                        account.call(method, &room),
+                    )
+                    .await;
+                if method != "room.confirm_members" {
+                    result.unwrap();
+                }
+            }
+            let stale = enqueue("stale").await;
+            assert!(stale.retry_blocked(), "{method} rebound a stale submit");
+            let page = list_with_join(&account, "$second", None, 1, Some("members"))
+                .await
+                .unwrap();
+            assert_eq!(page["items"][0]["join_event_id"], "$second");
+            assert_eq!(page["items"][0]["send"]["state"], "syncing_members");
+            assert!(enqueue("after").await.sender_join_for_send().is_none());
+            let fresh = list_with_join(&account, "$second", None, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(fresh["items"][0]["send"]["state"], "rotating_keys");
+            let current = enqueue("fresh").await;
+            assert_eq!(current.sender_join_for_send(), Some("$second"));
+            for id in ["old", "stale", "after"] {
+                assert!(enqueue(id).await.sender_join_for_send().is_none());
+                let params = json!({"session_generation":1,"operation_id":id});
+                let retry = account.call("message.retry", &params).await.unwrap();
+                assert_eq!(retry["last_error"], "sender_join_expired");
+                assert_eq!(retry["txn_id"], id);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_never_commits_a_rejoin_hidden_by_a_later_error() {
+        let (account, _store, _root) = room_list_fixture().await;
+        list_with_join(&account, "$first", None, 1, None)
+            .await
+            .unwrap();
+        let page = list_with_join(&account, "$second", None, 2, Some("reject-second")).await;
+        let input = json!({"session_generation":1,"room_id":"!a:test","operation_id":"check",
+            "action":{"kind":"text","text":"check"}});
+        account.call("message.enqueue", &input).await.unwrap();
+        let queued = account.local.get(&account.scope(), "check").unwrap();
+        if let Ok(page) = page {
+            assert_eq!(page["items"][0]["join_event_id"], "$second");
+            assert_eq!(page["next_cursor"], "!a:test");
+        } else {
+            assert!(queued.retry_blocked());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_denial_survives_page_boundary_and_retry() {
+        use matrix_sdk::ruma::{
+            api::{IncomingResponseExt, client::sync::sync_events},
+            exports::http,
+        };
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+            let (account, store, _root) = room_list_fixture().await;
+            TEST_SERVER
+                .scope(
+                    Box::new(move |request| match request.url().path() {
+                        "/_evernet/matrix/v1/rooms/!a:test/admission" => Ok((status, json!({}))),
+                        "/_evernet/matrix/v1/rooms/!b:test/admission" => {
+                            Err(TransportError::Unavailable)
+                        }
+                        _ => panic!("unexpected page request"),
+                    }),
+                    async {
+                        let page = account
+                            .call("rooms.list", &json!({"session_generation":1,"limit":1}))
+                            .await
+                            .unwrap();
+                        assert_eq!(page["items"], json!([]));
+                        assert_eq!(page["next_cursor"], "denied:!a:test");
+                        let next = json!({"session_generation":1,"cursor":page["next_cursor"]});
+                        for _ in 0..2 {
+                            let result = account.call("rooms.list", &next).await;
+                            assert_eq!(result.err(), Some(ADMISSION_REQUIRED));
+                        }
+                    },
+                )
+                .await;
+            let sync = json!({"next_batch":"next","rooms":{"join":{"!c:test":{"state":{"events":[
+                {"type":"m.room.member","state_key":"@viewer:test","event_id":"$join",
+                 "sender":"@viewer:test","origin_server_ts":2,"content":{"membership":"join"}}
+            ]}}}}});
+            store
+                .test_base_client()
+                .receive_sync_response(
+                    sync_events::v3::Response::try_from_http_response(http::Response::new(
+                        serde_json::to_vec(&sync).unwrap().as_slice(),
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            TEST_SERVER
+                .scope(
+                    Box::new(|request| match request.url().path() {
+                        "/_evernet/matrix/v1/rooms/!b:test/admission" => {
+                            let mut left = list_admission("$join");
+                            left["room_id"] = json!("!b:test");
+                            left["joined"] = json!({});
+                            Ok((StatusCode::OK, left))
+                        }
+                        "/_evernet/matrix/v1/rooms/!c:test/admission" => {
+                            Err(TransportError::Unavailable)
+                        }
+                        _ => panic!("unexpected continuation"),
+                    }),
+                    async {
+                        let middle =
+                            json!({"session_generation":1,"cursor":"denied:!a:test","limit":1});
+                        let page = account.call("rooms.list", &middle).await.unwrap();
+                        assert_eq!(page["items"][0]["membership"], "left");
+                        assert_eq!(page["next_cursor"], "denied:!b:test");
+                        let last = json!({"session_generation":1,"cursor":page["next_cursor"]});
+                        let result = account.call("rooms.list", &last).await;
+                        assert_eq!(result.err(), Some(ADMISSION_REQUIRED));
+                    },
+                )
+                .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_rejoin_survives_interrupted_member_and_key_checks() {
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        for failure in ["joined_members", "query"] {
+            let (account, _store, _root) = room_list_fixture().await;
+            let room = matrix_sdk::ruma::room_id!("!a:test");
+            TEST_SERVER
+                .scope(
+                    Box::new(|_| Ok((StatusCode::OK, list_admission("$first")))),
+                    account.admission(room),
+                )
+                .await
+                .unwrap();
+            let enqueue = async |id: &str| {
+                let input = json!({
+                    "session_generation":1,"room_id":room,"operation_id":id,
+                    "action":{"kind":"text","text":id}
+                });
+                let queued = account.call("message.enqueue", &input).await.unwrap();
+                assert_eq!(queued["txn_id"], id);
+                account.local.get(&account.scope(), id).unwrap()
+            };
+            assert_eq!(enqueue("old").await.sender_join_for_send(), Some("$first"));
+            for _ in 0..2 {
+                let page = TEST_SERVER
+                    .scope(
+                        Box::new(move |request| {
+                            let state = list_admission("$second");
+                            match request.url().path().rsplit('/').next().unwrap() {
+                                "admission" => Ok((StatusCode::OK, state)),
+                                step if step == failure => Err(TransportError::Unavailable),
+                                "joined_members" => {
+                                    Ok((StatusCode::OK, json!({"joined":state["joined"]})))
+                                }
+                                "messages" => Err(TransportError::Unavailable),
+                                _ => panic!("unexpected rejoin request"),
+                            }
+                        }),
+                        account.call("rooms.list", &json!({"session_generation":1,"limit":1})),
+                    )
+                    .await
+                    .expect("lost the changed JOIN");
+                assert_eq!(page["items"][0]["join_event_id"], "$second");
+                assert_eq!(page["items"][0]["send"]["state"], "syncing_members");
+                assert_eq!(page["next_cursor"], "!a:test");
+                assert!(enqueue("old").await.sender_join_for_send().is_none());
+                assert_ne!(
+                    enqueue("stale").await.sender_join_for_send(),
+                    Some("$second")
+                );
+            }
+            TEST_SERVER
+                .scope(
+                    Box::new(|_| Ok((StatusCode::OK, list_admission("$second")))),
+                    account.admission(room),
+                )
+                .await
+                .unwrap();
+            assert!(enqueue("stale").await.sender_join_for_send().is_none());
+            assert_eq!(
+                enqueue("fresh").await.sender_join_for_send(),
+                Some("$second")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_waiting_for_offline_sender_preserves_prior_evidence() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let sending = line.contains("/rooms/!b:test/admission ");
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if sending {
+                    return stream;
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let (account, _store, _root) = room_list_at(&origin).await;
+        let first = list_with_join(&account, "$first", None, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 2);
+        let enqueue = async |room: &str, id: &str| {
+            let input = json!({"session_generation":1,"room_id":room,"operation_id":id,
+                "action":{"kind":"text","text":id}});
+            let queued = account.call("message.enqueue", &input).await.unwrap();
+            assert_eq!(queued["txn_id"], id);
+            account.local.get(&account.scope(), id).unwrap()
+        };
+        let old = enqueue("!b:test", "sending").await;
+        assert_eq!(old.sender_join_for_send(), Some("$first"));
+        let worker = tokio::spawn(account.clone().run());
+        let connection = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let scan = async |cursor: &str| {
+            let query = json!({"session_generation":1,"cursor":cursor});
+            account.call("rooms.list", &query).await
+        };
+        let (offline, denied, changed) = tokio::join!(
+            scan("!a:test"),
+            scan("denied:!a:test"),
+            list_with_join(&account, "$second", None, 2, Some("members")),
+        );
+        drop(connection);
+        worker.abort();
+        assert_eq!(offline.err(), Some(MATRIX_ERROR));
+        assert_eq!(denied.err(), Some(ADMISSION_REQUIRED));
+        let page = changed.unwrap();
+        assert_eq!(page["items"][0]["join_event_id"], "$second");
+        assert_eq!(page["items"][0]["send"]["state"], "syncing_members");
+        assert_eq!(page["next_cursor"], "!a:test");
+        assert!(enqueue("!a:test", "stale").await.retry_blocked());
+        let queued = enqueue("!b:test", "offline").await;
+        assert_eq!(queued.sender_join_for_send(), Some("$first"));
+        let retry = json!({"session_generation":1,"operation_id":"sending"});
+        assert_eq!(
+            account.call("message.retry", &retry).await.unwrap()["txn_id"],
+            "sending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_gateway_late_denial_body_never_counts_as_offline() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut statuses = ["403 Forbidden", "503 Unavailable"].into_iter();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let admission = line.contains("/admission ");
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("evernet-local"));
+                }
+                if !admission {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                let status = statuses.next().unwrap();
+                let body = br#"{"errcode":"M_FORBIDDEN"}"#;
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                tokio::time::sleep(ROOM_LIST_TIMEOUT + Duration::from_millis(150)).await;
+                let _ = stream.write_all(body).await;
+                if statuses.len() == 0 {
+                    break;
+                }
+            }
+        });
+        let (account, _store, _root) = room_list_at(&origin).await;
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let page = account
+                .call("rooms.list", &json!({"session_generation":1,"limit":1}))
+                .await;
+            results.push(page.err());
+        }
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(results, [Some(ADMISSION_REQUIRED); 2]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_gateway_distinguishes_bad_responses_and_member_timeout() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut responses = [
+                ("302 Found", "{}"),
+                ("200 OK", "oversize"),
+                ("200 OK", "truncated"),
+                (
+                    "503 Unavailable",
+                    r#"{"errcode":"M_UNKNOWN","error":false}"#,
+                ),
+                ("503 Unavailable", r#"{"error":null}"#),
+                (
+                    "503 Unavailable",
+                    r#"{"errcode":"M_UNKNOWN","error":"offline"}"#,
+                ),
+                ("200 OK", "admit"),
+            ]
+            .into_iter();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = if path.ends_with("/admission") {
+                    responses.next().unwrap()
+                } else if path.ends_with("/joined_members") {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    break;
+                } else {
+                    ("200 OK", "{}")
+                };
+                let body = match body {
+                    "admit" => list_admission("$join").to_string(),
+                    "oversize" => "x".repeat(32 * 1024 * 1024 + 1),
+                    _ => body.to_owned(),
+                };
+                let size = body.len() + usize::from(body == "truncated");
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    size
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+        });
+        let (account, _store, _root) = room_list_at(&origin).await;
+        let mut results = Vec::new();
+        for _ in 0..7 {
+            let page = account
+                .call("rooms.list", &json!({"session_generation":1,"limit":1}))
+                .await;
+            results.push(page.err());
+        }
+        server.abort();
+        assert_eq!(
+            results,
+            [
+                Some(ADMISSION_REQUIRED),
+                Some(ADMISSION_REQUIRED),
+                Some(ADMISSION_REQUIRED),
+                Some(ADMISSION_REQUIRED),
+                Some(ADMISSION_REQUIRED),
+                Some(MATRIX_ERROR),
+                Some(MATRIX_ERROR),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_classifies_only_the_original_admission_failure() {
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        let (account, _store, _root) = room_list_fixture().await;
+        let query = json!({"session_generation":1,"limit":1});
+        for (status, body, expected) in [
+            (StatusCode::UNAUTHORIZED, json!({}), ADMISSION_REQUIRED),
+            (
+                StatusCode::OK,
+                json!({"encrypted":false}),
+                ADMISSION_REQUIRED,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"errcode":"M_FORBIDDEN"}),
+                ADMISSION_REQUIRED,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"errcode":"M_UNKNOWN"}),
+                MATRIX_ERROR,
+            ),
+            (StatusCode::BAD_GATEWAY, json!({}), MATRIX_ERROR),
+            (StatusCode::GATEWAY_TIMEOUT, json!({}), MATRIX_ERROR),
+        ] {
+            let result = TEST_SERVER
+                .scope(
+                    Box::new(move |request| {
+                        assert_eq!(
+                            request.url().path(),
+                            "/_evernet/matrix/v1/rooms/!a:test/admission"
+                        );
+                        Ok((status, body.clone()))
+                    }),
+                    account.call("rooms.list", &query),
+                )
+                .await;
+            assert_eq!(result.unwrap_err(), expected, "{status}");
+        }
+        for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+            let page = TEST_SERVER
+                .scope(
+                    Box::new(move |_| Ok((status, json!({})))),
+                    account.call("rooms.list", &query),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page["items"], json!([]));
+            assert_eq!(page["next_cursor"], "denied:!a:test");
+        }
+        let oversized = TEST_SERVER
+            .scope(
+                Box::new(|_| Ok((StatusCode::OK, json!({"pad":"x".repeat(513 * 1024)})))),
+                account.call("rooms.list", &query),
+            )
+            .await;
+        assert_eq!(oversized.unwrap_err(), ADMISSION_REQUIRED);
+        let invalid = TEST_SERVER
+            .scope(
+                Box::new(|_| Err(TransportError::InvalidRequest)),
+                account.call("rooms.list", &query),
+            )
+            .await;
+        assert_eq!(invalid.unwrap_err(), ADMISSION_REQUIRED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_disconnect_does_not_reclassify_other_admission_checks() {
+        use matrix_transport::{TEST_SERVER, TransportError};
+
+        let (account, _store, _root) = room_list_fixture().await;
+        let disconnected = account
+            .call("rooms.list", &json!({"session_generation":1}))
+            .await;
+        assert_eq!(disconnected.err(), Some(MATRIX_ERROR));
+        TEST_SERVER
+            .scope(Box::new(|_| Err(TransportError::Unavailable)), async {
+                let members = account
+                    .call(
+                        "room.members",
+                        &json!({"session_generation":1,"room_id":"!a:test"}),
+                    )
+                    .await;
+                assert_eq!(members.unwrap_err(), ADMISSION_REQUIRED);
+                let page = account
+                    .call("rooms.list", &json!({"session_generation":1}))
+                    .await;
+                assert_eq!(page.unwrap_err(), MATRIX_ERROR);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_member_outage_and_denial_have_different_results() {
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        let (account, _store, _root) = room_list_fixture().await;
+        for failure in ["denied", "members", "keys", "departed"] {
+            let result = TEST_SERVER
+                .scope(
+                    Box::new(move |request| {
+                        let joined = json!({"@viewer:test":{"join_event_id":"$join"}});
+                        match request.url().path().rsplit('/').next().unwrap() {
+                            "admission" => {
+                                let mut state = json!({
+                                    "room_id":"!a:test","kind":"temporary_group","owner":"@viewer:test",
+                                    "generation":"1","encrypted":true,"history_visibility":"joined",
+                                    "frozen":false,"joined":joined,"invited":{},
+                                    "permissions":{"can_invite":false,"can_kick":false},
+                                });
+                                if failure == "departed" {
+                                    state["kind"] = json!("dm");
+                                    state["direct_invitee_mxid"] = json!("@peer:test");
+                                }
+                                Ok((StatusCode::OK, state))
+                            }
+                            "joined_members" if failure == "denied" => Ok((StatusCode::FORBIDDEN, json!({}))),
+                            "joined_members" if failure == "keys" => Ok((StatusCode::OK, json!({"joined":joined}))),
+                            "joined_members" | "query" => Ok((StatusCode::SERVICE_UNAVAILABLE, json!({"errcode":"M_UNKNOWN"}))),
+                            "messages" => Err(TransportError::Unavailable),
+                            _ => panic!("unexpected member check"),
+                        }
+                    }),
+                    account.call("rooms.list", &json!({"session_generation":1,"limit":1})),
+                )
+                .await;
+            if matches!(failure, "denied" | "departed") {
+                assert_eq!(
+                    result.unwrap()["items"][0]["send"]["state"],
+                    "syncing_members"
+                );
+            } else {
+                assert_eq!(result.err(), Some(MATRIX_ERROR), "{failure}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_list_retains_restrictions_before_a_later_outage() {
+        use matrix_transport::{TEST_SERVER, TransportError};
+        use reqwest::StatusCode;
+
+        let (account, _store, _root) = room_list_fixture().await;
+        let denied = TEST_SERVER
+            .scope(
+                Box::new(|request| match request.url().path() {
+                    "/_evernet/matrix/v1/rooms/!a:test/admission" => {
+                        Ok((StatusCode::FORBIDDEN, json!({})))
+                    }
+                    "/_evernet/matrix/v1/rooms/!b:test/admission" => {
+                        Err(TransportError::Unavailable)
+                    }
+                    _ => panic!("unexpected admission check"),
+                }),
+                account.call("rooms.list", &json!({"session_generation":1})),
+            )
+            .await;
+        assert_eq!(denied.unwrap_err(), ADMISSION_REQUIRED);
+        for joined in [false, true] {
+            TEST_SERVER
+                .scope(
+                    Box::new(move |request| match request.url().path() {
+                        "/_evernet/matrix/v1/rooms/!a:test/admission" => Ok((StatusCode::OK, json!({
+                            "room_id":"!a:test","kind":"temporary_group","owner":"@viewer:test",
+                            "generation":"2","encrypted":true,"history_visibility":"joined",
+                            "frozen":joined,"joined":if joined { json!({"@viewer:test":{"join_event_id":"$join"}}) } else { json!({}) },
+                            "invited":{},"permissions":{"can_invite":false,"can_kick":false},
+                        }))),
+                        "/_matrix/client/v3/rooms/!a:test/messages" |
+                        "/_evernet/matrix/v1/rooms/!b:test/admission" => Err(TransportError::Unavailable),
+                        _ => panic!("unexpected request during room scan"),
+                    }),
+                    async {
+                        let page = account.call("rooms.list", &json!({"session_generation":1})).await.unwrap();
+                        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+                        let first = &page["items"][0];
+                        assert_eq!(first["room_id"], "!a:test");
+                        if joined {
+                            assert_eq!(first["send"]["state"], "frozen");
+                            assert_eq!(first["unread"]["unread_count_is_lower_bound"], true);
+                        } else {
+                            assert_eq!(first["membership"], "left");
+                        }
+                        assert_eq!(page["next_cursor"], "!a:test");
+                        let next = account.call("rooms.list", &json!({
+                            "session_generation":1,"cursor":page["next_cursor"]
+                        })).await;
+                        assert_eq!(next.unwrap_err(), MATRIX_ERROR);
+                    },
+                )
+                .await;
         }
     }
 

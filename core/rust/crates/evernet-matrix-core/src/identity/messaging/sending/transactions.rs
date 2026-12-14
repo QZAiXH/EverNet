@@ -319,7 +319,10 @@ async fn direct_invite_owner_rechecks_original_before_replying_to_olm() {
                 let room_id = RoomId::parse(ROOM).unwrap();
                 let send_state = async || {
                     let state = bob.admission(&room_id).await.unwrap();
-                    without_invite(&server, bob.room_send_state(&state)).await["state"].clone()
+                    without_invite(&server, bob.room_send_state(&state))
+                        .await
+                        .unwrap()["state"]
+                        .clone()
                 };
                 assert_eq!(send_state().await, "pending_verification");
                 let confirmation = without_invite(&server, bob.call("room.confirm_members", &room))
@@ -369,6 +372,11 @@ async fn direct_invite_owner_rechecks_original_before_replying_to_olm() {
 
 #[tokio::test]
 async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_reception() {
+    use matrix_sdk::ruma::{
+        api::{IncomingResponseExt, client::sync::sync_events},
+        exports::http,
+    };
+
     let root = tempfile::tempdir().unwrap();
     let secrets = crate::secrets::MemorySecretStore::default();
     let alice = offline_messaging(ALICE, "ALICE").await;
@@ -432,10 +440,55 @@ async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_recep
                     .await
                     .unwrap();
                 assert_eq!(confirmation["pending_users"], json!([]));
+                let sync = json!({"next_batch":"dm","rooms":{"join":{ROOM:{"state":{"events":[
+                    {"type":"m.room.member","state_key":BOB,"sender":BOB,"event_id":"$join",
+                     "origin_server_ts":1,"content":{"membership":"join"}}
+                ]}}}}});
+                storage
+                    .test_base_client()
+                    .receive_sync_response(
+                        sync_events::v3::Response::try_from_http_response(http::Response::new(
+                            serde_json::to_vec(&sync).unwrap().as_slice(),
+                        ))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let page = bob
+                    .call("rooms.list", &json!({"session_generation":1}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    page["items"][0]["trust"],
+                    json!({"state":"verified","invite_event_id":"$invite","join_event_id":"$join"})
+                );
+                TEST_SERVER
+                    .scope(Box::new(|_| Err(TransportError::Unavailable)), async {
+                        let page = bob
+                            .call("rooms.list", &json!({"session_generation":1}))
+                            .await;
+                        assert_eq!(page, Err(MATRIX_ERROR));
+                        let mut input = queue_input("return");
+                        input["action"]["text"] = json!("message-return");
+                        let item = bob.call("message.enqueue", &input).await.unwrap();
+                        assert_eq!(item["txn_id"], "return");
+                        let queued = bob.local.get(&bob.scope(), "return").unwrap();
+                        assert_eq!(queued.sender_join_for_send(), Some("$join"));
+                    })
+                    .await;
                 drop(bob);
                 drop(storage.close().await.unwrap());
                 queue(&alice, "outbound").await.unwrap();
                 let (bob, _storage) = stored_messaging(root.path(), &secrets, BOB, "BOB").await;
+                let retried = bob
+                    .call(
+                        "message.retry",
+                        &json!({"session_generation":1,"operation_id":"return"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(retried["txn_id"], "return");
+                assert!(retried["last_error"].is_null());
                 receive_direct(&server, &bob, ALICE, false).await;
                 let inbound = bob.call("room.timeline", &room).await.unwrap();
                 assert_eq!(inbound["items"][0]["text"], "message-outbound");
@@ -554,6 +607,8 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
     let live = keys.clone();
     let writes = Arc::new(Mutex::new(Vec::new()));
     let sent = writes.clone();
+    let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outage = interrupt.clone();
     TEST_SERVER
         .scope(
             Box::new(move |request| {
@@ -561,6 +616,9 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
                 let result = match request.url().path().rsplit('/').next().unwrap() {
                     "query" => live.lock().unwrap().clone(),
                     "claim" => json!({"one_time_keys":{BOB:claim},"failures":{}}),
+                    "admission" if outage.swap(false, Ordering::SeqCst) => {
+                        return Err(TransportError::Unavailable);
+                    }
                     "admission" => state.clone(),
                     "joined_members" => json!({"joined":state["joined"]}),
                     "messages" => json!({"start":"empty","chunk":[]}),
@@ -584,6 +642,16 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
                         .unwrap();
                     assert_eq!(page["items"][0]["room_id"], ROOM);
                     page["items"][0]["send"].clone()
+                };
+                let interrupted_recheck = async || {
+                    let state = alice
+                        .admission(&RoomId::parse(ROOM).unwrap())
+                        .await
+                        .unwrap();
+                    interrupt.store(true, Ordering::SeqCst);
+                    let result = alice.room_send_state(&state).await;
+                    assert!(!interrupt.load(Ordering::SeqCst));
+                    result
                 };
                 let send = async |id: &str| {
                     let operation = alice
@@ -639,6 +707,7 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
                     listed().await,
                     json!({"state":"ready","send_generation":"2"})
                 );
+                assert_eq!(interrupted_recheck().await, Err(MATRIX_ERROR));
                 keys.lock().unwrap()["device_keys"][BOB] = json!({});
                 assert_eq!(
                     listed().await["pending_members"],
@@ -651,10 +720,137 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
                     listed().await["pending_members"],
                     json!([{"mxid":BOB,"reason":"key_changed"}])
                 );
+                assert_eq!(
+                    interrupted_recheck().await.unwrap()["pending_members"],
+                    json!([{"mxid":BOB,"reason":"key_changed"}])
+                );
                 assert_eq!(writes.lock().unwrap().len(), 4);
             },
         )
         .await;
+}
+
+#[tokio::test]
+async fn room_list_unread_denial_wins_over_backup_key_outage() {
+    use super::super::TIMELINE_UNPROVEN;
+    use crate::identity::tests::fixture_ciphertext;
+    use matrix_sdk::ruma::{
+        api::{IncomingResponseExt, client::sync::sync_events},
+        exports::http,
+        room_id,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let room = room_id!("!messages:example.test");
+    let root = tempfile::tempdir().unwrap();
+    let secrets = crate::secrets::MemorySecretStore::default();
+    let (alice, storage) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
+    let bob = offline_messaging(BOB, "BOB").await;
+    let mut keys = json!({"failures":{}});
+    add_contact_keys(&alice.olm, &mut keys).await;
+    let event = fixture_ciphertext(
+        &bob.olm,
+        "$backup",
+        json!({"msgtype":"m.text","body":"old"}),
+    )
+    .await;
+    let session = bob
+        .olm
+        .store()
+        .get_inbound_group_session(room, event["content"]["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    alice
+        .olm
+        .store()
+        .import_room_keys(vec![session.export().await], Some("1"), |_, _| {})
+        .await
+        .unwrap();
+    let member = json!({"type":"m.room.member","state_key":ALICE,"event_id":"$join",
+        "sender":ALICE,"origin_server_ts":1,"content":{"membership":"join"}});
+    let sync = json!({"next_batch":"rooms","rooms":{"join":{room.as_str():{
+        "state":{"events":[member]}
+    }}}});
+    storage
+        .test_base_client()
+        .receive_sync_response(
+            sync_events::v3::Response::try_from_http_response(http::Response::new(
+                serde_json::to_vec(&sync).unwrap().as_slice(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let admission = json!({
+        "room_id":room,"kind":"temporary_group","owner":ALICE,"generation":"1",
+        "encrypted":true,"history_visibility":"joined","frozen":false,
+        "joined":{ALICE:{"join_event_id":"$join"}},"invited":{},
+        "permissions":{"can_invite":false,"can_kick":false},
+    });
+    let state: Admission = serde_json::from_value(admission.clone()).unwrap();
+    let live = keys.clone();
+    let trusted = TEST_SERVER
+        .scope(
+            Box::new(move |_| Ok((StatusCode::OK, live.clone()))),
+            alice.room_trust(&state, false),
+        )
+        .await
+        .unwrap();
+    alice.rotations.lock().unwrap().insert(
+        room.to_owned(),
+        (state.generation.clone(), trusted.digest(&state).unwrap()),
+    );
+    let outage = StatusCode::SERVICE_UNAVAILABLE;
+    let denied = StatusCode::FORBIDDEN;
+    let hidden = json!({"type":"m.room.encrypted","event_id":"$hidden","sender":BOB});
+    let hidden_page = json!({"start":"next","chunk":[hidden]});
+    let empty_page = json!({"start":"next","chunk":[]});
+    let forbidden = json!({"errcode":"M_FORBIDDEN"});
+    for (key_status, page_status, page, expected) in [
+        (outage, outage, json!({}), MATRIX_ERROR),
+        (outage, denied, json!({}), ADMISSION_REQUIRED),
+        (denied, outage, json!({}), ADMISSION_REQUIRED),
+        (outage, outage, forbidden, ADMISSION_REQUIRED),
+        (outage, StatusCode::OK, json!({}), TIMELINE_UNPROVEN),
+        (outage, StatusCode::OK, hidden_page, ADMISSION_REQUIRED),
+        (outage, StatusCode::OK, empty_page, MATRIX_ERROR),
+    ] {
+        let admission = admission.clone();
+        let keys = keys.clone();
+        let event = event.clone();
+        let member = member.clone();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let observed = queries.clone();
+        let result = TEST_SERVER
+            .scope(
+                Box::new(move |request| {
+                    let response = match request.url().path().rsplit('/').next().unwrap() {
+                        "admission" => admission.clone(),
+                        "joined_members" => json!({"joined":admission["joined"]}),
+                        "query" if observed.fetch_add(1, Ordering::SeqCst) == 0 => keys.clone(),
+                        "query" => return Ok((key_status, json!({}))),
+                        "messages" if request.url().query().unwrap().contains("from=next") => {
+                            assert_eq!(observed.load(Ordering::SeqCst), 2);
+                            return Ok((page_status, page.clone()));
+                        }
+                        "messages" => json!({"start":"start","end":"next","chunk":[event]}),
+                        "$backup" => json!({"event":event,"state":[member]}),
+                        "$hidden" => return Ok((StatusCode::FORBIDDEN, json!({}))),
+                        _ => panic!("unexpected unread request"),
+                    };
+                    Ok((StatusCode::OK, response))
+                }),
+                alice.call("rooms.list", &json!({"session_generation":1})),
+            )
+            .await;
+        assert_eq!(queries.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            result.err(),
+            Some(expected),
+            "{key_status} then {page_status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1096,6 +1292,72 @@ async fn enqueue_text(sender: &Messaging, id: &str) -> Operation {
 }
 
 #[tokio::test]
+async fn gateway_member_and_device_transport_errors_are_not_denials() {
+    use super::super::tests::stored_messaging_at;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut size = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                let field = line.to_ascii_lowercase();
+                assert!(!field.starts_with("evernet-local"));
+                if let Some(length) = field.strip_prefix("content-length:") {
+                    size = length.trim().parse::<usize>().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; size]).await.unwrap();
+            if path.ends_with("/joined_members") || path.contains("/sendToDevice/") {
+                seen.push(path);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+        }
+        seen
+    });
+    let root = tempfile::tempdir().unwrap();
+    let secrets = crate::secrets::MemorySecretStore::default();
+    let (alice, _store) = stored_messaging_at(root.path(), &secrets, ALICE, "ALICE", &origin).await;
+    let state: Admission =
+        serde_json::from_value(queue_server(&alice).await.lock().unwrap().admission.clone())
+            .unwrap();
+    let requests = async || {
+        let members = alice.check_joined_members(&state).await;
+        let keys = alice
+            .send_to_device(&state, "share", &json!({"messages":{}}))
+            .await;
+        (members, keys)
+    };
+    assert_eq!(
+        requests().await,
+        (Err(ADMISSION_REQUIRED), Err(ADMISSION_REQUIRED))
+    );
+    let paths = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(paths[0].ends_with("/joined_members"));
+    assert!(paths[1].contains("/sendToDevice/m.room.encrypted/share"));
+    assert_eq!(requests().await, (Err(MATRIX_ERROR), Err(MATRIX_ERROR)));
+}
+
+#[tokio::test]
 async fn first_enqueue_after_space_binding_reconciles_interrupted_send_and_redaction() {
     let alice = offline_messaging(ALICE, "ALICE").await;
     let created = TEST_SERVER
@@ -1390,6 +1652,47 @@ async fn offline_queue_keeps_the_observed_join_across_restart_and_never_adopts_o
             },
         )
         .await;
+}
+
+#[tokio::test]
+async fn legacy_queue_mixed_joins_block_new_submits_only_in_the_affected_scope() {
+    use crate::local::{LocalStore, Scope};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("queue");
+    let scope = |mxid, device| Scope { mxid, device };
+    let alice = scope(ALICE, "ONE");
+    let other = scope(ALICE, "TWO");
+    let bob = scope(BOB, "ONE");
+    let action = Message::Text {
+        body: "fixture".into(),
+    };
+    let store = LocalStore::open(&path).unwrap();
+    for scope in [&alice, &other, &bob] {
+        store
+            .record_queue_membership(scope, ROOM, Some("$first"))
+            .unwrap();
+        store.enqueue(scope, "old", ROOM, &action).unwrap();
+    }
+    store
+        .record_queue_membership(&alice, ROOM, Some("$second"))
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("ALTER TABLE queue_memberships DROP COLUMN blocked", [])
+        .unwrap();
+    for id in ["new", "restarted"] {
+        let store = LocalStore::open(&path).unwrap();
+        let stale = store.enqueue(&alice, id, ROOM, &action).unwrap();
+        assert!(stale.retry_blocked());
+        assert!(store.get(&alice, "old").unwrap().retry_blocked());
+        for scope in [&other, &bob] {
+            let queued = store.enqueue(scope, id, ROOM, &action).unwrap();
+            assert_eq!(queued.sender_join_for_send(), Some("$first"));
+            assert_eq!(queued.txn_id, id);
+        }
+    }
 }
 
 #[tokio::test]

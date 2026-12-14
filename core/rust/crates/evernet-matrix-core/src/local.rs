@@ -215,8 +215,70 @@ impl LocalStore {
                         AND room_id = outgoing.room_id AND join_event_id <> outgoing.sender_join_event_id);",
             )?;
         }
+        let has_blocked: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_memberships') WHERE name = 'blocked')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_blocked {
+            transaction.execute_batch(
+                "ALTER TABLE queue_memberships ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+                 INSERT INTO queue_memberships (mxid, device, room_id, join_event_id, blocked)
+                 SELECT mxid, device, room_id, sender_join_event_id, 1 FROM outgoing
+                 WHERE sender_join_event_id IS NOT NULL AND state IN ('queued', 'in_flight')
+                 ON CONFLICT (mxid, device, room_id) DO UPDATE SET blocked = 1
+                 WHERE queue_memberships.join_event_id <> excluded.join_event_id;",
+            )?;
+        }
         transaction.commit()?;
         Ok(Self(Mutex::new(connection)))
+    }
+
+    pub fn observe_join(
+        &self,
+        scope: &Scope<'_>,
+        room_id: &str,
+        join: &str,
+    ) -> Result<bool, LocalError> {
+        let mut connection = self.0.lock().map_err(|_| LocalError::Storage)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = transaction
+            .query_row(
+                "SELECT join_event_id, blocked FROM queue_memberships
+                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?3",
+                params![scope.mxid, scope.device, room_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let Some((original, blocked)) = previous else {
+            return Ok(false);
+        };
+        if original != join {
+            transaction.execute(
+                "UPDATE queue_memberships SET blocked = 1
+                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?3 AND blocked = 0",
+                params![scope.mxid, scope.device, room_id],
+            )?;
+            Self::expire_previous_join(&transaction, scope, room_id, join)?;
+        }
+        transaction.commit()?;
+        Ok(blocked || original != join)
+    }
+
+    fn expire_previous_join(
+        connection: &Connection,
+        scope: &Scope<'_>,
+        room_id: &str,
+        join: &str,
+    ) -> Result<(), LocalError> {
+        connection.execute(
+            "UPDATE outgoing SET sender_join_changed = 1
+             WHERE mxid = ?1 AND device = ?2 AND room_id = ?3
+                AND state IN ('queued', 'in_flight') AND sender_join_changed = 0
+                AND sender_join_event_id <> ?4",
+            params![scope.mxid, scope.device, room_id, join],
+        )?;
+        Ok(())
     }
 
     pub fn record_queue_membership(
@@ -228,7 +290,8 @@ impl LocalStore {
         let mut connection = self.0.lock().map_err(|_| LocalError::Storage)?;
         let Some(join) = join_event_id else {
             connection.execute(
-                "DELETE FROM queue_memberships WHERE mxid = ?1 AND device = ?2 AND room_id = ?3",
+                "UPDATE queue_memberships SET blocked = 1
+                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?3",
                 params![scope.mxid, scope.device, room_id],
             )?;
             return Ok(());
@@ -237,36 +300,15 @@ impl LocalStore {
         let changed = transaction.execute(
             "INSERT INTO queue_memberships (mxid, device, room_id, join_event_id)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (mxid, device, room_id) DO UPDATE SET join_event_id = excluded.join_event_id
-             WHERE join_event_id <> excluded.join_event_id",
+             ON CONFLICT (mxid, device, room_id) DO UPDATE SET join_event_id = excluded.join_event_id, blocked = 0
+             WHERE join_event_id <> excluded.join_event_id OR blocked <> 0",
             params![scope.mxid, scope.device, room_id, join],
         )?;
         if changed != 0 {
-            transaction.execute(
-                "UPDATE outgoing SET sender_join_changed = 1
-                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?3
-                    AND state IN ('queued', 'in_flight') AND sender_join_changed = 0
-                    AND sender_join_event_id <> ?4",
-                params![scope.mxid, scope.device, room_id, join],
-            )?;
+            Self::expire_previous_join(&transaction, scope, room_id, join)?;
         }
         transaction.commit()?;
         Ok(())
-    }
-
-    pub fn needs_queue_membership(
-        &self,
-        scope: &Scope<'_>,
-        operation_id: &str,
-        room_id: &str,
-    ) -> Result<bool, LocalError> {
-        let connection = self.0.lock().map_err(|_| LocalError::Storage)?;
-        Ok(connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM outgoing WHERE mxid = ?1 AND device = ?2 AND operation_id = ?3)
-                AND NOT EXISTS(SELECT 1 FROM queue_memberships WHERE mxid = ?1 AND device = ?2 AND room_id = ?4)",
-            params![scope.mxid, scope.device, operation_id, room_id],
-            |row| row.get(0),
-        )?)
     }
 
     pub fn enqueue(
@@ -276,14 +318,35 @@ impl LocalStore {
         room_id: &str,
         payload: &Message,
     ) -> Result<Operation, LocalError> {
-        let payload = serde_json::to_string(payload).map_err(|_| LocalError::Storage)?;
-        let digest = sha256(payload.as_bytes()).ok_or(LocalError::Storage)?;
+        self.try_enqueue(scope, operation_id, room_id, payload, false)?
+            .ok_or(LocalError::Storage)
+    }
+
+    pub fn try_enqueue(
+        &self,
+        scope: &Scope<'_>,
+        operation_id: &str,
+        room_id: &str,
+        payload: &Message,
+        require_known: bool,
+    ) -> Result<Option<Operation>, LocalError> {
         let mut connection = self.0.lock().map_err(|_| LocalError::Storage)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if require_known && transaction.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM outgoing WHERE mxid = ?1 AND device = ?2 AND operation_id = ?3)
+                AND NOT EXISTS(SELECT 1 FROM queue_memberships WHERE mxid = ?1 AND device = ?2 AND room_id = ?4)",
+            params![scope.mxid, scope.device, operation_id, room_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let payload = serde_json::to_string(payload).map_err(|_| LocalError::Storage)?;
+        let digest = sha256(payload.as_bytes()).ok_or(LocalError::Storage)?;
         transaction.execute(
             "INSERT INTO outgoing (mxid, device, operation_id, txn_id, room_id, payload, digest, state, sender_join_event_id)
              VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'queued',
-                (SELECT join_event_id FROM queue_memberships WHERE mxid = ?1 AND device = ?2 AND room_id = ?4))
+                (SELECT join_event_id FROM queue_memberships
+                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?4 AND blocked = 0))
              ON CONFLICT (mxid, device, operation_id) DO NOTHING",
             params![scope.mxid, scope.device, operation_id, room_id, payload, digest.as_slice()],
         )?;
@@ -292,7 +355,7 @@ impl LocalStore {
             return Err(LocalError::Conflict);
         }
         transaction.commit()?;
-        Ok(operation)
+        Ok(Some(operation))
     }
 
     pub fn get(&self, scope: &Scope<'_>, operation_id: &str) -> Result<Operation, LocalError> {

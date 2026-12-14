@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 type S3Room struct {
@@ -84,9 +85,19 @@ type s3RoomCreation struct {
 }
 
 const s3DirectConfirmationPageSize = 8
+const s3ObservationStart = "observe:"
+
+var errS3MemberUnavailable = errors.New("room list member lookup unavailable")
+
+func s3RoomPosition(cursor string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(cursor, s3ObservationStart), "denied:")
+}
 
 func (session *s3Session) refreshDirectConfirmations(ctx context.Context, cursor string) (string, bool, error) {
 	limit := s3DirectConfirmationPageSize
+	if cursor == "" {
+		cursor = s3ObservationStart
+	}
 	if !acquireS3(ctx, session.serial) {
 		return cursor, false, ctx.Err()
 	}
@@ -95,12 +106,13 @@ func (session *s3Session) refreshDirectConfirmations(ctx context.Context, cursor
 	if err != nil {
 		return cursor, false, err
 	}
-	if page.NextCursor != nil && *page.NextCursor <= cursor {
+	position := s3RoomPosition(cursor)
+	if page.NextCursor != nil && s3RoomPosition(*page.NextCursor) <= position {
 		return cursor, false, ErrHelperProtocol
 	}
 	attempted := false
 	for _, room := range page.Items {
-		if !validS3MatrixID(room.RoomID, '!') || room.RoomID <= cursor {
+		if !validS3MatrixID(room.RoomID, '!') || room.RoomID <= position {
 			return cursor, attempted, ErrHelperProtocol
 		}
 		if room.Kind == "dm" && room.Membership == "joined" && validS3MatrixID(room.JoinEventID, '$') &&
@@ -115,10 +127,10 @@ func (session *s3Session) refreshDirectConfirmations(ctx context.Context, cursor
 				return cursor, attempted, err
 			}
 		}
-		cursor = room.RoomID
+		position = room.RoomID
 	}
 	if page.NextCursor != nil {
-		if *page.NextCursor < cursor {
+		if s3RoomPosition(*page.NextCursor) < position {
 			return cursor, attempted, ErrHelperProtocol
 		}
 		return *page.NextCursor, attempted, nil
@@ -133,12 +145,22 @@ func (core *S3Core) ListRooms(ctx context.Context, generation uint64, query S3Pa
 			return S3Page[S3Room]{}, err
 		}
 		page := S3Page[S3Room]{Items: make([]S3Room, 0, len(wire.Items)), NextCursor: wire.NextCursor}
+		interrupted, restricted := false, false
 		for _, item := range wire.Items {
 			room, err := session.projectRoom(ctx, item)
-			if err != nil {
+			switch {
+			case errors.Is(err, errS3MemberUnavailable):
+				interrupted = true
+			case err != nil:
 				return S3Page[S3Room]{}, err
+			case room.Membership != "joined", room.Trust != nil && room.Trust.State != "verified",
+				room.Send != nil && room.Send.State != "ready":
+				restricted = true
 			}
 			page.Items = append(page.Items, room)
+		}
+		if interrupted && !restricted {
+			return S3Page[S3Room]{}, errS3MemberUnavailable
 		}
 		return page, nil
 	})
@@ -167,10 +189,8 @@ func (session *s3Session) projectRoom(ctx context.Context, wire s3RoomWire) (S3R
 			return S3Room{}, ErrHelperProtocol
 		}
 		trust, err := session.directTrust(ctx, wire)
-		if err != nil {
-			return S3Room{}, err
-		}
 		room.Trust, room.Send, room.Permissions = &trust, nil, nil
+		return room, err
 	} else if (room.Kind != "space_room" && room.Kind != "temporary_group") ||
 		(room.Kind == "space_room" && (!validS3Segment(room.SpaceID) || !validS3Segment(room.BindingID))) ||
 		room.Send == nil || room.Permissions == nil || room.Send.SendGeneration != wire.SendGeneration {
@@ -192,12 +212,48 @@ func (session *s3Session) directTrust(ctx context.Context, wire s3RoomWire) (S3D
 	if wire.Membership == "left" {
 		return S3DirectTrust{State: "invalidated", Reason: "membership_changed"}, nil
 	}
-	if wire.Membership != "joined" {
+	if wire.Membership != "joined" || wire.Frozen || wire.Send == nil ||
+		wire.Send.State == "frozen" || wire.Send.SendGeneration != wire.SendGeneration {
+		return pending, nil
+	}
+	for _, member := range wire.Send.PendingMembers {
+		if member.MXID == wire.PeerMXID {
+			switch member.Reason {
+			case "key_changed":
+				return S3DirectTrust{State: "invalidated", Reason: "key_changed"}, nil
+			case "no_trusted_device":
+				return S3DirectTrust{State: "invalidated", Reason: "untrusted_devices"}, nil
+			}
+		}
+	}
+	verified := (wire.Send.State == "ready" || wire.Send.State == "rotating_keys") && len(wire.Send.PendingMembers) == 0
+	if trust := wire.Trust; trust != nil {
+		if !validS3MatrixID(trust.InviteEventID, '$') || trust.InviteEventID == wire.JoinEventID {
+			return pending, nil
+		}
+		if trust.State == "pending_join" && wire.InviteEventID == "" && !verified {
+			return S3DirectTrust{State: "pending_join", InviteEventID: trust.InviteEventID}, nil
+		}
+		if !validS3MatrixID(trust.JoinEventID, '$') || trust.JoinEventID == trust.InviteEventID ||
+			(wire.InviteEventID == "" && trust.JoinEventID == wire.JoinEventID) ||
+			(wire.InviteEventID != "" && (wire.InviteEventID != trust.InviteEventID || wire.JoinEventID != trust.JoinEventID)) {
+			return pending, nil
+		}
+		if trust.State == "pending_join_confirmation" || (trust.State == "verified" && verified) {
+			return S3DirectTrust{State: trust.State, InviteEventID: trust.InviteEventID, JoinEventID: trust.JoinEventID}, nil
+		}
 		return pending, nil
 	}
 	var members s3RoomMembersWire
 	if err := session.rpc(ctx, "room.members", map[string]any{"room_id": wire.RoomID}, &members); err != nil {
-		if ctx.Err() != nil || s3SessionInvalid(err) || errors.Is(err, errS3StaleReply) {
+		if s3SessionInvalid(err) || errors.Is(err, errS3StaleReply) {
+			return pending, err
+		}
+		var failure *HelperRPCError
+		if verified && (errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &failure) && failure.Code == -32001)) {
+			return pending, errS3MemberUnavailable
+		}
+		if ctx.Err() != nil {
 			return pending, err
 		}
 		return pending, nil
@@ -226,21 +282,11 @@ func (session *s3Session) directTrust(ctx context.Context, wire s3RoomWire) (S3D
 		anchor, join = peer.InviteEventID, peer.JoinEventID
 	}
 	if peer.Membership != "joined" || !validS3MatrixID(peer.JoinEventID, '$') ||
-		!validS3MatrixID(anchor, '$') || !validS3MatrixID(join, '$') || wire.Send == nil {
+		!validS3MatrixID(anchor, '$') || !validS3MatrixID(join, '$') {
 		return pending, nil
 	}
-	if wire.Send.State == "ready" || wire.Send.State == "rotating_keys" {
+	if verified {
 		return S3DirectTrust{State: "verified", InviteEventID: anchor, JoinEventID: join}, nil
-	}
-	for _, member := range wire.Send.PendingMembers {
-		if member.MXID == wire.PeerMXID {
-			switch member.Reason {
-			case "key_changed":
-				return S3DirectTrust{State: "invalidated", Reason: "key_changed"}, nil
-			case "no_trusted_device":
-				return S3DirectTrust{State: "invalidated", Reason: "untrusted_devices"}, nil
-			}
-		}
 	}
 	return S3DirectTrust{State: "pending_join_confirmation", InviteEventID: anchor, JoinEventID: join}, nil
 }
@@ -426,7 +472,7 @@ func (core *S3Core) AcceptRoomInvite(ctx context.Context, generation uint64, roo
 }
 
 func (session *s3Session) findRoom(ctx context.Context, roomID string) (s3RoomWire, error) {
-	var query S3PageRequest
+	query := S3PageRequest{Cursor: s3ObservationStart}
 	for range 64 {
 		page, err := s3Page[s3RoomWire](ctx, session, "rooms.list", "", query, 64)
 		if err != nil {
@@ -437,10 +483,10 @@ func (session *s3Session) findRoom(ctx context.Context, roomID string) (s3RoomWi
 				return room, nil
 			}
 		}
-		if page.NextCursor == nil || *page.NextCursor > roomID {
+		if page.NextCursor == nil || s3RoomPosition(*page.NextCursor) > roomID {
 			break
 		}
-		if *page.NextCursor <= query.Cursor {
+		if s3RoomPosition(*page.NextCursor) <= s3RoomPosition(query.Cursor) {
 			return s3RoomWire{}, ErrHelperProtocol
 		}
 		query.Cursor = *page.NextCursor
