@@ -165,11 +165,7 @@ func (core *S3Core) CreateSpaceRoom(ctx context.Context, generation uint64, spac
 		if err != nil {
 			return S3Room{}, err
 		}
-		if !acquireS3(ctx, session.serial) {
-			return S3Room{}, ctx.Err()
-		}
-		defer func() { <-session.serial }()
-		wire, err := session.findRoom(ctx, bound.MatrixRoomId)
+		wire, err := session.waitForBoundRoom(ctx, bound.MatrixRoomId)
 		if err != nil {
 			return S3Room{}, err
 		}
@@ -187,6 +183,25 @@ func (core *S3Core) CreateSpaceRoom(ctx context.Context, generation uint64, spac
 		delete(session.binding, spaceID)
 		return room, nil
 	})
+}
+
+func (session *s3Session) waitForBoundRoom(ctx context.Context, roomID string) (s3RoomWire, error) {
+	const maxRetries = 12
+	for retries := 0; ; retries++ {
+		if !acquireS3(ctx, session.serial) {
+			return s3RoomWire{}, ctx.Err()
+		}
+		wire, err := session.findRoom(ctx, roomID)
+		<-session.serial
+		if err != errS3NotFound || retries == maxRetries {
+			return wire, err
+		}
+		select {
+		case <-ctx.Done():
+			return s3RoomWire{}, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func (session *s3Session) bindCreatedSpaceRoom(ctx context.Context, spaceID, name string) (*v1.S3SpaceRoom, error) {
