@@ -41,7 +41,7 @@ type S3Version struct {
 type S3Result[Value any] struct {
 	S3Version
 	OK     bool   `json:"ok"`
-	Value  *Value `json:"value,omitempty"`
+	Value  *Value `json:"value,omitzero"`
 	Reason string `json:"reason,omitempty"`
 }
 

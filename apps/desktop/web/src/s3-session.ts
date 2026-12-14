@@ -7,6 +7,9 @@ export const s3PageSize = { limit: 12, max_bytes: 96 * 1024 }
 
 class Superseded extends Error {}
 class ForeignSession extends Superseded {}
+class ReplacedAccess extends Superseded {
+  constructor(readonly validate?: () => boolean) { super() }
+}
 
 export class MessagingError extends Error {
   constructor(readonly reason: S3Reason | 'stale_session', message?: string) {
@@ -321,34 +324,154 @@ function trackOperations(roomId: string, changed: () => void, redact: (eventId: 
 type RoomIndex = {
   items: S3Room[]
   revisions: Map<string, number>
-  pending: Set<string>
+  pending: Map<string, RoomInvite | undefined>
   denied: boolean
 }
 
 type ReadOptions<Value> = {
   resource?: string
+  isCurrent?: () => boolean
   acceptLate?: (response: S3Result<Value>, beforeRequest: boolean) => boolean
   onValue?: (value: Value, revision: number) => void
   onError?: (error: unknown) => void
 }
 
 type AccessList<Item> = {
-  get(key: string): readonly Item[] | undefined
+  get(key: string, validate?: (items: readonly Item[]) => boolean): readonly Item[] | undefined
   read(key: string, observe?: (items: readonly Item[], revision: number) => void): Promise<readonly Item[]>
 }
 
-function roomAuthorization(room: S3Room) {
-  return JSON.stringify([roomScope(room), room.kind, room.space_id, room.kind === 'dm'
-    ? [room.peer_mxid, room.trust] : [room.send, room.permissions.can_invite]])
+type AccessSnapshot<Item> = { revision: number; items?: readonly Item[] }
+type SpaceRoom = Extract<S3Room, { kind: 'space_room' }>
+type SpaceInvite = { owner: S3SpaceMember; recipient: S3SpaceMember }
+export type RoomInvite = { inviter: string; invitee: string; space?: SpaceInvite }
+
+function roomAuthorization(room: S3Room, invite?: RoomInvite) {
+  if (room.kind === 'dm') return JSON.stringify([roomScope(room), room.trust])
+  const { send } = room
+  const state = invite && room.permissions.can_invite && send.state === 'rotating_keys' && send.send_generation?.trim()
+    ? 'ready' : send.state
+  const details = send.state === 'pending_verification' ?
+    send.pending_members?.map(({ mxid, reason }) => JSON.stringify([mxid, reason])).sort() :
+    send.state === 'frozen' ? send.departure_ids?.slice().sort() : undefined
+  return JSON.stringify([roomScope(room), state, send.send_generation, details, room.permissions.can_invite])
 }
+
+function sameAccess(previous: readonly unknown[] | undefined, incoming: readonly unknown[]) {
+  return previous !== undefined && previous.length === incoming.length && JSON.stringify(previous) === JSON.stringify(incoming)
+}
+
+function matchesBinding(room: SpaceRoom, items: readonly S3SpaceRoom[]) {
+  const matching = items.filter((item) => item.matrix_room_id === room.room_id)
+  return matching.length === 1 && matching[0].binding_id === room.binding_id &&
+    matching[0].send_generation === room.send.send_generation && matching[0].frozen === false
+}
+
+function matchesInviteMembers(invite: SpaceInvite, items: readonly S3SpaceMember[]) {
+  return [invite.owner, invite.recipient].every((expected) => {
+    const matching = items.filter((item) => item.mxid === expected.mxid)
+    return matching.length === 1 && Boolean(expected.membership_id?.trim()) &&
+      matching[0].membership_id === expected.membership_id && matching[0].role === expected.role
+  })
+}
+
+function blocksInvite(room: SpaceRoom, invite: SpaceInvite, departure: S3SpaceDeparture) {
+  return departure.space_id === room.space_id && (
+    [invite.owner, invite.recipient].some((member) => departure.mxid === member.mxid && departure.membership_id === member.membership_id) ||
+    departure.rooms.some((target) => target.matrix_room_id === room.room_id &&
+      target.binding_id === room.binding_id && target.status === 'pending'))
+}
+
+function trackRoomMembers() {
+  const snapshots = new Map<string, { latest: number; confirmed?: { request: number; items: readonly S3RoomMember[] } }>()
+  function sameMembers(previous: readonly S3RoomMember[], incoming: readonly S3RoomMember[]) {
+    const saved = new Map(previous.map((member) => [member.mxid, member]))
+    return previous.length === incoming.length && incoming.every((member) => {
+      const known = saved.get(member.mxid)
+      return known?.membership === 'joined' && member.membership === 'joined' ?
+        known.join_event_id === member.join_event_id && known.can_remove === member.can_remove :
+        known?.membership === 'invited' && member.membership === 'invited' &&
+        known.invite_event_id === member.invite_event_id && known.can_revoke_invite === member.can_revoke_invite
+    })
+  }
+  return {
+    get(roomId: string) { return snapshots.get(roomId)?.confirmed?.items },
+    begin(roomId: string) {
+      const snapshot = snapshots.get(roomId) ?? { latest: 0 }
+      snapshots.set(roomId, snapshot)
+      const request = ++snapshot.latest
+      const current = () => snapshots.get(roomId) === snapshot && request === snapshot.latest
+      return {
+        restrict() { if (current()) snapshot.confirmed = undefined },
+        complete(items: readonly S3RoomMember[], invite?: RoomInvite) {
+          if (current()) {
+            snapshot.confirmed = { request, items }
+            return
+          }
+          const relevant = (members: readonly S3RoomMember[]) => invite ?
+            members.filter(({ mxid }) => mxid === invite.inviter || mxid === invite.invitee) : members
+          const validate = () => {
+            const newest = snapshot.confirmed
+            return snapshots.get(roomId) === snapshot && newest !== undefined && newest.request > request &&
+              sameMembers(relevant(newest.items), relevant(items))
+          }
+          if (snapshot.confirmed && snapshot.confirmed.request > request && !validate()) throw new Superseded()
+          throw new ReplacedAccess(validate)
+        },
+      }
+    },
+    clear() { snapshots.clear() },
+  }
+}
+
+type DirectTimeline = { scope: string; peer: string }
 
 function trackRooms(publish: (index: RoomIndex) => void) {
   let current: RoomIndex | undefined
   let unavailable = false
+  let confirmedConnection = -1
   const positions = new Map<string, number>()
   const directJoins = new Map<string, string>()
+  const accessReads = new Map<Promise<unknown>, string>()
+  let checking: {
+    room: S3Room
+    invite?: RoomInvite
+    first: number
+    latest: number
+    refresh?: Promise<unknown>
+    replaced?: boolean
+    coalesce?: 'polls' | 'busy'
+    draining?: Promise<void>
+    pending: Set<Promise<unknown>>
+    validations: (() => boolean)[]
+    failure?: { error: unknown }
+  } | undefined
   let confirmedRevision = -1
   let round = 0
+  function concerns(room: S3Room, key: string) {
+    return key === room.room_id || (room.kind === 'space_room' && (key === room.space_id || key === 'departures'))
+  }
+  function tracks(request: number) {
+    return checking !== undefined && checking.latest === round && request >= checking.first && request <= round
+  }
+  function pendingFor(index: RoomIndex, roomId: string, invite?: RoomInvite) {
+    return index.pending.has(roomId) && (!invite || index.pending.get(roomId) !== invite)
+  }
+  function waitFor(check: NonNullable<typeof checking>, read: Promise<unknown>) {
+    const pending = read.catch((error: unknown) => {
+      if (error instanceof ReplacedAccess) {
+        check.replaced = true
+        if (error.validate) check.validations.push(error.validate)
+        return
+      }
+      check.failure ??= { error }
+      throw error
+    })
+    check.pending.add(pending)
+    const done = () => { check.pending.delete(pending) }
+    void pending.then(done, done)
+    return pending
+  }
   function rememberDirectJoin(room: S3Room) {
     if (room.kind !== 'dm' || room.membership !== 'joined' || !('join_event_id' in room.trust)) return
     const scope = roomScope(room)
@@ -360,14 +483,97 @@ function trackRooms(publish: (index: RoomIndex) => void) {
   }
   return {
     begin() { return ++round },
+    tracks,
+    coalesceRefresh(key: string, spaceList: boolean, busy: boolean, force: boolean) {
+      if (!checking?.coalesce) return false
+      const related = spaceList ? concerns(checking.room, key) : key === 'rooms' || key === roomScope(checking.room)
+      return related && (checking.coalesce === 'polls' ? !force : busy)
+    },
+    resumeAfterInvite(key?: string) {
+      if (checking?.draining && (key === undefined || concerns(checking.room, key))) return checking.draining
+    },
+    observeRoomMembers(roomId: string, items: readonly S3RoomMember[]) {
+      const check = checking
+      if (!check?.invite || check.room.room_id !== roomId) return
+      const { inviter, invitee } = check.invite
+      const self = items.find((member) => member.mxid === inviter)
+      if (check.room.membership !== 'joined' || self?.membership !== 'joined' || self.join_event_id !== check.room.join_event_id) {
+        check.failure ??= { error: new MessagingError('REASON_FORBIDDEN') }
+      } else if (items.some((member) => member.mxid === invitee)) {
+        check.failure ??= { error: new MessagingError('REASON_NOT_FOUND', '所选成员已变更，请重新选择。') }
+      }
+      return check.invite
+    },
+    compareSpaceAccess<Item>(matches: (room: SpaceRoom, items: readonly Item[], revision: number, invite?: SpaceInvite) => boolean | undefined,
+      departures = false) {
+      return (key: string, previous: AccessSnapshot<Item> | undefined, incoming: readonly Item[], revision: number) => {
+        const check = checking
+        if (check?.room.kind !== 'space_room' || key !== (departures ? 'departures' : check.room.space_id)) return
+        const authorized = matches(check.room, incoming, revision, check.invite?.space)
+        if (authorized === undefined) return
+        if (!authorized) check.failure ??= { error: new MessagingError('REASON_FORBIDDEN') }
+        return authorized && previous?.items !== undefined && matches(check.room, previous.items, previous.revision, check.invite?.space) === true
+      }
+    },
+    async trackAccess<Value>(key: string, read: Promise<Value>) {
+      accessReads.set(read, key)
+      if (checking && concerns(checking.room, key)) waitFor(checking, read)
+      try { return await read } finally { accessReads.delete(read) }
+    },
+    beginCheck(room: S3Room, request: number, invite?: RoomInvite) {
+      const check: NonNullable<typeof checking> = { room, invite, first: request, latest: request, pending: new Set(), validations: [] }
+      let resume: (() => void) | undefined
+      checking = check
+      for (const [read, key] of accessReads) if (concerns(room, key)) waitFor(check, read)
+      return {
+        async waitForOverlap() {
+          check.replaced = false
+          await Promise.all(check.pending)
+          if ((invite || check.replaced) && check.pending.size) {
+            if (!check.replaced) check.coalesce = 'polls'
+            check.replaced = false
+            await Promise.all(check.pending)
+          }
+          if (!invite || checking !== check || check.failure) return
+          check.coalesce = 'busy'
+          if (check.replaced && check.pending.size) await Promise.all(check.pending)
+          check.draining = new Promise<void>((resolve) => { resume = resolve })
+          if (check.pending.size) await Promise.all(check.pending)
+        },
+        confirm() {
+          if (check.failure) throw check.failure.error
+          if (checking !== check || check.latest !== round || !check.validations.every((validate) => validate())) throw new Superseded()
+        },
+        finish() {
+          if (checking === check) checking = undefined
+          resume?.()
+        },
+      }
+    },
+    trackRefresh(request: number, scan: Promise<unknown>) {
+      if (!checking || checking.latest !== request - 1) return
+      checking.latest = request
+      if (checking.refresh && checking.pending.has(checking.refresh)) checking.replaced = true
+      checking.refresh = waitFor(checking, scan)
+    },
     chatScope(room: S3Room) {
       const scope = roomScope(room)
       return directJoins.get(scope) ?? scope
     },
-    matches(room: S3Room, online: boolean) {
+    get confirmedConnection() { return confirmedConnection },
+    directTimeline(roomId: string): DirectTimeline | undefined {
+      const position = positions.get(roomId)
+      if (!current || position === undefined || current.denied || current.pending.has(roomId)) return
+      const room = current.items[position]
+      if (room.kind !== 'dm' || room.membership !== 'joined' || room.trust.state !== 'verified' || !room.peer_mxid?.trim() ||
+        ![room.join_event_id, room.trust.invite_event_id, room.trust.join_event_id].every((event) => event?.startsWith('$') && event.length > 1)) return
+      const scope = directJoins.get(roomScope(room))
+      if (scope) return { scope, peer: room.peer_mxid }
+    },
+    matches(room: S3Room, online: boolean, invite?: RoomInvite) {
       const position = positions.get(room.room_id)
-      return Boolean(current && position !== undefined && !current.denied && !current.pending.has(room.room_id) &&
-        !(online && unavailable) && roomAuthorization(current.items[position]) === roomAuthorization(room))
+      return Boolean(current && position !== undefined && !current.denied && !pendingFor(current, room.room_id, invite) &&
+        !(online && unavailable) && roomAuthorization(current.items[position], invite) === roomAuthorization(room, invite))
     },
     unavailable(request: number) {
       if (request === round) unavailable = true
@@ -376,20 +582,25 @@ function trackRooms(publish: (index: RoomIndex) => void) {
       if (!current) return
       let updated = current
       for (const next of items) {
+        const invite = checking?.room.room_id === next.room_id ? checking.invite : undefined
+        if (checking && tracks(request) && next.room_id === checking.room.room_id &&
+          roomAuthorization(next, invite) !== roomAuthorization(checking.room, invite)) checking = undefined
         const position = positions.get(next.room_id)
         if (position === undefined || revision < (current.revisions.get(next.room_id) ?? -1)) continue
         const room = updated.items[position]
         if (roomAuthorization(next) === roomAuthorization(room)) continue
+        const rotationOnly = checking && invite && !pendingFor(updated, next.room_id, invite) &&
+          roomAuthorization(next, invite) === roomAuthorization(room, invite)
         if (updated === current) updated = { ...current, items: current.items.slice(),
-          pending: new Set(current.pending), revisions: new Map(current.revisions) }
-        updated.pending.add(next.room_id)
+          pending: new Map(current.pending), revisions: new Map(current.revisions) }
+        updated.pending.set(next.room_id, rotationOnly ? invite : undefined)
+        updated.revisions.set(next.room_id, revision)
         if (room.membership === 'left' || (next.membership === 'joined' && !sendBlock(next, true, false))) continue
         rememberDirectJoin(next)
-        updated.revisions.set(next.room_id, revision)
         updated.items[position] = next
       }
       if (updated === current) return
-      if (request !== round) round++
+      if (request !== round && (checking?.latest !== round || pendingFor(updated, checking.room.room_id, checking.invite))) round++
       update(updated)
     },
     acceptsDenial(revision: number) { return revision > confirmedRevision },
@@ -406,16 +617,31 @@ function trackRooms(publish: (index: RoomIndex) => void) {
       items.forEach((room, position) => positions.set(room.room_id, position))
       update({ ...current, items })
     },
-    complete(items: S3Room[], revisions: Map<string, number>, revision: number, online: boolean) {
+    complete(items: S3Room[], revisions: Map<string, number>, revision: number, online: boolean, publishIndex: boolean, connection: number) {
       if (current && !online) throw new Superseded()
+      if (checking && !revisions.has(checking.room.room_id)) checking = undefined
+      if (!publishIndex) return
       unavailable = false
+      if (online) confirmedConnection = connection
       confirmedRevision = revision
+      const pending: RoomIndex['pending'] = new Map()
+      if (current?.pending.size) {
+        for (const [position, room] of items.entries()) {
+          const previous = current.revisions.get(room.room_id)
+          const priorPosition = positions.get(room.room_id)
+          if (!current.pending.has(room.room_id) || priorPosition === undefined || previous === undefined ||
+            previous <= revisions.get(room.room_id)!) continue
+          items[position] = current.items[priorPosition]
+          revisions.set(room.room_id, previous)
+          pending.set(room.room_id, current.pending.get(room.room_id))
+        }
+      }
       positions.clear()
       items.forEach((room, position) => {
         rememberDirectJoin(room)
         positions.set(room.room_id, position)
       })
-      update({ items, revisions, pending: new Set(), denied: false })
+      update({ items, revisions, pending, denied: false })
     },
   }
 }
@@ -535,17 +761,33 @@ function trackGenerations<Item>(identify: (item: Item) => [string, string]) {
   }
 }
 
-function trackHistory(roomId: string, changed: () => void) {
+function trackHistory(roomId: string, changed: () => void, identity?: DirectTimeline) {
+  type FirstEvent = { scope: string; sender: string; timestamp: number; decryptedAt?: number }
+  const initial = new Map<S3MatrixEventId, FirstEvent>()
   const hidden = new Map<S3MatrixEventId, { kind: 'redacted' | 'undecryptable'; revision: number; recovery?: number }>()
   const readable = new Map<S3MatrixEventId, number>()
+  const cleared = new Set<S3MatrixEventId>()
   const senders = new Map<S3MatrixEventId, string>()
   const operations = trackOperations(roomId, changed, redact)
   let loadedScope: string | undefined
   let boundary: S3MatrixEventId | null = null
   let version = 0
+  let directVersion = 0
   let restoredAt = -1
+  let restoreRound = 0
+  let restoring = 0
+  function matches(item: S3TimelineItem, items: readonly S3TimelineItem[], direct: DirectTimeline | undefined, first?: FirstEvent) {
+    return direct && item.event_id?.startsWith('$') && item.event_id.length > 1 && item.sender_mxid === direct.peer &&
+      (!first || (first.scope === direct.scope && first.sender === item.sender_mxid && first.timestamp === item.timestamp_ms)) &&
+      items.filter((entry) => entry.event_id === item.event_id).length === 1
+  }
+  function rememberFirst(item: S3TimelineItem, items: readonly S3TimelineItem[], direct?: DirectTimeline, decryptedAt?: number) {
+    if (!direct || readable.has(item.event_id) || cleared.has(item.event_id) || !matches(item, items, direct)) return
+    initial.set(item.event_id, { scope: direct.scope, sender: item.sender_mxid, timestamp: item.timestamp_ms, decryptedAt })
+  }
   function redact(eventId: S3MatrixEventId, revision: number) {
     if (hidden.get(eventId)?.kind === 'redacted') return
+    initial.delete(eventId)
     readable.delete(eventId)
     hidden.set(eventId, { kind: 'redacted', revision })
     operations.targetRedacted(eventId)
@@ -553,8 +795,19 @@ function trackHistory(roomId: string, changed: () => void) {
   }
   return {
     operations,
+    get direct() { return identity },
+    get directVersion() { return directVersion },
+    syncDirect(next?: DirectTimeline) {
+      if (identity?.scope === next?.scope) return
+      identity = next
+      directVersion++
+      restoring = 0
+      initial.clear()
+      for (const item of hidden.values()) delete item.recovery
+    },
     get version() { return version },
     get boundary() { return boundary },
+    get liveRound() { return restoring ? undefined : restoreRound },
     hidden(eventId: S3MatrixEventId) { return hidden.has(eventId) },
     redacted(eventId: S3MatrixEventId) { return hidden.get(eventId)?.kind === 'redacted' },
     canTarget(scope: string, mxid: string, action: PendingOperation['action']) {
@@ -574,30 +827,56 @@ function trackHistory(roomId: string, changed: () => void) {
     failed(requestVersion: number, error: unknown) {
       if (version === requestVersion && !(error instanceof MessagingError && error.reason === 'REASON_UNAVAILABLE')) senders.clear()
     },
-    confirm(items: readonly S3TimelineItem[], revision: number, requestVersion: number) {
-      if (requestVersion !== version) return
+    confirm(items: readonly S3TimelineItem[], revision: number, requestVersion: number, access: 'current' | 'restricted' | 'stale',
+      direct: DirectTimeline | undefined, singlePage: boolean) {
+      if (access === 'stale' || requestVersion !== version) throw new Superseded()
+      if (access === 'restricted') {
+        if (items.some((item) => item.kind === 'message')) throw new Superseded()
+        return
+      }
       for (const item of items) {
         if (item.kind !== 'message') continue
         const previous = hidden.get(item.event_id)
-        if (previous) {
-          if (previous.kind === 'redacted' || previous.recovery === undefined || revision < previous.recovery) continue
-          hidden.delete(item.event_id)
+        if (previous?.kind === 'redacted') continue
+        if (!previous) rememberFirst(item, items, direct, revision)
+        else if (previous.recovery !== undefined) {
+          if (revision < previous.recovery) continue
+        } else {
+          const first = initial.get(item.event_id)
+          if (!singlePage || !first || !matches(item, items, direct, first) || revision <= previous.revision) continue
+          first.decryptedAt = revision
         }
+        if (previous) hidden.delete(item.event_id)
         readable.set(item.event_id, revision)
       }
     },
-    observe(items: readonly S3TimelineItem[], revision: number, mxid: string, beforeRequest = false) {
+    observe(items: readonly S3TimelineItem[], revision: number, mxid: string, direct?: DirectTimeline,
+      beforeRequest = false, seen?: Set<S3MatrixEventId>) {
       let updated = false
       for (const item of items) {
+        const repeated = seen?.has(item.event_id)
+        seen?.add(item.event_id)
         if (item.operation_id && item.sender_mxid === mxid) operations.echo(item.operation_id, item.event_id, revision)
         if (item.kind === 'redacted') {
           redact(item.event_id, revision)
           continue
         }
         const previous = hidden.get(item.event_id)
-        if (item.kind === 'message' || previous?.kind === 'redacted' ||
+        if (previous?.kind === 'redacted' ||
           (beforeRequest && revision < (readable.get(item.event_id) ?? -1)) ||
-          revision < restoredAt || revision < (previous?.revision ?? -1)) continue
+          revision < restoredAt) continue
+        const first = initial.get(item.event_id)
+        if (item.kind === 'message') {
+          if (first && (repeated || (direct && !matches(item, items, direct, first)))) initial.delete(item.event_id)
+          continue
+        }
+        if (first) {
+          const same = !repeated && matches(item, items, direct, first)
+          if (same && first.decryptedAt !== undefined && revision < first.decryptedAt) continue
+          if (!same || first.decryptedAt !== undefined) initial.delete(item.event_id)
+        }
+        if (previous && revision < previous.revision) continue
+        if (!previous && !repeated) rememberFirst(item, items, direct)
         readable.delete(item.event_id)
         hidden.set(item.event_id, { kind: item.kind, revision })
         if (previous?.kind !== item.kind) updated = true
@@ -621,14 +900,27 @@ function trackHistory(roomId: string, changed: () => void) {
       })
       return updated ? { ...page, items } : page
     },
-    clear(eventId: S3MatrixEventId | null, revision: number) {
+    clear(eventId: S3MatrixEventId | null, revision: number, direct: boolean) {
       boundary = eventId
       operations.clear(revision)
+      initial.clear()
+      if (direct) {
+        if (eventId !== null) cleared.add(eventId)
+        for (const id of readable.keys()) cleared.add(id)
+      }
       readable.clear()
       senders.clear()
       for (const item of hidden.values()) delete item.recovery
       version++
       changed()
+    },
+    beginRestore() {
+      const started = directVersion
+      initial.clear()
+      restoreRound++
+      restoring++
+      operations.beginRestore()
+      return () => { if (started === directVersion) restoring-- }
     },
     restore(revision: number, status: S3RecoveryResult['ciphertext_status']) {
       senders.clear()
@@ -658,13 +950,17 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   const drafts = new Map<string, string>()
   const clearing = new Set<string>()
   const histories = new Map<string, ReturnType<typeof trackHistory>>()
-  const roomMembers = new Map<string, readonly S3RoomMember[]>()
+  const roomMembers = trackRoomMembers()
   const memberships = trackGenerations<Pick<S3SpaceMember, 'mxid' | 'membership_id'>>((member) => [member.mxid, member.membership_id])
   const bindings = trackGenerations<S3SpaceRoom>((room) => [room.matrix_room_id, room.binding_id])
-  const rooms = trackRooms(publish)
+  const rooms = trackRooms((index) => {
+    for (const [roomId, history] of histories) history.syncDirect(rooms.directTimeline(roomId))
+    publish(index)
+  })
   const exits = trackDepartures(memberships.accepts, bindings.accepts, memberships.revoke, changed)
   async function receive<Value, Result>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
-    apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void) {
+    apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void,
+    isCurrent?: () => boolean) {
     if (!active || !isVerifiedSession()) throw new Superseded()
     const startedAt = revision
     try {
@@ -676,6 +972,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
         invalidate()
         throw new Superseded()
       }
+      if (isCurrent && !isCurrent()) throw new Superseded()
       if (!Number.isSafeInteger(response.revision) || response.revision < 0) throw new Superseded()
       const late = response.revision < revision
       revision = Math.max(revision, response.revision)
@@ -687,7 +984,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   function read<Value>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
-    { resource, acceptLate, onValue, onError }: ReadOptions<Value> = {}) {
+    { resource, isCurrent, acceptLate, onValue, onError }: ReadOptions<Value> = {}) {
     return receive(request, (response, late, beforeRequest) => {
       if (beforeRequest && !resource) throw new Superseded()
       const obsolete = resource ? beforeRequest || response.revision < (revisions.get(resource) ?? -1) : late
@@ -698,36 +995,43 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
       if (!response.ok) throw new MessagingError(response.reason)
       onValue?.(response.value, response.revision)
       return response
-    }, onError)
+    }, onError, isCurrent)
   }
 
   function accessList<Item>(load: (key: string) => Promise<S3Result<readonly Item[]>>,
     restrict: (previous: readonly Item[], incoming: readonly Item[]) => readonly Item[],
-    generations?: ReturnType<typeof trackGenerations<Item>>): AccessList<Item> {
-    const snapshots = new Map<string, { revision: number; items?: readonly Item[] }>()
+    generations?: ReturnType<typeof trackGenerations<Item>>,
+    sameScopedAuthorization?: (key: string, previous: AccessSnapshot<Item> | undefined, incoming: readonly Item[],
+      revision: number) => boolean | undefined): AccessList<Item> {
+    const snapshots = new Map<string, AccessSnapshot<Item>>()
     const requests = new Map<string, number>()
     const failed = new Set<string>()
     function activeItems(key: string, items: readonly Item[]) {
       return generations ? items.filter((item) => generations.active(key, item)) : items
     }
     return {
-      get(key: string) {
+      get(key: string, validate?: (items: readonly Item[]) => boolean) {
         if (failed.has(key)) return
         const items = snapshots.get(key)?.items
-        return items && activeItems(key, items)
+        if (items && (!validate || validate(items))) return activeItems(key, items)
       },
-      read(key, observe) {
+      async read(key, observe) {
+        const resume = rooms.resumeAfterInvite(key)
+        if (resume) await resume
         const request = (requests.get(key) ?? 0) + 1
         requests.set(key, request)
         const started = connection
-        return receive(() => load(key), (response, _late, beforeRequest) => {
+        const reading = receive(() => load(key), (response, _late, beforeRequest) => {
           const previous = snapshots.get(key)
           const latest = requests.get(key) === request
           const current = latest && !beforeRequest && online && started === connection
+          const scoped = response.ok ? sameScopedAuthorization?.(key, previous, response.value, response.revision) : undefined
+          const superseded = () => !beforeRequest && online && started === connection && response.ok &&
+            (scoped ?? sameAccess(previous?.items, response.value)) ? new ReplacedAccess() : new Superseded()
           if (previous && (response.revision < previous.revision ||
             ((!latest || beforeRequest) && response.revision === previous.revision))) {
             if (response.ok) observe?.(restrict(previous.items ?? [], response.value), response.revision)
-            throw new Superseded()
+            throw superseded()
           }
           if (!response.ok) {
             if (beforeRequest && response.reason === 'REASON_UNAVAILABLE') throw new Superseded()
@@ -745,16 +1049,22 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
           observe?.(items, response.revision)
           snapshots.set(key, { revision: response.revision, items: current || previous?.items ? items : undefined })
           changed()
-          if (!current) throw new Superseded()
+          if (!current) throw superseded()
           return activeItems(key, response.value)
         }, () => { if (requests.get(key) === request) failed.add(key) })
+        return rooms.trackAccess(key, reading)
       },
     }
   }
 
-  const members = accessList((space_id) => bridge.listSpaceMembers({ ...input, space_id }), restrictMembers, memberships)
-  const spaceRooms = accessList((space_id) => bridge.listSpaceRooms({ ...input, space_id }), restrictBindings, bindings)
-  const departures = accessList(() => bridge.listSpaceDepartures(input), pendingDepartures)
+  const members = accessList((space_id) => bridge.listSpaceMembers({ ...input, space_id }), restrictMembers, memberships,
+    rooms.compareSpaceAccess<S3SpaceMember>((_room, items, _revision, invite) => invite && matchesInviteMembers(invite, items)))
+  const spaceRooms = accessList((space_id) => bridge.listSpaceRooms({ ...input, space_id }), restrictBindings, bindings,
+    rooms.compareSpaceAccess(matchesBinding))
+  const departures = accessList(() => bridge.listSpaceDepartures(input), pendingDepartures,
+    undefined, rooms.compareSpaceAccess<S3SpaceDeparture>((room, items, revision, invite) =>
+      invite && !items.some((item) => blocksInvite(room, invite, item) &&
+        memberships.accepts(item.space_id, item.mxid, item.membership_id, revision)), true))
   function spaceAccess(room: Extract<S3Room, { kind: 'space_room' }>, mxid: string) {
     const { space_id, room_id, binding_id } = room
     const member = members.get(space_id)?.find((entry) => entry.mxid === mxid && entry.membership_id?.trim())
@@ -772,8 +1082,8 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     return { binding, authorized, frozen, membershipId: member?.membership_id, role: member?.role }
   }
 
-  function currentRoom(room: S3Room) {
-    return active && isVerifiedSession() && rooms.matches(room, online) && !clearing.has(room.room_id)
+  function currentRoom(room: S3Room, invite?: RoomInvite) {
+    return active && isVerifiedSession() && rooms.matches(room, online, invite) && !clearing.has(room.room_id)
   }
 
   return {
@@ -785,13 +1095,18 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
         throw new MessagingError('REASON_FORBIDDEN')
       }
     },
-    checkMembershipAction(room: S3Room, mxid: string, requiredRole?: S3SpaceMember['role']) {
-      if (!online || !currentRoom(room) || !hasMembershipEvent(room) || (room.kind !== 'dm' && room.send.state === 'frozen')) {
+    checkMembershipAction(room: S3Room, mxid: string, requiredRole?: S3SpaceMember['role'], invite?: RoomInvite) {
+      if (!online || !currentRoom(room, invite) || !hasMembershipEvent(room) || (room.kind !== 'dm' && room.send.state === 'frozen')) {
         throw new MessagingError('REASON_FORBIDDEN')
       }
       if (room.kind === 'space_room') {
         const access = spaceAccess(room, mxid)
         if (!access.authorized || access.frozen || (requiredRole && access.role !== requiredRole)) {
+          throw new MessagingError('REASON_FORBIDDEN')
+        }
+        const space = invite?.space
+        if (invite && (!space || !members.get(room.space_id, (items) => matchesInviteMembers(space, items)) ||
+          !spaceRooms.get(room.space_id, (items) => matchesBinding(room, items)))) {
           throw new MessagingError('REASON_FORBIDDEN')
         }
       }
@@ -807,7 +1122,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     history(roomId: string) {
       let history = histories.get(roomId)
       if (!history) {
-        history = trackHistory(roomId, changed)
+        history = trackHistory(roomId, changed, rooms.directTimeline(roomId))
         histories.set(roomId, history)
       }
       return history
@@ -851,7 +1166,7 @@ export function useMessagingSession(bridge: S3Bridge | undefined, generation: nu
     return () => session?.exit()
   }, [session])
   useLayoutEffect(() => { session?.setOnline(online) }, [session, online])
-  const query = useMessagingQuery(session, 'rooms', (current) => readRooms(current, true),
+  const query = useMessagingQuery(session, 'rooms', (current) => readRooms(current, 'refresh'),
     { retainOnError: true, readOnceOffline: true })
   return { session, stale, roomIndex: { ...query, value: query.value && rooms } }
 }
@@ -861,16 +1176,16 @@ export function useAccessList<Item>(session: MessagingSession | undefined, key: 
   const query = useMessagingQuery(session, key, async () => {
     await list!.read(key!, observe)
     return true
-  })
+  }, { spaceList: true })
   return { ...query, value: query.value && key !== undefined ? list?.get(key) : undefined }
 }
 
 export function useMessagingQuery<Value>(session: MessagingSession | undefined, key: string | undefined,
   load: (session: MessagingSession, progress: () => void) => Promise<Value>,
   { interval = 2000, retainOnError = false, retainOnUnavailable = false, local = false, readOnceOffline = false,
-    paused = false, pages = 1, sanitize }: {
+    paused = false, pages = 1, spaceList = false, sanitize }: {
     interval?: number; retainOnError?: boolean; retainOnUnavailable?: boolean; local?: boolean; readOnceOffline?: boolean
-    paused?: boolean; pages?: number; sanitize?: (value: Value) => Value
+    paused?: boolean; pages?: number; spaceList?: boolean; sanitize?: (value: Value) => Value
   } = {}) {
   const [result, setResult] = useState<{
     session: MessagingSession; key: string; value?: Value; error?: string; unavailable?: boolean; rechecking?: boolean
@@ -885,7 +1200,7 @@ export function useMessagingQuery<Value>(session: MessagingSession | undefined, 
     let order = 0
     let busy = false
     const refresh = async (force = false) => {
-      if (!active || (busy && !force)) return
+      if (!active || (busy && !force) || session.rooms.coalesceRefresh(key, spaceList, busy, force)) return
       busy = true
       const request = ++order
       try {
@@ -920,7 +1235,7 @@ export function useMessagingQuery<Value>(session: MessagingSession | undefined, 
       unsubscribe()
       clearInterval(timer)
     }
-  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages])
+  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages, spaceList])
   const refresh = useCallback(() => refreshRef.current?.(), [])
   const current = result?.session === session && result?.key === key ? result : undefined
   const value = current?.value !== undefined && sanitize ? sanitize(current.value) : current?.value
@@ -964,21 +1279,59 @@ export async function readMessagingPages<Item>(
   return { items, next_cursor: cursor }
 }
 
-export async function readRooms(session: MessagingSession, refresh = false) {
+export async function readRoomMembers(session: MessagingSession, roomId: string) {
+  const resume = session.rooms.resumeAfterInvite(roomId)
+  if (resume) await resume
+  return session.rooms.trackAccess(roomId, read())
+  async function read() {
+    const scan = session.roomMembers.begin(roomId)
+    const connection = session.connection
+    const members = new Set<string>()
+    try {
+      return await readMessagingPages(session, (input) => session.bridge.listRoomMembers({ ...input, room_id: roomId }), {
+        acceptLate(_response, beforeRequest) { return !beforeRequest },
+        onPage(items) {
+          if (!session.online || session.connection !== connection) throw new Superseded()
+          scan.restrict()
+          for (const member of items) {
+            if (members.has(member.mxid)) throw new MessagingError('REASON_INVALID_REQUEST')
+            members.add(member.mxid)
+          }
+        },
+        onComplete(items) { scan.complete(items, session.rooms.observeRoomMembers(roomId, items)) },
+      })
+    } catch (error) {
+      if (!(error instanceof ForeignSession)) scan.restrict()
+      throw error
+    }
+  }
+}
+
+export async function readRooms(session: MessagingSession, purpose?: 'refresh' | S3Room, invite?: RoomInvite,
+  submitInvite?: (items: readonly S3Room[]) => Promise<unknown>) {
   const { rooms } = session
+  const refresh = purpose === 'refresh'
+  const resume = refresh && rooms.resumeAfterInvite()
+  if (resume) await resume
   const request = rooms.begin()
   const connection = session.connection
   const revisions = new Map<string, number>()
-  return readMessagingPages(session, (input) => session.bridge.listRooms(input), {
-    resource: 'rooms',
-    acceptLate(response) {
+  const check = purpose && !refresh ? rooms.beginCheck(purpose, request, invite) : undefined
+  let late = false
+  const scan = readMessagingPages(session, (input) => session.bridge.listRooms(input), {
+    resource: check ? 'rooms-check' : 'rooms',
+    acceptLate(response, beforeRequest) {
       if (!response.ok) return response.reason !== 'REASON_UNAVAILABLE' && rooms.acceptsDenial(response.revision)
+      if (refresh && !beforeRequest && rooms.tracks(request)) {
+        late = true
+        return true
+      }
       rooms.observe(request, response.value.items, response.revision)
       return false
     },
     onPage(items, revision) {
       rooms.observe(request, items, revision)
-      if (!rooms.current(request)) throw new Superseded()
+      if (!rooms.current(request) && !rooms.tracks(request)) throw new Superseded()
       for (const item of items) {
         if (revisions.has(item.room_id)) throw new MessagingError('REASON_INVALID_REQUEST')
         revisions.set(item.room_id, revision)
@@ -986,17 +1339,29 @@ export async function readRooms(session: MessagingSession, refresh = false) {
     },
     onComplete(items, revision) {
       if (connection !== session.connection) {
-        if (refresh) rooms.restrictTo(revisions)
+        if (refresh && rooms.current(request)) rooms.restrictTo(revisions)
         throw new Superseded()
       }
-      if (refresh) rooms.complete(items, revisions, revision, session.online)
-      else rooms.restrictTo(revisions)
+      if (refresh) rooms.complete(items, revisions, revision, session.online, rooms.current(request) && !late, connection)
+      else if (rooms.current(request)) rooms.restrictTo(revisions)
     },
     onError(error) {
       if (error instanceof MessagingError && error.reason !== 'REASON_UNAVAILABLE') rooms.deny(request)
       else rooms.unavailable(request)
     },
   })
+  if (refresh) rooms.trackRefresh(request, scan)
+  if (!check) return scan
+  try {
+    const result = await scan
+    await check.waitForOverlap()
+    check.confirm()
+    if (connection !== session.connection) throw new Superseded()
+    if (submitInvite) return submitInvite(result.items).then(() => result)
+    return result
+  } finally {
+    check.finish()
+  }
 }
 
 export function roomScope(room: S3Room) {

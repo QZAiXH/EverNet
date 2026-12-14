@@ -34,7 +34,7 @@ type S3RoomSendState struct {
 	State          string            `json:"state"`
 	SendGeneration string            `json:"send_generation"`
 	PendingMembers []S3PendingMember `json:"pending_members,omitempty"`
-	DepartureIDs   *[]string         `json:"departure_ids,omitempty"`
+	DepartureIDs   *[]string         `json:"departure_ids,omitzero"`
 }
 
 type S3PendingMember struct {

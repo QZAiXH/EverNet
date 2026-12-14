@@ -1,17 +1,9 @@
 import { useRef, useState } from 'react'
 import type { S3DepartureResult, S3Room, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom } from '@evernet/shared-ts'
 import { useConfirmation, useMessagingAction } from './s3-controls'
-import { bindingKey, hasMembershipEvent, membershipKey, MessagingError, readMessagingPages, readRooms, roomScope, useAccessList, useMessagingQuery } from './s3-session'
+import { bindingKey, hasMembershipEvent, membershipKey, MessagingError, readRoomMembers, readRooms, roomScope, useAccessList, useMessagingQuery } from './s3-session'
 import type { MessagingSession, PendingDeparture } from './s3-session'
 import { Button, Field, submitOnEnter } from './ui'
-
-const readMembers = (session: MessagingSession, roomId: string) =>
-  readMessagingPages(session, (input) => session.bridge.listRoomMembers({ ...input, room_id: roomId }), {
-    resource: `room-members/${roomId}`,
-    onPage() { session.roomMembers.delete(roomId) },
-    onComplete(items) { session.roomMembers.set(roomId, items) },
-    onError() { session.roomMembers.delete(roomId) },
-  })
 
 type RecordDeparture = (result: S3DepartureResult, mxid: string, revision: number) => void
 
@@ -58,7 +50,7 @@ export function MembersPanel({ session, room, mxid, spaceId, spaceMembers, bindi
   const roomId = room?.room_id
   const joined = room?.membership === 'joined' && room.kind !== 'dm' && hasMembershipEvent(room)
   const members = useMessagingQuery(session, joined ? roomScope(room) : undefined,
-    (current) => readMembers(current, roomId!))
+    (current) => readRoomMembers(current, roomId!))
   const [invitee, setInvitee] = useState('')
   const heading = useRef<HTMLHeadingElement>(null)
   const action = useMessagingAction()
@@ -72,12 +64,16 @@ export function MembersPanel({ session, room, mxid, spaceId, spaceMembers, bindi
   const selectedMember = attached ? joinable?.find((member) => member.membership_id === invitee) : undefined
   const selected = attached ? selectedMember?.mxid : invitee.trim()
 
-  async function assertRoom(selected: S3Room) {
-    const latest = (await readRooms(session)).items.find((entry) => entry.room_id === selected.room_id)
+  function checkedRoom(selected: S3Room, items: readonly S3Room[]) {
+    const latest = items.find((entry) => entry.room_id === selected.room_id)
     if (!latest || roomScope(latest) !== roomScope(selected) || latest.kind === 'dm' || latest.send.state === 'frozen') {
       throw new MessagingError('REASON_NOT_FOUND', '群成员资格已变更，请重新选择。')
     }
     return latest
+  }
+
+  async function assertRoom(selected: S3Room) {
+    return checkedRoom(selected, (await readRooms(session, selected)).items)
   }
 
   function roomMemberAction(selected: S3Room, member: S3RoomMember, control: HTMLElement) {
@@ -88,7 +84,7 @@ export function MembersPanel({ session, room, mxid, spaceId, spaceMembers, bindi
       async submit() {
         try {
           await assertRoom(selected)
-          await readMembers(session, selected.room_id)
+          await readRoomMembers(session, selected.room_id)
           session.checkMembershipAction(selected, mxid, 'owner')
           const current = session.roomMembers.get(selected.room_id)?.find((item) => item.mxid === member.mxid)
           if (removing) {
@@ -131,7 +127,7 @@ export function MembersPanel({ session, room, mxid, spaceId, spaceMembers, bindi
           await assertRoom(selected)
           await session.bindings.read(id)
           await session.members.read(id)
-          await readMembers(session, selected.room_id)
+          await readRoomMembers(session, selected.room_id)
           session.checkMembershipAction(selected, mxid, 'owner')
           const joined = session.roomMembers.get(selected.room_id)
           if (selected.binding_id !== entry.binding_id ||
@@ -173,15 +169,25 @@ export function MembersPanel({ session, room, mxid, spaceId, spaceMembers, bindi
         if (!selected || selected === mxid) return
         void action.run(async () => {
           try {
-            const current = await assertRoom(room)
-            session.checkMembershipAction(room, mxid, 'owner')
-            if (!current.permissions.can_invite) throw new MessagingError('REASON_FORBIDDEN')
-            if (attached && (!session.members.get(room.space_id)?.some((member) =>
-              member.mxid === selected && member.membership_id === selectedMember?.membership_id) ||
-              !session.roomMembers.get(room.room_id)?.every((member) => member.mxid !== selected))) {
-              throw new MessagingError('REASON_NOT_FOUND', '所选成员已变更，请重新选择。')
-            }
-            await session.call((input) => bridge.inviteToRoom({ ...input, room_id: room.room_id, mxid: selected }))
+            const space = ownMembership && selectedMember ? { owner: ownMembership, recipient: selectedMember } : undefined
+            if (attached && !space) throw new MessagingError('REASON_FORBIDDEN')
+            const invite = { inviter: mxid, invitee: selected, space }
+            await readRooms(session, room, invite, (items) => {
+              const current = checkedRoom(room, items)
+              session.checkMembershipAction(room, mxid, 'owner', invite)
+              const currentMembers = session.roomMembers.get(room.room_id)
+              const self = currentMembers?.find((member) => member.mxid === mxid)
+              if (!current.permissions.can_invite || self?.membership !== 'joined' || self.join_event_id !== room.join_event_id ||
+                (attached && session.spaceAccess(room, mxid).membershipId !== ownMembership?.membership_id)) {
+                throw new MessagingError('REASON_FORBIDDEN')
+              }
+              if (currentMembers?.some((member) => member.mxid === selected) ||
+                (attached && !session.members.get(room.space_id)?.some((member) =>
+                  member.mxid === selected && member.membership_id === selectedMember?.membership_id))) {
+                throw new MessagingError('REASON_NOT_FOUND', '所选成员已变更，请重新选择。')
+              }
+              return session.call((input) => bridge.inviteToRoom({ ...input, room_id: room.room_id, mxid: selected }))
+            })
           } finally { session.refresh() }
         }, () => setInvitee(''))
       }}>

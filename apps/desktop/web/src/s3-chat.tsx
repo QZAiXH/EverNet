@@ -133,6 +133,55 @@ function mayAcceptInvite(room: S3Room, verifiedInvitation: boolean) {
       (room.trust.state === 'pending_verification' && (room.trust.local_verified || verifiedInvitation))))
 }
 
+function HistoryControls({ room, scopeKey, session, mxid, offline, clearing, clearHistory }: {
+  room: S3Room; scopeKey: string; session: MessagingSession; mxid: string; offline: boolean; clearing: boolean
+  clearHistory(control: HTMLElement, onCleared: () => void): void
+}) {
+  const roomId = room.room_id
+  const history = session.history(roomId)
+  const historyVersion = history.version
+  const direct = history.direct
+  const [recovery, setRecovery] = useState<S3RecoveryResult>()
+  const historyAction = useMessagingAction()
+  function authorized() {
+    return room.kind !== 'dm' || Boolean(direct && direct === history.direct && direct.scope === scopeKey && direct.peer !== mxid &&
+      historyVersion === history.version && session.online && session.rooms.confirmedConnection === session.connection &&
+      session.currentRoom(room))
+  }
+  const canRestore = !offline && !clearing && !historyAction.busy && authorized()
+  function restoreHistory(cursor?: string) {
+    if (!canRestore || !authorized()) return
+    void historyAction.run(async () => {
+      const finish = history.beginRestore()
+      try {
+        const { value: result, revision } = await session.read((input) => session.bridge.restoreRoomHistory({
+          ...input, ...s3PageSize, room_id: roomId, ...(cursor ? { cursor } : {}),
+        }), { resource: `restore/${roomId}`, isCurrent: room.kind === 'dm' ? () => direct === history.direct : undefined })
+        if (result.room_id !== roomId) throw new MessagingError('REASON_INVALID_REQUEST')
+        if (historyVersion !== history.version || session.clearing.has(roomId) || direct !== history.direct) return
+        history.restore(revision, result.ciphertext_status)
+        setRecovery(result)
+      } finally {
+        finish()
+      }
+    })
+  }
+  return <div className="s3-history" aria-label="本机历史">
+    <div className="s3-actions">
+      <Button disabled={clearing || historyAction.busy}
+        onClick={(event) => clearHistory(event.currentTarget, () => setRecovery(undefined))}>清理本机历史</Button>
+      <Button aria-disabled={!canRestore} onClick={() => restoreHistory()}>恢复本机历史</Button>
+      {recovery?.next_cursor && <Button aria-disabled={!canRestore}
+        onClick={() => restoreHistory(recovery.next_cursor!)}>继续恢复</Button>}
+    </div>
+    {recovery && <dl className="s3-recovery" aria-live="polite">
+      <dt>密钥状态</dt><dd>{keyRecoveryCopy[recovery.key_recovery] ?? '未确认密钥状态'}</dd>
+      <dt>密文状态</dt><dd>{ciphertextCopy[recovery.ciphertext_status]}</dd>
+    </dl>}
+    {historyAction.error && <p role="alert" className="field-error">{historyAction.error}</p>}
+  </div>
+}
+
 function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline, readVisible, onPrivateRead }: {
   room: S3Room; scopeKey: string; session: MessagingSession; mxid: string; blocked?: string; rotating: boolean; offline: boolean; readVisible: boolean
   onPrivateRead(receipt: PrivateReadReceipt): void
@@ -146,11 +195,9 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
   const [queueDraft, setQueueDraft] = useState(false)
   const composingQueued = rotating && queueDraft
   const [target, setTarget] = useState<{ kind: 'reply' | 'edit'; eventId: S3MatrixEventId }>()
-  const [recovery, setRecovery] = useState<S3RecoveryResult>()
   const [queueMessage, setQueueMessage] = useState('')
   const [clearing, setClearing] = useState(() => session.clearing.has(roomId))
   const [focused, setFocused] = useState(() => document.visibilityState === 'visible' && document.hasFocus())
-  const historyAction = useMessagingAction()
   const [operationError, setOperationError] = useState<{ id: string; message: string }>()
   const field = useRef<HTMLTextAreaElement>(null)
   const chat = useRef<HTMLDivElement>(null)
@@ -181,23 +228,39 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     return session.subscribe(release)
   }, [clearing, session, roomId, drafts, scopeKey, target])
   const timeline = useMessagingQuery<S3Page<S3TimelineItem>>(session, `${scopeKey}/${historyVersion}`,
-    (current, progress) => readMessagingPages(current, (input) => bridge.listTimeline({ ...input, room_id: roomId }), {
-      resource: `timeline/${roomId}`, pageCount: pages, boundary: (item) => item.event_id === history.boundary,
-      acceptLate(response, beforeRequest) {
-        if (response.ok) history.observe(response.value.items, response.revision, mxid, beforeRequest)
-        return false
-      },
-      onPage(items, revision) {
-        history.observe(items, revision, mxid)
-        progress()
-        history.confirm(items, revision, historyVersion)
-      },
-      onComplete(items) { history.loaded(scopeKey, historyVersion, items) },
-      onError(error) {
-        progress()
-        history.failed(historyVersion, error)
-      },
-    }),
+    (current, progress) => {
+      const connection = current.connection
+      const liveRound = history.liveRound
+      const direct = history.direct?.scope === scopeKey && history.direct.peer !== mxid ? history.direct : undefined
+      const authorizedAtStart = direct && current.online && current.currentRoom(room)
+      const seen = room.kind === 'dm' && pages > 1 ? new Set<S3MatrixEventId>() : undefined
+      const matchingDirect = () => direct && direct === history.direct && liveRound !== undefined && liveRound === history.liveRound &&
+        historyVersion === history.version ? direct : undefined
+      function pageAccess() {
+        if (room.kind !== 'dm') return 'current'
+        if (!current.online || connection !== current.connection) return 'stale'
+        return authorizedAtStart && direct === history.direct && current.rooms.confirmedConnection === connection &&
+          current.currentRoom(room) ? 'current' : 'restricted'
+      }
+      return readMessagingPages(current, (input) => bridge.listTimeline({ ...input, room_id: roomId }), {
+        resource: `timeline/${roomId}`, pageCount: pages, boundary: (item) => item.event_id === history.boundary,
+        acceptLate(response, beforeRequest) {
+          if (response.ok) history.observe(response.value.items, response.revision, mxid, matchingDirect(), beforeRequest, seen)
+          return false
+        },
+        onPage(items, revision) {
+          const scope = matchingDirect()
+          history.observe(items, revision, mxid, scope, false, seen)
+          progress()
+          history.confirm(items, revision, historyVersion, pageAccess(), scope, pages === 1)
+        },
+        onComplete(items) { history.loaded(scopeKey, historyVersion, items) },
+        onError(error) {
+          progress()
+          history.failed(historyVersion, error)
+        },
+      })
+    },
     { paused: clearing, pages, retainOnUnavailable: true, sanitize: history.sanitize })
   const queue = useMessagingQuery(session, `${scopeKey}/${historyVersion}`, (current) => operations.load(current, scopeKey), { local: true })
   const queueReady = operations.current(queue.value)
@@ -330,7 +393,7 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     }
   }
 
-  function clearHistory(control: HTMLElement) {
+  function clearHistory(control: HTMLElement, onCleared: () => void) {
     confirmation.set({ title: '清理本机历史', label: '确认清理', control,
       description: '清理本机的聊天记录。之后可以主动尝试恢复仍有权读取的消息。',
       async submit() {
@@ -341,8 +404,8 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
           const { value: result, revision } = await session.read((input) => bridge.clearRoomHistory({ ...input, room_id: roomId }),
             { acceptLate: (response) => response.ok && response.value.room_id === roomId && session.clearing.has(roomId) })
           if (result.room_id !== roomId) throw new MessagingError('REASON_INVALID_REQUEST')
-          history.clear(result.boundary_event_id, revision)
-          setRecovery(undefined)
+          history.clear(result.boundary_event_id, revision, room.kind === 'dm')
+          onCleared()
           setTarget(undefined)
           setDraft('')
           drafts.delete(scopeKey)
@@ -356,37 +419,11 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     })
   }
 
-  const canRestore = !offline && !clearing && !historyAction.busy
-  function restoreHistory(cursor?: string) {
-    if (!canRestore) return
-    void historyAction.run(async () => {
-      operations.beginRestore()
-      const { value: result, revision } = await session.read((input) => bridge.restoreRoomHistory({
-        ...input, ...s3PageSize, room_id: roomId, ...(cursor ? { cursor } : {}),
-      }), { resource: `restore/${roomId}` })
-      if (result.room_id !== roomId) throw new MessagingError('REASON_INVALID_REQUEST')
-      if (historyVersion !== history.version || session.clearing.has(roomId)) return
-      history.restore(revision, result.ciphertext_status)
-      setRecovery(result)
-    })
-  }
-
   const noSubmit = Boolean((blocked && !composingQueued) || clearing)
   const unique = Array.from(messages.values()).reverse()
   return <>
-    <div className="s3-history" aria-label="本机历史">
-      <div className="s3-actions">
-        <Button disabled={clearing || historyAction.busy} onClick={(event) => clearHistory(event.currentTarget)}>清理本机历史</Button>
-        <Button aria-disabled={!canRestore} onClick={() => restoreHistory()}>恢复本机历史</Button>
-        {recovery?.next_cursor && <Button aria-disabled={!canRestore}
-          onClick={() => restoreHistory(recovery.next_cursor!)}>继续恢复</Button>}
-      </div>
-      {recovery && <dl className="s3-recovery" aria-live="polite">
-        <dt>密钥状态</dt><dd>{keyRecoveryCopy[recovery.key_recovery] ?? '未确认密钥状态'}</dd>
-        <dt>密文状态</dt><dd>{ciphertextCopy[recovery.ciphertext_status]}</dd>
-      </dl>}
-      {historyAction.error && <p role="alert" className="field-error">{historyAction.error}</p>}
-    </div>
+    <HistoryControls key={`history-${history.directVersion}`} room={room} scopeKey={scopeKey} session={session} mxid={mxid}
+      offline={offline} clearing={clearing} clearHistory={clearHistory} />
     <div className="s3-messages" ref={chat} tabIndex={-1} aria-label="会话时间线">
       {timeline.error && <div role="alert">{timeline.error} <Button disabled={offline || clearing} onClick={timeline.refresh}>重试读取消息</Button></div>}
       {timeline.value?.next_cursor && <Button disabled={offline || clearing} onClick={() => setPages((count) => count + 1)}>加载较早消息</Button>}
