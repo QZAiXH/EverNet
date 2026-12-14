@@ -442,34 +442,55 @@ impl Messaging {
         self.room_trust(state, true).await
     }
 
+    async fn direct_invite_roots<'a>(
+        &self,
+        state: &'a Admission,
+    ) -> Result<Option<(&'a str, &'a str)>, RpcError> {
+        let RoomKind::Dm {
+            direct_invitee_mxid,
+        } = &state.kind
+        else {
+            return Ok(None);
+        };
+        let owner = state.joined.get(&state.owner).ok_or(ADMISSION_REQUIRED)?;
+        let member = state
+            .joined
+            .get(direct_invitee_mxid)
+            .ok_or(ADMISSION_REQUIRED)?;
+        let invite_id = member
+            .invite_event_id
+            .as_deref()
+            .ok_or(ADMISSION_REQUIRED)?;
+        let roots = member.invite_roots.as_ref().ok_or(ADMISSION_REQUIRED)?;
+        if state.joined.len() != 2
+            || owner.join_event_id == member.join_event_id
+            || owner.join_event_id == invite_id
+            || member.join_event_id == invite_id
+        {
+            return Err(ADMISSION_REQUIRED);
+        }
+        if self.olm.user_id() == direct_invitee_mxid {
+            return Ok(Some((&roots.invitee, &roots.inviter)));
+        }
+        if self.olm.user_id() != &state.owner {
+            return Err(ADMISSION_REQUIRED);
+        }
+        let invite = self.recovery_event(&state.room_id, invite_id).await?;
+        if invite["type"] != "m.room.member"
+            || invite["state_key"] != direct_invitee_mxid.as_str()
+            || invite["sender"] != state.owner.as_str()
+            || invite["content"]["membership"] != "invite"
+            || invite.pointer("/unsigned/redacted_because").is_some()
+        {
+            return Err(ADMISSION_REQUIRED);
+        }
+        Ok(Some((&roots.inviter, &roots.invitee)))
+    }
+
     async fn room_trust(&self, state: &Admission, sending: bool) -> Result<TrustedRoom, RpcError> {
         let own_id = self.olm.user_id();
         let own_member = state.joined.get(own_id).ok_or(ADMISSION_REQUIRED)?;
-        if let RoomKind::Dm {
-            direct_invitee_mxid,
-        } = &state.kind
-        {
-            let member = state
-                .joined
-                .get(direct_invitee_mxid)
-                .ok_or(ADMISSION_REQUIRED)?;
-            let invite_id = member
-                .invite_event_id
-                .as_deref()
-                .ok_or(ADMISSION_REQUIRED)?;
-            if state.joined.len() != 2 || member.invite_roots.is_none() {
-                return Err(ADMISSION_REQUIRED);
-            }
-            let invite = self.recovery_event(&state.room_id, invite_id).await?;
-            if invite["type"] != "m.room.member"
-                || invite["state_key"] != direct_invitee_mxid.as_str()
-                || invite["sender"] != state.owner.as_str()
-                || invite["content"]["membership"] != "invite"
-                || invite.pointer("/unsigned/redacted_because").is_some()
-            {
-                return Err(ADMISSION_REQUIRED);
-            }
-        }
+        let direct_roots = self.direct_invite_roots(state).await?;
         let mut listed = if sending {
             None
         } else {
@@ -502,26 +523,12 @@ impl Messaging {
                     continue;
                 }
             };
-            if let RoomKind::Dm {
-                direct_invitee_mxid,
-            } = &state.kind
-            {
-                let roots = state
-                    .joined
-                    .get(direct_invitee_mxid)
-                    .and_then(|member| member.invite_roots.as_ref())
-                    .ok_or(ADMISSION_REQUIRED)?;
-                let (inviter, invitee) = if own_id == &state.owner {
-                    (&own.fingerprint, &peer.fingerprint)
-                } else {
-                    (&peer.fingerprint, &own.fingerprint)
-                };
-                if inviter != &roots.inviter || invitee != &roots.invitee {
-                    return Err(TRUST_REQUIRED);
-                }
-            } else {
+            let Some((own_root, peer_root)) = direct_roots else {
                 accounts.insert(user.clone(), peer);
                 continue;
+            };
+            if own.fingerprint != own_root || peer.fingerprint != peer_root {
+                return Err(TRUST_REQUIRED);
             }
             let proof = Proof {
                 room_id: state.room_id.clone(),
@@ -579,11 +586,16 @@ impl Messaging {
     async fn reply_to_proof(&self, received: ReceivedProof) -> Result<(), RpcError> {
         let proof = received.proof;
         let state = self.admission(&proof.room_id).await?;
-        if !matches!(state.kind, RoomKind::Dm { .. })
-            || state.generation != proof.generation
+        if state.generation != proof.generation
             || state.joined.get(&proof.sender) != Some(&proof.sender_membership)
             || state.joined.get(&proof.recipient) != Some(&proof.recipient_membership)
         {
+            return Ok(());
+        }
+        let Some((own_root, peer_root)) = self.direct_invite_roots(&state).await? else {
+            return Ok(());
+        };
+        if proof.recipient_fingerprint != own_root || proof.sender_fingerprint != peer_root {
             return Ok(());
         }
         let own = self.own_peer().await?;

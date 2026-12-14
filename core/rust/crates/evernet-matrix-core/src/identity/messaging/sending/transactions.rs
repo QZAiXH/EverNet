@@ -270,22 +270,110 @@ async fn receive_direct(
     }
 }
 
+async fn direct_server(alice: &Messaging, bob: &Messaging) -> Arc<Mutex<DirectServer>> {
+    let mut keys = json!({"failures":{}});
+    let alice_claim = add_contact_keys(&alice.olm, &mut keys).await;
+    let bob_claim = add_contact_keys(&bob.olm, &mut keys).await;
+    Arc::new(Mutex::new(DirectServer {
+        keys,
+        claims: json!({ALICE:alice_claim,BOB:bob_claim}),
+        state: Value::Null,
+        deliveries: Vec::new(),
+        events: Vec::new(),
+    }))
+}
+
+async fn without_invite<T>(server: &Arc<Mutex<DirectServer>>, task: impl Future<Output = T>) -> T {
+    let handler = server.clone();
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| {
+                if request.url().path().ends_with("/event/$invite") {
+                    return Ok((StatusCode::NOT_FOUND, json!({"errcode":"M_NOT_FOUND"})));
+                }
+                handler.lock().unwrap().respond(request)
+            }),
+            task,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn direct_invite_owner_rechecks_original_before_replying_to_olm() {
+    let alice = offline_messaging(ALICE, "ALICE").await;
+    let bob = offline_messaging(BOB, "BOB").await;
+    let server = direct_server(&alice, &bob).await;
+    let handler = server.clone();
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| handler.lock().unwrap().respond(request)),
+            async {
+                verify_direct_contact(&server, &alice, &bob).await;
+                verify_direct_contact(&server, &bob, &alice).await;
+                let create = json!({"session_generation":1,"direct_user":BOB});
+                let invitation = alice.call("room.create", &create).await.unwrap();
+                let accept = json!({"session_generation":1,"room_id":ROOM,
+                    "invite_event_id":invitation["invite_event_id"]});
+                bob.call("room.accept", &accept).await.unwrap();
+                let room = json!({"session_generation":1,"room_id":ROOM});
+                let room_id = RoomId::parse(ROOM).unwrap();
+                let send_state = async || {
+                    let state = bob.admission(&room_id).await.unwrap();
+                    without_invite(&server, bob.room_send_state(&state)).await["state"].clone()
+                };
+                assert_eq!(send_state().await, "pending_verification");
+                let confirmation = without_invite(&server, bob.call("room.confirm_members", &room))
+                    .await
+                    .unwrap();
+                assert_eq!(confirmation["pending_users"], json!([ALICE]));
+                receive_direct(&server, &alice, BOB, true).await;
+                let (_, proof) = alice
+                    .local
+                    .next_proof_reply(&alice.scope(), 0)
+                    .unwrap()
+                    .unwrap();
+                let reply = async || {
+                    alice
+                        .reply_to_proof(serde_json::from_value(proof.clone()).unwrap())
+                        .await
+                };
+                assert_eq!(
+                    without_invite(&server, reply()).await,
+                    Err(ADMISSION_REQUIRED)
+                );
+                assert!(server.lock().unwrap().deliveries.is_empty());
+                reply().await.unwrap();
+                receive_direct(&server, &bob, ALICE, true).await;
+                let confirmed = without_invite(&server, bob.call("room.confirm_members", &room))
+                    .await
+                    .unwrap();
+                assert_eq!(confirmed["pending_users"], json!([]));
+                assert_eq!(send_state().await, "rotating_keys");
+                let original = server.lock().unwrap().state["joined"][BOB].clone();
+                for (field, value, expected) in [
+                    ("invite_event_id", Value::Null, "syncing_members"),
+                    ("invite_roots", Value::Null, "syncing_members"),
+                    ("invite_event_id", json!("$join"), "syncing_members"),
+                    ("invite_event_id", json!("$new"), "pending_verification"),
+                    ("join_event_id", json!("$rejoined"), "pending_verification"),
+                ] {
+                    server.lock().unwrap().state["joined"][BOB][field] = value;
+                    assert_eq!(send_state().await, expected, "{field}");
+                    server.lock().unwrap().state["joined"][BOB] = original.clone();
+                }
+                assert!(server.lock().unwrap().deliveries.is_empty());
+            },
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_reception() {
     let root = tempfile::tempdir().unwrap();
     let secrets = crate::secrets::MemorySecretStore::default();
     let alice = offline_messaging(ALICE, "ALICE").await;
     let (bob, storage) = stored_messaging(root.path(), &secrets, BOB, "BOB").await;
-    let mut keys = json!({"failures":{}});
-    let alice_claim = add_contact_keys(&alice.olm, &mut keys).await;
-    let bob_claim = add_contact_keys(&bob.olm, &mut keys).await;
-    let server = Arc::new(Mutex::new(DirectServer {
-        keys,
-        claims: json!({ALICE:alice_claim,BOB:bob_claim}),
-        state: Value::Null,
-        deliveries: Vec::new(),
-        events: Vec::new(),
-    }));
+    let server = direct_server(&alice, &bob).await;
     let handler = server.clone();
     TEST_SERVER
         .scope(
@@ -336,6 +424,14 @@ async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_recep
                     let confirmation = account.call("room.confirm_members", &room).await.unwrap();
                     assert_eq!(confirmation["pending_users"], json!([]));
                 }
+                assert_eq!(
+                    without_invite(&server, alice.call("room.confirm_members", &room)).await,
+                    Err(ADMISSION_REQUIRED)
+                );
+                let confirmation = without_invite(&server, bob.call("room.confirm_members", &room))
+                    .await
+                    .unwrap();
+                assert_eq!(confirmation["pending_users"], json!([]));
                 drop(bob);
                 drop(storage.close().await.unwrap());
                 queue(&alice, "outbound").await.unwrap();
@@ -343,7 +439,9 @@ async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_recep
                 receive_direct(&server, &bob, ALICE, false).await;
                 let inbound = bob.call("room.timeline", &room).await.unwrap();
                 assert_eq!(inbound["items"][0]["text"], "message-outbound");
-                queue(&bob, "return").await.unwrap();
+                without_invite(&server, queue(&bob, "return"))
+                    .await
+                    .unwrap();
                 receive_direct(&server, &alice, BOB, false).await;
                 let reply = alice.call("room.timeline", &room).await.unwrap();
                 assert_eq!(reply["items"][0]["text"], "message-return");
