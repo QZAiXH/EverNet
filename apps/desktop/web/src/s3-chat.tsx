@@ -254,8 +254,11 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
       setDraft(drafts.get(scopeKey) ?? '')
     } else if (target?.kind === 'edit' && timeline.value && !activeTarget) setDraft('')
   }, [target, timeline.value, activeTarget, targetHidden, drafts, scopeKey])
+  function invalidRequest(entry: PendingOperation) {
+    return entry.state === 'failed' && entry.reason === 'REASON_INVALID_REQUEST'
+  }
   function checkOnly(entry: PendingOperation) {
-    return entry.scope !== scopeKey || operations.awaitingOrigin(entry) ||
+    return entry.scope !== scopeKey || operations.awaitingOrigin(entry) || invalidRequest(entry) ||
       (entry.action.kind !== 'text' && history.redacted(entry.action.target_event_id))
   }
   function visibleEntry(entry: PendingOperation) {
@@ -408,10 +411,12 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
           timeline.value?.next_cursor !== null
         return <li key={entry.operation_id} className="s3-actions">
           <span role="status" className={failed ? 'field-error' : ''}>{failed && <CircleAlert size={15} aria-hidden />}
-            {entry.scope !== scopeKey ? '上次加入时的操作仍未确认，可核对或取消。' : restricted ? '操作仍未确认，可核对或取消。' :
+            {invalidRequest(entry) ? '原发送请求已失效，可核对或取消。' :
+              entry.scope !== scopeKey ? '上次加入时的操作仍未确认，可核对或取消。' : restricted ? '操作仍未确认，可核对或取消。' :
               failed ? `${actionLabel[entry.action.kind]}发送未确认` : entry.state === 'sending' ? `${actionLabel[entry.action.kind]}发送中…` : '正在核对发送状态…'}
           </span>
-          {restricted && <Button disabled={locked || !queueReady} onClick={queue.refresh}>核对发送状态</Button>}
+          {(restricted || entry.state === 'reconciling') &&
+            <Button disabled={locked || !queueReady} onClick={queue.refresh}>核对发送状态</Button>}
           {failed && entry.state === 'failed' && entry.reason && <span>{messagingError(new MessagingError(entry.reason))}</span>}
           {failed && !canRetry && <span>{unloaded ? '请先加载目标消息，再重试。' : '目标消息已不可用。'}</span>}
           {failed && (canRetry || unloaded) &&

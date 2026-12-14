@@ -1456,6 +1456,210 @@ async fn legacy_queue_migrates_without_rebinding_and_preserves_reconciliation_an
 }
 
 #[tokio::test]
+async fn queue_projection_sees_rejoin_before_the_worker_rechecks_a_failed_send() {
+    let alice = offline_messaging(ALICE, "ALICE").await;
+    let server = queue_server(&alice).await;
+    let handler = server.clone();
+    let room = RoomId::parse(ROOM).unwrap();
+    let query = json!({"session_generation":1,"room_id":ROOM});
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| handler.lock().unwrap().respond(request)),
+            async {
+                alice.admission(&room).await.unwrap();
+                enqueue_text(&alice, "queued").await;
+                alice
+                    .local
+                    .send_problem(&alice.scope(), "queued", "admission_required", None)
+                    .unwrap();
+                server.lock().unwrap().admission["generation"] = json!("rotated");
+                alice.admission(&room).await.unwrap();
+                let page = alice.call("message.list", &query).await.unwrap();
+                assert_eq!(page["items"][0]["last_error"], "admission_required");
+                alice
+                    .local
+                    .send_problem(
+                        &alice.scope(),
+                        "queued",
+                        "verification_required",
+                        Some(&[BOB]),
+                    )
+                    .unwrap();
+                let page = alice.call("message.list", &query).await.unwrap();
+                assert_eq!(page["items"][0]["last_error"], "verification_required");
+                assert_eq!(page["items"][0]["pending_members"], json!([BOB]));
+                {
+                    let mut state = server.lock().unwrap();
+                    state.admission["generation"] = json!("second");
+                    state.admission["joined"][ALICE]["join_event_id"] = json!("$second");
+                }
+                alice.admission(&room).await.unwrap();
+                let page = alice.call("message.list", &query).await.unwrap();
+                assert_eq!(page["items"][0]["last_error"], "sender_join_expired");
+                assert_eq!(page["items"][0]["pending_members"], json!([]));
+                assert!(server.lock().unwrap().attempts.is_empty());
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn queue_projection_keeps_confirmed_join_expiry_after_admission_is_cleared() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets = crate::secrets::MemorySecretStore::default();
+    let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
+    let server = queue_server(&alice).await;
+    let handler = server.clone();
+    let room = RoomId::parse(ROOM).unwrap();
+    let query = json!({"session_generation":1,"room_id":ROOM});
+    let params = json!({"session_generation":1,"operation_id":"queued"});
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| handler.lock().unwrap().respond(request)),
+            async {
+                alice.admission(&room).await.unwrap();
+                enqueue_text(&alice, "queued").await;
+                alice
+                    .local
+                    .send_problem(
+                        &alice.scope(),
+                        "queued",
+                        "verification_required",
+                        Some(&[BOB]),
+                    )
+                    .unwrap();
+                let prepared = enqueue_text(&alice, "prepared").await;
+                assert_eq!(alice.send_operation(prepared).await, Err(MATRIX_ERROR));
+                {
+                    let mut state = server.lock().unwrap();
+                    state.admission["generation"] = json!("second");
+                    state.admission["joined"][ALICE]["join_event_id"] = json!("$second");
+                    state.unresolved = true;
+                }
+                for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+                    alice.admission(&room).await.unwrap();
+                    let page = alice.call("message.list", &query).await.unwrap();
+                    assert_eq!(page["items"][0]["last_error"], "sender_join_expired");
+                    TEST_SERVER
+                        .scope(
+                            Box::new(move |request| {
+                                assert!(request.url().path().ends_with("/admission"));
+                                Ok((status, json!({})))
+                            }),
+                            async {
+                                assert!(alice.lookup_room_state(&room).await.unwrap().is_none());
+                                for method in ["message.status", "message.retry"] {
+                                    let item = alice.call(method, &params).await.unwrap();
+                                    assert_eq!(item["last_error"], "sender_join_expired");
+                                    assert_eq!(item["pending_members"], json!([]));
+                                }
+                            },
+                        )
+                        .await;
+                }
+                drop(alice);
+                drop(store.close().await.unwrap());
+                let (alice, _store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
+                let page = alice.call("message.list", &query).await.unwrap();
+                assert_eq!(page["items"][0]["last_error"], "sender_join_expired");
+                assert_eq!(page["items"][1]["state"], "reconciling");
+                assert_ne!(page["items"][1]["last_error"], "sender_join_expired");
+                let load = |id| alice.local.get(&alice.scope(), id).unwrap();
+                let queued = load("queued");
+                TEST_SERVER
+                    .scope(
+                        Box::new(|_| panic!("an expired queued operation made a request")),
+                        async {
+                            assert_eq!(alice.send_operation(queued).await, Err(ADMISSION_REQUIRED));
+                            let item = alice.call("message.cancel", &params).await.unwrap();
+                            assert_eq!(item["state"], "cancelled");
+                        },
+                    )
+                    .await;
+                assert_eq!(
+                    alice.send_operation(load("prepared")).await,
+                    Err(OPERATION_CONFLICT)
+                );
+                assert!(load("prepared").prepared.is_some());
+                server.lock().unwrap().unresolved = false;
+                TEST_SERVER
+                    .scope(
+                        Box::new(move |request| {
+                            assert!(request.url().path().contains("/transactions/"));
+                            server.lock().unwrap().respond(request)
+                        }),
+                        async {
+                            assert_eq!(
+                                alice.send_operation(load("prepared")).await,
+                                Err(ADMISSION_REQUIRED)
+                            );
+                            assert!(load("prepared").sender_join_expired());
+                        },
+                    )
+                    .await;
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn queue_projection_blocks_legacy_failures_beyond_the_first_worker_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets = crate::secrets::MemorySecretStore::default();
+    let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
+    let server = queue_server(&alice).await;
+    let handler = server.clone();
+    let room = RoomId::parse(ROOM).unwrap();
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| handler.lock().unwrap().respond(request)),
+            async {
+                alice.admission(&room).await.unwrap();
+                for id in ["first", "second", "third", "fourth", "fifth"] {
+                    enqueue_text(&alice, id).await;
+                    alice
+                        .local
+                        .send_problem(&alice.scope(), id, "verification_required", Some(&[BOB]))
+                        .unwrap();
+                }
+                let path = store
+                    .profile()
+                    .store_directory()
+                    .join("evernet-local.sqlite3");
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute_batch(
+                        "ALTER TABLE outgoing DROP COLUMN sender_join_event_id;
+                         DROP TABLE queue_memberships;",
+                    )
+                    .unwrap();
+                drop(alice);
+                drop(store.close().await.unwrap());
+                let (alice, _store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
+                let query = json!({"session_generation":1,"room_id":ROOM});
+                let params = json!({"session_generation":1,"operation_id":"fifth"});
+                let page = alice.call("message.list", &query).await.unwrap();
+                let last = &page["items"][4];
+                assert_eq!(last["operation_id"], "fifth");
+                assert_eq!(last["state"], "sending");
+                assert_eq!(last["last_error"], "sender_join_expired");
+                assert_eq!(last["pending_members"], json!([]));
+                assert_eq!(alice.local.pending(&alice.scope(), 0).unwrap().len(), 4);
+                alice.admission(&room).await.unwrap();
+                for method in ["message.status", "message.retry"] {
+                    let item = alice.call(method, &params).await.unwrap();
+                    assert_eq!(item["last_error"], "sender_join_expired");
+                    assert_eq!(item["pending_members"], json!([]));
+                }
+                let cancelled = alice.call("message.cancel", &params).await.unwrap();
+                assert_eq!(cancelled["state"], "cancelled");
+                assert!(server.lock().unwrap().attempts.is_empty());
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let secrets = crate::secrets::MemorySecretStore::default();
@@ -1529,6 +1733,11 @@ async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
                 );
                 assert_eq!(load("prepared").state, SendState::InFlight);
                 assert!(load("prepared").prepared.is_some());
+                let query = json!({"session_generation":1,"room_id":ROOM});
+                let page = alice.call("message.list", &query).await.unwrap();
+                assert_eq!(page["items"][0]["state"], "sent");
+                assert_eq!(page["items"][1]["state"], "reconciling");
+                assert_ne!(page["items"][1]["last_error"], "sender_join_expired");
                 assert!(
                     alice
                         .local
@@ -1579,7 +1788,15 @@ async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
                 let (alice, _store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
                 let load = |id: &str| alice.local.get(&alice.scope(), id).unwrap();
                 assert!(alice.local.pending(&alice.scope(), 0).unwrap().is_empty());
-                for id in ["prepared", "queued", "edit"] {
+                let page = alice.call("message.list", &query).await.unwrap();
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(items.len(), 4);
+                assert_eq!(items[0]["state"], "sent");
+                for (item, id) in items[1..].iter().zip(["prepared", "queued", "edit"]) {
+                    assert_eq!(item["operation_id"], id);
+                    assert_eq!(item["state"], "sending");
+                    assert_eq!(item["last_error"], "sender_join_expired");
+                    assert!(item.get("sender_join_event_id").is_none());
                     assert_eq!(load(id).sender_join_event_id.as_deref(), Some("$first"));
                     TEST_SERVER
                         .scope(
@@ -1587,7 +1804,9 @@ async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
                             async {
                                 for method in ["message.status", "message.retry"] {
                                     let result = alice.call(method, &param(id)).await.unwrap();
-                                    assert_eq!(result["last_error"], "admission_required");
+                                    assert_eq!(result["last_error"], "sender_join_expired");
+                                    assert_eq!(result["operation_id"], id);
+                                    assert!(result["event_id"].is_null());
                                 }
                                 assert_eq!(
                                     alice.send_operation(load(id)).await,

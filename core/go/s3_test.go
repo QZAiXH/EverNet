@@ -207,6 +207,33 @@ func s3TestReply(result any, value any) error {
 	return json.Unmarshal(data, result)
 }
 
+func TestS3QueueProjectionDistinguishesExpiredSenderJoin(t *testing.T) {
+	body := "original"
+	for _, test := range []struct {
+		state, lastError, wantState, wantReason string
+	}{
+		{"sending", "sender_join_expired", "failed", "REASON_INVALID_REQUEST"},
+		{"sending", "admission_required", "failed", "REASON_FORBIDDEN"},
+		{"sending", "verification_required", "failed", "REASON_FORBIDDEN"},
+		{"sending", "send_failed", "failed", "REASON_UNAVAILABLE"},
+		{"reconciling", "reconciliation_pending", "reconciling", ""},
+		{"cancelled", "", "cancelled", ""},
+	} {
+		t.Run(test.state+"/"+test.lastError, func(t *testing.T) {
+			operation := s3OperationWire{
+				OperationID: "op", TransactionID: "op", RoomID: "!test:matrix",
+				State: test.state, LastError: test.lastError,
+				Action: &S3ChatAction{Kind: "edit", TargetEventID: "$original", Text: &body},
+			}
+			got, err := operation.project()
+			if err != nil || got == nil || got.State != test.wantState || got.Reason != test.wantReason ||
+				got.OperationID != operation.OperationID || got.Action != *operation.Action || got.EventID != "" {
+				t.Fatalf("projected %+v, err %v, want %s %s", got, err, test.wantState, test.wantReason)
+			}
+		})
+	}
+}
+
 func TestS3QueueProjectionsDoNotRecoverMissingAction(t *testing.T) {
 	for kind, action := range map[string]string{
 		"original": `{"kind":"text","text":"secret"}`,

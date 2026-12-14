@@ -417,9 +417,13 @@ func (operation s3OperationWire) project() (*S3Operation, error) {
 		}
 		if operation.State == "sending" && operation.LastError != "" {
 			value.State = "failed"
-			value.Reason = "REASON_UNAVAILABLE"
-			if operation.LastError == "verification_required" || operation.LastError == "admission_required" {
+			switch operation.LastError {
+			case "sender_join_expired":
+				value.Reason = "REASON_INVALID_REQUEST"
+			case "verification_required", "admission_required":
 				value.Reason = "REASON_FORBIDDEN"
+			default:
+				value.Reason = "REASON_UNAVAILABLE"
 			}
 		}
 	default:

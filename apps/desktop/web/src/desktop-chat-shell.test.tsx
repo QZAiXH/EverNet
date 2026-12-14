@@ -3483,6 +3483,119 @@ it.each(['temporary_group', 'space_room'] as const)('换钥时禁止直接发送
   expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
 })
 
+it.each(['临时群', '关联群'])('%s重入后冷启，三条原请求失效的操作只能核对或取消，清理恢复后仍受限', async (kind) => {
+  const { host, bridge, room, result } = kind === '关联群' ? s3SpaceFixture() : { ...s3Fixture(), room: s3Group }
+  const open = kind === '关联群' ? openS3Space : openS3Room
+  const poll = observeS3Polling()
+  host.room = { ...room, join_event_id: '$secondJoin', send: { ...room.send, state: 'rotating_keys' } }
+  const expired = { ...queuedMessage, reason: 'REASON_INVALID_REQUEST' } as const
+  const old = [
+    { ...expired, operation_id: 'old-join' },
+    { ...expired, operation_id: 'old-join-before-keys' },
+    { ...expired, operation_id: 'old-join-edit', action: targetActions[0][1] },
+  ]
+  const queue: S3Operation[] = [
+    { ...queuedMessage, operation_id: 'edit-control', state: 'sent', event_id: '$previous' },
+    { ...queuedMessage, operation_id: 'cross-boundary-edit', action: targetActions[0][1], state: 'cancelled' },
+    { ...queuedMessage, operation_id: 'editable-all', state: 'sent', event_id: currentMessage.event_id },
+    { ...queuedMessage, operation_id: 'edit-control-all', action: targetActions[0][1], state: 'sent', event_id: '$edited' },
+    ...old,
+  ]
+  host.operations = queue
+  host.timeline = [{ ...currentMessage, operation_id: 'editable-all', edited: true }]
+  bridge.clearRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.operations = []
+    host.timeline = []
+    host.revision++
+    return result({ room_id, boundary_event_id: currentMessage.event_id })
+  })
+  bridge.restoreRoomHistory.mockImplementationOnce(async ({ room_id }) => {
+    host.operations = queue
+    host.timeline = [currentMessage]
+    host.revision++
+    return result({ room_id, key_recovery: 'local_present', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  function restrictedRows(count: number) {
+    const rows = [...document.querySelectorAll<HTMLElement>('.s3-queue > li')]
+    expect(rows).toHaveLength(count)
+    for (const row of rows) {
+      expect(within(row).getAllByRole('button').map((button) => button.textContent)).toEqual(['核对发送状态', '取消发送'])
+      expect(row.querySelector('button:disabled')).toBeNull()
+    }
+    expect(screen.queryByText(/待重试|原编辑/)).toBeNull()
+  }
+  const first = render(<App bridge={bridge} />)
+  await open()
+  await screen.findByText(currentMessage.text)
+  restrictedRows(3)
+  click('清理本机历史')
+  await act(async () => click('确认清理'))
+  restrictedRows(0)
+  first.unmount()
+  render(<App bridge={bridge} />)
+  await open()
+  restrictedRows(0)
+  await act(async () => click('恢复本机历史'))
+  restrictedRows(3)
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  bridge.sendChatOperation.mockImplementationOnce(async (input) => {
+    const pending = { ...input, state: 'reconciling' } as const
+    host.operations = [...queue, pending]
+    host.revision++
+    return result(pending)
+  })
+  click('撰写待发消息')
+  fireEvent.change(screen.getByRole('textbox', { name: '待发消息' }), { target: { value: '重新入群后的新消息' } })
+  await act(async () => click('加入发送队列'))
+  const [fresh] = bridge.sendChatOperation.mock.calls[0]
+  expect(fresh.action).toEqual({ kind: 'text', text: '重新入群后的新消息' })
+  expect(old.map((item) => item.operation_id)).not.toContain(fresh.operation_id)
+  restrictedRows(4)
+  host.room = { ...room, join_event_id: '$secondJoin' }
+  host.operations = [...queue, { ...fresh, state: 'sent', event_id: '$new' }]
+  host.timeline = [{ ...currentMessage, event_id: '$new', operation_id: fresh.operation_id, text: '重新入群后的新消息' }, currentMessage]
+  host.revision++
+  await poll(2000)
+  expect(screen.getByText('重新入群后的新消息')).toBeTruthy()
+  restrictedRows(3)
+  for (const [index, entry] of old.entries()) {
+    const reads = bridge.listChatOperations.mock.calls.length
+    await act(async () => fireEvent.click(screen.getAllByRole('button', { name: '核对发送状态' })[0]))
+    expect(bridge.listChatOperations.mock.calls.length).toBeGreaterThan(reads)
+    bridge.cancelChatOperation.mockImplementationOnce(async () => {
+      const cancelled = { ...entry, state: 'cancelled' } as const
+      host.operations = host.operations.map((item) => item.operation_id === entry.operation_id ? cancelled : item)
+      host.revision++
+      return result(cancelled)
+    })
+    await act(async () => fireEvent.click(screen.getAllByRole('button', { name: '取消发送' })[0]))
+    expect(bridge.cancelChatOperation).toHaveBeenLastCalledWith({ session_generation: 42, operation_id: entry.operation_id })
+    restrictedRows(old.length - index - 1)
+  }
+  expect(bridge.sendChatOperation).toHaveBeenCalledTimes(1)
+  expect(bridge.retryChatOperation).not.toHaveBeenCalled()
+})
+
+it('冷启未决操作可核对到已发，同次加入的临时准入失败保留原 ID 重试', async () => {
+  const { host, bridge, result } = s3Fixture()
+  const pending = { ...queuedMessage, operation_id: 'unresolved', state: 'reconciling' } as const
+  const retryable = { ...queuedMessage, reason: 'REASON_FORBIDDEN' } as const
+  host.operations = [pending, retryable]
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '重试发送' })
+  expect(screen.queryAllByRole('button', { name: '核对发送状态' })).toHaveLength(1)
+  host.operations = [{ ...pending, state: 'sent', event_id: '$confirmed' }, retryable]
+  host.revision++
+  await act(async () => click('核对发送状态'))
+  expect(screen.queryAllByRole('button', { name: '取消发送' })).toHaveLength(1)
+  bridge.retryChatOperation.mockResolvedValueOnce(result({ ...retryable, state: 'sent', event_id: '$next' }))
+  await act(async () => click('重试发送'))
+  expect(bridge.retryChatOperation).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, operation_id: retryable.operation_id })
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+})
+
 it('换钥时重试只能按原 ID 排队，成员同步未完成时连排队也禁止', async () => {
   const { host, bridge, result } = s3Fixture()
   host.room = { ...s3Group, send: { state: 'rotating_keys', send_generation: 'next' } }

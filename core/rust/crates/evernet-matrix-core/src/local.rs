@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::storage::sha256;
 
-const SENDER_JOIN_EXPIRED: &str = "sender_join_expired";
+pub(crate) const SENDER_JOIN_EXPIRED: &str = "sender_join_expired";
 
 pub(crate) struct LocalStore(Mutex<Connection>);
 
@@ -85,6 +85,8 @@ pub(crate) struct Operation {
     #[serde(skip)]
     pub sender_join_event_id: Option<String>,
     #[serde(skip)]
+    sender_join_changed: bool,
+    #[serde(skip)]
     pub prepared: Option<Prepared>,
     #[serde(skip)]
     pub cleared: bool,
@@ -95,6 +97,19 @@ pub(crate) struct Operation {
 impl Operation {
     pub fn sender_join_expired(&self) -> bool {
         self.state == SendState::Queued && self.last_error.as_deref() == Some(SENDER_JOIN_EXPIRED)
+    }
+
+    pub fn retry_blocked(&self) -> bool {
+        self.state == SendState::Queued
+            && (self.sender_join_expired() || self.sender_join_for_send().is_none())
+    }
+
+    pub fn sender_join_for_send(&self) -> Option<&str> {
+        if self.sender_join_changed {
+            None
+        } else {
+            self.sender_join_event_id.as_deref()
+        }
     }
 }
 
@@ -135,6 +150,7 @@ impl LocalStore {
                 pending_members TEXT NOT NULL DEFAULT '[]',
                 last_error TEXT,
                 sender_join_event_id TEXT,
+                sender_join_changed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (mxid, device, operation_id)
              );
              CREATE INDEX IF NOT EXISTS outgoing_event ON outgoing(mxid, device, room_id, event_id);
@@ -184,6 +200,21 @@ impl LocalStore {
                 [],
             )?;
         }
+        let has_sender_join_changed: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outgoing') WHERE name = 'sender_join_changed')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_sender_join_changed {
+            transaction.execute_batch(
+                "ALTER TABLE outgoing ADD COLUMN sender_join_changed INTEGER NOT NULL DEFAULT 0;
+                 UPDATE outgoing SET sender_join_changed = 1
+                 WHERE state IN ('queued', 'in_flight') AND sender_join_event_id IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM queue_memberships
+                        WHERE mxid = outgoing.mxid AND device = outgoing.device
+                        AND room_id = outgoing.room_id AND join_event_id <> outgoing.sender_join_event_id);",
+            )?;
+        }
         transaction.commit()?;
         Ok(Self(Mutex::new(connection)))
     }
@@ -194,21 +225,32 @@ impl LocalStore {
         room_id: &str,
         join_event_id: Option<&str>,
     ) -> Result<(), LocalError> {
-        let connection = self.0.lock().map_err(|_| LocalError::Storage)?;
-        if let Some(join) = join_event_id {
-            connection.execute(
-                "INSERT INTO queue_memberships (mxid, device, room_id, join_event_id)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (mxid, device, room_id) DO UPDATE SET join_event_id = excluded.join_event_id
-                 WHERE join_event_id <> excluded.join_event_id",
-                params![scope.mxid, scope.device, room_id, join],
-            )?;
-        } else {
+        let mut connection = self.0.lock().map_err(|_| LocalError::Storage)?;
+        let Some(join) = join_event_id else {
             connection.execute(
                 "DELETE FROM queue_memberships WHERE mxid = ?1 AND device = ?2 AND room_id = ?3",
                 params![scope.mxid, scope.device, room_id],
             )?;
+            return Ok(());
+        };
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "INSERT INTO queue_memberships (mxid, device, room_id, join_event_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (mxid, device, room_id) DO UPDATE SET join_event_id = excluded.join_event_id
+             WHERE join_event_id <> excluded.join_event_id",
+            params![scope.mxid, scope.device, room_id, join],
+        )?;
+        if changed != 0 {
+            transaction.execute(
+                "UPDATE outgoing SET sender_join_changed = 1
+                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?3
+                    AND state IN ('queued', 'in_flight') AND sender_join_changed = 0
+                    AND sender_join_event_id <> ?4",
+                params![scope.mxid, scope.device, room_id, join],
+            )?;
         }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -281,13 +323,13 @@ impl LocalStore {
         scope: &Scope<'_>,
         operation_id: &str,
     ) -> Result<(Operation, Vec<u8>), LocalError> {
-        let (txn_id, room_id, state, payload, prepared, event_id, digest, pending, last_error, cleared, sender_join_event_id) = connection
+        let (txn_id, room_id, state, payload, prepared, event_id, digest, pending, last_error, cleared, sender_join_event_id, sender_join_changed) = connection
             .query_row(
                 "SELECT txn_id, room_id, state, payload, prepared, event_id, digest, pending_members, last_error,
                      EXISTS(SELECT 1 FROM room_clear WHERE room_clear.mxid = outgoing.mxid
                             AND room_clear.device = outgoing.device AND room_clear.room_id = outgoing.room_id
                             AND outgoing.rowid <= COALESCE(json_extract(boundary_event_id, '$.operation_position'), 9223372036854775807)),
-                     sender_join_event_id
+                     sender_join_event_id, sender_join_changed
                  FROM outgoing WHERE mxid = ?1 AND device = ?2 AND operation_id = ?3",
                 params![scope.mxid, scope.device, operation_id],
                 |row| {
@@ -303,6 +345,7 @@ impl LocalStore {
                         row.get(8)?,
                         row.get(9)?,
                         row.get(10)?,
+                        row.get(11)?,
                     ))
                 },
             )
@@ -342,6 +385,7 @@ impl LocalStore {
                 last_error,
                 payload,
                 sender_join_event_id,
+                sender_join_changed,
                 prepared,
                 cleared,
                 redacted,
@@ -400,7 +444,7 @@ impl LocalStore {
         let changed = connection.execute(
             "UPDATE outgoing SET state = 'in_flight', prepared = ?4
              WHERE mxid = ?1 AND device = ?2 AND operation_id = ?3 AND state = 'queued'
-             AND last_error IS NOT ?5",
+             AND last_error IS NOT ?5 AND sender_join_changed = 0",
             params![
                 scope.mxid,
                 scope.device,

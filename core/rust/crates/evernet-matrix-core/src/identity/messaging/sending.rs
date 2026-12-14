@@ -352,7 +352,7 @@ impl Messaging {
                 &self.local.cancel(&self.scope(), &id).map_err(local)?,
             ));
         }
-        if method == "message.retry" && !operation.sender_join_expired() {
+        if method == "message.retry" && !operation.retry_blocked() {
             self.wake.notify_one();
         }
         Ok(operation_projection(&operation))
@@ -778,13 +778,13 @@ impl Messaging {
                 .map_err(local)?;
             return Ok(());
         }
-        let state = match &operation.sender_join_event_id {
+        let state = match operation.sender_join_for_send() {
             Some(original_join) => {
                 let state = self.admission(&room).await?;
                 state
                     .joined
                     .get(self.olm.user_id())
-                    .is_some_and(|member| &member.join_event_id == original_join)
+                    .is_some_and(|member| member.join_event_id.as_str() == original_join)
                     .then_some(state)
             }
             None => None,
@@ -1137,8 +1137,9 @@ fn send_route<'a>(room: &'a str, txn: &'a str, action: &'a Message) -> [&'a str;
 
 fn operation_projection(operation: &Operation) -> Value {
     let mut result = json!(operation);
-    if operation.sender_join_expired() {
-        result["last_error"] = json!("admission_required");
+    if operation.retry_blocked() {
+        result["last_error"] = json!(crate::local::SENDER_JOIN_EXPIRED);
+        result["pending_members"] = json!([]);
     }
     if operation.cleared || operation.redacted {
         result
