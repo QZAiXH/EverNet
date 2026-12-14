@@ -360,7 +360,7 @@ async fn joined_boundaries(associated: bool) {
     let rpc = async |sender: &Messaging, actor, method, mut parameters: Value| {
         server.lock().unwrap().actor = actor;
         parameters["session_generation"] = json!(1);
-        sender.call(method, &parameters).await
+        Box::pin(sender.call(method, &parameters)).await
     };
     let invite = async |user| {
         rpc(
@@ -469,6 +469,19 @@ async fn joined_boundaries(associated: bool) {
         assert_eq!(carol.decrypt(room,&original).await.unwrap()["content"]["body"],"message-141");
         let first_clear = rpc(&carol,CAROL,"room.clear_local",json!({"room_id":ROOM})).await.unwrap();
         assert_eq!(first_clear["boundary_event_id"],"$141");
+        rpc(&carol, CAROL, "message.enqueue", queue_input("old-join")).await.unwrap();
+        let queued = carol.local.get(&carol.scope(), "old-join").unwrap();
+        let paused = server.clone();
+        let before = server.lock().unwrap().keys_sent.len();
+        let failed = TEST_SERVER.scope(Box::new(move |request| {
+            if request.url().path().contains("/sendToDevice/") {
+                return Err(TransportError::Unavailable);
+            }
+            paused.lock().unwrap().respond(request)
+        }), Box::pin(carol.send_operation(queued))).await;
+        assert_eq!(failed, Err(MATRIX_ERROR));
+        assert_eq!(server.lock().unwrap().keys_sent.len(), before);
+        assert!(carol.local.get(&carol.scope(), "old-join").unwrap().prepared.is_none());
 
         if associated {
             rpc(&alice,ALICE,"room.kick",json!({"room_id":ROOM,"mxid":CAROL,"join_event_id":joined["join_event_id"]})).await.unwrap();
@@ -491,6 +504,11 @@ async fn joined_boundaries(associated: bool) {
         let rejoin = invite(CAROL).await;
         let next = rpc(&carol,CAROL,"room.accept",json!({"room_id":ROOM,"invite_event_id":rejoin})).await.unwrap();
         assert_ne!(joined["join_event_id"],next["join_event_id"]);
+        let before = server.lock().unwrap().keys_sent.len();
+        let old = carol.local.get(&carol.scope(), "old-join").unwrap();
+        assert_eq!(Box::pin(carol.send_operation(old)).await, Err(ADMISSION_REQUIRED));
+        assert_eq!(server.lock().unwrap().keys_sent.len(), before);
+        assert_eq!(server.lock().unwrap().crypto.events.len(), 142);
         let rejoined_batches = send_text(143).await;
         assert_eq!(deliver(&carol, &rejoined_batches).await, 1);
         assert_eq!(deliver(&unverified, &rejoined_batches).await, 0);
@@ -694,6 +712,11 @@ async fn stored_rooms_count_private_receipts_and_keep_the_clear_boundary() {
                 };
                 sync_group(&storage, "joined", members, vec![], vec![]).await;
                 assert_eq!(unread(&carol).await["unread_count"], 0);
+                server.lock().unwrap().actor = ALICE;
+                alice
+                    .admission(&RoomId::parse(ROOM).unwrap())
+                    .await
+                    .unwrap();
                 let queued = alice
                     .local
                     .enqueue(
@@ -705,7 +728,6 @@ async fn stored_rooms_count_private_receipts_and_keep_the_clear_boundary() {
                         },
                     )
                     .unwrap();
-                server.lock().unwrap().actor = ALICE;
                 alice.send_operation(queued).await.unwrap();
                 let (batch, event) = {
                     let mut state = server.lock().unwrap();

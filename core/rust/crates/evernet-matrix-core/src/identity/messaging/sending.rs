@@ -4,6 +4,7 @@ mod transactions;
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -263,15 +264,36 @@ impl Messaging {
         if !is_token(&params.operation_id) || !params.action.valid() {
             return Err(INVALID_PARAMS);
         }
-        let stored = self
-            .local
-            .enqueue(
-                &self.scope(),
-                &params.operation_id,
-                params.room_id.as_str(),
-                &params.action,
-            )
-            .map_err(local)?;
+        let scope = self.scope();
+        let room = &params.room_id;
+        let id = &params.operation_id;
+        let needs_join = || {
+            self.local
+                .needs_queue_membership(&scope, id, room.as_str())
+                .map_err(local)
+        };
+        let persist = || {
+            self.local
+                .enqueue(&scope, id, room.as_str(), &params.action)
+                .map_err(local)
+        };
+        let stored = if !self.account.needs_validation.load(Ordering::Acquire) && needs_join()? {
+            let first_enqueue = async {
+                let _guard = self.lock_admission(room).await?;
+                if needs_join()?
+                    && let Ok(Some(state)) = self.fetch_room_state(room).await
+                    && !state.frozen
+                {
+                    self.record_queue_membership(room, Some(&state))?;
+                }
+                persist()
+            };
+            tokio::time::timeout(Duration::from_secs(2), first_enqueue)
+                .await
+                .unwrap_or_else(|_| persist())?
+        } else {
+            persist()?
+        };
         self.wake.notify_one();
         Ok(operation_projection(&stored))
     }
@@ -330,7 +352,7 @@ impl Messaging {
                 &self.local.cancel(&self.scope(), &id).map_err(local)?,
             ));
         }
-        if method == "message.retry" {
+        if method == "message.retry" && !operation.sender_join_expired() {
             self.wake.notify_one();
         }
         Ok(operation_projection(&operation))
@@ -738,6 +760,9 @@ impl Messaging {
     }
 
     async fn send_operation(&self, mut operation: Operation) -> Result<(), RpcError> {
+        if operation.sender_join_expired() {
+            return Err(ADMISSION_REQUIRED);
+        }
         let room = RoomId::parse(operation.room_id.as_str()).map_err(|_| INVALID_PARAMS)?;
         if operation.state == SendState::InFlight && self.reconcile(&operation).await? {
             return Ok(());
@@ -753,7 +778,23 @@ impl Messaging {
                 .map_err(local)?;
             return Ok(());
         }
-        let state = self.admission(&room).await?;
+        let state = match &operation.sender_join_event_id {
+            Some(original_join) => {
+                let state = self.admission(&room).await?;
+                state
+                    .joined
+                    .get(self.olm.user_id())
+                    .is_some_and(|member| &member.join_event_id == original_join)
+                    .then_some(state)
+            }
+            None => None,
+        };
+        let Some(state) = state else {
+            self.local
+                .expire_sender_join(&self.scope(), &operation.operation_id)
+                .map_err(local)?;
+            return Err(ADMISSION_REQUIRED);
+        };
         self.check_joined_members(&state).await?;
         let trusted = self.check_trust(&state).await?;
         if !trusted.pending.is_empty() {
@@ -1096,6 +1137,9 @@ fn send_route<'a>(room: &'a str, txn: &'a str, action: &'a Message) -> [&'a str;
 
 fn operation_projection(operation: &Operation) -> Value {
     let mut result = json!(operation);
+    if operation.sender_join_expired() {
+        result["last_error"] = json!("admission_required");
+    }
     if operation.cleared || operation.redacted {
         result
             .as_object_mut()

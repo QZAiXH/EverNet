@@ -5,7 +5,7 @@ mod timeline;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -18,6 +18,7 @@ use matrix_sdk_crypto::OlmMachine;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::{AccountIdentity, CRYPTO_ERROR, MATRIX_ERROR, MatrixService, STORAGE_ERROR, auth};
 use crate::{
@@ -60,6 +61,8 @@ const OPERATION_MISSING: RpcError = (-32019, "Matrix operation is unavailable");
 const TIMELINE_UNPROVEN: RpcError = (-32020, "Matrix timeline could not be verified");
 const STALE_SESSION: RpcError = (-32021, "Matrix session generation has changed");
 
+type RoomAdmissionLocks = BTreeMap<OwnedRoomId, Weak<AsyncMutex<()>>>;
+
 #[derive(Clone)]
 pub(super) struct Messaging {
     client: Client,
@@ -71,7 +74,8 @@ pub(super) struct Messaging {
     wake: Arc<tokio::sync::Notify>,
     cursors: Arc<Mutex<timeline::Cursors>>,
     rotations: Arc<Mutex<BTreeMap<OwnedRoomId, (String, String)>>>,
-    sending: Arc<tokio::sync::Mutex<()>>,
+    sending: Arc<AsyncMutex<()>>,
+    admission_locks: Arc<Mutex<RoomAdmissionLocks>>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +198,7 @@ impl MatrixService {
             cursors: Default::default(),
             rotations: Default::default(),
             sending: Default::default(),
+            admission_locks: Default::default(),
         };
         self.runtime.spawn(generation, messaging.clone().run());
         self.messaging = Some(messaging);
@@ -720,7 +725,51 @@ impl Messaging {
             .ok_or(ADMISSION_REQUIRED)
     }
 
+    async fn lock_admission(
+        &self,
+        room: &RoomId,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, RpcError> {
+        let admission_lock = {
+            let mut locks = self
+                .admission_locks
+                .lock()
+                .map_err(|_| ADMISSION_REQUIRED)?;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(room).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    locks.insert(room.to_owned(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        Ok(admission_lock.lock_owned().await)
+    }
+
     async fn lookup_room_state(&self, room: &RoomId) -> Result<Option<Admission>, RpcError> {
+        let _guard = self.lock_admission(room).await?;
+        let state = self.fetch_room_state(room).await?;
+        self.record_queue_membership(room, state.as_ref())?;
+        Ok(state)
+    }
+
+    fn record_queue_membership(
+        &self,
+        room: &RoomId,
+        state: Option<&Admission>,
+    ) -> Result<(), RpcError> {
+        let sender = state.and_then(|state| state.joined.get(self.olm.user_id()));
+        self.local
+            .record_queue_membership(
+                &self.scope(),
+                room.as_str(),
+                sender.map(|member| member.join_event_id.as_str()),
+            )
+            .map_err(local)
+    }
+
+    async fn fetch_room_state(&self, room: &RoomId) -> Result<Option<Admission>, RpcError> {
         let (status, response) = self
             .request(
                 Method::GET,
@@ -1097,6 +1146,7 @@ mod tests {
             cursors: Default::default(),
             rotations: Default::default(),
             sending: Default::default(),
+            admission_locks: Default::default(),
         }
     }
 
