@@ -138,6 +138,20 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 			t.Errorf("missing S2 Bridge binding for %s", method)
 		}
 	}
+	for _, method := range []string{
+		"ListRooms", "ListRoomMembers", "ListTimeline", "MarkReadPrivately",
+		"GetContactCard", "InspectContactCard", "VerifyContact", "StartDirectChat",
+		"CreateTemporaryRoom", "CreateSpaceRoom", "InviteToRoom", "ListRoomInvites",
+		"AcceptRoomInvite", "DeclineRoomInvite", "RevokeRoomInvite", "LeaveRoom", "RemoveRoomMember",
+		"SendChatOperation", "ListChatOperations", "RetryChatOperation", "CancelChatOperation",
+		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
+		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
+		"ListSpaceDepartures", "ConfirmSpaceDeparture",
+	} {
+		if !strings.Contains(string(source), "BootstrapBridge."+method) {
+			t.Errorf("missing S3 Bridge binding for %s", method)
+		}
+	}
 }
 
 func TestFrontendThemeRunsBeforeStyles(t *testing.T) {

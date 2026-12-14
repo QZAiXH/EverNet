@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +19,7 @@ const (
 	clientVersion          = "0.1.0-s0a"
 	defaultControlPlaneURL = "http://127.0.0.1:8080"
 	probeInterval          = 15 * time.Second
+	s3ProbeInterval        = 4 * time.Second
 	probeTimeout           = 2 * time.Second
 )
 
@@ -46,6 +49,12 @@ type BootstrapBridge struct {
 	s2Sessions      sync.WaitGroup
 	s2LogoutUnknown bool
 	s2Withdrawal    *s2ServiceWithdrawal
+	s3Core          core.S3Core
+	s3              *desktopS3Session
+	s3Capable       bool
+	s3Suspended     bool
+	s3Blocked       bool
+	matrixHealth    *http.Client
 }
 
 type Readiness struct {
@@ -61,7 +70,7 @@ type Snapshot struct {
 	Diagnostics
 	Account            *Account           `json:"account"`
 	SessionState       string             `json:"sessionState"`
-	SessionGeneration  uint64             `json:"sessionGeneration,omitempty"`
+	SessionGeneration  uint64             `json:"sessionGeneration,omitzero"`
 	SessionRevision    uint64             `json:"sessionRevision"`
 	SnapshotSequence   uint64             `json:"snapshotSequence"`
 	DevicesRevision    uint64             `json:"devicesRevision"`
@@ -113,12 +122,16 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 	endpoint, valid := controlPlaneURL(os.LookupEnv)
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := newBootstrapBridge(ctx, valid)
+	if valid {
+		bridge.matrixHealth = newMatrixHealthClient()
+	}
 	config.origin = endpoint
 	bridge.s2Config = config
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if valid {
+			defer bridge.matrixHealth.CloseIdleConnections()
 			bridge.run(ctx, func() managedHelper {
 				helper, err := core.StartHelper(ctx, helperPath, options)
 				if err != nil {
@@ -139,6 +152,10 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 	}()
 	return bridge, func() {
 		bridge.operations.Lock()
+		bridge.mu.Lock()
+		bridge.s3Suspended = true
+		bridge.endS3Locked()
+		bridge.mu.Unlock()
 		bridge.stopS2()
 		cancel()
 		bridge.operations.Unlock()
@@ -184,6 +201,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			_ = helper.Close()
 		}
 	}()
+	var capabilityChecked bool
 	probe := func() {
 		b.operations.Lock()
 		defer b.operations.Unlock()
@@ -191,14 +209,17 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			return
 		}
 		b.mu.Lock()
-		b.diagnostics.Checking = true
+		if b.canShowCheckingLocked() {
+			b.diagnostics.Checking = true
+		}
 		b.mu.Unlock()
-
 		if closing && helper.Reaped() {
 			helper, closing = nil, false
 		}
 		if helper == nil {
+			capabilityChecked = false
 			b.mu.Lock()
+			b.s3Capable = false
 			b.logout = logoutNeedsRestore
 			b.restoring = true
 			b.setAccountLocked(nil)
@@ -219,6 +240,8 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		if active != nil && report.Rust.Status != core.StatusHealthy {
 			b.mu.Lock()
 			b.matrix = nil
+			b.diagnostics.LocalCore = core.StatusError
+			b.diagnostics.Checking = false
 			b.logout = logoutNeedsRestore
 			b.setAccountLocked(nil)
 			b.clearHomeserverProbeLocked()
@@ -231,11 +254,23 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			}
 		}
 		if caller, ok := active.(matrixCaller); ok && report.Rust.Status == core.StatusHealthy {
+			var supportsS3 bool
+			var capabilityUpdated bool
+			if native, ok := caller.(*core.Helper); ok && !capabilityChecked {
+				capabilities, err := native.Capabilities(ctx)
+				capabilityChecked = err == nil
+				capabilityUpdated = capabilityChecked
+				supportsS3 = slices.Contains(capabilities.MessagingMethods, "matrix.capabilities")
+			}
 			b.mu.Lock()
-			if native, ok := caller.(*core.Helper); ok && b.matrix != native {
+			if capabilityUpdated {
+				b.s3Capable = supportsS3
+			}
+			previous := b.matrix
+			b.matrix = caller
+			if native, ok := caller.(*core.Helper); ok && previous != native {
 				go b.watchHelper(ctx, native)
 			}
-			b.matrix = caller
 			needsRestore := b.logout != logoutIdle
 			b.mu.Unlock()
 			if needsRestore {
@@ -243,24 +278,53 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			}
 		}
 		b.mu.Lock()
+		messaging := b.s3
+		b.mu.Unlock()
+		if messaging != nil && report.Rust.Status == core.StatusHealthy && report.ControlPlane.Status == core.StatusHealthy {
+			b.checkS3MatrixHealth(messaging)
+		}
+		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.restoring = false
 		if report.ControlPlane.BootstrapProbe.ErrorKind == core.HTTPInvalidBootstrapConfig {
 			b.updateDefaultHomeserverLocked("")
 		}
+		reconnected := b.diagnostics.Service != core.StatusHealthy && report.ControlPlane.Status == core.StatusHealthy
+		helperLost := b.matrix == nil && b.diagnostics.LocalCore == core.StatusError
+		_, realHelper := active.(*core.Helper)
 		b.diagnostics = summarize(report, true)
 		b.diagnostics.HelperUnreaped = closing
-		b.diagnostics.Checking = len(b.recheck) > 0
+		if realHelper && helperLost {
+			b.diagnostics.LocalCore = core.StatusError
+		}
+		b.diagnostics.Checking = len(b.recheck) > 0 && b.canShowCheckingLocked()
+		b.startS3Locked()
+		if generation := b.activeS3Locked(); reconnected && generation != 0 {
+			b.s3Core.Refresh(generation)
+		}
 	}
 	probe()
 	ticker := time.NewTicker(probeInterval)
 	defer ticker.Stop()
+	s3Ticker := time.NewTicker(s3ProbeInterval)
+	defer s3Ticker.Stop()
+	activeS3 := func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.s3Capable && b.account != nil
+	}
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			probe()
+			if !activeS3() {
+				probe()
+			}
+		case <-s3Ticker.C:
+			if activeS3() {
+				probe()
+			}
 		case <-b.recheck:
 			probe()
 		}
@@ -278,7 +342,9 @@ func (b *BootstrapBridge) watchHelper(ctx context.Context, helper *core.Helper) 
 		b.matrix = nil
 		b.logout = logoutNeedsRestore
 		b.setAccountLocked(nil)
+		b.diagnostics.LocalCore = core.StatusError
 		b.requestProbeLocked()
+		b.diagnostics.Checking = false
 	}
 }
 
@@ -295,6 +361,9 @@ func (b *BootstrapBridge) updateDefaultHomeserverLocked(rawURL string) {
 		rawURL = ""
 	}
 	previous := b.effectiveHomeserverLocked()
+	if b.homeserver.DefaultURL != rawURL {
+		b.endS3Locked()
+	}
 	b.homeserver.DefaultURL = rawURL
 	if b.effectiveHomeserverLocked() != previous {
 		b.clearHomeserverProbeLocked()
@@ -354,7 +423,7 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 		account := *b.account
 		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 		snapshot.Account = &account
-		snapshot.SessionGeneration = b.generation
+		snapshot.SessionGeneration = b.activeS3Locked()
 	}
 	if b.verification != nil {
 		verification := b.verification.clone()
@@ -380,10 +449,14 @@ func (b *BootstrapBridge) requestProbeLocked() {
 	if b.diagnostics.Configuration == "valid" {
 		select {
 		case b.recheck <- struct{}{}:
-			b.diagnostics.Checking = true
+			b.diagnostics.Checking = b.canShowCheckingLocked()
 		default:
 		}
 	}
+}
+
+func (b *BootstrapBridge) canShowCheckingLocked() bool {
+	return (b.s3 == nil || b.s3.generation == 0) && (!b.s3Capable || b.diagnostics.LocalCore != core.StatusError)
 }
 
 func (b *BootstrapBridge) GetSanitizedDiagnostics() Diagnostics {
@@ -394,6 +467,9 @@ func (b *BootstrapBridge) GetSanitizedDiagnostics() Diagnostics {
 
 func (b *BootstrapBridge) diagnosticsLocked() Diagnostics {
 	summary := b.diagnostics
+	if b.s3 != nil && b.s3.matrixOffline && summary.Service == core.StatusHealthy {
+		summary.Service = core.StatusDegraded
+	}
 	summary.ConnectionState = summary.Readiness.connectionState()
 	summary.ComponentVersions = maps.Clone(summary.ComponentVersions)
 	if summary.ConnectionState == "online" && summary.LatencyMillis != nil {

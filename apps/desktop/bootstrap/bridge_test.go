@@ -625,6 +625,17 @@ func TestBoundMethods(t *testing.T) {
 		"RevokeGrant", "RevokeS2Device", "RevokeSource", "SetCustomHomeserver", "SetRelay", "SetupRecoveryKey", "SignIn",
 		"SignInForHomeserver", "SignOut", "SignUp", "SignUpForHomeserver", "SignUpWithToken", "StartSasVerification",
 	}
+	want = append(want,
+		"ListRooms", "ListRoomMembers", "ListTimeline", "MarkReadPrivately",
+		"GetContactCard", "InspectContactCard", "VerifyContact", "StartDirectChat",
+		"CreateTemporaryRoom", "CreateSpaceRoom", "InviteToRoom", "ListRoomInvites",
+		"AcceptRoomInvite", "DeclineRoomInvite", "RevokeRoomInvite", "LeaveRoom", "RemoveRoomMember",
+		"SendChatOperation", "ListChatOperations", "RetryChatOperation", "CancelChatOperation",
+		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
+		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
+		"ListSpaceDepartures", "ConfirmSpaceDeparture",
+	)
+	slices.Sort(want)
 	if !slices.Equal(methods, want) {
 		t.Fatalf("MyGo method set = %v, want %v", methods, want)
 	}
