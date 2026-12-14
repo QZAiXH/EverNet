@@ -341,7 +341,8 @@ type AccessList<Item> = {
   read(key: string, observe?: (items: readonly Item[], revision: number) => void): Promise<readonly Item[]>
 }
 
-type AccessSnapshot<Item> = { revision: number; items?: readonly Item[] }
+type AuthorizationRead = { request: number; revision: number }
+type AccessSnapshot<Item> = { revision: number; items?: readonly Item[]; confirmation?: AuthorizationRead }
 type SpaceRoom = Extract<S3Room, { kind: 'space_room' }>
 type SpaceInvite = { owner: S3SpaceMember; recipient: S3SpaceMember }
 export type RoomInvite = { inviter: string; invitee: string; space?: SpaceInvite }
@@ -425,11 +426,25 @@ function trackRoomMembers() {
 }
 
 type DirectTimeline = { scope: string; peer: string }
+type GroupTimeline = {
+  scope: string
+  member?: string
+  confirmed?: { oldestRequest: number; revision: number }
+  unavailableAt?: number
+  readsStarted: number
+}
 
-function trackRooms(publish: (index: RoomIndex) => void) {
+function groupScope(room: Exclude<S3Room, { kind: 'dm' }>) {
+  return JSON.stringify([roomScope(room), room.send.send_generation])
+}
+
+function trackRooms(publish: (index: RoomIndex) => void, startRead: () => number, recheckHistory: (failedRequest: number) => void) {
   let current: RoomIndex | undefined
   let unavailable = false
+  let unavailableAt: number | undefined
   let confirmedConnection = -1
+  let readRequest = 0
+  let confirmation: AuthorizationRead | undefined
   const positions = new Map<string, number>()
   const directJoins = new Map<string, string>()
   const accessReads = new Map<Promise<unknown>, string>()
@@ -482,7 +497,10 @@ function trackRooms(publish: (index: RoomIndex) => void) {
     publish(index)
   }
   return {
-    begin() { return ++round },
+    begin() {
+      readRequest = startRead()
+      return ++round
+    },
     tracks,
     coalesceRefresh(key: string, spaceList: boolean, busy: boolean, force: boolean) {
       if (!checking?.coalesce) return false
@@ -561,6 +579,15 @@ function trackRooms(publish: (index: RoomIndex) => void) {
       return directJoins.get(scope) ?? scope
     },
     get confirmedConnection() { return confirmedConnection },
+    groupRoom(roomId: string, connection: number) {
+      const position = positions.get(roomId)
+      const room = position === undefined ? undefined : current?.items[position]
+      if (!room || room.kind === 'dm' || room.membership !== 'joined' || !hasMembershipEvent(room) ||
+        room.send.state === 'frozen' || !room.send.send_generation?.trim() || !confirmation ||
+        confirmedConnection !== connection || (unavailable && unavailableAt === undefined) ||
+        current?.denied || current?.pending.has(roomId)) return
+      return { room, confirmation, unavailableAt }
+    },
     directTimeline(roomId: string): DirectTimeline | undefined {
       const position = positions.get(roomId)
       if (!current || position === undefined || current.denied || current.pending.has(roomId)) return
@@ -575,8 +602,12 @@ function trackRooms(publish: (index: RoomIndex) => void) {
       return Boolean(current && position !== undefined && !current.denied && !pendingFor(current, room.room_id, invite) &&
         !(online && unavailable) && roomAuthorization(current.items[position], invite) === roomAuthorization(room, invite))
     },
-    unavailable(request: number) {
-      if (request === round) unavailable = true
+    unavailable(request: number, temporary: boolean) {
+      if (request === round) {
+        unavailable = true
+        unavailableAt = temporary ? startRead() : undefined
+        recheckHistory(readRequest)
+      }
     },
     observe(request: number, items: readonly S3Room[], revision: number) {
       if (!current) return
@@ -622,7 +653,11 @@ function trackRooms(publish: (index: RoomIndex) => void) {
       if (checking && !revisions.has(checking.room.room_id)) checking = undefined
       if (!publishIndex) return
       unavailable = false
-      if (online) confirmedConnection = connection
+      unavailableAt = undefined
+      if (online) {
+        confirmedConnection = connection
+        confirmation = { request: readRequest, revision }
+      }
       confirmedRevision = revision
       const pending: RoomIndex['pending'] = new Map()
       if (current?.pending.size) {
@@ -761,9 +796,14 @@ function trackGenerations<Item>(identify: (item: Item) => [string, string]) {
   }
 }
 
-function trackHistory(roomId: string, changed: () => void, identity?: DirectTimeline) {
+function trackHistory(roomId: string, changed: () => void, identity: DirectTimeline | undefined,
+  groupAccess: (mxid: string) => GroupTimeline | undefined) {
   type FirstEvent = { scope: string; sender: string; timestamp: number; decryptedAt?: number }
+  type GroupEvent = { sender: string; timestamp: number;
+    body?: { revision: number; readsStarted: number } }
   const initial = new Map<S3MatrixEventId, FirstEvent>()
+  const groupInitial = new Map<S3MatrixEventId, GroupEvent>()
+  let groupWatch: { mxid: string; access: GroupTimeline; readers: Set<ReadonlySet<S3MatrixEventId>>; recheckAfter: number } | undefined
   const hidden = new Map<S3MatrixEventId, { kind: 'redacted' | 'undecryptable'; revision: number; recovery?: number }>()
   const readable = new Map<S3MatrixEventId, number>()
   const cleared = new Set<S3MatrixEventId>()
@@ -771,6 +811,7 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
   const operations = trackOperations(roomId, changed, redact)
   let loadedScope: string | undefined
   let boundary: S3MatrixEventId | null = null
+  let clearanceRevision = -1
   let version = 0
   let directVersion = 0
   let restoredAt = -1
@@ -785,9 +826,35 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
     if (!direct || readable.has(item.event_id) || cleared.has(item.event_id) || !matches(item, items, direct)) return
     initial.set(item.event_id, { scope: direct.scope, sender: item.sender_mxid, timestamp: item.timestamp_ms, decryptedAt })
   }
+  function recheckGroup(failedRequest?: number) {
+    if (!groupWatch) return
+    if (!groupWatch.readers.size && !groupInitial.size) {
+      groupWatch = undefined
+      return
+    }
+    const group = groupAccess(groupWatch.mxid)
+    const previous = groupWatch.access
+    if (!group || group.scope !== previous.scope || (previous.member !== undefined && group.member !== previous.member)) {
+      groupWatch = undefined
+      groupInitial.clear()
+      return
+    }
+    if (group.unavailableAt !== undefined) suspendGroup(group.unavailableAt, failedRequest)
+    groupWatch.access = group
+  }
+  function suspendGroup(recheckAfter: number, failedRequest?: number) {
+    if (!groupWatch || recheckAfter <= groupWatch.recheckAfter) return
+    groupWatch.recheckAfter = recheckAfter
+    for (const [eventId, first] of groupInitial) {
+      if (!first.body) continue
+      if (failedRequest !== undefined && failedRequest <= first.body.readsStarted) delete first.body
+      else groupInitial.delete(eventId)
+    }
+  }
   function redact(eventId: S3MatrixEventId, revision: number) {
     if (hidden.get(eventId)?.kind === 'redacted') return
     initial.delete(eventId)
+    groupInitial.delete(eventId)
     readable.delete(eventId)
     hidden.set(eventId, { kind: 'redacted', revision })
     operations.targetRedacted(eventId)
@@ -795,6 +862,61 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
   }
   return {
     operations,
+    recheckGroup,
+    beginGroupRead(mxid: string, room: Exclude<S3Room, { kind: 'dm' }>, seen = new Set<S3MatrixEventId>()) {
+      if (restoring) return
+      recheckGroup()
+      const scope = groupScope(room)
+      if (!groupWatch) {
+        const access = groupAccess(mxid)
+        if (!access || access.scope !== scope) return
+        groupWatch = { mxid, access, readers: new Set(), recheckAfter: access.unavailableAt ?? -1 }
+      }
+      const watch = groupWatch
+      if (watch.mxid !== mxid || watch.access.scope !== scope) return
+      const atStart = watch.access.confirmed
+      let latest: { count: number; revision: number; oldestRequest?: number } | undefined
+      watch.readers.add(seen)
+      return {
+        page(count: number, revision: number) {
+          if (latest) return false
+          recheckGroup()
+          if (groupWatch !== watch) return false
+          const { confirmed, unavailableAt } = watch.access
+          const proof = confirmed && revision < confirmed.revision ? atStart : confirmed
+          latest = { count, revision, oldestRequest: unavailableAt === undefined && proof && revision >= proof.revision
+            ? proof.oldestRequest : undefined }
+          return true
+        },
+        complete(items: readonly S3TimelineItem[]) {
+          recheckGroup()
+          if (groupWatch !== watch || !watch.access.confirmed || watch.access.unavailableAt !== undefined ||
+            latest?.oldestRequest === undefined || latest.oldestRequest <= watch.recheckAfter) return
+          const { count, revision, oldestRequest } = latest
+          const otherPages = [...watch.readers].filter((reader) => reader !== seen)
+          for (let index = 0; index < count; index++) {
+            const item = items[index]
+            if (item.kind !== 'message') continue
+            const previous = hidden.get(item.event_id)
+            const first = groupInitial.get(item.event_id)
+            if (!first || previous?.kind !== 'undecryptable' || revision <= previous.revision ||
+              otherPages.some((reader) => reader.has(item.event_id))) continue
+            if (!first.body) {
+              first.body = { revision, readsStarted: watch.access.readsStarted }
+              continue
+            }
+            if (oldestRequest <= first.body.readsStarted || revision < first.body.revision) continue
+            groupInitial.delete(item.event_id)
+            hidden.delete(item.event_id)
+            readable.set(item.event_id, revision)
+          }
+        },
+        finish() {
+          watch.readers.delete(seen)
+          if (groupWatch === watch && !watch.readers.size && !groupInitial.size) groupWatch = undefined
+        },
+      }
+    },
     get direct() { return identity },
     get directVersion() { return directVersion },
     syncDirect(next?: DirectTimeline) {
@@ -806,7 +928,9 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
       for (const item of hidden.values()) delete item.recovery
     },
     get version() { return version },
-    get boundary() { return boundary },
+    atBoundary(eventId: S3MatrixEventId, group: boolean) {
+      return eventId === boundary || (group && clearanceRevision >= 0 && cleared.has(eventId))
+    },
     get liveRound() { return restoring ? undefined : restoreRound },
     hidden(eventId: S3MatrixEventId) { return hidden.has(eventId) },
     redacted(eventId: S3MatrixEventId) { return hidden.get(eventId)?.kind === 'redacted' },
@@ -825,7 +949,15 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
       loadedScope = scope
     },
     failed(requestVersion: number, error: unknown) {
-      if (version === requestVersion && !(error instanceof MessagingError && error.reason === 'REASON_UNAVAILABLE')) senders.clear()
+      if (version !== requestVersion) return
+      if (error instanceof MessagingError && error.reason === 'REASON_UNAVAILABLE') {
+        recheckGroup()
+        if (groupWatch) suspendGroup(groupWatch.access.readsStarted)
+      } else {
+        senders.clear()
+        groupWatch = undefined
+        groupInitial.clear()
+      }
     },
     confirm(items: readonly S3TimelineItem[], revision: number, requestVersion: number, access: 'current' | 'restricted' | 'stale',
       direct: DirectTimeline | undefined, singlePage: boolean) {
@@ -851,7 +983,7 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
       }
     },
     observe(items: readonly S3TimelineItem[], revision: number, mxid: string, direct?: DirectTimeline,
-      beforeRequest = false, seen?: Set<S3MatrixEventId>) {
+      beforeRequest = false, seen?: Set<S3MatrixEventId>, latestGroup = false) {
       let updated = false
       for (const item of items) {
         const repeated = seen?.has(item.event_id)
@@ -866,6 +998,14 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
           (beforeRequest && revision < (readable.get(item.event_id) ?? -1)) ||
           revision < restoredAt) continue
         const first = initial.get(item.event_id)
+        const groupFirst = groupInitial.get(item.event_id)
+        const firstGroupPlaceholder = latestGroup && !previous && item.kind === 'undecryptable' && revision > clearanceRevision
+        const unique = (firstGroupPlaceholder || groupFirst) && !repeated &&
+          items.filter((entry) => entry.event_id === item.event_id).length === 1
+        if (groupFirst && (!unique || groupFirst.sender !== item.sender_mxid || groupFirst.timestamp !== item.timestamp_ms ||
+          (item.kind === 'undecryptable' && groupFirst.body && revision >= groupFirst.body.revision))) {
+          groupInitial.delete(item.event_id)
+        }
         if (item.kind === 'message') {
           if (first && (repeated || (direct && !matches(item, items, direct, first)))) initial.delete(item.event_id)
           continue
@@ -877,6 +1017,11 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
         }
         if (previous && revision < previous.revision) continue
         if (!previous && !repeated) rememberFirst(item, items, direct)
+        if (firstGroupPlaceholder && unique && !readable.has(item.event_id) && !cleared.has(item.event_id) &&
+          item.event_id?.startsWith('$') && item.event_id.length > 1 &&
+          item.sender_mxid?.trim() && Number.isSafeInteger(item.timestamp_ms)) {
+          groupInitial.set(item.event_id, { sender: item.sender_mxid, timestamp: item.timestamp_ms })
+        }
         readable.delete(item.event_id)
         hidden.set(item.event_id, { kind: item.kind, revision })
         if (previous?.kind !== item.kind) updated = true
@@ -900,14 +1045,15 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
       })
       return updated ? { ...page, items } : page
     },
-    clear(eventId: S3MatrixEventId | null, revision: number, direct: boolean) {
+    clear(eventId: S3MatrixEventId | null, revision: number) {
       boundary = eventId
+      clearanceRevision = revision
       operations.clear(revision)
       initial.clear()
-      if (direct) {
-        if (eventId !== null) cleared.add(eventId)
-        for (const id of readable.keys()) cleared.add(id)
-      }
+      groupWatch = undefined
+      groupInitial.clear()
+      if (eventId !== null) cleared.add(eventId)
+      for (const id of readable.keys()) cleared.add(id)
       readable.clear()
       senders.clear()
       for (const item of hidden.values()) delete item.recovery
@@ -917,6 +1063,8 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
     beginRestore() {
       const started = directVersion
       initial.clear()
+      groupWatch = undefined
+      groupInitial.clear()
       restoreRound++
       restoring++
       operations.beginRestore()
@@ -931,6 +1079,7 @@ function trackHistory(roomId: string, changed: () => void, identity?: DirectTime
           if (item.kind === 'undecryptable' && item.revision <= revision) item.recovery = revision
         }
         boundary = null
+        clearanceRevision = -1
       }
       version++
       changed()
@@ -943,6 +1092,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   let active = false
   let online = false
   let connection = 0
+  let authorizationReads = 0
   let revision = -1
   const revisions = new Map<string, number>()
   const subscribers = new Set<(reconnected: boolean) => void>()
@@ -953,10 +1103,14 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   const roomMembers = trackRoomMembers()
   const memberships = trackGenerations<Pick<S3SpaceMember, 'mxid' | 'membership_id'>>((member) => [member.mxid, member.membership_id])
   const bindings = trackGenerations<S3SpaceRoom>((room) => [room.matrix_room_id, room.binding_id])
+  function recheckGroupHistories(failedRequest?: number) {
+    for (const history of histories.values()) history.recheckGroup(failedRequest)
+  }
   const rooms = trackRooms((index) => {
     for (const [roomId, history] of histories) history.syncDirect(rooms.directTimeline(roomId))
+    recheckGroupHistories()
     publish(index)
-  })
+  }, () => ++authorizationReads, recheckGroupHistories)
   const exits = trackDepartures(memberships.accepts, bindings.accepts, memberships.revoke, changed)
   async function receive<Value, Result>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
     apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void,
@@ -1002,22 +1156,33 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     restrict: (previous: readonly Item[], incoming: readonly Item[]) => readonly Item[],
     generations?: ReturnType<typeof trackGenerations<Item>>,
     sameScopedAuthorization?: (key: string, previous: AccessSnapshot<Item> | undefined, incoming: readonly Item[],
-      revision: number) => boolean | undefined): AccessList<Item> {
+      revision: number) => boolean | undefined) {
     const snapshots = new Map<string, AccessSnapshot<Item>>()
     const requests = new Map<string, number>()
     const failed = new Set<string>()
+    const unavailable = new Map<string, number>()
     function activeItems(key: string, items: readonly Item[]) {
       return generations ? items.filter((item) => generations.active(key, item)) : items
     }
     return {
+      timelineAccess(key: string) {
+        const snapshot = snapshots.get(key)
+        const unavailableAt = unavailable.get(key)
+        const items = !failed.has(key) || unavailableAt !== undefined ? snapshot?.items : undefined
+        return {
+          items: items && activeItems(key, items), confirmation: snapshot?.confirmation, unavailableAt,
+          unseen: !snapshot && (!failed.has(key) || unavailableAt !== undefined),
+        }
+      },
       get(key: string, validate?: (items: readonly Item[]) => boolean) {
         if (failed.has(key)) return
         const items = snapshots.get(key)?.items
         if (items && (!validate || validate(items))) return activeItems(key, items)
       },
-      async read(key, observe) {
+      async read(key: string, observe?: (items: readonly Item[], revision: number) => void) {
         const resume = rooms.resumeAfterInvite(key)
         if (resume) await resume
+        const authorizationRequest = ++authorizationReads
         const request = (requests.get(key) ?? 0) + 1
         requests.set(key, request)
         const started = connection
@@ -1037,6 +1202,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
             if (beforeRequest && response.reason === 'REASON_UNAVAILABLE') throw new Superseded()
             if (response.reason !== 'REASON_UNAVAILABLE') {
               snapshots.set(key, { revision: response.revision })
+              recheckGroupHistories()
               changed()
             }
             throw new MessagingError(response.reason)
@@ -1044,14 +1210,24 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
           const items = current ? response.value : restrict(previous?.items ?? [], response.value)
           if (current) {
             failed.delete(key)
+            unavailable.delete(key)
             generations?.confirm(key, items, response.revision)
           }
           observe?.(items, response.revision)
-          snapshots.set(key, { revision: response.revision, items: current || previous?.items ? items : undefined })
+          snapshots.set(key, { revision: response.revision, items: current || previous?.items ? items : undefined,
+            confirmation: current ? { request: authorizationRequest, revision: response.revision } : undefined })
+          recheckGroupHistories()
           changed()
           if (!current) throw superseded()
           return activeItems(key, response.value)
-        }, () => { if (requests.get(key) === request) failed.add(key) })
+        }, (error) => {
+          if (requests.get(key) === request) {
+            failed.add(key)
+            if (error instanceof MessagingError && error.reason === 'REASON_UNAVAILABLE') unavailable.set(key, ++authorizationReads)
+            else unavailable.delete(key)
+            recheckGroupHistories(authorizationRequest)
+          }
+        })
         return rooms.trackAccess(key, reading)
       },
     }
@@ -1084,6 +1260,40 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
 
   function currentRoom(room: S3Room, invite?: RoomInvite) {
     return active && isVerifiedSession() && rooms.matches(room, online, invite) && !clearing.has(room.room_id)
+  }
+
+  function groupTimeline(roomId: string, mxid: string): GroupTimeline | undefined {
+    if (!active || !isVerifiedSession() || !online || clearing.has(roomId)) return
+    const current = rooms.groupRoom(roomId, connection)
+    if (!current) return
+    const { room, confirmation } = current
+    const scope = groupScope(room)
+    const readsStarted = authorizationReads
+    if (room.kind === 'temporary_group') {
+      return { scope, readsStarted, unavailableAt: current.unavailableAt,
+        confirmed: { oldestRequest: confirmation.request, revision: confirmation.revision } }
+    }
+    const access = spaceAccess(room, mxid)
+    const { space_id } = room
+    const memberList = members.timelineAccess(space_id)
+    const bindingList = spaceRooms.timelineAccess(space_id)
+    const departureList = departures.timelineAccess('departures')
+    const own = memberList.items?.filter((item) => item.mxid === mxid)
+    const member = own?.length === 1 && (own[0].role === 'owner' || own[0].role === 'member') ? own[0].membership_id : undefined
+    if (access.frozen || (!member?.trim() && !memberList.unseen) ||
+      (!(bindingList.items && matchesBinding(room, bindingList.items)) && !bindingList.unseen) ||
+      (!departureList.items && !departureList.unseen)) return
+    const memberRead = memberList.confirmation
+    const bindingRead = bindingList.confirmation
+    const departureRead = departureList.confirmation
+    const confirmed = access.authorized && memberRead && bindingRead && departureRead ? {
+      oldestRequest: Math.min(confirmation.request, memberRead.request, bindingRead.request, departureRead.request),
+      revision: Math.max(confirmation.revision, memberRead.revision, bindingRead.revision, departureRead.revision),
+    } : undefined
+    const unavailableAt = Math.max(current.unavailableAt ?? -1, memberList.unavailableAt ?? -1,
+      bindingList.unavailableAt ?? -1, departureList.unavailableAt ?? -1)
+    if (!access.authorized && unavailableAt < 0 && !memberList.unseen && !bindingList.unseen && !departureList.unseen) return
+    return { scope, member, readsStarted, confirmed, unavailableAt: unavailableAt < 0 ? undefined : unavailableAt }
   }
 
   return {
@@ -1122,7 +1332,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     history(roomId: string) {
       let history = histories.get(roomId)
       if (!history) {
-        history = trackHistory(roomId, changed, rooms.directTimeline(roomId))
+        history = trackHistory(roomId, changed, rooms.directTimeline(roomId), (mxid) => groupTimeline(roomId, mxid))
         histories.set(roomId, history)
       }
       return history
@@ -1135,6 +1345,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
       if (online === next) return
       connection++
       online = next
+      recheckGroupHistories()
       if (online) for (const refresh of subscribers) refresh(true)
     },
     async call<Value>(request: (input: S3SessionInput) => Promise<S3Result<Value>>) {
@@ -1347,7 +1558,7 @@ export async function readRooms(session: MessagingSession, purpose?: 'refresh' |
     },
     onError(error) {
       if (error instanceof MessagingError && error.reason !== 'REASON_UNAVAILABLE') rooms.deny(request)
-      else rooms.unavailable(request)
+      else rooms.unavailable(request, error instanceof MessagingError && error.reason === 'REASON_UNAVAILABLE')
     },
   })
   if (refresh) rooms.trackRefresh(request, scan)

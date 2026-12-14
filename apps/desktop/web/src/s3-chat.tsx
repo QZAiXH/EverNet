@@ -233,7 +233,8 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
       const liveRound = history.liveRound
       const direct = history.direct?.scope === scopeKey && history.direct.peer !== mxid ? history.direct : undefined
       const authorizedAtStart = direct && current.online && current.currentRoom(room)
-      const seen = room.kind === 'dm' && pages > 1 ? new Set<S3MatrixEventId>() : undefined
+      const seen = pages > 1 ? new Set<S3MatrixEventId>() : undefined
+      const groupRead = room.kind !== 'dm' ? history.beginGroupRead(mxid, room, seen) : undefined
       const matchingDirect = () => direct && direct === history.direct && liveRound !== undefined && liveRound === history.liveRound &&
         historyVersion === history.version ? direct : undefined
       function pageAccess() {
@@ -242,24 +243,29 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
         return authorizedAtStart && direct === history.direct && current.rooms.confirmedConnection === connection &&
           current.currentRoom(room) ? 'current' : 'restricted'
       }
-      return readMessagingPages(current, (input) => bridge.listTimeline({ ...input, room_id: roomId }), {
-        resource: `timeline/${roomId}`, pageCount: pages, boundary: (item) => item.event_id === history.boundary,
+      const reading = readMessagingPages(current, (input) => bridge.listTimeline({ ...input, room_id: roomId }), {
+        resource: `timeline/${roomId}`, pageCount: pages, boundary: (item) => history.atBoundary(item.event_id, room.kind !== 'dm'),
         acceptLate(response, beforeRequest) {
           if (response.ok) history.observe(response.value.items, response.revision, mxid, matchingDirect(), beforeRequest, seen)
           return false
         },
         onPage(items, revision) {
           const scope = matchingDirect()
-          history.observe(items, revision, mxid, scope, false, seen)
+          const latestGroup = groupRead?.page(items.length, revision)
+          history.observe(items, revision, mxid, scope, false, seen, latestGroup)
           progress()
           history.confirm(items, revision, historyVersion, pageAccess(), scope, pages === 1)
         },
-        onComplete(items) { history.loaded(scopeKey, historyVersion, items) },
+        onComplete(items) {
+          if (groupRead && current.currentRoom(room)) groupRead.complete(items)
+          history.loaded(scopeKey, historyVersion, items)
+        },
         onError(error) {
           progress()
           history.failed(historyVersion, error)
         },
       })
+      return groupRead ? reading.finally(groupRead.finish) : reading
     },
     { paused: clearing, pages, retainOnUnavailable: true, sanitize: history.sanitize })
   const queue = useMessagingQuery(session, `${scopeKey}/${historyVersion}`, (current) => operations.load(current, scopeKey), { local: true })
@@ -404,7 +410,7 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
           const { value: result, revision } = await session.read((input) => bridge.clearRoomHistory({ ...input, room_id: roomId }),
             { acceptLate: (response) => response.ok && response.value.room_id === roomId && session.clearing.has(roomId) })
           if (result.room_id !== roomId) throw new MessagingError('REASON_INVALID_REQUEST')
-          history.clear(result.boundary_event_id, revision, room.kind === 'dm')
+          history.clear(result.boundary_event_id, revision)
           onCleared()
           setTarget(undefined)
           setDraft('')
