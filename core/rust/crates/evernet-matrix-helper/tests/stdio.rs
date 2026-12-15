@@ -163,6 +163,45 @@ fn stdio_roundtrip_flushes_shutdown_reply_before_successful_exit() {
 }
 
 #[test]
+fn stdio_file_methods_are_independent_and_bounded() {
+    let mut helper = Helper::start();
+    let capabilities = helper.rpc("system.capabilities", 1);
+    let result = &capabilities["result"];
+    let methods = result["fileMethods"].as_array().unwrap();
+    assert_eq!(methods.len(), 19);
+    for method in methods {
+        let method = method.as_str().unwrap();
+        assert!(method.starts_with("file."));
+        for group in ["methods", "businessMethods", "messagingMethods"] {
+            assert!(!result[group].as_array().unwrap().contains(&json!(method)));
+        }
+        assert_eq!(helper.rpc(method, 2)["error"]["code"], -32002);
+    }
+    let mut request = json!({"jsonrpc":"2.0","id":"","method":"file.get_policy"});
+    let error = helper.call(request.clone());
+    let limit = evernet_matrix_core::MAX_FRAME_BYTES as usize;
+    let id_length = limit - error.to_string().len() - 1;
+    request["id"] = json!("a".repeat(id_length));
+    let reply = helper.call(request.clone());
+    assert_eq!(reply["error"]["code"], -32002);
+    assert_eq!(reply.to_string().len() + 1, limit);
+    request["id"] = json!("a".repeat(id_length + 1));
+    let frame = format!("{request}\n");
+    assert!(frame.len() <= limit);
+    helper.send(frame.as_bytes());
+    let overflow = helper.response();
+    assert_eq!(overflow["error"]["code"], -32010);
+    assert!(overflow.to_string().len() < limit);
+    assert_eq!(helper.rpc("file.get_policy", 2)["error"]["code"], -32002);
+    let oversized = json!({"jsonrpc":"2.0","id":3,"method":"file.put_transfer",
+        "params":{"bitfield":"A".repeat(256 * 1024)}});
+    helper.send(format!("{oversized}\n").as_bytes());
+    assert_eq!(helper.response()["error"]["code"], -32700);
+    drop(helper.child.stdin.take());
+    assert!(!helper.wait().success());
+}
+
+#[test]
 fn stdio_business_methods_require_a_session_and_reject_unknown_purposes() {
     let mut helper = Helper::start();
     let capabilities = helper.rpc("system.capabilities", 1);

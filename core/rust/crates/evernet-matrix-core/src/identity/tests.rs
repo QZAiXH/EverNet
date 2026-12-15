@@ -25,10 +25,26 @@ async fn contact_account(
     mxid: &str,
     server: &MatrixFixture,
 ) -> MatrixService {
+    contact_account_at(
+        root,
+        device,
+        mxid,
+        format!("http://{}", server.address),
+        Some(server),
+    )
+    .await
+}
+
+async fn contact_account_at(
+    root: &std::path::Path,
+    device: &str,
+    mxid: &str,
+    homeserver: String,
+    server: Option<&MatrixFixture>,
+) -> MatrixService {
     use matrix_sdk::{SessionMeta, SessionTokens, authentication::matrix::MatrixSession};
 
     let (mut service, _events) = session(root.to_owned(), device);
-    let homeserver = format!("http://{}", server.address);
     let storage = MatrixStorage::open(
         service.profile().unwrap(),
         &homeserver,
@@ -55,10 +71,12 @@ async fn contact_account(
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
-    let olm = storage.olm_machine().await.unwrap();
-    let mut keys = std::mem::take(&mut server.state.lock().unwrap().contact_keys);
-    add_contact_keys(&olm, &mut keys).await;
-    server.state.lock().unwrap().contact_keys = keys;
+    if let Some(server) = server {
+        let olm = storage.olm_machine().await.unwrap();
+        let mut keys = std::mem::take(&mut server.state.lock().unwrap().contact_keys);
+        add_contact_keys(&olm, &mut keys).await;
+        server.state.lock().unwrap().contact_keys = keys;
+    }
     let generation = service.runtime.start().await.unwrap();
     service.storage = Some(storage);
     service.account = Some(Arc::new(AccountIdentity {
@@ -194,6 +212,78 @@ async fn contacts_require_independent_sdk_signature_upload_and_fresh_readback() 
     );
     alice.close().await.unwrap();
     bob.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_binding_requires_the_live_cross_signed_matrix_device_and_both_signatures() {
+    use crate::matrix_transport::TEST_SERVER;
+    use matrix_sdk_crypto::UserIdentity;
+
+    let root = tempfile::tempdir().unwrap();
+    let origin = "http://127.0.0.1:1";
+    let mut alice = contact_account_at(root.path(), "alice", USER, origin.into(), None).await;
+    let mut bob = contact_account_at(root.path(), "bob", MESSAGING_PEER, origin.into(), None).await;
+    let spoofed_root = tempfile::tempdir().unwrap();
+    let mut spoof = contact_account_at(
+        spoofed_root.path(),
+        "bob",
+        MESSAGING_PEER,
+        origin.into(),
+        None,
+    )
+    .await;
+    let olm = alice.storage().unwrap().olm_machine().await.unwrap();
+    let mut keys = json!({"failures":{}});
+    add_contact_keys(&olm, &mut keys).await;
+    add_contact_keys(
+        &bob.storage().unwrap().olm_machine().await.unwrap(),
+        &mut keys,
+    )
+    .await;
+    let mut forged_keys = json!({});
+    add_contact_keys(
+        &spoof.storage().unwrap().olm_machine().await.unwrap(),
+        &mut forged_keys,
+    )
+    .await;
+    let keys = Arc::new(Mutex::new(keys));
+    let fixture = keys.clone();
+    TEST_SERVER.scope(Box::new(move |request| {
+        assert!(request.url().path().ends_with("/keys/query"));
+        Ok((reqwest::StatusCode::OK, fixture.lock().unwrap().clone()))
+    }), async {
+    let sign = json!({"aud":"https://control.example.test","device_ref":"bob-ref","bound_at":1760000000});
+    let mut binding = rpc(&mut bob, "file.sign_encryption_key_binding", sign.clone()).await["result"].clone();
+    assert!(binding["device_age_pub"].is_string());
+    binding["aud"] = sign["aud"].clone();
+    assert_eq!(rpc(&mut alice, "file.verify_peer_device_binding", binding.clone()).await["error"]["code"], -32017);
+    let peer = matrix_sdk::ruma::UserId::parse(MESSAGING_PEER).unwrap();
+    let Some(UserIdentity::Other(peer)) = olm.get_identity(&peer, None).await.unwrap() else {
+        panic!("peer Matrix root missing after key query");
+    };
+    let uploaded = json!(peer.verify().await.unwrap().signed_keys);
+    keys.lock().unwrap()["master_keys"][MESSAGING_PEER] = uploaded[MESSAGING_PEER]
+        .as_object().unwrap().values().next().unwrap().clone();
+    let verified = rpc(&mut alice, "file.verify_peer_device_binding", binding.clone()).await;
+    assert_eq!(verified["result"]["verified"], true, "{verified}");
+    assert!(verified["result"]["master_key_fingerprint"].is_string());
+    for field in ["business_signature","matrix_signature"] {
+        let mut tampered = binding.clone();
+        let signature = tampered[field].as_str().unwrap();
+        let first = if signature.starts_with('A') { "B" } else { "A" };
+        tampered[field] = json!(format!("{first}{}", &signature[1..]));
+        assert_eq!(rpc(&mut alice, "file.verify_peer_device_binding", tampered).await["error"]["code"], -32017);
+    }
+    let mut forged_binding = rpc(&mut spoof, "file.sign_encryption_key_binding", sign).await["result"].clone();
+    forged_binding["aud"] = binding["aud"].clone();
+    keys.lock().unwrap()["device_keys"][MESSAGING_PEER]["bob"] =
+        forged_keys["device_keys"][MESSAGING_PEER]["bob"].clone();
+    assert_eq!(rpc(&mut alice, "file.verify_peer_device_binding", forged_binding).await["error"]["code"], -32017);
+    }).await;
+    drop(olm);
+    spoof.close().await.unwrap();
+    bob.close().await.unwrap();
+    alice.close().await.unwrap();
 }
 
 pub(super) async fn fixture_ciphertext(
@@ -447,6 +537,289 @@ async fn production_sync_counts_private_unread_and_restores_only_authorized_back
     scan();
     second.close().await.unwrap();
     sender.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_stdio_session_roundtrips_max_snapshot_and_bounds_expanded_replies() {
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "EVERNET_TEST_FILE_STDIO";
+    if std::env::var_os(CHILD).is_some() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = contact_account_at(
+            directory.path(),
+            "reader",
+            USER,
+            "http://127.0.0.1:1".into(),
+            None,
+        )
+        .await;
+        let mut output = std::io::stdout().lock();
+        for line in std::io::stdin().lock().split(b'\n') {
+            let input = line.unwrap();
+            assert!(input.len() < crate::MAX_FRAME_BYTES as usize);
+            let reply = dispatch(&mut service, &input).await;
+            let frame = crate::encode_response(reply.response.unwrap());
+            output.write_all(&frame).unwrap();
+            output.flush().unwrap();
+            if reply.shutdown {
+                break;
+            }
+        }
+        service.close().await.unwrap();
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","identity::tests::file_stdio_session_roundtrips_max_snapshot_and_bounds_expanded_replies",
+            "--format","terse","--nocapture"])
+        .env(CHILD,"1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, replies) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.starts_with('{') {
+                sender.send(line).unwrap();
+            }
+        }
+    });
+    let mut exchange = |request: Value| {
+        let frame = format!("{request}\n");
+        assert!(frame.len() <= crate::MAX_FRAME_BYTES as usize);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(frame.as_bytes())
+            .unwrap();
+        let line = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(line.len() < crate::MAX_FRAME_BYTES as usize);
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let state = json!({"stream":"visitor","cursor":"18446744073709551615","snapshot_cursor":"8",
+        "head_cursor":"18446744073709551615","snapshot":{"marker":"x".repeat(192*1024-13)}});
+    assert_eq!(state["snapshot"].to_string().len(), 192 * 1024);
+    let mut put =
+        json!({"jsonrpc":"2.0","id":2,"method":"file.put_revocation_state","params":state});
+    assert_eq!(exchange(put.clone())["result"]["ok"], true);
+    put["params"]["snapshot"]["marker"] = json!("x".repeat(192 * 1024 - 12));
+    assert_eq!(exchange(put)["error"]["code"], -32602);
+    let get = json!({"jsonrpc":"2.0","id":3,"method":"file.get_revocation_state","params":{"stream":"visitor"}});
+    let reply = exchange(get.clone());
+    assert_eq!(reply["result"]["cursor"], state["cursor"]);
+    assert!(reply["result"]["snapshot"] == state["snapshot"]);
+    assert_eq!(exchange(json!([get, get]))["error"]["code"], -32010);
+    assert_eq!(exchange(get)["result"]["snapshot_cursor"], "8");
+    assert_eq!(
+        exchange(json!({"jsonrpc":"2.0","id":4,"method":"system.shutdown"}))["result"]["shutdown"],
+        true
+    );
+    assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn production_timeline_small_attachment_page_continues_and_hides_revoked_key() {
+    use super::files::ATTACHMENT_TYPE;
+    use matrix_sdk::ruma::serde::{Base64, base64::UrlSafe};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = contact_account_at(
+        root.path(),
+        "reader",
+        USER,
+        "http://127.0.0.1:1".into(),
+        None,
+    )
+    .await;
+    let generation = viewer.account.as_ref().unwrap().session_generation;
+    let olm = viewer.storage().unwrap().olm_machine().await.unwrap();
+    let content_id = "ab".repeat(32);
+    let encoded = |bytes| Base64::<UrlSafe, Vec<u8>>::new(bytes).encode();
+    let payload = json!({
+        "media_kind":"image","filename":"photo.jpg","mime_type":"image/jpeg","plaintext_size":30,
+        "plaintext_sha256":"01".repeat(32),"ciphertext_size":150,"content_id":content_id,
+        "source_id":"photo-source","source_secret":encoded(vec![47;32]),"age_key":encoded(vec![23;32]),
+        "thumbnail":encoded(vec![42;24*1024]),
+    });
+    let old = fixture_ciphertext(
+        &olm,
+        "$old",
+        json!({"msgtype":"m.text","body":"older ".repeat(50)}),
+    )
+    .await;
+    let image = fixture_ciphertext(
+        &olm,
+        "$image",
+        json!({
+            "msgtype":ATTACHMENT_TYPE,"body":"photo.jpg",ATTACHMENT_TYPE:payload,
+        }),
+    )
+    .await;
+    let mut keys = json!({"failures":{}});
+    add_contact_keys(&olm, &mut keys).await;
+    let mut events = (0..15).map(|position| json!({
+        "type":"m.room.member","event_id":format!("$filtered-{position}"),"content":{"body":"z".repeat(46_000)},
+    })).collect::<Vec<_>>();
+    events.extend([old, image]);
+    let fixture = Arc::new(Mutex::new(MessagingFixture {
+        events,
+        ..Default::default()
+    }));
+    let server_fixture = fixture.clone();
+    crate::matrix_transport::TEST_SERVER.scope(Box::new(move |request| {
+        let url = request.url();
+        if url.path().ends_with("/keys/query") {
+            return Ok((reqwest::StatusCode::OK,keys.clone()));
+        }
+        let (_, response) = server_fixture.lock().unwrap().respond(
+            request.method().as_str(),url.path(),url.query().unwrap_or_default(),&Value::Null,
+        ).unwrap();
+        Ok((reqwest::StatusCode::OK,response))
+    }), async {
+    viewer.messaging.as_ref().unwrap().file_peer_device(olm.user_id(), olm.device_id()).await.unwrap();
+    let mut action = payload.clone();
+    action["kind"] = json!("attachment");
+    let enqueue = json!({
+        "session_generation": generation, "operation_id":"attachment-op",
+        "room_id": MESSAGING_ROOM, "action": action,
+    });
+    for _ in 0..2 {
+        let result = rpc(&mut viewer, "message.enqueue", enqueue.clone()).await;
+        assert_eq!(result["result"]["txn_id"], "attachment-op", "{result}");
+        assert!(result["result"]["action"].get("age_key").is_none());
+    }
+    let local = viewer.storage().unwrap().shared_local();
+    let scope = crate::local::Scope { mxid:USER, device:"reader" };
+    local.prepare(&scope, "attachment-op", &crate::local::Prepared {
+        generation:"current".into(),trust_digest:"fixture".into(),ciphertext:json!({}),
+    }).unwrap();
+    local.confirm(&scope, "attachment-op", MESSAGING_ROOM, "$image").unwrap();
+    let edit = rpc(&mut viewer, "message.enqueue", json!({
+        "session_generation":generation, "operation_id":"edit-attachment", "room_id":MESSAGING_ROOM,
+        "action":{"kind":"edit", "target_event_id":"$image","text":"replacement"},
+    })).await;
+    assert_eq!(edit["error"]["code"], -32018);
+    let query = json!({"session_generation":generation,"room_id":MESSAGING_ROOM,"max_bytes":720,"limit":24,"include_attachments":true});
+    let page = rpc(&mut viewer,"room.timeline",query.clone()).await;
+    let items = page["result"]["items"].as_array().expect("attachment page");
+    assert_eq!(items.len(),1,"item kinds and sizes: {:?}", items.iter().map(|item| (
+        &item["kind"],serde_json::to_vec(item).unwrap().len(),
+    )).collect::<Vec<_>>());
+    assert_eq!(items[0]["attachment"]["filename"],"photo.jpg");
+    assert!(items[0]["attachment"].get("thumbnail").is_none());
+    assert_eq!(items[0]["attachment_placeholder"],true);
+    assert_eq!(items[0]["operation_id"],"attachment-op");
+    assert!(serde_json::to_vec(items).unwrap().len() <= 720);
+    let mut next = query.clone();
+    next["cursor"] = page["result"]["next_cursor"].clone();
+    let tail = rpc(&mut viewer,"room.timeline",next).await;
+    assert_eq!(tail["result"]["items"][0]["event_id"],"$old");
+    assert!(tail["result"]["next_cursor"].is_string());
+    assert_eq!(
+        &fixture.lock().unwrap().page_requests[..4],
+        &[(None,24),(None,12),(Some(16),24),(Some(16),12)]
+    );
+    let mut last = query.clone();
+    last["cursor"] = tail["result"]["next_cursor"].clone();
+    let last = rpc(&mut viewer,"room.timeline",last).await;
+    assert_eq!(last["result"]["items"],json!([]));
+    assert!(last["result"]["next_cursor"].is_null());
+    let data = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,"max_bytes":256,"include_attachments":true,
+    })).await;
+    assert_eq!(data["result"]["items"][0]["kind"],"attachment");
+    assert!(data["result"]["next_cursor"].is_string());
+    let mut legacy = json!({"session_generation":generation,"room_id":MESSAGING_ROOM,"limit":1});
+    let first = rpc(&mut viewer,"room.timeline",legacy.clone()).await;
+    let item = &first["result"]["items"][0];
+    assert_eq!(item["kind"],"message");
+    assert_eq!(item["edited"],false);
+    assert!(item["text"].is_string());
+    assert!(item.get("attachment").is_none());
+    legacy["cursor"] = first["result"]["next_cursor"].clone();
+    let second = rpc(&mut viewer,"room.timeline",legacy).await;
+    assert_eq!(second["result"]["items"][0]["event_id"],"$old");
+    let mixed = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,"include_attachments":true,
+    })).await;
+    assert_eq!(mixed["result"]["items"][0]["attachment"]["thumbnail"],payload["thumbnail"]);
+    assert_eq!(mixed["result"]["items"][1]["event_id"],"$old");
+    let legacy_mixed = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,
+    })).await;
+    assert_eq!(legacy_mixed["result"]["items"][0]["kind"],"message");
+    assert_eq!(legacy_mixed["result"]["items"][1]["event_id"],"$old");
+    let mut long = payload.clone();
+    long["filename"] = json!("文".repeat(85));
+    let event_id = format!("${}", "z".repeat(254));
+    let large = fixture_ciphertext(&olm, &event_id, json!({
+        "msgtype":ATTACHMENT_TYPE, "body":long["filename"], ATTACHMENT_TYPE:long,
+    })).await;
+    fixture.lock().unwrap().events.push(large);
+    let mut tiny = json!({"session_generation":generation,"room_id":MESSAGING_ROOM,
+        "include_attachments":true,"max_bytes":256});
+    let first = rpc(&mut viewer,"room.timeline",tiny.clone()).await;
+    assert!(serde_json::to_vec(&first["result"]["items"]).unwrap().len() <= 256);
+    assert_eq!(first["result"]["items"][0]["attachment"]["media_kind"],"image");
+    assert_eq!(first["result"]["items"][0]["event_id_sha256"],
+        encoded(crate::storage::sha256(event_id.as_bytes()).unwrap().to_vec()));
+    tiny["cursor"] = first["result"]["next_cursor"].clone();
+    assert!(tiny["cursor"].is_string());
+    let second = rpc(&mut viewer,"room.timeline",tiny).await;
+    assert_eq!(second["result"]["items"][0]["event_id"],"$image");
+    let other_id = format!("${}", "y".repeat(254));
+    let other = fixture_ciphertext(&olm, &other_id, json!({
+        "msgtype":ATTACHMENT_TYPE, "body":payload["filename"], ATTACHMENT_TYPE:payload,
+    })).await;
+    fixture.lock().unwrap().events.push(other);
+    let mut legacy = json!({"session_generation":generation,"room_id":MESSAGING_ROOM,
+        "max_bytes":256,"limit":1});
+    let start = fixture.lock().unwrap().page_requests.len();
+    for _ in 0..2 {
+        let page = rpc(&mut viewer,"room.timeline",legacy.clone()).await;
+        assert_eq!(page["result"]["items"],json!([]));
+        let cursor = &page["result"]["next_cursor"];
+        assert!(cursor.is_string());
+        assert_ne!(cursor,&legacy["cursor"]);
+        legacy["cursor"] = cursor.clone();
+    }
+    let next = rpc(&mut viewer,"room.timeline",legacy).await;
+    assert_eq!(next["result"]["items"],json!([{
+        "event_id":"$image","sender_mxid":USER,"timestamp_ms":1,"operation_id":"attachment-op",
+        "kind":"message","text":"[附件]","edited":false
+    }]));
+    assert!(serde_json::to_vec(&next["result"]["items"]).unwrap().len() <= 256);
+    assert_eq!(&fixture.lock().unwrap().page_requests[start..],
+        &[(None,1),(Some(18),1),(Some(17),1)]);
+    let combined = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,"max_bytes":256,"limit":3,
+    })).await;
+    assert_eq!(combined["result"]["items"],next["result"]["items"]);
+    assert!(combined["result"]["next_cursor"].is_string());
+    let wide = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,"max_bytes":512,"limit":2,
+    })).await;
+    assert_eq!(wide["result"]["items"][0]["event_id"],other_id);
+    assert_eq!(wide["result"]["items"].as_array().unwrap().len(),1);
+    assert!(wide["result"]["next_cursor"].is_string());
+    let resumed = rpc(&mut viewer,"room.timeline",json!({
+        "session_generation":generation,"room_id":MESSAGING_ROOM,"max_bytes":512,"limit":1,
+        "cursor":wide["result"]["next_cursor"],
+    })).await;
+    assert_eq!(resumed["result"]["items"][0]["event_id"],event_id);
+    fixture.lock().unwrap().events.pop();
+    fixture.lock().unwrap().events.pop();
+    assert_eq!(rpc(&mut viewer, "file.revoke_key", json!({
+        "resource_ref":"chat:photo-source","source_id":"photo-source","content_id":content_id,
+    })).await["result"]["revoked"],true);
+    let after = rpc(&mut viewer,"room.timeline",query).await;
+    assert_eq!(after["result"]["items"][0]["revoked"],true);
+    assert!(after["result"]["items"][0]["attachment"].get("age_key").is_none());
+    assert!(after["result"]["items"][0]["attachment"].get("source_secret").is_none());
+    }).await;
+    drop(olm);
+    viewer.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1403,6 +1776,33 @@ async fn register_fixture_device(service: &mut MatrixService, address: SocketAdd
     assert_eq!(result["result"]["deviceId"], "A", "{result}");
 }
 
+#[test]
+fn fixture_replays_unacknowledged_device_requests_after_a_cancelled_sync() {
+    let mut state = FixtureState::default();
+    let request = json!({
+        "type":"m.room_key_request","sender":USER,"content":{"request_id":"legacy-request"}
+    });
+    state.to_device.insert("B".into(), vec![request.clone()]);
+    let cancelled = response("GET", "/sync", "since=prior", "B", Value::Null, &mut state).1;
+    assert_eq!(cancelled["to_device"]["events"], json!([request]));
+    let restored = response("GET", "/sync", "since=prior", "B", Value::Null, &mut state).1;
+    assert_eq!(restored["to_device"]["events"], json!([request]));
+    let since = format!(
+        "set_presence=offline&since={}",
+        restored["next_batch"].as_str().unwrap()
+    );
+    let other = response("GET", "/sync", &since, "OTHER", Value::Null, &mut state).1;
+    assert_eq!(other["to_device"]["events"], json!([]));
+    assert_eq!(state.to_device["B"], [request]);
+    let late = json!({"type":"m.room_key_request","sender":USER,"content":{"request_id":"later"}});
+    state.to_device.get_mut("B").unwrap().push(late.clone());
+    let next = response("GET", "/sync", &since, "B", Value::Null, &mut state).1;
+    assert_eq!(next["to_device"]["events"], json!([late]));
+    let since = format!("since={}", next["next_batch"].as_str().unwrap());
+    let done = response("GET", "/sync", &since, "B", Value::Null, &mut state).1;
+    assert_eq!(done["to_device"]["events"], json!([]));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn login_and_restore_answer_legacy_requests_through_the_production_sync_loop() {
@@ -1479,7 +1879,7 @@ async fn login_and_restore_answer_legacy_requests_through_the_production_sync_lo
             .insert("OTHER".into(), json!(upload.device_keys.unwrap()));
         state.claim =
             Some(json!({"failures":{},"one_time_keys":{USER:{"OTHER":upload.one_time_keys}}}));
-        response("POST", "/keys/query", "B", json!({}), &mut state).1
+        response("POST", "/keys/query", "", "B", json!({}), &mut state).1
     };
     let keys = get_keys::v3::Response::try_from_http_response(http::Response::new(
         serde_json::to_vec(&keys).unwrap().as_slice(),
@@ -1841,6 +2241,7 @@ struct FixtureState {
     signing_keys: Value,
     device_keys: BTreeMap<String, Value>,
     to_device: BTreeMap<String, Vec<Value>>,
+    to_device_batches: BTreeMap<String, (String, usize)>,
     account_data: BTreeMap<String, Value>,
     backup: Option<Value>,
     sync_generation: u64,
@@ -2172,7 +2573,7 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
     {
         result
     } else {
-        response(method, path, device, body, &mut state)
+        response(method, path, query, device, body, &mut state)
     };
     let data = data.to_string();
     let _ = write!(
@@ -2185,6 +2586,7 @@ fn respond(mut stream: TcpStream, state: &Mutex<FixtureState>) {
 fn response(
     method: &str,
     path: &str,
+    query: &str,
     device: &str,
     body: Value,
     state: &mut FixtureState,
@@ -2452,11 +2854,26 @@ fn response(
         }
         ("GET", "/sync") => {
             state.sync_generation += 1;
+            let next_batch = format!("sync-{}", state.sync_generation);
+            let since = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("since="));
+            let events = state.to_device.entry(device.to_owned()).or_default();
+            if let Some((token, count)) = state.to_device_batches.remove(device)
+                && since == Some(token.as_str())
+            {
+                events.drain(..count);
+            }
+            if !events.is_empty() {
+                state
+                    .to_device_batches
+                    .insert(device.to_owned(), (next_batch.clone(), events.len()));
+            }
             let mut sync = json!({
-                "next_batch": format!("sync-{}", state.sync_generation),
+                "next_batch": next_batch,
                 "device_one_time_keys_count": {"signed_curve25519":50},
                 "device_lists": {"changed":[USER]},
-                "to_device": {"events": state.to_device.remove(device).unwrap_or_default()},
+                "to_device": {"events": events},
             });
             if let Some(messaging) = &state.messaging {
                 sync["rooms"]["join"][MESSAGING_ROOM] = messaging.sync_room();

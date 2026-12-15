@@ -546,3 +546,40 @@ fn assert_no_plaintext_seed(files: &[Vec<u8>], seed: &[u8; SEED_LEN]) {
         }
     }
 }
+#[test]
+fn file_manifest_and_pop_match_f2_shared_vectors() {
+    let fixtures = super::super::files::vectors();
+    for (purpose, account, seed) in [
+        ("file_manifest", "@publisher:example.test", [4; 32]),
+        ("file_pop", "@visitor:example.test", [2; 32]),
+    ] {
+        let mut request = fixtures[purpose].clone();
+        let fields = request.as_object_mut().unwrap();
+        let expected = fields.remove("signing_text").unwrap();
+        let signature = fields.remove("signature").unwrap();
+        fields.remove("origin_device_pub");
+        fields.insert("purpose".into(), json!(purpose));
+        if purpose == "file_pop" {
+            let permit = fields.remove("file_permit").unwrap();
+            let digest = sha256_b64(permit.as_str().unwrap().as_bytes()).unwrap();
+            fields.insert("permit_sha256".into(), json!(digest));
+        }
+        let message = SigningRequest::deserialize(&request)
+            .unwrap()
+            .signing_message(account, "DEV")
+            .unwrap();
+        assert_eq!(message, expected.as_str().unwrap());
+        let key = Ed25519SecretKey::from_slice(&seed);
+        assert_eq!(
+            b64(key.sign(message.as_bytes()).to_bytes()),
+            signature.as_str().unwrap()
+        );
+        for length in [123, 124, 128, 129] {
+            request["resource_ref"] = json!(format!("chat:{}", "s".repeat(length)));
+            let result = SigningRequest::deserialize(&request)
+                .unwrap()
+                .signing_message(account, "DEV");
+            assert_eq!(result.is_ok(), length <= 128);
+        }
+    }
+}

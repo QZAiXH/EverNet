@@ -27,7 +27,11 @@ use super::{
     is_event, local,
     sending::{DEVICE_SIGNATURE, SEND_GENERATION, signed_message},
 };
-use crate::{local::Watermark, matrix_transport};
+use crate::{
+    identity::files::{ATTACHMENT_TYPE, Attachment},
+    local::Watermark,
+    matrix_transport,
+};
 
 pub(super) const PAGE_BYTES: usize = 96 * 1024;
 const CURSOR_LIMIT: usize = 64;
@@ -88,6 +92,8 @@ pub(super) struct Timeline {
     cursor: Option<String>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
+    #[serde(default)]
+    include_attachments: bool,
 }
 
 #[derive(Deserialize)]
@@ -563,8 +569,9 @@ impl Messaging {
                         .decrypt_with_peers(room_id, &raw, &mut peers)
                         .await
                         .as_ref()
-                        .and_then(visible_text)
-                        .is_some()
+                        .is_some_and(|event| {
+                            visible_text(event).is_some() || visible_attachment(event).is_some()
+                        })
                 {
                     unread.count += 1;
                 }
@@ -658,10 +665,33 @@ impl Messaging {
             if raw["type"] != "m.room.encrypted" || !self.joined_at(room, event_id).await? {
                 continue;
             }
-            let mut item = match self.decrypt(room, &raw).await {
-                Some(event) => match visible_text(&event) {
+            let mut item = match self.decrypt(room, &raw).await.map(crate::SensitiveJson) {
+                Some(event) if let Some(attachment) = visible_attachment(&event.0) => {
+                    let revoked = self
+                        .local
+                        .file_key_revoked(
+                            &self.scope(),
+                            &attachment.resource_ref(),
+                            &attachment.source_id,
+                            &attachment.content_id,
+                        )
+                        .map_err(local)?;
+                    let mut payload = json!(attachment);
+                    if revoked {
+                        let fields = payload.as_object_mut().ok_or(TIMELINE_UNPROVEN)?;
+                        for field in ["age_key", "source_secret", "thumbnail"] {
+                            if let Some(mut value) = fields.remove(field) {
+                                crate::wipe_json(&mut value);
+                            }
+                        }
+                    }
+                    json!({"event_id":event_id, "sender_mxid":raw["sender"],
+                        "timestamp_ms":raw["origin_server_ts"], "kind":"attachment",
+                        "attachment":payload, "revoked":revoked})
+                }
+                Some(event) => match visible_text(&event.0) {
                     Some(body) => {
-                        let edit = self.latest_edit(room, &event).await?;
+                        let edit = self.latest_edit(room, &event.0).await?;
                         json!({
                             "event_id": event_id,
                             "sender_mxid": raw["sender"],
@@ -688,12 +718,20 @@ impl Messaging {
             {
                 item["operation_id"] = json!(operation_id);
             }
-            byte_count += serde_json::to_vec(&item)
-                .map_err(|_| TIMELINE_UNPROVEN)?
-                .len()
-                + usize::from(!items.is_empty());
-            if byte_count > cap {
+            let legacy_attachment = !query.include_attachments && item["kind"] == "attachment";
+            if let Some(size) = fit_timeline_item(
+                &mut item,
+                cap - byte_count,
+                items.is_empty(),
+                query.include_attachments,
+            )? {
+                byte_count += size;
+            } else {
+                crate::wipe_json(&mut item);
                 if items.is_empty() {
+                    if legacy_attachment {
+                        continue;
+                    }
                     return Err(INVALID_PARAMS);
                 }
                 page.end = Some(self.context_token(room, event_id, "end").await?);
@@ -1039,7 +1077,7 @@ impl Messaging {
     ) -> Result<(), RpcError> {
         use crate::local::Message;
         let target = match message {
-            Message::Text { .. } => return Ok(()),
+            Message::Text { .. } | Message::Attachment(_) => return Ok(()),
             Message::Reply { target, .. }
             | Message::Edit { target, .. }
             | Message::Redact { target } => target,
@@ -1375,6 +1413,7 @@ fn valid_cursor(value: &str) -> bool {
 fn replacement_text<'a>(original: &Value, edit: &'a Value) -> Option<&'a str> {
     let relation = edit.pointer("/content/m.relates_to")?;
     if edit["type"] != "m.room.message"
+        || original.pointer("/content/msgtype").and_then(Value::as_str) == Some(ATTACHMENT_TYPE)
         || edit["sender"] != original["sender"]
         || relation["rel_type"] != "m.replace"
         || relation["event_id"] != original["event_id"]
@@ -1389,6 +1428,95 @@ fn replacement_text<'a>(original: &Value, edit: &'a Value) -> Option<&'a str> {
     replacement["body"]
         .as_str()
         .filter(|body| body.len() <= 8192)
+}
+
+fn visible_attachment(event: &Value) -> Option<Attachment> {
+    let content = event.get("content")?;
+    if event["type"] != "m.room.message"
+        || content["msgtype"] != ATTACHMENT_TYPE
+        || content.get("m.new_content").is_some()
+        || content.get("m.relates_to").is_some()
+    {
+        return None;
+    }
+    let attachment = Attachment::deserialize(content.get(ATTACHMENT_TYPE)?).ok()?;
+    attachment.valid().then_some(attachment)
+}
+
+fn fit_timeline_item(
+    item: &mut Value,
+    remaining: usize,
+    first: bool,
+    include_attachments: bool,
+) -> Result<Option<usize>, RpcError> {
+    let size = |item: &Value| {
+        serde_json::to_vec(item)
+            .map(|encoded| zeroize::Zeroizing::new(encoded).len() + usize::from(!first))
+            .map_err(|_| TIMELINE_UNPROVEN)
+    };
+    let attachment = item["kind"] == "attachment";
+    if attachment && !include_attachments {
+        let fields = item.as_object_mut().ok_or(TIMELINE_UNPROVEN)?;
+        if let Some(mut payload) = fields.remove("attachment") {
+            crate::wipe_json(&mut payload);
+        }
+        fields.remove("revoked");
+        item["kind"] = json!("message");
+        item["text"] = json!("[附件]");
+        item["edited"] = json!(false);
+    }
+    let full = size(item)?;
+    if full <= remaining {
+        return Ok(Some(full));
+    }
+    if !first || !attachment {
+        return Ok(None);
+    }
+    if !include_attachments {
+        item.as_object_mut()
+            .ok_or(TIMELINE_UNPROVEN)?
+            .remove("operation_id");
+    } else {
+        if let Some(mut thumbnail) = item["attachment"]
+            .as_object_mut()
+            .and_then(|fields| fields.remove("thumbnail"))
+        {
+            crate::wipe_json(&mut thumbnail);
+        }
+        item["attachment_placeholder"] = json!(true);
+        let without_thumbnail = size(item)?;
+        if without_thumbnail <= remaining {
+            return Ok(Some(without_thumbnail));
+        }
+        let placeholder = json!({
+            "event_id":item["event_id"], "kind":"attachment", "attachment_placeholder":true,
+            "timestamp_ms":item["timestamp_ms"], "revoked":item["revoked"],
+            "attachment":{"media_kind":item["attachment"]["media_kind"], "filename":item["attachment"]["filename"]}
+        });
+        crate::wipe_json(item);
+        *item = placeholder;
+        if size(item)? > remaining {
+            item["attachment"]
+                .as_object_mut()
+                .ok_or(TIMELINE_UNPROVEN)?
+                .remove("filename");
+        }
+        if size(item)? > remaining {
+            item.as_object_mut()
+                .ok_or(TIMELINE_UNPROVEN)?
+                .remove("timestamp_ms");
+        }
+        if size(item)? > remaining {
+            let event = item["event_id"].as_str().ok_or(TIMELINE_UNPROVEN)?;
+            let digest = crate::storage::sha256(event.as_bytes()).ok_or(TIMELINE_UNPROVEN)?;
+            item.as_object_mut()
+                .ok_or(TIMELINE_UNPROVEN)?
+                .remove("event_id");
+            item["event_id_sha256"] = json!(Base64::<UrlSafe, _>::new(digest).encode());
+        }
+    }
+    let compact = size(item)?;
+    Ok((compact <= remaining).then_some(compact))
 }
 
 pub(super) fn page_bytes(requested: Option<usize>) -> Result<usize, RpcError> {
@@ -2768,6 +2896,61 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    #[test]
+    fn legacy_attachment_drops_only_the_optional_operation_id_to_fit() {
+        let event_id = format!("${}", "a".repeat(43));
+        let operation_id = "o".repeat(128);
+        let mut item = json!({
+            "kind":"attachment","event_id":event_id,"sender_mxid":"@alice:example.tests",
+            "timestamp_ms":1765512345678_u64,"operation_id":operation_id,
+            "revoked":false,"attachment":{"media_kind":"image"}
+        });
+        let mut expected = json!({
+            "kind":"message","event_id":event_id,"sender_mxid":"@alice:example.tests",
+            "timestamp_ms":1765512345678_u64,"text":"[附件]","edited":false
+        });
+        let size = serde_json::to_vec(&expected).unwrap().len();
+        let mut full = item.clone();
+        assert_eq!(
+            fit_timeline_item(&mut item, 254, true, false).unwrap(),
+            Some(size)
+        );
+        assert_eq!(item, expected);
+        expected["operation_id"] = json!(operation_id);
+        let size = serde_json::to_vec(&expected).unwrap().len();
+        assert_eq!(
+            fit_timeline_item(&mut full, size, true, false).unwrap(),
+            Some(size)
+        );
+        assert_eq!(full, expected);
+    }
+
+    #[test]
+    fn attachment_placeholder_keeps_a_stable_identity_and_media_kind() {
+        for length in [96, 254] {
+            let event_id = format!("${}", "a".repeat(length));
+            let mut item = json!({"kind":"attachment","event_id":event_id,"timestamp_ms":1,
+                "revoked":true,"attachment":{"media_kind":"image","filename":"文".repeat(85)}});
+            let size = fit_timeline_item(&mut item, 254, true, true)
+                .unwrap()
+                .unwrap();
+            assert!(size <= 254);
+            assert_eq!(size, serde_json::to_vec(&item).unwrap().len());
+            assert_eq!(item["attachment"]["media_kind"], "image");
+            assert_eq!(item["revoked"], true);
+            assert_eq!(item["attachment_placeholder"], true);
+            if length == 96 {
+                assert_eq!(item["event_id"], event_id);
+            } else {
+                assert_eq!(
+                    item["event_id_sha256"],
+                    Base64::<UrlSafe, _>::new(crate::storage::sha256(event_id.as_bytes()).unwrap())
+                        .encode()
+                );
+            }
+        }
     }
 
     #[test]

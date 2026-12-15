@@ -33,6 +33,7 @@ use super::{
     is_event, is_token, local,
 };
 use crate::{
+    identity::files::ATTACHMENT_TYPE,
     local::{Message, Operation, Prepared, SendState},
     storage::sha256,
 };
@@ -72,6 +73,8 @@ struct SendInput {
 #[serde(deny_unknown_fields)]
 pub(super) struct OperationParam {
     operation_id: String,
+    #[serde(default)]
+    include_attachments: bool,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,8 @@ pub(super) struct OperationList {
     cursor: Option<String>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
+    #[serde(default)]
+    include_attachments: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -299,7 +304,7 @@ impl Messaging {
                 .unwrap_or_else(|_| persist())?
         };
         self.wake.notify_one();
-        Ok(operation_projection(&stored))
+        Ok(operation_projection(&stored, true))
     }
 
     pub(super) fn list_operations(&self, query: OperationList) -> RpcResult {
@@ -319,16 +324,59 @@ impl Messaging {
             .operations(&self.scope(), query.room_id.as_str(), after, limit + 1)
             .map_err(local)?;
         let mut items = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 2;
         let mut last = None;
         let mut next = None;
-        for (position, operation) in operations {
-            let item = operation_projection(&operation);
-            bytes += serde_json::to_vec(&item).map_err(|_| MATRIX_ERROR)?.len() + 1;
-            if bytes > cap || items.len() == limit {
+        for (index, (position, operation)) in operations.into_iter().enumerate() {
+            if index == limit {
+                next = last;
+                break;
+            }
+            let mut item = operation_projection(&operation, query.include_attachments);
+            let encoded = |item: &Value| {
+                serde_json::to_vec(item)
+                    .map(|data| data.len() + usize::from(!items.is_empty()))
+                    .map_err(|_| MATRIX_ERROR)
+            };
+            let mut size = encoded(&item)?;
+            if items.is_empty()
+                && bytes + size > cap
+                && matches!(operation.payload, Message::Attachment(_))
+            {
+                if item["action"]["kind"] == "attachment" {
+                    item["action"] =
+                        json!({"kind":"attachment","media_kind":item["action"]["media_kind"]});
+                    item["attachment_placeholder"] = json!(true);
+                }
+                let fields = item.as_object_mut().ok_or(MATRIX_ERROR)?;
+                fields.remove("pending_members");
+                fields.retain(|_, value| !value.is_null());
+                size = encoded(&item)?;
+                if bytes + size > cap {
+                    if query.include_attachments {
+                        item.as_object_mut().ok_or(MATRIX_ERROR)?.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "operation_id"
+                                    | "state"
+                                    | "action"
+                                    | "attachment_placeholder"
+                                    | "cleared"
+                                    | "redacted"
+                            )
+                        });
+                        size = encoded(&item)?;
+                    } else {
+                        last = Some(position.to_string());
+                        continue;
+                    }
+                }
+            }
+            if bytes + size > cap {
                 next = Some(last.ok_or(INVALID_PARAMS)?);
                 break;
             }
+            bytes += size;
             last = Some(position.to_string());
             items.push(item);
         }
@@ -345,6 +393,7 @@ impl Messaging {
             if operation.state != SendState::InFlight {
                 return Ok(operation_projection(
                     &self.local.cancel(&self.scope(), &id).map_err(local)?,
+                    params.include_attachments,
                 ));
             }
             let _guard = self.mutation_lock().await?;
@@ -354,12 +403,13 @@ impl Messaging {
             }
             return Ok(operation_projection(
                 &self.local.cancel(&self.scope(), &id).map_err(local)?,
+                params.include_attachments,
             ));
         }
         if method == "message.retry" && !operation.retry_blocked() {
             self.wake.notify_one();
         }
-        Ok(operation_projection(&operation))
+        Ok(operation_projection(&operation, params.include_attachments))
     }
 
     pub(super) async fn run(self) {
@@ -794,7 +844,19 @@ impl Messaging {
         if operation.state == SendState::InFlight && self.reconcile(&operation).await? {
             return Ok(());
         }
-        if operation.redacted {
+        let revoked = match &operation.payload {
+            Message::Attachment(attachment) => self
+                .local
+                .file_key_revoked(
+                    &self.scope(),
+                    &attachment.resource_ref(),
+                    &attachment.source_id,
+                    &attachment.content_id,
+                )
+                .map_err(local)?,
+            _ => false,
+        };
+        if operation.redacted || revoked {
             if operation.state == SendState::InFlight {
                 self.local
                     .mark_unsent(&self.scope(), &operation.operation_id)
@@ -876,14 +938,38 @@ impl Messaging {
             );
         }
         let route = send_route(&operation.room_id, &operation.txn_id, &operation.payload);
-        let (status, response) = self
-            .request(
+        let (status, response) = if let Message::Attachment(attachment) = &operation.payload {
+            self.validate_session().await?;
+            if self
+                .local
+                .file_key_revoked(
+                    &self.scope(),
+                    &attachment.resource_ref(),
+                    &attachment.source_id,
+                    &attachment.content_id,
+                )
+                .map_err(local)?
+            {
+                return Err(ADMISSION_REQUIRED);
+            }
+            crate::matrix_transport::send_attachment(
+                &self.client,
+                &route,
+                &prepared.ciphertext,
+                &prepared.generation,
+                &attachment.source_id,
+            )
+            .await
+            .map_err(|_| MATRIX_ERROR)?
+        } else {
+            self.request(
                 Method::PUT,
                 &route,
                 Some(&prepared.ciphertext),
                 Some(&prepared.generation),
             )
-            .await?;
+            .await?
+        };
         if !status.is_success() {
             return Err(MATRIX_ERROR);
         }
@@ -1157,8 +1243,20 @@ fn send_route<'a>(room: &'a str, txn: &'a str, action: &'a Message) -> [&'a str;
     ["_matrix", "client", "v3", "rooms", room, route, target, txn]
 }
 
-fn operation_projection(operation: &Operation) -> Value {
+fn operation_projection(operation: &Operation, include_attachments: bool) -> Value {
     let mut result = json!(operation);
+    if let Message::Attachment(_) = &operation.payload
+        && let Some(fields) = result["action"].as_object_mut()
+    {
+        for field in ["age_key", "source_secret", "thumbnail"] {
+            if let Some(mut value) = fields.remove(field) {
+                crate::wipe_json(&mut value);
+            }
+        }
+        if !include_attachments {
+            result["action"] = json!({"kind":"text","text":"[附件]"});
+        }
+    }
     if operation.retry_blocked() {
         result["last_error"] = json!(crate::local::SENDER_JOIN_EXPIRED);
         result["pending_members"] = json!([]);
@@ -1562,7 +1660,7 @@ mod tests {
         };
         let operation = store.enqueue(&scope, "older", room, &action).unwrap();
         assert_eq!(
-            operation_projection(&operation)["action"]["text"],
+            operation_projection(&operation, false)["action"]["text"],
             "old plaintext"
         );
         store
@@ -1587,7 +1685,7 @@ mod tests {
                 .1,
             store.cancel(&scope, "older").unwrap(),
         ] {
-            let projected = operation_projection(&operation);
+            let projected = operation_projection(&operation, false);
             assert_eq!(projected["cleared"], true);
             assert!(projected.get("action").is_none());
         }
@@ -1602,7 +1700,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            operation_projection(&fresh)["action"]["text"],
+            operation_projection(&fresh, false)["action"]["text"],
             "new plaintext"
         );
     }
@@ -1729,7 +1827,11 @@ mod tests {
                 .local
                 .enqueue(&sender.scope(), id, ROOM, payload)
                 .unwrap();
-            assert!(operation_projection(&duplicate).get("action").is_none());
+            assert!(
+                operation_projection(&duplicate, false)
+                    .get("action")
+                    .is_none()
+            );
             assert_eq!(
                 sender
                     .local
@@ -1759,6 +1861,7 @@ impl Message {
     fn valid(&self) -> bool {
         let valid_body = |body: &str| !body.is_empty() && body.len() <= 8192;
         match self {
+            Self::Attachment(attachment) => attachment.valid(),
             Self::Text { body } => valid_body(body),
             Self::Reply { target, body } | Self::Edit { target, body } => {
                 is_event(target) && valid_body(body)
@@ -1769,6 +1872,9 @@ impl Message {
 
     fn content(&self) -> Option<Value> {
         Some(match self {
+            Self::Attachment(attachment) => json!({
+                "msgtype": ATTACHMENT_TYPE, "body": attachment.filename, ATTACHMENT_TYPE: attachment,
+            }),
             Self::Text { body } => json!({"msgtype": "m.text", "body": body}),
             Self::Reply { target, body } => json!({
                 "msgtype": "m.text", "body": body, "m.relates_to": {"m.in_reply_to": {"event_id": target}},
