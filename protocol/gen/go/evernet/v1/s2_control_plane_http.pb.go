@@ -906,7 +906,7 @@ type S2RevocationService_WatchRevocationsHTTPServer struct {
 }
 
 func (x *S2RevocationService_WatchRevocationsHTTPServer) Send(m *WatchRevocationsResponse) error {
-	return x.ServerStream.Send(m)
+	return x.ServerStream.Send(projectLegacySSE(m))
 }
 
 func _S2RevocationService_WatchRevocations0_HTTP_Handler(srv S2RevocationServiceHTTPServer) func(ctx http.Context) error {
@@ -922,7 +922,7 @@ func _S2RevocationService_WatchRevocations0_HTTP_Handler(srv S2RevocationService
 			return nil, srv.WatchRevocations(req.(*WatchRevocationsRequest), &S2RevocationService_WatchRevocationsHTTPServer{ServerStream: stream})
 		})
 		_, err := h(ctx, &in)
-		return stream.Close(err)
+		return stream.Close(legacyHTTPError(err, false))
 	}
 }
 

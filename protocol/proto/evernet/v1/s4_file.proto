@@ -1,0 +1,428 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "evernet/v1/reason.proto";
+import "google/api/annotations.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+
+// HTTP only. Every operation requires an EverNet-S2 device signature and
+// freshly checked Matrix master key. Hashes and keys marked B64 use unpadded Base64url.
+service S4FileService {
+  // Binds the calling device once. An exact retry is idempotent; rebind is rejected.
+  rpc BindFileEncryptionKey(BindFileEncryptionKeyRequest) returns (BindFileEncryptionKeyResponse) {
+    option (google.api.http) = {post: "/v1/s4/deviceFileEncryptionKeys" body: "*"};
+  }
+
+  // Returns the original binding. Verify both signatures using the peer's locally
+  // verified Matrix cross-signing chain before using the age or business public key.
+  rpc GetDeviceFileEncryptionKey(GetDeviceFileEncryptionKeyRequest) returns (GetDeviceFileEncryptionKeyResponse) {
+    option (google.api.http) = {get: "/v1/s4/deviceFileEncryptionKeys/{device_ref}"};
+  }
+
+  // Body smaller than 2 KiB. Recompute the BEP 52 v2 info hash and require
+  // all metadata to match on an idempotent repeat of the same content_id.
+  rpc RegisterFileContent(RegisterFileContentRequest) returns (RegisterFileContentResponse) {
+    option (google.api.http) = {post: "/v1/s4/fileContents" body: "*"};
+  }
+
+  // Publishes one immutable private version using the client-generated priv:<uuid>.
+  rpc PublishPrivateFile(PublishPrivateFileRequest) returns (PublishPrivateFileResponse) {
+    option (google.api.http) = {post: "/v1/s4/privateFiles" body: "*"};
+  }
+
+  // Idempotent close. Revokes the file's sources and outstanding authorizations.
+  rpc ClosePrivateFile(ClosePrivateFileRequest) returns (ClosePrivateFileResponse) {
+    option (google.api.http) = {delete: "/v1/s4/privateFiles/{resource_ref}"};
+  }
+
+  rpc ListSpaceFiles(ListSpaceFilesRequest) returns (ListSpaceFilesResponse) {
+    option (google.api.http) = {get: "/v1/s4/spaces/{space_id}/files"};
+  }
+
+  rpc ListDirectFiles(ListDirectFilesRequest) returns (ListDirectFilesResponse) {
+    option (google.api.http) = {get: "/v1/s4/directFiles"};
+  }
+
+  // Creates either a source in the same space or a source scoped to one target device.
+  rpc CreateFileSource(CreateFileSourceRequest) returns (CreateFileSourceResponse) {
+    option (google.api.http) = {post: "/v1/s4/fileSources" body: "*"};
+  }
+
+  rpc RevokeFileSource(RevokeFileSourceRequest) returns (RevokeFileSourceResponse) {
+    option (google.api.http) = {delete: "/v1/s4/fileSources/{source_id}"};
+  }
+
+  // Creates or reads the caller's grant for this source. An approved grant
+  // returns the previously fixed key envelope and hard expiration to that device.
+  rpc RequestFileGrant(RequestFileGrantRequest) returns (RequestFileGrantResponse) {
+    option (google.api.http) = {post: "/v1/s4/fileGrants" body: "*"};
+  }
+
+  rpc ListFileGrants(ListFileGrantsRequest) returns (ListFileGrantsResponse) {
+    option (google.api.http) = {get: "/v1/s4/privateFiles/{resource_ref}/grants"};
+  }
+
+  // Atomically pins visitor_device_age_pub, key_envelope and hard_exp for this grant.
+  rpc ApproveFileGrant(ApproveFileGrantRequest) returns (ApproveFileGrantResponse) {
+    option (google.api.http) = {post: "/v1/s4/fileGrants/{grant_id}:approve" body: "approval"};
+  }
+
+  rpc RevokeFileGrant(RevokeFileGrantRequest) returns (RevokeFileGrantResponse) {
+    option (google.api.http) = {delete: "/v1/s4/fileGrants/{grant_id}"};
+  }
+
+  // Binds room and creator to a source. Returns its secret only on creation.
+  rpc CreateChatAttachmentSource(CreateChatAttachmentSourceRequest) returns (CreateChatAttachmentSourceResponse) {
+    option (google.api.http) = {post: "/v1/s4/chatAttachmentSources" body: "*"};
+  }
+
+  rpc RevokeChatAttachmentSource(RevokeChatAttachmentSourceRequest) returns (RevokeChatAttachmentSourceResponse) {
+    option (google.api.http) = {delete: "/v1/s4/chatAttachmentSources/{source_id}"};
+  }
+
+  // Requires the source secret and live room JOIN and space membership checks.
+  rpc IssueChatAttachmentPermit(IssueChatAttachmentPermitRequest) returns (IssueChatAttachmentPermitResponse) {
+    option (google.api.http) = {post: "/v1/s4/chatAttachmentPermits" body: "*"};
+  }
+
+  rpc CreateSeederChallenge(CreateSeederChallengeRequest) returns (CreateSeederChallengeResponse) {
+    option (google.api.http) = {post: "/v1/s4/seederChallenges" body: "*"};
+  }
+
+  // Registers after proof verification, idempotent for the same device and content.
+  // Registration and snapshot share one atomic cut; the File Gate stays closed
+  // until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+  rpc RegisterSeeder(RegisterSeederRequest) returns (RegisterSeederResponse) {
+    option (google.api.http) = {post: "/v1/s4/seeders" body: "*"};
+  }
+
+  rpc RenewSeeder(RenewSeederRequest) returns (RenewSeederResponse) {
+    option (google.api.http) = {post: "/v1/s4/seeders/{seeder_id}:renew" body: "proof"};
+  }
+
+  rpc UnregisterSeeder(UnregisterSeederRequest) returns (UnregisterSeederResponse) {
+    option (google.api.http) = {delete: "/v1/s4/seeders/{seeder_id}"};
+  }
+
+  // Requires a File Permit. The POST body keeps the Permit out of request URLs.
+  rpc DiscoverFileSeeders(DiscoverFileSeedersRequest) returns (DiscoverFileSeedersResponse) {
+    option (google.api.http) = {post: "/v1/s4/seeders:discover" body: "*"};
+  }
+
+  // Signs a short-lived File Permit after the authorization transaction commits.
+  rpc IssueFilePermit(IssueFilePermitRequest) returns (IssueFilePermitResponse) {
+    option (google.api.http) = {post: "/v1/s4/filePermits" body: "*"};
+  }
+}
+
+// Cursor and stream are independent from S2/S3. Refresh active Permit/Grant
+// holder Matrix master keys during both catch-up and watch. Deliver to seeders
+// serving the content and to the affected visitor devices.
+service S4FileRevocationService {
+  rpc GetContentRevocationSnapshot(GetContentRevocationSnapshotRequest) returns (GetContentRevocationSnapshotResponse) {
+    option (google.api.http) = {get: "/v1/s4/fileContents/{content_id}/revocationSnapshot"};
+  }
+
+  rpc ListFileRevocations(ListFileRevocationsRequest) returns (ListFileRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s4/fileRevocations"};
+  }
+
+  // SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
+  rpc WatchFileRevocations(WatchFileRevocationsRequest) returns (stream WatchFileRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s4/fileRevocations/sse"};
+  }
+
+  // GET /v1/s4/fileRevocations/ws signs afterCursor before the upgrade.
+  // Frames are ProtoJSON text; client application frames are prohibited.
+  rpc WatchFileRevocationsWebSocket(WatchFileRevocationsWebSocketRequest) returns (stream WatchFileRevocationsWebSocketResponse);
+}
+
+message S4FileEncryptionKeyBinding {
+  string device_ref = 1;
+  string mxid = 2;
+  string device_id = 3;
+  string device_pub = 4;
+  // B64 of the raw 32-byte X25519 recipient public key.
+  string device_age_pub = 5;
+  // Unix seconds used in evernet.s4.file-enc-key.v1.
+  int64 bound_at = 6;
+  string matrix_signature = 7;
+  string business_signature = 8;
+}
+
+message BindFileEncryptionKeyRequest { S4FileEncryptionKeyBinding binding = 1; }
+message BindFileEncryptionKeyResponse { S4FileEncryptionKeyBinding binding = 1; }
+message GetDeviceFileEncryptionKeyRequest { string device_ref = 1; }
+message GetDeviceFileEncryptionKeyResponse { S4FileEncryptionKeyBinding binding = 1; }
+
+message S4FileContent {
+  // Lowercase 64-character hex SHA-256 of the canonical bencoded info dictionary.
+  string content_id = 1;
+  // B64 of the 32-byte BEP 52 v2 Merkle root over 16 KiB leaves.
+  string pieces_root = 2;
+  // 256 KiB through 16 MiB of ciphertext, 1 MiB through 256 MiB, 4 MiB above that.
+  uint32 piece_length = 3;
+  uint64 ciphertext_size = 4;
+  // B64 of the raw 32-byte SHA-256; also the signed upload body digest.
+  string ciphertext_sha256 = 5;
+}
+
+message RegisterFileContentRequest { S4FileContent content = 1; }
+message RegisterFileContentResponse { S4FileContent content = 1; }
+
+message S4PrivateFileManifest {
+  string resource_ref = 1;
+  string content_id = 2;
+  string plaintext_sha256 = 3;
+  uint64 plaintext_size = 4;
+  uint64 ciphertext_size = 5;
+  string filename = 6;
+  string mime_type = 7;
+  string origin_mxid = 8;
+  string origin_device_ref = 9;
+  string origin_device_pub = 10;
+  string origin_master_key_fingerprint = 11;
+  int64 published_at = 12;
+  string signature = 13;
+}
+
+message PublishPrivateFileRequest {
+  S4PrivateFileManifest manifest = 1;
+  // A space-scoped version can only have sources in this space. Omit for direct delivery.
+  string space_id = 2;
+}
+message PublishPrivateFileResponse { S4PrivateFileManifest manifest = 1; }
+message ClosePrivateFileRequest { string resource_ref = 1; }
+message ClosePrivateFileResponse {}
+
+// List cursors are exclusive. A missing next_cursor terminates the scan; an
+// empty page with next_cursor is valid. Limits default to 50 and range from 1
+// to 100. The signed reader caps pages at 64 KiB and retries with a smaller
+// limit at the same cursor, including after an oversized filtered page.
+message ListSpaceFilesRequest {
+  string space_id = 1;
+  string cursor = 2;
+  optional uint32 limit = 3 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
+}
+message ListSpaceFilesResponse {
+  repeated S4FileListing files = 1;
+  string next_cursor = 2;
+}
+message ListDirectFilesRequest {
+  string cursor = 1;
+  optional uint32 limit = 2 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
+}
+message ListDirectFilesResponse {
+  repeated S4FileListing files = 1;
+  string next_cursor = 2;
+}
+
+message S4FileSource {
+  option (openapi.v3.schema) = {one_of: [{schema: {required: "spaceId"}}, {schema: {required: "visitorDeviceRef"}}]};
+  string source_id = 1;
+  string resource_ref = 2;
+  oneof target {
+    string space_id = 3;
+    string visitor_device_ref = 4;
+  }
+}
+message S4FileListing {
+  S4PrivateFileManifest manifest = 1;
+  S4FileSource source = 2;
+}
+message CreateFileSourceRequest {
+  option (openapi.v3.schema) = {one_of: [{schema: {required: "spaceId"}}, {schema: {required: "visitorDeviceRef"}}]};
+  string resource_ref = 1;
+  oneof target {
+    string space_id = 2;
+    string visitor_device_ref = 3;
+  }
+}
+message CreateFileSourceResponse { S4FileSource source = 1; }
+message RevokeFileSourceRequest { string source_id = 1; }
+message RevokeFileSourceResponse {}
+
+enum S4FileGrantStatus {
+  S4_FILE_GRANT_STATUS_UNSPECIFIED = 0;
+  S4_FILE_GRANT_STATUS_PENDING = 1;
+  S4_FILE_GRANT_STATUS_APPROVED = 2;
+  S4_FILE_GRANT_STATUS_REVOKED = 3;
+  S4_FILE_GRANT_STATUS_EXPIRED = 4;
+}
+message S4FileGrant {
+  string grant_id = 1;
+  string source_id = 2;
+  string resource_ref = 3;
+  string content_id = 4;
+  string visitor_device_ref = 5;
+  string visitor_device_age_pub = 6;
+  S4FileGrantStatus status = 7 [(openapi.v3.property) = {
+    type: "string"
+    enum: [{yaml: "S4_FILE_GRANT_STATUS_PENDING"}, {yaml: "S4_FILE_GRANT_STATUS_APPROVED"}, {yaml: "S4_FILE_GRANT_STATUS_REVOKED"}, {yaml: "S4_FILE_GRANT_STATUS_EXPIRED"}]
+  }];
+  // Immutable after approval, in Unix seconds. Zero before approval.
+  int64 hard_exp = 8;
+  // B64 of standard age v1 ciphertext, visible to the authorized visitor device.
+  string key_envelope = 9;
+}
+message RequestFileGrantRequest { string source_id = 1; }
+message RequestFileGrantResponse { S4FileGrant grant = 1; }
+message ListFileGrantsRequest {
+  string resource_ref = 1;
+  string cursor = 2;
+  optional uint32 limit = 3 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
+}
+message ListFileGrantsResponse {
+  repeated S4FileGrant grants = 1;
+  string next_cursor = 2;
+}
+message S4FileGrantApproval {
+  string visitor_device_age_pub = 1;
+  string key_envelope = 2;
+  int64 hard_exp = 3;
+}
+message ApproveFileGrantRequest {
+  string grant_id = 1;
+  S4FileGrantApproval approval = 2;
+}
+message ApproveFileGrantResponse { S4FileGrant grant = 1; }
+message RevokeFileGrantRequest { string grant_id = 1; }
+message RevokeFileGrantResponse {}
+
+message CreateChatAttachmentSourceRequest {
+  string room_id = 1;
+  string content_id = 2;
+  bool request_offline_cache = 3;
+}
+message CreateChatAttachmentSourceResponse {
+  string source_id = 1;
+  string creator_mxid = 2;
+  // Creation-only B64 secret. Store only its hash; reusable for live Permit issuance.
+  string source_secret = 3;
+  // Optional short-lived single-use credential. Binds content_id, source_id,
+  // creator_device_ref, ciphertext_size, ciphertext_sha256 and pieces_root.
+  string upload_ticket = 4;
+  int64 upload_ticket_exp = 5;
+}
+message RevokeChatAttachmentSourceRequest { string source_id = 1; }
+message RevokeChatAttachmentSourceResponse {}
+message IssueChatAttachmentPermitRequest {
+  string source_id = 1;
+  string source_secret = 2;
+}
+message IssueChatAttachmentPermitResponse { string file_permit = 1; }
+
+message CreateSeederChallengeRequest { string content_id = 1; }
+message CreateSeederChallengeResponse {
+  string challenge_id = 1;
+  string content_id = 2;
+  string seeder_device_ref = 3;
+  // One-time 32-byte B64 nonce bound to the device, content and block index.
+  string nonce = 4;
+  uint64 block_index = 5;
+  int64 exp = 6;
+}
+message S4SeederProof {
+  string challenge_id = 1;
+  string nonce = 2;
+  // B64 of the selected 16 KiB block, or its exact remaining bytes at EOF.
+  // Files below 16 KiB prove the entire block 0 with no sibling hashes.
+  string block = 3;
+  // B64 32-byte siblings from leaf to root. Direction comes from block_index.
+  // Use BEP 52 zero hashes for leaves beyond the end of the file.
+  repeated string sibling_hashes = 4;
+}
+message S4SeederEndpoints {
+  string direct_address = 1;
+  string direct_spki_sha256 = 2;
+  string overlay_address = 3;
+}
+message S4Seeder {
+  string seeder_id = 1;
+  string seeder_device_ref = 2;
+  S4SeederEndpoints endpoints = 3;
+  int64 lease_exp = 4;
+  // B64 Ed25519 key for authentication of the overlay File Gate.
+  string seeder_device_pub = 5;
+}
+message RegisterSeederRequest {
+  string content_id = 1;
+  S4SeederProof proof = 2;
+  S4SeederEndpoints endpoints = 3;
+}
+message RegisterSeederResponse {
+  S4Seeder seeder = 1;
+  S4ContentRevocationSnapshot snapshot = 2;
+}
+message RenewSeederRequest {
+  string seeder_id = 1;
+  S4SeederProof proof = 2;
+}
+message RenewSeederResponse { int64 lease_exp = 1; }
+message UnregisterSeederRequest { string seeder_id = 1; }
+message UnregisterSeederResponse {}
+message DiscoverFileSeedersRequest {
+  string content_id = 1;
+  string file_permit = 2;
+  string cursor = 3;
+  optional uint32 limit = 4 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
+}
+message DiscoverFileSeedersResponse {
+  repeated S4Seeder seeders = 1;
+  string next_cursor = 2;
+  S4FileContent content = 3;
+}
+
+message IssueFilePermitRequest { string grant_id = 1; }
+message IssueFilePermitResponse { string file_permit = 1; }
+
+message GetContentRevocationSnapshotRequest { string content_id = 1; }
+message GetContentRevocationSnapshotResponse { S4ContentRevocationSnapshot snapshot = 1; }
+message S4ContentRevocationSnapshot {
+  string content_id = 1;
+  string snapshot_cursor = 2;
+  string head_cursor = 3;
+  repeated string active_revoked_permit_ids = 4;
+  repeated string active_revoked_source_ids = 5;
+  repeated string active_revoked_device_refs = 6;
+  repeated string active_revoked_grant_ids = 7;
+}
+message ListFileRevocationsRequest {
+  // Exclusive canonical uint64 decimal cursor. Start at "0".
+  string after_cursor = 1;
+  // Maximum global entries scanned before visibility filtering, from 1 to 100.
+  optional uint32 limit = 2 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
+}
+message ListFileRevocationsResponse { S4FileRevocationBatch batch = 1; }
+message S4FileRevocationBatch {
+  option (openapi.v3.schema) = {required: ["events", "scannedThroughCursor", "headCursor"]};
+  // Visible events ordered by cursor, possibly empty even while advancing.
+  repeated S4FileRevocationEvent events = 1;
+  string scanned_through_cursor = 2;
+  string head_cursor = 3;
+}
+message S4FileRevocationEvent {
+  string cursor = 1;
+  string content_id = 2;
+  string source_id = 3;
+  string resource_ref = 4;
+  string permit_id = 5;
+  string visitor_device_ref = 6;
+  Reason reason = 7 [(openapi.v3.property) = {type: "string" format: "reason"}];
+  string grant_id = 8;
+}
+message WatchFileRevocationsRequest { string after_cursor = 1; }
+message WatchFileRevocationsResponse { S4FileRevocationBatch batch = 1; }
+message WatchFileRevocationsWebSocketRequest { string after_cursor = 1; }
+message WatchFileRevocationsWebSocketResponse {
+  option (openapi.v3.schema) = {
+    one_of: [{schema: {required: "batch"}}, {schema: {required: "error"}}]
+  };
+  oneof outcome {
+    S4FileRevocationBatch batch = 1;
+    ErrorResponse error = 2;
+  }
+}
