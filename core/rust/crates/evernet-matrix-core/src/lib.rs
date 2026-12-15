@@ -272,6 +272,7 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
                 "methods": METHODS,
                 "businessMethods": BUSINESS_METHODS,
                 "messagingMethods": identity::messaging::METHODS,
+                "fileMethods": identity::files::METHODS,
                 "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
                 "secretStore": if cfg!(target_os = "macos") { "macos-keychain" } else { "unsupported" },
             })),
@@ -282,7 +283,8 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
         method
             if METHODS.contains(&method)
                 || BUSINESS_METHODS.contains(&method)
-                || identity::messaging::METHODS.contains(&method) =>
+                || identity::messaging::METHODS.contains(&method)
+                || identity::files::METHODS.contains(&method) =>
         {
             (service.call(method, &params.0, no_params).await, false)
         }

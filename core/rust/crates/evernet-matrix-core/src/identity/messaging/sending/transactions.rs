@@ -1255,6 +1255,165 @@ impl Server {
     }
 }
 
+fn attachment_input(id: &str) -> Value {
+    let mut input = queue_input(id);
+    input["action"] = json!({
+        "kind":"attachment","media_kind":"file","filename":"文".repeat(85),"mime_type":"text/plain",
+        "plaintext_size":1,"ciphertext_size":100,"plaintext_sha256":"01".repeat(32),
+        "content_id":"ab".repeat(32),"source_id":"source","age_key":Base64::<UrlSafe, _>::new([42;32]).encode(),
+        "source_secret":Base64::<UrlSafe, _>::new([43;32]).encode()
+    });
+    input
+}
+
+#[tokio::test]
+async fn attachment_operation_pages_preserve_legacy_actions_and_tiny_page_continuation() {
+    let sender = offline_messaging(ALICE, "ALICE").await;
+    let scope = sender.scope();
+    sender
+        .local
+        .record_queue_membership(&scope, ROOM, Some("$first"))
+        .unwrap();
+    let input = attachment_input("file");
+    sender.call("message.enqueue", &input).await.unwrap();
+    enqueue_text(&sender, "later").await;
+    let query = json!({"session_generation":1,"room_id":ROOM});
+    let old = sender.call("message.list", &query).await.unwrap();
+    assert_eq!(old["items"][0]["action"]["kind"], "text");
+    assert!(old["items"][0]["action"]["text"].is_string());
+    assert_eq!(old["items"][1]["action"]["text"], "fixture message");
+    for method in ["message.status", "message.retry"] {
+        let status = json!({"session_generation":1,"operation_id":"file"});
+        assert_eq!(
+            sender.call(method, &status).await.unwrap()["action"],
+            old["items"][0]["action"]
+        );
+    }
+    for include in [true, false] {
+        let mut page = query.clone();
+        if include {
+            page["include_attachments"] = json!(true);
+            let full = sender.call("message.list", &page).await.unwrap();
+            assert_eq!(
+                full["items"][0]["action"]["filename"],
+                input["action"]["filename"]
+            );
+            assert_eq!(full["items"][1]["operation_id"], "later");
+        }
+        page["max_bytes"] = json!(256);
+        let first = sender.call("message.list", &page).await.unwrap();
+        assert!(serde_json::to_vec(&first["items"]).unwrap().len() <= 256);
+        assert_eq!(first["items"][0]["operation_id"], "file");
+        assert_eq!(first["items"][0]["txn_id"], "file");
+        assert_eq!(
+            first["items"][0]["action"]["kind"],
+            if include { "attachment" } else { "text" }
+        );
+        if include {
+            assert_eq!(first["items"][0]["action"]["media_kind"], "file");
+            assert_eq!(first["items"][0]["attachment_placeholder"], true);
+        }
+        page["cursor"] = first["next_cursor"].clone();
+        assert!(page["cursor"].is_string());
+        let second = sender.call("message.list", &page).await.unwrap();
+        assert_eq!(second["items"][0]["operation_id"], "later");
+        assert!(second["next_cursor"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn attachment_operation_with_long_ids_keeps_the_next_legacy_page_reachable() {
+    let sender = offline_messaging(ALICE, "ALICE").await;
+    let scope = sender.scope();
+    sender
+        .local
+        .record_queue_membership(&scope, ROOM, Some("$first"))
+        .unwrap();
+    for id in ["a".repeat(128), "b".repeat(128)] {
+        sender
+            .call("message.enqueue", &attachment_input(&id))
+            .await
+            .unwrap();
+    }
+    enqueue_text(&sender, "last").await;
+    let mut query = json!({"session_generation":1,"room_id":ROOM,"limit":1,"max_bytes":256});
+    for _ in 0..2 {
+        let page = sender.call("message.list", &query).await.unwrap();
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_cursor"].is_string());
+        assert_ne!(page["next_cursor"], query["cursor"]);
+        query["cursor"] = page["next_cursor"].clone();
+    }
+    let tail = sender.call("message.list", &query).await.unwrap();
+    assert_eq!(tail["items"][0]["operation_id"], "last");
+    assert!(tail["next_cursor"].is_null());
+    let first = sender
+        .call(
+            "message.list",
+            &json!({"session_generation":1,"room_id":ROOM,
+        "include_attachments":true,"limit":1,"max_bytes":256}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["items"][0]["operation_id"], "a".repeat(128));
+    assert_eq!(first["items"][0]["action"]["media_kind"], "file");
+    assert!(serde_json::to_vec(&first["items"]).unwrap().len() <= 256);
+    assert!(first["next_cursor"].is_string());
+}
+
+#[tokio::test]
+async fn attachment_worker_retries_the_same_ciphertext_then_reconciles_without_resending() {
+    let sender = offline_messaging(ALICE, "ALICE").await;
+    let server = queue_server(&sender).await;
+    let handler = server.clone();
+    TEST_SERVER
+        .scope(
+            Box::new(move |request| {
+                if request.method() == Method::PUT {
+                    assert_eq!(request.headers()["EverNet-Attachment-Source-Id"], "source");
+                } else {
+                    assert!(
+                        !request
+                            .headers()
+                            .contains_key("EverNet-Attachment-Source-Id")
+                    );
+                }
+                handler.lock().unwrap().respond(request)
+            }),
+            async {
+                let input = attachment_input("photo");
+                sender.call("message.enqueue", &input).await.unwrap();
+                let load = || sender.local.get(&sender.scope(), "photo").unwrap();
+                let retry = json!({"session_generation":1,"operation_id":"photo"});
+                assert_eq!(sender.send_operation(load()).await, Err(MATRIX_ERROR));
+                assert_eq!(
+                    sender.call("message.retry", &retry).await.unwrap()["state"],
+                    "reconciling"
+                );
+                server.lock().unwrap().accept = true;
+                assert_eq!(sender.send_operation(load()).await, Err(MATRIX_ERROR));
+                sender.send_operation(load()).await.unwrap();
+                assert_eq!(load().state, SendState::Sent);
+                assert_eq!(
+                    sender.call("message.enqueue", &input).await.unwrap()["event_id"],
+                    "$photo"
+                );
+                let event = {
+                    let state = server.lock().unwrap();
+                    assert_eq!(state.attempts.len(), 2);
+                    assert_eq!(state.attempts[0], state.attempts[1]);
+                    state.events["$photo"]["event"].clone()
+                };
+                let room = RoomId::parse(ROOM).unwrap();
+                let plain = sender.decrypt(&room, &event).await.unwrap();
+                let mut expected = input["action"].clone();
+                expected.as_object_mut().unwrap().remove("kind");
+                assert_eq!(plain["content"][ATTACHMENT_TYPE], expected);
+            },
+        )
+        .await;
+}
+
 async fn queue_server(alice: &Messaging) -> Arc<Mutex<Server>> {
     let mut keys = json!({"failures":{}});
     add_contact_keys(&alice.olm, &mut keys).await;
@@ -2267,6 +2426,7 @@ async fn send_worker_reconciles_lost_responses_before_retries_cancellation_or_ro
                             .operation(
                                 "message.cancel",
                                 OperationParam {
+                                    include_attachments: false,
                                     operation_id: id.into()
                                 }
                             )
@@ -2294,6 +2454,7 @@ async fn send_worker_reconciles_lost_responses_before_retries_cancellation_or_ro
                     .operation(
                         "message.cancel",
                         OperationParam {
+                            include_attachments: false,
                             operation_id: "cancel".into(),
                         },
                     )

@@ -3,10 +3,16 @@ use std::{path::Path, sync::Mutex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::storage::sha256;
 
+mod files;
+
 pub(crate) const SENDER_JOIN_EXPIRED: &str = "sender_join_expired";
+const SENT_ATTACHMENT: &str =
+    "SELECT EXISTS(SELECT 1 FROM outgoing WHERE mxid=?1 AND device=?2 AND room_id=?3
+     AND event_id=?4 AND state='sent' AND json_extract(payload, '$.kind')='attachment')";
 
 pub(crate) struct LocalStore(Mutex<Connection>);
 
@@ -38,6 +44,7 @@ pub(crate) struct Watermark {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Message {
+    Attachment(crate::identity::files::Attachment),
     Text {
         #[serde(rename = "text")]
         body: String,
@@ -154,6 +161,9 @@ impl LocalStore {
                 PRIMARY KEY (mxid, device, operation_id)
              );
              CREATE INDEX IF NOT EXISTS outgoing_event ON outgoing(mxid, device, room_id, event_id);
+             CREATE INDEX IF NOT EXISTS outgoing_attachment_source
+                ON outgoing(mxid, device, json_extract(payload, '$.source_id'))
+                WHERE json_extract(payload, '$.kind') = 'attachment';
              CREATE INDEX IF NOT EXISTS outgoing_redaction
                 ON outgoing(mxid, room_id, json_extract(payload, '$.target_event_id'))
                 WHERE state = 'sent' AND json_extract(payload, '$.kind') = 'redact';
@@ -189,6 +199,7 @@ impl LocalStore {
                 PRIMARY KEY (mxid, device, room_id, generation, peer, peer_device)
              );",
         )?;
+        files::initialize(&transaction)?;
         let has_sender_join: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outgoing') WHERE name = 'sender_join_event_id')",
             [],
@@ -340,17 +351,44 @@ impl LocalStore {
         )? {
             return Ok(None);
         }
-        let payload = serde_json::to_string(payload).map_err(|_| LocalError::Storage)?;
+        if let Message::Edit { target, .. } = payload
+            && transaction.query_row(
+                SENT_ATTACHMENT,
+                params![scope.mxid, scope.device, room_id, target],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(LocalError::Conflict);
+        }
+        let blocked = if let Message::Attachment(attachment) = payload {
+            files::key_revoked(
+                &transaction,
+                scope,
+                &attachment.resource_ref(),
+                &attachment.source_id,
+                &attachment.content_id,
+            )?
+        } else {
+            false
+        };
+        let payload =
+            Zeroizing::new(serde_json::to_string(payload).map_err(|_| LocalError::Storage)?);
         let digest = sha256(payload.as_bytes()).ok_or(LocalError::Storage)?;
-        transaction.execute(
-            "INSERT INTO outgoing (mxid, device, operation_id, txn_id, room_id, payload, digest, state, sender_join_event_id)
-             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'queued',
-                (SELECT join_event_id FROM queue_memberships
-                 WHERE mxid = ?1 AND device = ?2 AND room_id = ?4 AND blocked = 0))
-             ON CONFLICT (mxid, device, operation_id) DO NOTHING",
-            params![scope.mxid, scope.device, operation_id, room_id, payload, digest.as_slice()],
-        )?;
-        let (operation, stored_digest) = Self::lookup(&transaction, scope, operation_id)?;
+        if !blocked {
+            transaction.execute(
+                "INSERT INTO outgoing (mxid, device, operation_id, txn_id, room_id, payload, digest, state, sender_join_event_id)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 'queued',
+                    (SELECT join_event_id FROM queue_memberships
+                     WHERE mxid = ?1 AND device = ?2 AND room_id = ?4 AND blocked = 0))
+                 ON CONFLICT (mxid, device, operation_id) DO NOTHING",
+                params![scope.mxid, scope.device, operation_id, room_id, payload.as_str(), digest.as_slice()],
+            )?;
+        }
+        let (operation, stored_digest) =
+            Self::lookup(&transaction, scope, operation_id).map_err(|error| match error {
+                LocalError::Missing if blocked => LocalError::Conflict,
+                other => other,
+            })?;
         if operation.room_id != room_id || stored_digest != digest {
             return Err(LocalError::Conflict);
         }
@@ -421,6 +459,7 @@ impl LocalStore {
             "cancelled" => SendState::Cancelled,
             _ => return Err(LocalError::Storage),
         };
+        let payload = Zeroizing::new(payload);
         let payload = serde_json::from_str(&payload).map_err(|_| LocalError::Storage)?;
         let edit_target = match &payload {
             Message::Edit { target, .. } => Some(target.as_str()),

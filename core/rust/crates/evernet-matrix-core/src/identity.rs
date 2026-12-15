@@ -1,5 +1,6 @@
 mod auth;
 mod business;
+pub(crate) mod files;
 pub(crate) mod messaging;
 mod recovery;
 #[cfg(test)]
@@ -236,6 +237,9 @@ impl MatrixService {
             "business.getPublicKey" if empty => self.business_public_key().await,
             "business.signRegistrationChallenge" => self.sign_registration_challenge(params).await,
             "business.sign" => self.sign_business_request(params).await,
+            method if files::METHODS.contains(&method) => {
+                self.file_call(method, params, empty).await
+            }
             "verification.request_self" if empty => self.request_self().await,
             "verification.accept"
             | "verification.start_sas"

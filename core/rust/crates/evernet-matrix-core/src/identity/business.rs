@@ -7,6 +7,7 @@ use matrix_sdk_crypto::{
 };
 use serde::Deserialize;
 
+use super::files::{file_resource, hex_digest, text_field, token};
 use super::*;
 use crate::{network::parse_homeserver_url, storage::sha256};
 
@@ -48,10 +49,32 @@ enum SigningRequest<'a> {
         challenge_nonce: &'a str,
         permit_sha256: &'a str,
     },
+    FileManifest {
+        resource_ref: &'a str,
+        content_id: &'a str,
+        plaintext_sha256: &'a str,
+        plaintext_size: u64,
+        ciphertext_size: u64,
+        filename: &'a str,
+        mime_type: &'a str,
+        origin_mxid: &'a str,
+        origin_device_ref: &'a str,
+        origin_master_key_fingerprint: &'a str,
+        published_at: u64,
+    },
+    FilePop {
+        seeder_device_ref: &'a str,
+        content_id: &'a str,
+        resource_ref: &'a str,
+        challenge_nonce: &'a str,
+        permit_sha256: &'a str,
+    },
 }
 
 impl MatrixService {
-    async fn business_key(&self) -> Result<(&AccountIdentity, Ed25519SecretKey), RpcError> {
+    pub(super) async fn business_key(
+        &self,
+    ) -> Result<(&AccountIdentity, Ed25519SecretKey), RpcError> {
         let account = self.account.as_deref().ok_or(NO_SESSION)?;
         let store = self.client()?.state_store();
         let binding = format!("{}\n{}\n", b64(&account.mxid), b64(&account.device_id));
@@ -235,11 +258,69 @@ impl SigningRequest<'_> {
                     b64(resource_ref),
                 ))
             }
+            Self::FileManifest {
+                resource_ref,
+                content_id,
+                plaintext_sha256,
+                plaintext_size,
+                ciphertext_size,
+                filename,
+                mime_type,
+                origin_mxid,
+                origin_device_ref,
+                origin_master_key_fingerprint,
+                published_at,
+            } => {
+                if !file_resource(resource_ref)
+                    || !hex_digest(content_id)
+                    || !(hex_digest(plaintext_sha256) || canonical_b64_32(plaintext_sha256))
+                    || *ciphertext_size == 0
+                    || !text_field(filename)
+                    || !text_field(mime_type)
+                    || *origin_mxid != session_mxid
+                    || !token(origin_device_ref)
+                    || !canonical_b64_32(origin_master_key_fingerprint)
+                    || *published_at == 0
+                {
+                    return Err(INVALID_PARAMS);
+                }
+                Ok(format!(
+                    "evernet.s4.file-manifest.v1\n{}\n{}\n{plaintext_sha256}\n{plaintext_size}\n{ciphertext_size}\n{}\n{}\n{}\n{}\n{origin_master_key_fingerprint}\n{published_at}\n",
+                    b64(resource_ref),
+                    b64(content_id),
+                    b64(filename),
+                    b64(mime_type),
+                    b64(origin_mxid),
+                    b64(origin_device_ref),
+                ))
+            }
+            Self::FilePop {
+                seeder_device_ref,
+                content_id,
+                resource_ref,
+                challenge_nonce,
+                permit_sha256,
+            } => {
+                if !token(seeder_device_ref)
+                    || !hex_digest(content_id)
+                    || !file_resource(resource_ref)
+                    || !canonical_b64_32(challenge_nonce)
+                    || !canonical_b64_32(permit_sha256)
+                {
+                    return Err(INVALID_PARAMS);
+                }
+                Ok(format!(
+                    "evernet.s4.file-pop.v1\n{}\n{}\n{}\n{challenge_nonce}\n{permit_sha256}\n",
+                    b64(seeder_device_ref),
+                    b64(content_id),
+                    b64(resource_ref),
+                ))
+            }
         }
     }
 }
 
-fn control_origin(aud: &str) -> bool {
+pub(super) fn control_origin(aud: &str) -> bool {
     aud.split_once("://")
         .is_some_and(|(_, authority)| !authority.contains('/'))
         && parse_homeserver_url(aud).is_ok()
@@ -252,11 +333,11 @@ fn http_method(method: &str) -> bool {
         })
 }
 
-fn b64(bytes: impl AsRef<[u8]>) -> String {
+pub(super) fn b64(bytes: impl AsRef<[u8]>) -> String {
     Base64::<UrlSafe, _>::new(bytes).encode()
 }
 
-fn canonical_b64_32(encoded: &str) -> bool {
+pub(super) fn canonical_b64_32(encoded: &str) -> bool {
     encoded.len() == 43
         && Base64::<UrlSafe, [u8; 32]>::parse(encoded)
             .is_ok_and(|decoded| decoded.encode() == encoded)
