@@ -6,7 +6,9 @@ import (
 	"net/url"
 	"unicode/utf8"
 
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
+	"google.golang.org/protobuf/proto"
 )
 
 func (options *S3SpaceInviteOptions) Limits() (maxUses, ttlSeconds uint32, err error) {
@@ -99,8 +101,48 @@ func validS3PathID(encoded string) bool {
 }
 
 func LegacyRevocationReason(reason Reason) Reason {
-	if reason == Reason_REASON_SPACE_MEMBERSHIP_REVOKED {
+	if reason >= Reason_REASON_SPACE_MEMBERSHIP_REVOKED {
 		return Reason_REASON_PERMIT_REVOKED
 	}
 	return reason
+}
+
+func legacyHTTPError(err error, isS3 bool) error {
+	if err == nil {
+		return nil
+	}
+	failure := kerrors.FromError(err)
+	reason := Reason(Reason_value[failure.Reason])
+	if reason > Reason_REASON_SPACE_MEMBERSHIP_REVOKED {
+		return ErrorReasonInternal("control plane operation failed")
+	}
+	if reason == Reason_REASON_SPACE_MEMBERSHIP_REVOKED && !isS3 {
+		legacy := kerrors.Clone(failure)
+		legacy.Reason = Reason_REASON_PERMIT_REVOKED.String()
+		return legacy
+	}
+	return err
+}
+
+func projectLegacyBatch(batch *RevocationBatch) *RevocationBatch {
+	for _, event := range batch.GetEvents() {
+		if LegacyRevocationReason(event.GetReason()) == event.GetReason() {
+			continue
+		}
+		projected := proto.CloneOf(batch)
+		for _, projectedEvent := range projected.GetEvents() {
+			if projectedEvent != nil {
+				projectedEvent.Reason = LegacyRevocationReason(projectedEvent.GetReason())
+			}
+		}
+		return projected
+	}
+	return batch
+}
+
+func projectLegacySSE(message *WatchRevocationsResponse) *WatchRevocationsResponse {
+	if batch := projectLegacyBatch(message.GetBatch()); batch != message.GetBatch() {
+		return &WatchRevocationsResponse{Batch: batch}
+	}
+	return message
 }

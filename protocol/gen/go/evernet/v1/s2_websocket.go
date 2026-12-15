@@ -88,14 +88,10 @@ func validWebSocketCursor(cursor string) bool {
 }
 
 func publicWebSocketError(err error) *kerrors.Error {
-	failure := kerrors.FromError(err)
+	failure := kerrors.FromError(legacyHTTPError(err, false))
 	reason := Reason(Reason_value[failure.Reason])
 	if reason == Reason_REASON_UNSPECIFIED {
 		return ErrorReasonInternal("revocation stream failed")
-	}
-	if legacy := LegacyRevocationReason(reason); legacy != reason {
-		failure = kerrors.Clone(failure)
-		failure.Reason = legacy.String()
 	}
 	return failure
 }
@@ -125,7 +121,7 @@ func (stream *s2RevocationsWebSocketStream) Send(batch *RevocationBatch) error {
 	if batch == nil {
 		return ErrorReasonInternal("missing revocation batch")
 	}
-	return stream.write(&WatchRevocationsWebSocketResponse{Outcome: &WatchRevocationsWebSocketResponse_Batch{Batch: batch}})
+	return stream.write(&WatchRevocationsWebSocketResponse{Outcome: &WatchRevocationsWebSocketResponse_Batch{Batch: projectLegacyBatch(batch)}})
 }
 
 func (stream *s2RevocationsWebSocketStream) write(message *WatchRevocationsWebSocketResponse) error {

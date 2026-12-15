@@ -66,6 +66,8 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 	case "evernet/v1/s2_control_plane_http.pb.go":
 		substitutions = [][2]string{
 			{"http.NewServerSentEventServerStream(ctx)", "newS2RevocationSSEStream(ctx)"},
+			{"return stream.Close(err)", "return stream.Close(legacyHTTPError(err, false))"},
+			{"return x.ServerStream.Send(m)", "return x.ServerStream.Send(projectLegacySSE(m))"},
 			{"\t\thttp.Accept(\"text/event-stream\"),\n", ""},
 			{
 				`stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)`,
@@ -93,6 +95,10 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 		substitutions = [][2]string{{generatedWSResponse, wireWSResponse}}
 	case "evernet/v1/s3_space_http.pb.go":
 		return amendS3SpaceHTTP(file)
+	case "evernet/v1/s4_file_http.pb.go":
+		return amendS4FileHTTP(file)
+	case "evernet/v1/s4_file.ts":
+		return amendS4FileTypes(file)
 	default:
 		return nil
 	}

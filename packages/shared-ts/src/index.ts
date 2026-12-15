@@ -108,7 +108,8 @@ export interface BootstrapBridge {
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 
-export type S2Reason = `${Exclude<Reason, Reason.REASON_UNSPECIFIED | Reason.UNRECOGNIZED | Reason.REASON_SPACE_MEMBERSHIP_REVOKED>}`
+export type S4Reason = Extract<`${Reason}`, `REASON_FILE_${string}`>
+export type S2Reason = Exclude<`${Reason}`, 'REASON_UNSPECIFIED' | 'UNRECOGNIZED' | 'REASON_SPACE_MEMBERSHIP_REVOKED' | S4Reason>
 
 export type S2Result<Value> =
   | { ok: true; value: Value }
@@ -421,6 +422,134 @@ export interface S3Bridge extends S2Bridge {
     membership_id: string
     binding_id: string
   }>): Promise<S3Result<S3SpaceDeparture>>
+}
+
+export const s4AudioChunkMaxBytes = 64 * 1024
+export const s4PreviewBaseURL = 'mygo://localhost/__evernet_preview/'
+export const s4DesktopCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'"
+export const s4DefaultCacheQuotaBytes = 2 * 1024 * 1024 * 1024
+
+export type S4PrivateResourceRef = `priv:${string}`
+export type S4ChatResourceRef = `chat:${string}`
+export type S4MediaKind = 'image' | 'file' | 'audio'
+export type S4SourceRef<Resource extends string = S4PrivateResourceRef | S4ChatResourceRef> = {
+  resource_ref: Resource
+  source_id: string
+}
+
+export type S4Result<Value> =
+  | { ok: true; value: Value }
+  | { ok: false; reason: S3Reason | S4Reason | 'stale_session' }
+
+export type S4AttachmentCard = S4SourceRef<S4ChatResourceRef> & {
+  event_id: S3MatrixEventId
+  filename: string
+  mime_type: string
+  plaintext_size: number
+  access: 'available' | 'revoked'
+} & (
+  | { media_kind: 'image'; thumbnail_base64?: string; duration_ms?: never }
+  | { media_kind: 'audio'; duration_ms: number; thumbnail_base64?: never }
+  | { media_kind: 'file'; duration_ms?: never; thumbnail_base64?: never }
+)
+
+export type S4PrivateFileTarget =
+  | { kind: 'space_file'; space_id: string; visitor_device_ref?: never }
+  | { kind: 'direct_file'; visitor_device_ref: string; space_id?: never }
+
+export type S4PrivateFileCard = S4SourceRef<S4PrivateResourceRef> & {
+  target: S4PrivateFileTarget
+  filename: string
+  mime_type: string
+  plaintext_size: number
+  origin_mxid: string
+  published_at: number
+}
+
+export type S4FileGrant = S4SourceRef<S4PrivateResourceRef> & {
+  grant_id: string
+  visitor_device_ref: string
+} & (
+  | { status: 'pending'; hard_exp: null }
+  | { status: 'approved' | 'expired'; hard_exp: number }
+  | { status: 'revoked'; hard_exp: number | null }
+)
+
+export interface S4TransferPolicy {
+  /** Defaults to false. The user's own published or sent files may still seed. */
+  readonly contribute: boolean
+  /** Null disables the user-configured bandwidth cap. */
+  readonly rate_limit_bytes_per_second: number | null
+  readonly cache_quota_bytes: number
+  readonly allow_on_battery: boolean
+  readonly allow_metered_network: boolean
+}
+
+export interface S4TransferTask {
+  readonly task_id: string
+  readonly source: Readonly<S4SourceRef>
+  readonly filename: string
+  readonly direction: 'download' | 'upload' | 'seed'
+  readonly status: 'queued' | 'active' | 'paused' | 'completed' | 'failed' | 'revoked'
+  readonly bytes_transferred: number
+  readonly total_bytes: number
+  readonly pause_reason?: 'user' | 'power' | 'metered_network' | 'cache_quota'
+  readonly error?: { readonly stage: 'authorization' | 'transport' | 'verification' | 'save'; readonly reason: S3Reason | S4Reason }
+}
+
+export interface S4TransferSnapshot {
+  readonly session_generation: number
+  readonly revision: number
+  readonly capsule: { readonly active: number; readonly paused: number; readonly failed: number }
+  readonly tasks: readonly S4TransferTask[]
+  readonly policy: S4TransferPolicy
+}
+
+export interface S4FileSelection {
+  selection_token: string
+  filename: string
+  size: number
+}
+
+export interface S4PreviewSession {
+  session_generation: number
+  token: string
+  url: `${typeof s4PreviewBaseURL}${string}`
+  mime_type: string
+  expires_at: number
+}
+
+export interface S4Bridge extends S3Bridge {
+  /** Native dialog. A selection token is session-scoped; null means the user canceled. */
+  chooseS4File(input: S3SessionInput<{ media_kind: S4MediaKind }>): Promise<S4Result<S4FileSelection | null>>
+  /** Native save dialog. The host writes the verified plaintext to the chosen destination. */
+  saveS4File(input: S3SessionInput<S4SourceRef>): Promise<S4Result<{ status: 'saved' | 'canceled' }>>
+  sendChatAttachment(input: S3SessionInput<{ room_id: string; selection_token: string; media_kind: S4MediaKind; operation_id: string }>): Promise<S4Result<S3Operation>>
+  listAttachmentCards(input: S3SessionInput<S3PageRequest & { room_id: string }>): Promise<S4Result<S3Page<S4AttachmentCard>>>
+  /** Short-lived same-origin token, bound to source and session; supports multiple Range reads until revoked. */
+  openFilePreview(input: S3SessionInput<S4SourceRef>): Promise<S4Result<S4PreviewSession>>
+  closeFilePreview(input: S3SessionInput<{ token: string }>): Promise<S4Result<null>>
+  beginAudioRecording(input: S3SessionInput<{ room_id: string; mime_type: string }>): Promise<S4Result<{ recording_id: string }>>
+  /** Sequential frames, with at most 64 KiB per decoded frame. */
+  appendAudioRecordingChunk(input: S3SessionInput<{ recording_id: string; sequence: number; chunk_base64: string }>): Promise<S4Result<null>>
+  finishAudioRecordingAndSend(input: S3SessionInput<{ recording_id: string; operation_id: string; duration_ms: number }>): Promise<S4Result<S3Operation>>
+  cancelAudioRecording(input: S3SessionInput<{ recording_id: string }>): Promise<S4Result<null>>
+  publishPrivateFile(input: S3SessionInput<{ selection_token: string; resource_ref: S4PrivateResourceRef; target: S4PrivateFileTarget }>): Promise<S4Result<S4PrivateFileCard>>
+  closePrivateFile(input: S3SessionInput<{ resource_ref: S4PrivateResourceRef }>): Promise<S4Result<null>>
+  listSpaceFiles(input: S3SessionInput<S3PageRequest & { space_id: string }>): Promise<S4Result<S3Page<S4PrivateFileCard>>>
+  listDirectFiles(input: S3SessionInput<S3PageRequest>): Promise<S4Result<S3Page<S4PrivateFileCard>>>
+  createFileSource(input: S3SessionInput<{ resource_ref: S4PrivateResourceRef; target: S4PrivateFileTarget }>): Promise<S4Result<S4PrivateFileCard>>
+  revokeFileSource(input: S3SessionInput<S4SourceRef<S4PrivateResourceRef>>): Promise<S4Result<null>>
+  requestFileGrant(input: S3SessionInput<S4SourceRef<S4PrivateResourceRef>>): Promise<S4Result<S4FileGrant>>
+  listFileGrants(input: S3SessionInput<S3PageRequest & { resource_ref: S4PrivateResourceRef }>): Promise<S4Result<S3Page<S4FileGrant>>>
+  approveFileGrant(input: S3SessionInput<{ grant_id: string; visitor_device_ref: string; hard_exp: number }>): Promise<S4Result<S4FileGrant>>
+  revokeFileGrant(input: S3SessionInput<{ grant_id: string }>): Promise<S4Result<null>>
+  revokeChatAttachment(input: S3SessionInput<S4SourceRef<S4ChatResourceRef> & { room_id: string; event_id: S3MatrixEventId }>): Promise<S4Result<null>>
+  startFileDownload(input: S3SessionInput<S4SourceRef>): Promise<S4Result<{ task_id: string }>>
+  setFileTaskAction(input: S3SessionInput<{ task_id: string; action: 'pause' | 'resume' | 'retry' | 'cancel' }>): Promise<S4Result<null>>
+  /** The host owns task state. Discard snapshots from an older generation or revision. */
+  getS4TransferSnapshot(input: S3SessionInput): Promise<S4Result<S4TransferSnapshot>>
+  setS4TransferPolicy(input: S3SessionInput<{ policy: S4TransferPolicy }>): Promise<S4Result<null>>
 }
 
 export type Theme = 'system' | 'dark' | 'light'

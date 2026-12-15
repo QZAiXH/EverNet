@@ -346,3 +346,123 @@ func IsReasonSpaceMembershipRevoked(err error) bool {
 func ErrorReasonSpaceMembershipRevoked(format string, args ...interface{}) *errors.Error {
 	return errors.New(410, Reason_REASON_SPACE_MEMBERSHIP_REVOKED.String(), fmt.Sprintf(format, args...))
 }
+
+func IsReasonFileEncryptionKeyConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_ENCRYPTION_KEY_CONFLICT.String() && e.Code == 409
+}
+
+func ErrorReasonFileEncryptionKeyConflict(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_FILE_ENCRYPTION_KEY_CONFLICT.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileBindingProofInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_BINDING_PROOF_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonFileBindingProofInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FILE_BINDING_PROOF_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileContentInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_CONTENT_INVALID.String() && e.Code == 400
+}
+
+func ErrorReasonFileContentInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(400, Reason_REASON_FILE_CONTENT_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileManifestInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_MANIFEST_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonFileManifestInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FILE_MANIFEST_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_CLOSED.String() && e.Code == 410
+}
+
+func ErrorReasonFileClosed(format string, args ...interface{}) *errors.Error {
+	return errors.New(410, Reason_REASON_FILE_CLOSED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileGrantKeyMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_GRANT_KEY_MISMATCH.String() && e.Code == 409
+}
+
+func ErrorReasonFileGrantKeyMismatch(format string, args ...interface{}) *errors.Error {
+	return errors.New(409, Reason_REASON_FILE_GRANT_KEY_MISMATCH.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileSourceSecretInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_SOURCE_SECRET_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonFileSourceSecretInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FILE_SOURCE_SECRET_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileUploadTicketInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_UPLOAD_TICKET_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonFileUploadTicketInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FILE_UPLOAD_TICKET_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileOfflineCacheMiss(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_OFFLINE_CACHE_MISS.String() && e.Code == 404
+}
+
+func ErrorReasonFileOfflineCacheMiss(format string, args ...interface{}) *errors.Error {
+	return errors.New(404, Reason_REASON_FILE_OFFLINE_CACHE_MISS.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonFileSeederProofInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_FILE_SEEDER_PROOF_INVALID.String() && e.Code == 403
+}
+
+func ErrorReasonFileSeederProofInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(403, Reason_REASON_FILE_SEEDER_PROOF_INVALID.String(), fmt.Sprintf(format, args...))
+}
