@@ -59,9 +59,18 @@ type HelperCapabilities struct {
 	MessagingMethods   []string `json:"messagingMethods,omitempty"`
 	SQLCipherVersion   string   `json:"sqlcipherVersion"`
 	SecretStore        string   `json:"secretStore"`
+	FileMethods        []string `json:"fileMethods,omitempty"`
 }
 
 var helperBusinessMethods = []string{businessGetPublicKey, businessSignRegistration, businessSign}
+
+var s4HelperMethods = []string{
+	"file.get_encryption_key", "file.sign_encryption_key_binding", "file.verify_peer_device_binding",
+	"file.unwrap_key_envelope", "file.put_transfer", "file.get_transfer", "file.list_transfers",
+	"file.delete_transfer", "file.put_cache", "file.touch_cache", "file.list_cache", "file.delete_cache",
+	"file.put_key", "file.get_key", "file.revoke_key", "file.put_revocation_state",
+	"file.get_revocation_state", "file.put_policy", "file.get_policy",
+}
 
 type HelperNotification struct {
 	Method string
@@ -250,7 +259,8 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
 		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
 		(len(result.BusinessMethods) != 0 && !slices.Equal(result.BusinessMethods, helperBusinessMethods)) ||
-		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported") {
+		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported") ||
+		(len(result.FileMethods) != 0 && !slices.Equal(result.FileMethods, s4HelperMethods)) {
 		return HelperCapabilities{}, ErrHelperProtocol
 	}
 	return result, nil
@@ -264,7 +274,7 @@ func (h *Helper) probe(ctx context.Context, method string, result any) error {
 
 func (h *Helper) Call(ctx context.Context, method string, params any, result any) error {
 	if method == shutdownMethod || (!slices.Contains(helperMethods, method) &&
-		!slices.Contains(helperBusinessMethods, method) && !slices.Contains(s3HelperMethods, method)) {
+		!slices.Contains(helperBusinessMethods, method) && !slices.Contains(s3HelperMethods, method) && !slices.Contains(s4HelperMethods, method)) {
 		return ErrHelperProtocol
 	}
 	if _, set := ctx.Deadline(); !set {
