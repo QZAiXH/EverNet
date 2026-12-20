@@ -5,11 +5,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func TestS4MerkleProofsSupportSmallAndMultiBlockFiles(t *testing.T) {
@@ -37,6 +43,53 @@ func TestS4MerkleProofsSupportSmallAndMultiBlockFiles(t *testing.T) {
 	}
 }
 
+func TestS4CanonicalObjectMatchesProtocolVector(t *testing.T) {
+	data, err := os.ReadFile("../../protocol/testdata/s4-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Canonical json.RawMessage `json:"canonical_info"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var vector struct {
+		Ciphertext string `json:"ciphertext"`
+		Info       string `json:"info_b64"`
+		Infohash   string `json:"infohash_20_hex"`
+	}
+	if err := json.Unmarshal(raw.Canonical, &vector); err != nil {
+		t.Fatal(err)
+	}
+	var content v1.S4FileContent
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw.Canonical, &content); err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := base64.RawURLEncoding.DecodeString(vector.Ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := BuildS4CanonicalObject(ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInfo, err := base64.RawURLEncoding.DecodeString(vector.Info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(object.CanonicalInfo, wantInfo) || object.ContentID != content.GetContentId() {
+		t.Fatal("canonical object differs from protocol vector")
+	}
+	wantHash, err := hex.DecodeString(content.GetContentId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(object.Infohash20[:], wantHash[:20]) || hex.EncodeToString(object.Infohash20[:]) != vector.Infohash {
+		t.Fatal("infohash is not raw content_id[:20]")
+	}
+}
+
 func TestS4AgeBlobRoundTripUsesControlledOutput(t *testing.T) {
 	dir := t.TempDir()
 	plaintext := []byte("secret attachment")
@@ -55,18 +108,18 @@ func TestS4AgeBlobRoundTripUsesControlledOutput(t *testing.T) {
 
 func TestS4FileGateRejectsWrongHandshakeAndExpiredPermit(t *testing.T) {
 	pub, private, _ := ed25519.GenerateKey(rand.Reader)
-	permit := S4Permit{ContentID: "content-a", HardExp: time.Now().Add(time.Hour)}
+	permit := S4Permit{ContentID: "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26", HardExp: time.Now().Add(time.Hour)}
 	permitToken := signS4Permit(private, permit)
 	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub})
 	conn := &recordConn{}
 	if err := gate.Admit(context.Background(), conn, permitToken, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{1}, 20)); err == nil {
 		t.Fatal("wrong infohash accepted")
 	}
-	if err := gate.Admit(context.Background(), conn, permitToken, bytes.Repeat([]byte{1}, 32), infohash20("content-a")); err != nil {
+	if err := gate.Admit(context.Background(), conn, permitToken, bytes.Repeat([]byte{1}, 32), mustDecodeHex(permit.ContentID)[:20]); err != nil {
 		t.Fatal(err)
 	}
-	expired := signS4Permit(private, S4Permit{ContentID: "content-a", HardExp: time.Now().Add(-time.Second)})
-	if err := gate.Admit(context.Background(), conn, expired, bytes.Repeat([]byte{1}, 32), infohash20("content-a")); err == nil {
+	expired := signS4Permit(private, S4Permit{ContentID: permit.ContentID, HardExp: time.Now().Add(-time.Second)})
+	if err := gate.Admit(context.Background(), conn, expired, bytes.Repeat([]byte{1}, 32), mustDecodeHex(permit.ContentID)[:20]); err == nil {
 		t.Fatal("expired permit accepted")
 	}
 }
@@ -95,9 +148,21 @@ type recordConn struct {
 
 func (c *recordConn) Close() error { c.closed = true; return nil }
 
-func infohash20(content string) []byte { h := sha256.Sum256([]byte(content)); return h[:20] }
-
 func signS4Permit(key ed25519.PrivateKey, permit S4Permit) string {
-	payload := []byte(permit.ContentID + "\n" + permit.HardExp.UTC().Format(time.RFC3339Nano))
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, payload))
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519","kid":"test"}`))
+	claims := []byte(`{"permit_id":"p","mxid":"@u:x","device_id":"D","device_pub":"x","resource_ref":"priv:x","content_id":"` + permit.ContentID + `","source_id":"s","issuer":"https://control.example.test","aud":"file:priv:x","exp":1800000000,"hard_exp":1800003600,"state_version":"1"}`)
+	// The test only needs a valid compact JWS. The gate compares the raw content ID bytes.
+	if permit.HardExp.Before(time.Now()) {
+		claims = []byte(strings.Replace(string(claims), `"exp":1800000000,"hard_exp":1800003600`, `"exp":1,"hard_exp":1`, 1))
+	}
+	body := header + "." + base64.RawURLEncoding.EncodeToString(claims)
+	return body + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(body)))
+}
+
+func mustDecodeHex(value string) []byte {
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		panic(err)
+	}
+	return decoded
 }

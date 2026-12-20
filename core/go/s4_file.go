@@ -6,8 +6,9 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,7 +25,6 @@ const s4MerkleBlockSize = 16 * 1024
 
 var errS4InvalidProof = errors.New("invalid S4 Merkle proof")
 
-// S4MerkleProof proves one 16 KiB leaf against a file's SHA-256 Merkle root.
 type S4MerkleProof struct {
 	Leaf     []byte
 	Index    int
@@ -39,18 +39,17 @@ type S4MerkleTree struct {
 func (t *S4MerkleTree) Leaves() [][32]byte { return append([][32]byte(nil), t.leaves...) }
 func (t *S4MerkleTree) Root() [32]byte     { return t.levels[len(t.levels)-1][0] }
 func (t *S4MerkleTree) Proof(index int) (S4MerkleProof, error) {
-	if index < 0 || index >= len(t.leaves) {
+	if index < 0 || index >= len(t.blocks) {
 		return S4MerkleProof{}, errS4InvalidProof
 	}
 	p := S4MerkleProof{Leaf: append([]byte(nil), t.blocks[index]...), Index: index}
-	levelIndex := index
-	for level := 0; level < len(t.levels)-1; level++ {
-		sibling := levelIndex ^ 1
-		if sibling >= len(t.levels[level]) {
-			sibling = levelIndex
+	for level, at := 0, index; level < len(t.levels)-1; level++ {
+		s := at ^ 1
+		if s >= len(t.levels[level]) {
+			s = at
 		}
-		p.Siblings = append(p.Siblings, t.levels[level][sibling])
-		levelIndex /= 2
+		p.Siblings = append(p.Siblings, t.levels[level][s])
+		at /= 2
 	}
 	return p, nil
 }
@@ -58,54 +57,75 @@ func BuildS4MerkleTree(data []byte) (*S4MerkleTree, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty ciphertext")
 	}
-	leaves := make([][32]byte, 0, (len(data)+s4MerkleBlockSize-1)/s4MerkleBlockSize)
-	blocks := make([][]byte, 0, cap(leaves))
+	blocks := make([][]byte, 0, (len(data)+s4MerkleBlockSize-1)/s4MerkleBlockSize)
+	leaves := make([][32]byte, 0, cap(blocks))
 	for off := 0; off < len(data); off += s4MerkleBlockSize {
-		end := min(off+s4MerkleBlockSize, len(data))
-		block := append([]byte(nil), data[off:end]...)
-		blocks = append(blocks, block)
-		leaves = append(leaves, sha256.Sum256(block))
+		end := off + s4MerkleBlockSize
+		if end > len(data) {
+			end = len(data)
+		}
+		b := append([]byte(nil), data[off:end]...)
+		blocks = append(blocks, b)
+		leaves = append(leaves, sha256.Sum256(b))
 	}
 	levels := [][][32]byte{leaves}
 	for len(levels[len(levels)-1]) > 1 {
 		prev := levels[len(levels)-1]
 		next := make([][32]byte, 0, (len(prev)+1)/2)
 		for i := 0; i < len(prev); i += 2 {
-			right := prev[i]
+			right := [32]byte{}
 			if i+1 < len(prev) {
 				right = prev[i+1]
 			}
-			b := make([]byte, 0, 64)
-			b = append(b, prev[i][:]...)
-			b = append(b, right[:]...)
-			next = append(next, sha256.Sum256(b))
+			x := append(append(make([]byte, 0, 64), prev[i][:]...), right[:]...)
+			next = append(next, sha256.Sum256(x))
 		}
 		levels = append(levels, next)
 	}
 	return &S4MerkleTree{leaves: leaves, blocks: blocks, levels: levels}, nil
 }
 func VerifyS4MerkleProof(root [32]byte, p S4MerkleProof) bool {
-	if len(p.Leaf) == 0 || len(p.Siblings) == 0 && p.Index < 0 {
+	if len(p.Leaf) == 0 || p.Index < 0 {
 		return false
 	}
-	current := sha256.Sum256(p.Leaf)
-	index := p.Index
+	cur := sha256.Sum256(p.Leaf)
+	at := p.Index
 	for _, s := range p.Siblings {
-		b := make([]byte, 0, 64)
-		if index&1 == 0 {
-			b = append(b, current[:]...)
-			b = append(b, s[:]...)
+		var x []byte
+		if at&1 == 0 {
+			x = append(append(make([]byte, 0, 64), cur[:]...), s[:]...)
 		} else {
-			b = append(b, s[:]...)
-			b = append(b, current[:]...)
+			x = append(append(make([]byte, 0, 64), s[:]...), cur[:]...)
 		}
-		current = sha256.Sum256(b)
-		index /= 2
+		cur = sha256.Sum256(x)
+		at /= 2
 	}
-	return current == root
+	return cur == root
 }
 
-// EncryptS4Blob writes age-encrypted content with mode 0600. The optional passphrase is for the caller's key-management layer.
+type S4CanonicalObject struct {
+	Ciphertext    []byte
+	CanonicalInfo []byte
+	ContentID     string
+	Infohash20    [20]byte
+	PiecesRoot    [32]byte
+}
+
+func BuildS4CanonicalObject(ciphertext []byte) (S4CanonicalObject, error) {
+	tree, err := BuildS4MerkleTree(ciphertext)
+	if err != nil {
+		return S4CanonicalObject{}, err
+	}
+	info, err := v1.S4CanonicalInfo(uint64(len(ciphertext)), tree.Root())
+	if err != nil {
+		return S4CanonicalObject{}, err
+	}
+	digest := sha256.Sum256(info)
+	var first [20]byte
+	copy(first[:], digest[:20])
+	return S4CanonicalObject{Ciphertext: append([]byte(nil), ciphertext...), CanonicalInfo: info, ContentID: hex.EncodeToString(digest[:]), Infohash20: first, PiecesRoot: tree.Root()}, nil
+}
+
 func EncryptS4Blob(dir string, plaintext io.Reader, passphrase ...string) (string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
@@ -116,17 +136,16 @@ func EncryptS4Blob(dir string, plaintext io.Reader, passphrase ...string) (strin
 		return "", err
 	}
 	defer f.Close()
-	password := s4DefaultPassphrase(passphrase)
-	recipient, err := age.NewScryptRecipient(password)
+	r, err := age.NewScryptRecipient(s4DefaultPassphrase(passphrase))
 	if err != nil {
 		return "", err
 	}
-	w, err := age.Encrypt(f, recipient)
+	w, err := age.Encrypt(f, r)
 	if err != nil {
 		return "", err
 	}
 	if _, err = io.Copy(w, plaintext); err != nil {
-		w.Close()
+		_ = w.Close()
 		return "", err
 	}
 	if err = w.Close(); err != nil {
@@ -140,11 +159,11 @@ func DecryptS4Blob(path string, passphrase ...string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	identity, err := age.NewScryptIdentity(s4DefaultPassphrase(passphrase))
+	id, err := age.NewScryptIdentity(s4DefaultPassphrase(passphrase))
 	if err != nil {
 		return nil, err
 	}
-	r, err := age.Decrypt(f, identity)
+	r, err := age.Decrypt(f, id)
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +212,8 @@ func (g *S4FileGate) Admit(ctx context.Context, conn io.Closer, token string, no
 	if len(nonce) != 32 || len(handshakeInfohash) != 20 {
 		return errors.New("invalid S4 gate proof")
 	}
-	want := sha256.Sum256([]byte(permit.ContentID))
-	if !bytes.Equal(handshakeInfohash, want[:20]) {
+	raw, err := hex.DecodeString(permit.ContentID)
+	if err != nil || len(raw) != 32 || !bytes.Equal(handshakeInfohash, raw[:20]) {
 		return errors.New("S4 handshake infohash mismatch")
 	}
 	g.mu.Lock()
@@ -210,28 +229,39 @@ func (g *S4FileGate) RevokeAll() {
 		delete(g.active, c)
 	}
 }
-func verifyS4Permit(pub ed25519.PublicKey, token string) (S4Permit, error) {
+func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims, error) {
+	var out v1.S4FilePermitClaims
 	parts := strings.Split(token, ".")
-	if len(parts) != 2 {
-		return S4Permit{}, errors.New("invalid S4 permit")
+	if len(parts) != 3 {
+		return out, errors.New("invalid S4 permit")
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	h, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
+	if err != nil {
+		return out, err
+	}
+	p, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil {
+		return out, err
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+		return out, errors.New("invalid S4 permit signature")
+	}
+	var header v1.PermitProtectedHeader
+	if json.Unmarshal(h, &header) != nil || header.Typ != v1.S4FilePermitType || header.Alg != "Ed25519" {
+		return out, errors.New("invalid S4 permit header")
+	}
+	if err = json.Unmarshal(p, &out); err != nil || out.ContentID == "" || out.HardExp < out.Exp {
+		return out, errors.New("invalid S4 permit claims")
+	}
+	return out, nil
+}
+func verifyS4Permit(pub ed25519.PublicKey, token string) (S4Permit, error) {
+	c, err := VerifyS4Permit(pub, token)
 	if err != nil {
 		return S4Permit{}, err
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || !ed25519.Verify(pub, payload, sig) {
-		return S4Permit{}, errors.New("invalid S4 permit signature")
-	}
-	fields := strings.Split(string(payload), "\n")
-	if len(fields) != 2 {
-		return S4Permit{}, errors.New("invalid S4 permit claims")
-	}
-	expiry, err := time.Parse(time.RFC3339Nano, fields[1])
-	if err != nil || fields[0] == "" {
-		return S4Permit{}, errors.New("invalid S4 permit expiry")
-	}
-	return S4Permit{ContentID: fields[0], HardExp: expiry}, nil
+	return S4Permit{ContentID: c.ContentID, HardExp: time.Unix(c.HardExp, 0)}, nil
 }
 
 type S4RevocationEvent struct {
@@ -247,11 +277,11 @@ type S4RevocationSynchronizer struct {
 	active     map[string]map[io.Closer]struct{}
 }
 
-func NewS4RevocationSynchronizer(cfg S4RevocationConfig) *S4RevocationSynchronizer {
-	if cfg.StaleAfter <= 0 {
-		cfg.StaleAfter = 30 * time.Second
+func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer {
+	if c.StaleAfter <= 0 {
+		c.StaleAfter = 30 * time.Second
 	}
-	return &S4RevocationSynchronizer{staleAfter: cfg.StaleAfter, last: time.Now(), active: make(map[string]map[io.Closer]struct{})}
+	return &S4RevocationSynchronizer{staleAfter: c.StaleAfter, last: time.Now(), active: make(map[string]map[io.Closer]struct{})}
 }
 func (s *S4RevocationSynchronizer) Track(content string, c io.Closer) {
 	s.mu.Lock()
@@ -288,16 +318,6 @@ func (s *S4RevocationSynchronizer) Enforce(now time.Time) {
 	}
 	s.active = make(map[string]map[io.Closer]struct{})
 }
-
-var _ = fmt.Sprintf
-var _ = v1.S4BlockSize
-
-// S4TorrentClientConfig returns a private, P2P-only configuration. All discovery
-// and NAT traversal paths are disabled. Callers supply peers through the file gate.
 func S4TorrentClientConfig(dataDir string) torrent.ClientConfig {
-	return torrent.ClientConfig{
-		DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true,
-		DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true,
-		DialForPeerConns: true, DisableIPv6: true,
-	}
+	return torrent.ClientConfig{DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true, DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true, DialForPeerConns: true, DisableIPv6: true, DisableIPv4: true, DisableIPv4Peers: true, NoUpload: true}
 }
