@@ -185,6 +185,7 @@ type S4Permit struct {
 type S4FileGateConfig struct {
 	PermitPublicKey ed25519.PublicKey
 	PermitIssuer    string
+	PermitAudience  string
 	SeederRef       string
 	ContentIDs      map[string]struct{}
 	Now             func() time.Time
@@ -206,52 +207,43 @@ func NewS4FileGate(cfg S4FileGateConfig) *S4FileGate {
 	}
 	return &S4FileGate{cfg: cfg, active: make(map[io.Closer]*S4FileConnection)}
 }
-func (g *S4FileGate) Admit(ctx context.Context, conn io.Closer, token string, nonce, handshakeInfohash []byte) error {
-	_, err := g.AdmitFile(ctx, conn, token, nil, nonce, handshakeInfohash, "", "")
-	return err
-}
 
 // AdmitFile performs the three file-gate checks before a connection is handed
-// to the BitTorrent stack. popSignature is the visitor signature over the
-// frozen protocol helper text. Empty signature retains the legacy primitive
-// used by the pre-S4 gate tests.
-func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string, popSignature []byte, nonce, handshakeInfohash []byte, grantID, visitorDeviceRef string) (*S4FileConnection, error) {
+// frozen protocol helper text. The complete raw handshake is returned for
+// lossless replay into the torrent stack.
+func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string, popSignature, nonce, handshake []byte, grantID, visitorDeviceRef string) (*S4FileConnection, []byte, error) {
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	default:
 	}
 	permit, err := verifyS4Permit(g.cfg.PermitPublicKey, token)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	claims, err := VerifyS4Permit(g.cfg.PermitPublicKey, token)
-	if err != nil || (g.cfg.PermitIssuer != "" && claims.Issuer != g.cfg.PermitIssuer) || claims.Exp <= g.cfg.Now().Unix() {
-		return nil, errors.New("S4 permit expired or issuer mismatch")
+	if err != nil || g.cfg.PermitIssuer == "" || claims.Issuer == "" || claims.Issuer != g.cfg.PermitIssuer || claims.Aud == "" || claims.Aud != "file:"+claims.ResourceRef || (g.cfg.PermitAudience != "" && claims.Aud != g.cfg.PermitAudience) || claims.Exp <= g.cfg.Now().Unix() {
+		return nil, nil, errors.New("S4 permit expired, issuer, or audience mismatch")
 	}
 	if permit.HardExp.Before(g.cfg.Now()) || (len(g.cfg.ContentIDs) > 0 && !hasS4Content(g.cfg.ContentIDs, permit.ContentID)) {
-		return nil, errors.New("S4 permit is not admitted for this seeder")
+		return nil, nil, errors.New("S4 permit is not admitted for this seeder")
 	}
-	if len(nonce) != 32 || len(handshakeInfohash) != 20 {
-		return nil, errors.New("invalid S4 gate proof")
+	if len(popSignature) != ed25519.SignatureSize || len(nonce) != 32 {
+		return nil, nil, errors.New("invalid S4 file_pop")
 	}
-	raw, err := hex.DecodeString(permit.ContentID)
-	if err != nil || len(raw) != 32 || !bytes.Equal(handshakeInfohash, raw[:20]) {
-		return nil, errors.New("S4 handshake infohash mismatch")
+	public, ok := decodeS4DevicePublic(claims.DevicePub)
+	if !ok || g.cfg.SeederRef == "" || !ed25519.Verify(public, v1.S4FilePoPSigningText(g.cfg.SeederRef, permit.ContentID, claims.ResourceRef, array32(nonce), token), popSignature) {
+		return nil, nil, errors.New("invalid S4 file_pop")
 	}
-	if len(popSignature) > 0 {
-		public, ok := decodeS4DevicePublic(claims.DevicePub)
-		if !ok || g.cfg.SeederRef == "" || !ed25519.Verify(public, v1.S4FilePoPSigningText(g.cfg.SeederRef, permit.ContentID, claims.ResourceRef, array32(nonce), token), popSignature) {
-			return nil, errors.New("invalid S4 file_pop")
-		}
+	if err := ValidateS4BTHandshake(handshake, permit.ContentID); err != nil {
+		return nil, nil, err
 	}
 	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: grantID, VisitorDeviceRef: visitorDeviceRef, ContentID: permit.ContentID, HardExp: permit.HardExp, conn: conn}
 	g.mu.Lock()
 	g.active[conn] = flow
 	g.mu.Unlock()
-	timer := time.AfterFunc(time.Until(flow.HardExp), func() { g.Disconnect(func(c *S4FileConnection) bool { return c == flow }) })
-	go func() { <-ctx.Done(); timer.Stop() }()
-	return flow, nil
+	time.AfterFunc(time.Until(flow.HardExp), func() { g.Disconnect(func(c *S4FileConnection) bool { return c == flow }) })
+	return flow, append([]byte(nil), handshake...), nil
 }
 func (g *S4FileGate) RevokeAll() {
 	g.mu.Lock()

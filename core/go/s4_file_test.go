@@ -107,20 +107,65 @@ func TestS4AgeBlobRoundTripUsesControlledOutput(t *testing.T) {
 }
 
 func TestS4FileGateRejectsWrongHandshakeAndExpiredPermit(t *testing.T) {
-	pub, private, _ := ed25519.GenerateKey(rand.Reader)
-	permit := S4Permit{ContentID: "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26", HardExp: time.Now().Add(time.Hour)}
-	permitToken := signS4Permit(private, permit)
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub})
-	conn := &recordConn{}
-	if err := gate.Admit(context.Background(), conn, permitToken, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{1}, 20)); err == nil {
-		t.Fatal("wrong infohash accepted")
+	controlPub, controlKey, _ := ed25519.GenerateKey(rand.Reader)
+	visitorPub, visitorKey, _ := ed25519.GenerateKey(rand.Reader)
+	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
+	now := time.Now()
+	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour))
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now})
+	nonce := bytes.Repeat([]byte{1}, 32)
+	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder", content, "priv:x", array32(nonce), token))
+	handshake := make([]byte, 68)
+	handshake[0] = 19
+	copy(handshake[1:20], "BitTorrent protocol")
+	copy(handshake[28:48], mustDecodeHex(content)[:20])
+	if _, replay, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, handshake, "grant", "visitor"); err != nil || !bytes.Equal(replay, handshake) {
+		t.Fatalf("valid admission failed or changed handshake: %v", err)
 	}
-	if err := gate.Admit(context.Background(), conn, permitToken, bytes.Repeat([]byte{1}, 32), mustDecodeHex(permit.ContentID)[:20]); err != nil {
+	if _, _, err := gate.AdmitFile(context.Background(), &recordConn{}, token, nil, nonce, handshake, "grant", "visitor"); err == nil {
+		t.Fatal("empty file_pop accepted")
+	}
+	wrong := append([]byte(nil), handshake...)
+	wrong[28] ^= 1
+	if _, _, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, wrong, "grant", "visitor"); err == nil {
+		t.Fatal("wrong handshake accepted")
+	}
+	if _, _, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, handshake[:67], "grant", "visitor"); err == nil {
+		t.Fatal("short handshake accepted")
+	}
+	badIssuer := signS4PermitForDeviceWithAudience(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour), "other-issuer", "file:priv:x")
+	if _, _, err := gate.AdmitFile(context.Background(), &recordConn{}, badIssuer, pop, nonce, handshake, "grant", "visitor"); err == nil {
+		t.Fatal("permit from another issuer accepted")
+	}
+	badAudience := signS4PermitForDeviceWithAudience(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour), "issuer", "file:other")
+	if _, _, err := gate.AdmitFile(context.Background(), &recordConn{}, badAudience, pop, nonce, handshake, "grant", "visitor"); err == nil {
+		t.Fatal("permit with another audience accepted")
+	}
+}
+
+func TestS4FileGateHardExpirySurvivesCallerCancellation(t *testing.T) {
+	controlPub, controlKey, _ := ed25519.GenerateKey(rand.Reader)
+	visitorPub, visitorKey, _ := ed25519.GenerateKey(rand.Reader)
+	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
+	now := time.Unix(time.Now().Unix(), 0)
+	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Second), now.Add(2*time.Second))
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now})
+	nonce := bytes.Repeat([]byte{2}, 32)
+	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder", content, "priv:x", array32(nonce), token))
+	handshake := make([]byte, 68)
+	handshake[0] = 19
+	copy(handshake[1:20], "BitTorrent protocol")
+	copy(handshake[28:48], mustDecodeHex(content)[:20])
+	conn := &expiryConn{recordConn: recordConn{}, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, _, err := gate.AdmitFile(ctx, conn, token, pop, nonce, handshake, "grant", "visitor"); err != nil {
 		t.Fatal(err)
 	}
-	expired := signS4Permit(private, S4Permit{ContentID: permit.ContentID, HardExp: time.Now().Add(-time.Second)})
-	if err := gate.Admit(context.Background(), conn, expired, bytes.Repeat([]byte{1}, 32), mustDecodeHex(permit.ContentID)[:20]); err == nil {
-		t.Fatal("expired permit accepted")
+	cancel()
+	select {
+	case <-conn.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("hard_exp did not close connection after caller cancellation")
 	}
 }
 
@@ -148,6 +193,17 @@ type recordConn struct {
 
 func (c *recordConn) Close() error { c.closed = true; return nil }
 
+type expiryConn struct {
+	recordConn
+	done chan struct{}
+}
+
+func (c *expiryConn) Close() error {
+	_ = c.recordConn.Close()
+	close(c.done)
+	return nil
+}
+
 func signS4Permit(key ed25519.PrivateKey, permit S4Permit) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519","kid":"test"}`))
 	claims := []byte(`{"permit_id":"p","mxid":"@u:x","device_id":"D","device_pub":"x","resource_ref":"priv:x","content_id":"` + permit.ContentID + `","source_id":"s","issuer":"https://control.example.test","aud":"file:priv:x","exp":1800000000,"hard_exp":1800003600,"state_version":"1"}`)
@@ -173,14 +229,14 @@ func TestS4FileGateValidatesFrozenPoPAndFullBTHandshake(t *testing.T) {
 	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
 	now := time.Unix(1800000000, 0)
 	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour))
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, SeederRef: "seeder-1", ContentIDs: map[string]struct{}{content: {}}, Now: func() time.Time { return now }})
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder-1", ContentIDs: map[string]struct{}{content: {}}, Now: func() time.Time { return now }})
 	nonce := bytes.Repeat([]byte{7}, 32)
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder-1", content, "priv:x", array32(nonce), token))
 	handshake := make([]byte, 68)
 	handshake[0] = 19
 	copy(handshake[1:20], "BitTorrent protocol")
 	copy(handshake[28:48], mustDecodeHex(content)[:20])
-	if _, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, handshake[28:48], "grant-1", "device-1"); err != nil {
+	if _, replay, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, handshake, "grant-1", "device-1"); err != nil || !bytes.Equal(replay, handshake) {
 		t.Fatal(err)
 	}
 	if err := ValidateS4BTHandshake(handshake, content); err != nil {
@@ -193,8 +249,12 @@ func TestS4FileGateValidatesFrozenPoPAndFullBTHandshake(t *testing.T) {
 }
 
 func signS4PermitForDevice(key ed25519.PrivateKey, content string, device ed25519.PublicKey, exp, hard time.Time) string {
+	return signS4PermitForDeviceWithAudience(key, content, device, exp, hard, "issuer", "file:priv:x")
+}
+
+func signS4PermitForDeviceWithAudience(key ed25519.PrivateKey, content string, device ed25519.PublicKey, exp, hard time.Time, issuer, aud string) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519","kid":"test"}`))
-	claims := map[string]any{"permit_id": "p", "mxid": "@u:x", "device_id": "D", "device_pub": base64.RawURLEncoding.EncodeToString(device), "resource_ref": "priv:x", "content_id": content, "source_id": "s", "issuer": "issuer", "aud": "file:priv:x", "exp": exp.Unix(), "hard_exp": hard.Unix(), "state_version": "1"}
+	claims := map[string]any{"permit_id": "p", "mxid": "@u:x", "device_id": "D", "device_pub": base64.RawURLEncoding.EncodeToString(device), "resource_ref": "priv:x", "content_id": content, "source_id": "s", "issuer": issuer, "aud": aud, "exp": exp.Unix(), "hard_exp": hard.Unix(), "state_version": "1"}
 	payload, _ := json.Marshal(claims)
 	body := header + "." + base64.RawURLEncoding.EncodeToString(payload)
 	return body + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(body)))
