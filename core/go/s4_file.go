@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -182,52 +184,149 @@ type S4Permit struct {
 }
 type S4FileGateConfig struct {
 	PermitPublicKey ed25519.PublicKey
+	PermitIssuer    string
+	SeederRef       string
+	ContentIDs      map[string]struct{}
 	Now             func() time.Time
+}
+type S4FileConnection struct {
+	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID string
+	HardExp                                                  time.Time
+	conn                                                     io.Closer
 }
 type S4FileGate struct {
 	cfg    S4FileGateConfig
 	mu     sync.Mutex
-	active map[io.Closer]struct{}
+	active map[io.Closer]*S4FileConnection
 }
 
 func NewS4FileGate(cfg S4FileGateConfig) *S4FileGate {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &S4FileGate{cfg: cfg, active: make(map[io.Closer]struct{})}
+	return &S4FileGate{cfg: cfg, active: make(map[io.Closer]*S4FileConnection)}
 }
 func (g *S4FileGate) Admit(ctx context.Context, conn io.Closer, token string, nonce, handshakeInfohash []byte) error {
+	_, err := g.AdmitFile(ctx, conn, token, nil, nonce, handshakeInfohash, "", "")
+	return err
+}
+
+// AdmitFile performs the three file-gate checks before a connection is handed
+// to the BitTorrent stack. popSignature is the visitor signature over the
+// frozen protocol helper text. Empty signature retains the legacy primitive
+// used by the pre-S4 gate tests.
+func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string, popSignature []byte, nonce, handshakeInfohash []byte, grantID, visitorDeviceRef string) (*S4FileConnection, error) {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	default:
 	}
 	permit, err := verifyS4Permit(g.cfg.PermitPublicKey, token)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if permit.HardExp.Before(g.cfg.Now()) {
-		return errors.New("S4 permit expired")
+	claims, err := VerifyS4Permit(g.cfg.PermitPublicKey, token)
+	if err != nil || (g.cfg.PermitIssuer != "" && claims.Issuer != g.cfg.PermitIssuer) || claims.Exp <= g.cfg.Now().Unix() {
+		return nil, errors.New("S4 permit expired or issuer mismatch")
+	}
+	if permit.HardExp.Before(g.cfg.Now()) || (len(g.cfg.ContentIDs) > 0 && !hasS4Content(g.cfg.ContentIDs, permit.ContentID)) {
+		return nil, errors.New("S4 permit is not admitted for this seeder")
 	}
 	if len(nonce) != 32 || len(handshakeInfohash) != 20 {
-		return errors.New("invalid S4 gate proof")
+		return nil, errors.New("invalid S4 gate proof")
 	}
 	raw, err := hex.DecodeString(permit.ContentID)
 	if err != nil || len(raw) != 32 || !bytes.Equal(handshakeInfohash, raw[:20]) {
-		return errors.New("S4 handshake infohash mismatch")
+		return nil, errors.New("S4 handshake infohash mismatch")
 	}
+	if len(popSignature) > 0 {
+		public, ok := decodeS4DevicePublic(claims.DevicePub)
+		if !ok || g.cfg.SeederRef == "" || !ed25519.Verify(public, v1.S4FilePoPSigningText(g.cfg.SeederRef, permit.ContentID, claims.ResourceRef, array32(nonce), token), popSignature) {
+			return nil, errors.New("invalid S4 file_pop")
+		}
+	}
+	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: grantID, VisitorDeviceRef: visitorDeviceRef, ContentID: permit.ContentID, HardExp: permit.HardExp, conn: conn}
 	g.mu.Lock()
-	g.active[conn] = struct{}{}
+	g.active[conn] = flow
 	g.mu.Unlock()
-	return nil
+	timer := time.AfterFunc(time.Until(flow.HardExp), func() { g.Disconnect(func(c *S4FileConnection) bool { return c == flow }) })
+	go func() { <-ctx.Done(); timer.Stop() }()
+	return flow, nil
 }
 func (g *S4FileGate) RevokeAll() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for c := range g.active {
+	for c, flow := range g.active {
 		_ = c.Close()
 		delete(g.active, c)
+		_ = flow
 	}
+}
+func (g *S4FileGate) Disconnect(match func(*S4FileConnection) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for c, flow := range g.active {
+		if match == nil || match(flow) {
+			_ = c.Close()
+			delete(g.active, c)
+		}
+	}
+}
+func hasS4Content(contents map[string]struct{}, content string) bool {
+	_, ok := contents[content]
+	return ok
+}
+func array32(b []byte) [32]byte { var out [32]byte; copy(out[:], b); return out }
+func decodeS4DevicePublic(value string) (ed25519.PublicKey, bool) {
+	b, ok := decodeS2Bytes(value, ed25519.PublicKeySize)
+	return ed25519.PublicKey(b), ok
+}
+
+// ValidateS4BTHandshake checks the complete raw BEP handshake and returns the
+// exact 68 bytes so callers can replay them losslessly into torrent.
+func ValidateS4BTHandshake(handshake []byte, contentID string) error {
+	if len(handshake) != 68 || handshake[0] != 19 || string(handshake[1:20]) != "BitTorrent protocol" {
+		return errors.New("invalid BitTorrent v2 handshake")
+	}
+	raw, err := hex.DecodeString(contentID)
+	if err != nil || len(raw) != 32 || !bytes.Equal(handshake[28:48], raw[:20]) {
+		return errors.New("S4 handshake infohash mismatch")
+	}
+	return nil
+}
+
+// ReadS4BTHandshake consumes exactly one raw handshake. The returned slice is
+// suitable for replay into the torrent connection without re-encoding it.
+func ReadS4BTHandshake(r io.Reader, contentID string) ([]byte, error) {
+	handshake := make([]byte, 68)
+	if _, err := io.ReadFull(r, handshake); err != nil {
+		return nil, err
+	}
+	if err := ValidateS4BTHandshake(handshake, contentID); err != nil {
+		return nil, err
+	}
+	return handshake, nil
+}
+
+// S4PinnedTLSConfig is the direct-entry client policy. The pin is the
+// base64url SHA-256 digest of the peer certificate SPKI.
+func S4PinnedTLSConfig(spkiSHA256 string) (*tls.Config, error) {
+	pin, ok := decodeS2Bytes(spkiSHA256, sha256.Size)
+	if !ok {
+		return nil, errors.New("invalid S4 TLS SPKI pin")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return errors.New("S4 TLS peer certificate missing")
+			}
+			actual := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
+			if subtle.ConstantTimeCompare(pin, actual[:]) != 1 {
+				return errors.New("S4 TLS SPKI pin mismatch")
+			}
+			return nil
+		},
+	}, nil
 }
 func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims, error) {
 	var out v1.S4FilePermitClaims

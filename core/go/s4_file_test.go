@@ -166,3 +166,36 @@ func mustDecodeHex(value string) []byte {
 	}
 	return decoded
 }
+
+func TestS4FileGateValidatesFrozenPoPAndFullBTHandshake(t *testing.T) {
+	controlPub, controlKey, _ := ed25519.GenerateKey(rand.Reader)
+	visitorPub, visitorKey, _ := ed25519.GenerateKey(rand.Reader)
+	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
+	now := time.Unix(1800000000, 0)
+	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour))
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, SeederRef: "seeder-1", ContentIDs: map[string]struct{}{content: {}}, Now: func() time.Time { return now }})
+	nonce := bytes.Repeat([]byte{7}, 32)
+	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder-1", content, "priv:x", array32(nonce), token))
+	handshake := make([]byte, 68)
+	handshake[0] = 19
+	copy(handshake[1:20], "BitTorrent protocol")
+	copy(handshake[28:48], mustDecodeHex(content)[:20])
+	if _, err := gate.AdmitFile(context.Background(), &recordConn{}, token, pop, nonce, handshake[28:48], "grant-1", "device-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateS4BTHandshake(handshake, content); err != nil {
+		t.Fatal(err)
+	}
+	handshake[28] ^= 1
+	if err := ValidateS4BTHandshake(handshake, content); err == nil {
+		t.Fatal("accepted a different content id")
+	}
+}
+
+func signS4PermitForDevice(key ed25519.PrivateKey, content string, device ed25519.PublicKey, exp, hard time.Time) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519","kid":"test"}`))
+	claims := map[string]any{"permit_id": "p", "mxid": "@u:x", "device_id": "D", "device_pub": base64.RawURLEncoding.EncodeToString(device), "resource_ref": "priv:x", "content_id": content, "source_id": "s", "issuer": "issuer", "aud": "file:priv:x", "exp": exp.Unix(), "hard_exp": hard.Unix(), "state_version": "1"}
+	payload, _ := json.Marshal(claims)
+	body := header + "." + base64.RawURLEncoding.EncodeToString(payload)
+	return body + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(body)))
+}
