@@ -15,12 +15,14 @@ import (
 // canonicalizer so the adapter tests exercise the boundary contract.
 type strictS4RevocationRPC struct {
 	puts         []S4FileState
+	putCalls     int
 	stored       map[string]S4FileState
 	rawSnapshots map[string][]byte
 	getNull      bool
 }
 
 func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4FileState) error {
+	f.putCalls++
 	stream, cursor, snapshotCursor, headCursor, snapshotJSON, err := validateStrictRustS4State(value)
 	if err != nil {
 		return err
@@ -249,5 +251,27 @@ func TestHelperS4RevocationStoreProtectsRollbackAndDistinguishesColdStart(t *tes
 	loaded, found, err = cold.Load(t.Context(), S4FileState{"stream": "global"})
 	if err != nil || found || loaded != nil {
 		t.Fatalf("cold load = %#v, found=%v, err=%v", loaded, found, err)
+	}
+}
+
+func TestHelperS4RevocationStoreSkipsPartialCursorRollback(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	store := NewHelperS4RevocationStore(rpc)
+	initial := S4FileState{
+		"stream": "global", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "10",
+		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device"}},
+	}
+	if err := store.Put(t.Context(), initial); err != nil {
+		t.Fatal(err)
+	}
+	partialRollback := S4FileState{
+		"stream": "global", "cursor": "6", "snapshot_cursor": "4", "head_cursor": "10",
+		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device", "other"}},
+	}
+	if err := store.Put(t.Context(), partialRollback); err != nil {
+		t.Fatal(err)
+	}
+	if rpc.putCalls != 1 {
+		t.Fatalf("partial cursor rollback called Helper Put %d times", rpc.putCalls)
 	}
 }

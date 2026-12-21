@@ -289,6 +289,8 @@ func sameS4Snapshot(left, right S4FileState) bool {
 }
 
 func compareS4RevocationState(left, right S4FileState) (int, error) {
+	rolledBack := false
+	advanced := false
 	for _, key := range []string{"cursor", "snapshot_cursor", "head_cursor"} {
 		l, err := canonicalS4Cursor(left, key)
 		if err != nil {
@@ -300,12 +302,17 @@ func compareS4RevocationState(left, right S4FileState) (int, error) {
 		}
 		lu, _ := strconv.ParseUint(l, 10, 64)
 		ru, _ := strconv.ParseUint(r, 10, 64)
-		if lu < ru {
-			return -1, nil
-		}
 		if lu > ru {
-			return 1, nil
+			rolledBack = true
+		} else if lu < ru {
+			advanced = true
 		}
+	}
+	if rolledBack {
+		return 1, nil
+	}
+	if advanced {
+		return -1, nil
 	}
 	if sameS4Snapshot(left, right) {
 		return 0, nil
