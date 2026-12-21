@@ -81,11 +81,19 @@ func BuildS4MerkleTree(data []byte) (*S4MerkleTree, error) {
 		blocks = append(blocks, b)
 		leaves = append(leaves, sha256.Sum256(b))
 	}
+	return buildS4MerkleTreeFromLeaves(context.Background(), leaves, blocks)
+}
+
+// Verification only needs the root and can omit the block copies used by Proof.
+func buildS4MerkleTreeFromLeaves(ctx context.Context, leaves [][32]byte, blocks [][]byte) (*S4MerkleTree, error) {
 	levels := [][][32]byte{leaves}
 	for len(levels[len(levels)-1]) > 1 {
 		prev := levels[len(levels)-1]
 		next := make([][32]byte, 0, (len(prev)+1)/2)
 		for i := 0; i < len(prev); i += 2 {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
 			right := s4Zero(len(levels) - 1)
 			if i+1 < len(prev) {
 				right = prev[i+1]

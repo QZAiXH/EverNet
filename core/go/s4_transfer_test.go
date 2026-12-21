@@ -125,7 +125,9 @@ func TestS4ENF1RoundTrip(t *testing.T) {
 func expectClosed(t *testing.T, p *S4Peer) {
 	t.Helper()
 	defer p.Close()
-	p.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := p.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set peer read deadline: %v", err)
+	}
 	var b [1]byte
 	_, err := io.ReadFull(p, b[:])
 	var ne net.Error

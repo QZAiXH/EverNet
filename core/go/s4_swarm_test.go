@@ -353,84 +353,99 @@ func TestS4ConcurrentCorruptSource(t *testing.T) {
 }
 
 func TestS4B1Competition(t *testing.T) {
-	data := make([]byte, 128*s4MerkleBlockSize)
-	for i := range 128 {
-		data[i*s4MerkleBlockSize] = byte(i)
+	plain := bytes.Repeat([]byte("B1"), 255*s4MerkleBlockSize/2)
+	data, key, err := EncryptS4Content(plain)
+	if err != nil {
+		t.Fatal(err)
 	}
 	seed := mustS4Seed(t, data)
-	received, err := OpenS4Blocks("", seed.size, seed.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	order := make(chan uint32, 256)
-	barrier := make(chan struct{})
-	defer func() {
+	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
+	defer cancel()
+
+	// Hold each granted read until the other peer is queued, including
+	// across request boundaries. Measure grants, independent of TCP timing.
+	compete, finish := context.WithCancel(ctx)
+	defer finish()
+	granted := make(chan struct{})
+	resume := make(chan struct{})
+	h := startGate(t, observedSeed{seed, func(uint32) {
 		select {
-		case <-barrier:
-		default:
-			close(barrier)
-		}
-	}()
-	h := startGate(t, observedSeed{seed, func(i uint32) {
-		order <- i
-		if i == 64 {
-			<-barrier
+		case granted <- struct{}{}:
+			select {
+			case <-resume:
+			case <-compete.Done():
+			}
+		case <-compete.Done():
 		}
 	}, false}, seed.id, false, nil)
-	slow, err := h.dial(t.Context(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slow.Close()
-	fast, err := h.dial(t.Context(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fast.Close()
 	done := make(chan error, 2)
-	pull := func(p *S4Peer, start, n uint32) {
-		done <- p.pull(start, n, nil, func(proof S4MerkleProof) error {
-			if p == slow {
-				return received.Put(proof)
+	start := func(sharing bool, batch uint32) {
+		p, err := h.dial(ctx, sharing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.Close() })
+		received, err := OpenS4Blocks("", seed.size, seed.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for i := uint32(0); i < seed.count; i += batch {
+				if err := p.pull(i, min(batch, seed.count-i), nil, received.Put); err != nil {
+					done <- err
+					return
+				}
 			}
-			if !VerifyS4MerkleProof(seed.root, proof) {
-				return errS4InvalidProof
+			got, err := (S4FileDownloader{received, sha256.Sum256(data)}).Download(ctx, nil, S4DownloadOptions{})
+			if err == nil {
+				got, err = DecryptS4Content(got, key)
+				if err == nil && !bytes.Equal(got, plain) {
+					err = errors.New("plaintext mismatch")
+				}
 			}
-			return nil
-		})
+			done <- err
+		}()
 	}
-	go pull(slow, 64, 8)
-	<-order
-	go pull(fast, 0, 64)
-	waitS4Condition(t, "shared peer not queued", func() bool { return h.queued(1) == 1 })
-	close(barrier)
+	start(false, 8)
+	var fast, slow uint32
+	for fast < seed.count {
+		select {
+		case <-granted:
+			if fast+slow == 0 {
+				start(true, 64)
+			}
+		case err := <-done:
+			t.Fatalf("early completion at %d:%d: %v", fast, slow, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		waitS4Condition(t, "missing competing request", func() bool { return h.queued(0)+h.queued(1) == 1 })
+		// The queued peer is the one that did not get this turn.
+		if h.queued(0) == 1 {
+			fast++
+		} else {
+			slow++
+		}
+		if fast > 4*slow+4 || 4*slow > fast+4 {
+			t.Fatalf("lost 4:1 allocation at %d:%d", fast, slow)
+		}
+		select {
+		case resume <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	// The private peer must also finish once the shared peer is done.
+	finish()
 	for range 2 {
-		if err = <-done; err != nil {
-			t.Fatal(err)
-		}
-	}
-	for round := range 7 {
-		for range 4 {
-			if i := <-order; i >= 64 {
-				t.Fatalf("shared turn lost in round %d", round)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
 			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
-		if i := <-order; i != uint32(65+round) {
-			t.Fatalf("private turn lost: %d", i)
-		}
-	}
-	for i := uint32(0); i < 128; i += 8 {
-		if i == 64 {
-			continue
-		}
-		pull(slow, i, 8)
-		if err = <-done; err != nil {
-			t.Fatal(err)
-		}
-	}
-	got, err := (S4FileDownloader{received, sha256.Sum256(data)}).Download(t.Context(), nil, S4DownloadOptions{})
-	if err != nil || !bytes.Equal(got, data) {
-		t.Fatal("private download incomplete", err)
 	}
 }
 
@@ -527,5 +542,39 @@ func TestS4StopWhileVerifying(t *testing.T) {
 		if err := <-done; !errors.Is(err, want) {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Cancel deterministically after all leaf reads, during Merkle reduction.
+type cancelDuringReduction struct {
+	context.Context
+	cancel    context.CancelCauseFunc
+	remaining uint32
+}
+
+func (c *cancelDuringReduction) Err() error {
+	if c.remaining == 0 {
+		c.cancel(errS4PermitRevoked)
+	} else {
+		c.remaining--
+	}
+	return c.Context.Err()
+}
+
+func TestS4CancelDuringMerkleReduction(t *testing.T) {
+	data := make([]byte, 17*s4MerkleBlockSize)
+	b := mustS4Seed(t, data)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	got, err := (S4FileDownloader{b, sha256.Sum256(data)}).verify(&cancelDuringReduction{ctx, cancel, b.count + 2})
+	if got != nil || !errors.Is(err, errS4PermitRevoked) {
+		t.Fatalf("returned %d bytes, error %v", len(got), err)
+	}
+}
+
+func TestS4EmptyDownloadRejected(t *testing.T) {
+	_, err := (S4FileDownloader{Blocks: &S4Blocks{}}).Download(t.Context(), nil, S4DownloadOptions{})
+	if !errors.Is(err, errS4Content) {
+		t.Fatal(err)
 	}
 }

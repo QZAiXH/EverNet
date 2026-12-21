@@ -44,7 +44,7 @@ func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt 
 
 func (d S4FileDownloader) download(ctx context.Context, sources []S4Source, opt S4DownloadOptions, verify func(context.Context) ([]byte, error)) (data []byte, err error) {
 	b := d.Blocks
-	if b == nil {
+	if b == nil || b.count == 0 {
 		return nil, errS4Content
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -371,7 +371,12 @@ func (p *S4Peer) pull(start, n uint32, field []byte, accept func(S4MerkleProof) 
 
 func (d S4FileDownloader) verify(ctx context.Context) ([]byte, error) {
 	b := d.Blocks
-	var data []byte
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	data := make([]byte, 0, b.size)
+	digest := sha256.New()
+	leaves := make([][32]byte, 0, b.count)
 	for i := range b.count {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
@@ -380,10 +385,18 @@ func (d S4FileDownloader) verify(ctx context.Context) ([]byte, error) {
 		if !ok {
 			return nil, errS4Content
 		}
+		digest.Write(p.Leaf)
+		leaves = append(leaves, sha256.Sum256(p.Leaf))
 		data = append(data, p.Leaf...)
 	}
-	tree, err := BuildS4MerkleTree(data)
-	if err != nil || tree.Root() != b.root || sha256.Sum256(data) != d.SHA256 {
+	tree, err := buildS4MerkleTreeFromLeaves(ctx, leaves, nil)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	if tree.Root() != b.root || [32]byte(digest.Sum(nil)) != d.SHA256 {
 		return nil, errS4Content
 	}
 	return data, nil
