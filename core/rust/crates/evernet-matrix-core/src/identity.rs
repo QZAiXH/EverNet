@@ -212,6 +212,14 @@ impl MatrixService {
         }
     }
 
+    pub(crate) fn secret_store_name(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            return "macos-keychain";
+        }
+        self.secrets()
+            .map_or("unsupported", SecretStore::capability_name)
+    }
+
     fn secrets(&self) -> Result<&dyn SecretStore, RpcError> {
         self.secrets.as_deref().map_err(|error| *error)
     }

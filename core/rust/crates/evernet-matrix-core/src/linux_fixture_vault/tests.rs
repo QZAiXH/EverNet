@@ -9,15 +9,19 @@ use std::os::unix::fs::PermissionsExt;
 const RUN: &str = "evernet-s4-0123456789abcdef0123456789abcdef";
 
 fn root() -> tempfile::TempDir {
+    private_root(&env::temp_dir())
+}
+
+pub(crate) fn private_root(parent: &Path) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .prefix(&format!("{RUN}-"))
-        .tempdir()
+        .tempdir_in(parent)
         .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
 
-fn open(root: &Path, profile: &str, master: &[u8; 32]) -> LinuxFixtureVault {
+pub(crate) fn open(root: &Path, profile: &str, master: &[u8; 32]) -> LinuxFixtureVault {
     LinuxFixtureVault::open(root, RUN, profile, &root.join(profile), master).unwrap()
 }
 
@@ -105,7 +109,7 @@ fn scan(path: &Path, secrets: &[&[u8]]) {
 }
 
 #[tokio::test]
-async fn sqlcipher_reopens_and_logout_removes_last_entry() {
+async fn sqlcipher_reopens_and_profile_clear_removes_last_entry() {
     const CHILD: &str = "EVERNET_TEST_VAULT_WRITER";
     let endpoint = "http://127.0.0.1:19999";
     let token = "fake-matrix-access-token";
@@ -150,7 +154,7 @@ async fn sqlcipher_reopens_and_logout_removes_last_entry() {
     let status = std::process::Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "linux_fixture_vault::tests::sqlcipher_reopens_and_logout_removes_last_entry",
+            "linux_fixture_vault::tests::sqlcipher_reopens_and_profile_clear_removes_last_entry",
         ])
         .env(CHILD, "1")
         .env("EVERNET_VERIFY_ROOT", root)

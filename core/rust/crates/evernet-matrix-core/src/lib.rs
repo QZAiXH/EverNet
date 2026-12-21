@@ -276,13 +276,7 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
                 "messagingMethods": identity::messaging::METHODS,
                 "fileMethods": identity::files::METHODS,
                 "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
-                "secretStore": if cfg!(target_os = "macos") {
-                    "macos-keychain"
-                } else if cfg!(all(target_os = "linux", feature = "verify-linux-vault")) {
-                    "linux-fixture-vault"
-                } else {
-                    "unsupported"
-                },
+                "secretStore": service.secret_store_name(),
             })),
             false,
         ),
@@ -339,6 +333,16 @@ mod tests {
                 let (output, _input) = mpsc::channel(4);
                 super::dispatch(&mut MatrixService::from_env(output), input).await
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn environment_service_reports_unsupported_even_with_core_vault_feature() {
+        let reply = dispatch(br#"{"jsonrpc":"2.0","method":"system.capabilities","id":1}"#);
+        assert_eq!(
+            reply.response.unwrap()["result"]["secretStore"],
+            "unsupported"
+        );
     }
 
     #[test]

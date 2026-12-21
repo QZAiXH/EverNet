@@ -19,7 +19,7 @@ use crate::secrets::{SecretError, SecretStore};
 use SecretError::FixtureVault;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub struct LinuxFixtureVault {
     directory: PathBuf,
@@ -89,6 +89,7 @@ impl LinuxFixtureVault {
             .strip_prefix("evernet-s4-")
             .is_some_and(|s| valid_hex(s, 32))
             || profile.is_empty()
+            || profile.len() > 128
             || !profile
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
@@ -204,6 +205,10 @@ impl LinuxFixtureVault {
 }
 
 impl SecretStore for LinuxFixtureVault {
+    fn capability_name(&self) -> &'static str {
+        "linux-fixture-vault"
+    }
+
     fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
         Ok(self.load()?.remove(account).map(|entry| entry.0))
     }

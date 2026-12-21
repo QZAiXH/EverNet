@@ -618,6 +618,17 @@ fn fixture_rejects_invalid_scope_before_processing_input() {
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, b"{\"event\":\"invalid_fixture_scope\"}\n");
     };
+    {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        let scope = Scope::configure(&mut command);
+        let other = Scope::configure(&mut command);
+        reject(
+            command
+                .env("EVERNET_VERIFY_ROOT", &scope.0)
+                .env("EVERNET_DATA_DIR", scope.0.join("alice")),
+        );
+        drop(other);
+    }
     for (var, bad) in [
         ("EVERNET_VERIFY_ROOT", "relative"),
         (
@@ -629,6 +640,7 @@ fn fixture_rejects_invalid_scope_before_processing_input() {
         ("EVERNET_PROFILE_ID", "../alice"),
         ("EVERNET_PROFILE_ID", ""),
         ("EVERNET_PROFILE_ID", "Alice"),
+        ("EVERNET_PROFILE_ID", &"a".repeat(129)),
         ("EVERNET_DATA_DIR", "/tmp"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));

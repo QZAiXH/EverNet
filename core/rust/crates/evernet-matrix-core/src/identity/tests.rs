@@ -2884,3 +2884,29 @@ fn response(
         _ => not_found(),
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+#[tokio::test]
+async fn logout_removes_linux_fixture_vault() {
+    use crate::linux_fixture_vault::tests::{open, private_root};
+
+    let server = MatrixFixture::start();
+    let parent = rpc_profile_root();
+    let root = private_root(parent.path());
+    let mut master = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(master.as_mut()).unwrap();
+    let vault = open(root.path(), "alice", &master);
+    let path = root.path().join(".vault/alice.vault");
+    let (output, _events) = mpsc::channel(128);
+    let mut service = MatrixService::new(
+        output,
+        "alice".into(),
+        Some(root.path().join("alice")),
+        Ok(Box::new(vault)),
+    );
+    register_fixture_device(&mut service, server.address).await;
+    assert!(path.is_file());
+    let reply = rpc(&mut service, "auth.logout", Value::Null).await;
+    assert_eq!(reply["result"]["loggedOut"], true, "{reply}");
+    assert!(!path.try_exists().unwrap());
+}

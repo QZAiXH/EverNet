@@ -256,21 +256,14 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	if err := h.probe(ctx, capabilityMethod, &result); err != nil {
 		return HelperCapabilities{}, err
 	}
-	if err := result.validate(); err != nil {
-		return HelperCapabilities{}, err
-	}
-	return result, nil
-}
-
-func (result HelperCapabilities) validate() error {
 	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
 		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
 		(len(result.BusinessMethods) != 0 && !slices.Equal(result.BusinessMethods, helperBusinessMethods)) ||
 		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported" && result.SecretStore != "linux-fixture-vault") ||
 		(len(result.FileMethods) != 0 && !slices.Equal(result.FileMethods, s4HelperMethods)) {
-		return ErrHelperProtocol
+		return HelperCapabilities{}, ErrHelperProtocol
 	}
-	return nil
+	return result, nil
 }
 
 func (h *Helper) probe(ctx context.Context, method string, result any) error {
