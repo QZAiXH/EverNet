@@ -15,18 +15,20 @@ const (
 )
 
 type S4FilePermitClaims struct {
-	PermitID     string `json:"permit_id"`
-	MXID         string `json:"mxid"`
-	DeviceID     string `json:"device_id"`
-	DevicePub    string `json:"device_pub"`
-	ResourceRef  string `json:"resource_ref"`
-	ContentID    string `json:"content_id"`
-	SourceID     string `json:"source_id"`
-	Issuer       string `json:"issuer"`
-	Aud          string `json:"aud"`
-	Exp          int64  `json:"exp"`
-	HardExp      int64  `json:"hard_exp"`
-	StateVersion string `json:"state_version"`
+	PermitID         string `json:"permit_id"`
+	MXID             string `json:"mxid"`
+	DeviceID         string `json:"device_id"`
+	DevicePub        string `json:"device_pub"`
+	VisitorDeviceRef string `json:"visitor_device_ref"`
+	GrantID          string `json:"grant_id,omitempty"`
+	ResourceRef      string `json:"resource_ref"`
+	ContentID        string `json:"content_id"`
+	SourceID         string `json:"source_id"`
+	Issuer           string `json:"issuer"`
+	Aud              string `json:"aud"`
+	Exp              int64  `json:"exp"`
+	HardExp          int64  `json:"hard_exp"`
+	StateVersion     string `json:"state_version"`
 }
 
 type S4KeyEnvelopePayload struct {

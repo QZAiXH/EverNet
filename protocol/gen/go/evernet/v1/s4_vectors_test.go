@@ -180,10 +180,19 @@ func TestS4CryptographicVectors(t *testing.T) {
 		if err := json.Unmarshal(decode(segments[0], -1), &header); err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(decode(segments[1], -1), &claims); err != nil {
+		payload := decode(segments[1], -1)
+		if err := json.Unmarshal(payload, &claims); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(marshal(header), marshal(sample.ProtectedHeader)) || !bytes.Equal(marshal(claims), marshal(sample.Payload)) {
+		wantGrant := []string{"grant-a", ""}[index]
+		if claims.VisitorDeviceRef != "device-visitor-b" || claims.GrantID != wantGrant {
+			t.Fatalf("permit %d identity = (%q, %q), want (device-visitor-b, %q)", index, claims.VisitorDeviceRef, claims.GrantID, wantGrant)
+		}
+		encodedClaims := marshal(claims)
+		if !bytes.Equal(encodedClaims, payload) {
+			t.Fatalf("permit %d claims do not reproduce the signed payload", index)
+		}
+		if !bytes.Equal(marshal(header), marshal(sample.ProtectedHeader)) || !bytes.Equal(encodedClaims, marshal(sample.Payload)) {
 			t.Fatal("serialized Permit header or claims differ from the fixture")
 		}
 		resource := []string{manifest.GetResourceRef(), "chat:" + claims.SourceID}[index]
