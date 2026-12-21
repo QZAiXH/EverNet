@@ -195,12 +195,17 @@ func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnec
 			continue
 		}
 		s.flows[flow] = struct{}{}
+		if !s.armHardExpiryLocked(flow) {
+			delete(s.flows, flow)
+			s.mu.Unlock()
+			return nil, errS4RevocationsUnavailable
+		}
 		s.mu.Unlock()
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				if flow.release != nil {
-					flow.release()
+				if flow.stopTimer != nil {
+					flow.stopTimer()
 				}
 				s.mu.Lock()
 				delete(s.flows, flow)
@@ -208,6 +213,32 @@ func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnec
 			})
 		}, nil
 	}
+}
+
+func (s *S4RevocationSynchronizer) armHardExpiryLocked(flow *S4FileConnection) bool {
+	done := make(chan struct{})
+	timer := s.newTimer(flow.HardExp.Sub(s.now()))
+	if timer == nil {
+		return false
+	}
+	var once sync.Once
+	flow.stopTimer = func() {
+		once.Do(func() {
+			timer.Stop()
+			close(done)
+		})
+	}
+	go func() {
+		select {
+		case <-timer.C:
+			s.mu.Lock()
+			closers := s.drainFlowsLocked(func(candidate *S4FileConnection) bool { return candidate == flow })
+			s.mu.Unlock()
+			closeS4Closers(closers)
+		case <-done:
+		}
+	}()
+	return true
 }
 
 func (s *S4RevocationSynchronizer) isRevokedLocked(flow *S4FileConnection, c *s4ContentState) bool {
@@ -507,7 +538,7 @@ func (s *S4RevocationSynchronizer) resetInvalidLocked() []io.Closer {
 
 func (s *S4RevocationSynchronizer) resetProofTimerLocked(until time.Time) {
 	s.stopProofTimerLocked()
-	timer := s.newTimer(time.Until(until))
+	timer := s.newTimer(until.Sub(s.now()))
 	if timer == nil {
 		return
 	}
@@ -582,6 +613,7 @@ func (s *S4RevocationSynchronizer) Run(ctx context.Context) error {
 		cursor = s.cursor
 		s.mu.Unlock()
 		err = s.feed.WatchSSE(streamCtx, cursor, func(batch S4RevocationBatch) error { return s.applyBatch(batch, s.now().Add(s.staleAfter)) })
+		streamErr := err
 		stop()
 		s.mu.Lock()
 		s.streamStop = nil
@@ -592,13 +624,17 @@ func (s *S4RevocationSynchronizer) Run(ctx context.Context) error {
 			s.streamStop = stop
 			cursor = s.cursor
 			s.mu.Unlock()
-			err = s.feed.WatchWS(streamCtx, cursor, func(batch S4RevocationBatch) error { return s.applyBatch(batch, s.now().Add(s.staleAfter)) })
+			wsErr := s.feed.WatchWS(streamCtx, cursor, func(batch S4RevocationBatch) error { return s.applyBatch(batch, s.now().Add(s.staleAfter)) })
+			err = wsErr
 			stop()
 			s.mu.Lock()
 			s.streamStop = nil
 			s.mu.Unlock()
 		}
-		if isS4CursorInvalid(err) {
+		if isS4CursorInvalid(streamErr) || errors.Is(streamErr, errS4InvalidBatch) {
+			err = streamErr
+		}
+		if isS4CursorInvalid(err) || errors.Is(err, errS4InvalidBatch) {
 			if err = s.rebuild(ctx); err != nil {
 				return err
 			}

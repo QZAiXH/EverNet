@@ -262,33 +262,7 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 	if err != nil {
 		return nil, nil, err
 	}
-	timer := g.cfg.NewTimer(time.Until(flow.HardExp))
-	if timer == nil {
-		release()
-		return nil, nil, errors.New("S4 hard expiry timer unavailable")
-	}
-	done := make(chan struct{})
-	var stopTimerOnce sync.Once
-	flow.stopTimer = func() {
-		stopTimerOnce.Do(func() {
-			timer.Stop()
-			close(done)
-		})
-	}
-	flow.release = func() {
-		flow.releaseOnce.Do(func() {
-			flow.stopTimer()
-			release()
-		})
-	}
-	go func() {
-		select {
-		case <-timer.C:
-			_ = flow.conn.Close()
-			release()
-		case <-done:
-		}
-	}()
+	flow.release = func() { flow.releaseOnce.Do(release) }
 	return flow, append([]byte(nil), handshake...), nil
 }
 func (g *S4FileGate) RevokeAll() {
