@@ -112,7 +112,8 @@ func TestS4FileGateRejectsWrongHandshakeAndExpiredPermit(t *testing.T) {
 	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
 	now := time.Now()
 	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour))
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now})
+	syncer := readyS4TestSynchronizer(t, content)
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now, Synchronizer: syncer})
 	nonce := bytes.Repeat([]byte{1}, 32)
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder", content, "priv:x", array32(nonce), token))
 	handshake := make([]byte, 68)
@@ -149,7 +150,8 @@ func TestS4FileGateHardExpirySurvivesCallerCancellation(t *testing.T) {
 	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
 	now := time.Unix(time.Now().Unix(), 0)
 	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Second), now.Add(2*time.Second))
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now})
+	syncer := readyS4TestSynchronizer(t, content)
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder", ContentIDs: map[string]struct{}{content: {}}, Now: time.Now, Synchronizer: syncer})
 	nonce := bytes.Repeat([]byte{2}, 32)
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder", content, "priv:x", array32(nonce), token))
 	handshake := make([]byte, 68)
@@ -198,6 +200,18 @@ type expiryConn struct {
 	done chan struct{}
 }
 
+func readyS4TestSynchronizer(t *testing.T, content string) *S4RevocationSynchronizer {
+	t.Helper()
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{StaleAfter: time.Minute})
+	if err := syncer.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: content}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	return syncer
+}
+
 func (c *expiryConn) Close() error {
 	_ = c.recordConn.Close()
 	close(c.done)
@@ -229,7 +243,8 @@ func TestS4FileGateValidatesFrozenPoPAndFullBTHandshake(t *testing.T) {
 	content := "df2322765ba6bda7380fcb5e83690f5d48b3af6e1ee9804e95af2ada549e0a26"
 	now := time.Unix(1800000000, 0)
 	token := signS4PermitForDevice(controlKey, content, visitorPub, now.Add(time.Minute), now.Add(time.Hour))
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder-1", ContentIDs: map[string]struct{}{content: {}}, Now: func() time.Time { return now }})
+	syncer := readyS4TestSynchronizer(t, content)
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: controlPub, PermitIssuer: "issuer", SeederRef: "seeder-1", ContentIDs: map[string]struct{}{content: {}}, Now: func() time.Time { return now }, Synchronizer: syncer})
 	nonce := bytes.Repeat([]byte{7}, 32)
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder-1", content, "priv:x", array32(nonce), token))
 	handshake := make([]byte, 68)

@@ -189,23 +189,35 @@ type S4FileGateConfig struct {
 	SeederRef       string
 	ContentIDs      map[string]struct{}
 	Now             func() time.Time
+	Synchronizer    *S4RevocationSynchronizer
+	RevocationSync  *S4RevocationSynchronizer
+	NewTimer        func(time.Duration) *time.Timer
 }
 type S4FileConnection struct {
 	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID string
+	StateVersion                                             uint64
 	HardExp                                                  time.Time
 	conn                                                     io.Closer
+	release                                                  func()
+	releaseOnce                                              sync.Once
+	stopTimer                                                func()
+	closed                                                   bool
 }
 type S4FileGate struct {
-	cfg    S4FileGateConfig
-	mu     sync.Mutex
-	active map[io.Closer]*S4FileConnection
+	cfg S4FileGateConfig
 }
 
 func NewS4FileGate(cfg S4FileGateConfig) *S4FileGate {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &S4FileGate{cfg: cfg, active: make(map[io.Closer]*S4FileConnection)}
+	if cfg.Synchronizer == nil {
+		cfg.Synchronizer = cfg.RevocationSync
+	}
+	if cfg.NewTimer == nil {
+		cfg.NewTimer = time.NewTimer
+	}
+	return &S4FileGate{cfg: cfg}
 }
 
 // AdmitFile performs the three file-gate checks before a connection is handed
@@ -238,30 +250,55 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 	if err := ValidateS4BTHandshake(handshake, permit.ContentID); err != nil {
 		return nil, nil, err
 	}
-	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: grantID, VisitorDeviceRef: visitorDeviceRef, ContentID: permit.ContentID, HardExp: permit.HardExp, conn: conn}
-	g.mu.Lock()
-	g.active[conn] = flow
-	g.mu.Unlock()
-	time.AfterFunc(time.Until(flow.HardExp), func() { g.Disconnect(func(c *S4FileConnection) bool { return c == flow }) })
+	stateVersion, ok := parseS2Cursor(claims.StateVersion)
+	if !ok {
+		return nil, nil, errors.New("invalid S4 state_version")
+	}
+	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: grantID, VisitorDeviceRef: visitorDeviceRef, ContentID: permit.ContentID, StateVersion: stateVersion, HardExp: permit.HardExp, conn: conn}
+	if g.cfg.Synchronizer == nil {
+		return nil, nil, errors.New("S4 revocation synchronizer unavailable")
+	}
+	release, err := g.cfg.Synchronizer.Admit(ctx, flow)
+	if err != nil {
+		return nil, nil, err
+	}
+	timer := g.cfg.NewTimer(time.Until(flow.HardExp))
+	if timer == nil {
+		release()
+		return nil, nil, errors.New("S4 hard expiry timer unavailable")
+	}
+	done := make(chan struct{})
+	var stopTimerOnce sync.Once
+	flow.stopTimer = func() {
+		stopTimerOnce.Do(func() {
+			timer.Stop()
+			close(done)
+		})
+	}
+	flow.release = func() {
+		flow.releaseOnce.Do(func() {
+			flow.stopTimer()
+			release()
+		})
+	}
+	go func() {
+		select {
+		case <-timer.C:
+			_ = flow.conn.Close()
+			release()
+		case <-done:
+		}
+	}()
 	return flow, append([]byte(nil), handshake...), nil
 }
 func (g *S4FileGate) RevokeAll() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for c, flow := range g.active {
-		_ = c.Close()
-		delete(g.active, c)
-		_ = flow
+	if g.cfg.Synchronizer != nil {
+		g.cfg.Synchronizer.FailClosed()
 	}
 }
 func (g *S4FileGate) Disconnect(match func(*S4FileConnection) bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for c, flow := range g.active {
-		if match == nil || match(flow) {
-			_ = c.Close()
-			delete(g.active, c)
-		}
+	if g.cfg.Synchronizer != nil {
+		g.cfg.Synchronizer.Disconnect(match)
 	}
 }
 func hasS4Content(contents map[string]struct{}, content string) bool {
@@ -356,59 +393,14 @@ func verifyS4Permit(pub ed25519.PublicKey, token string) (S4Permit, error) {
 }
 
 type S4RevocationEvent struct {
-	ContentID string
-	Cursor    uint64
-}
-type S4RevocationConfig struct{ StaleAfter time.Duration }
-type S4RevocationSynchronizer struct {
-	mu         sync.Mutex
-	staleAfter time.Duration
-	last       time.Time
-	cursor     uint64
-	active     map[string]map[io.Closer]struct{}
+	ContentID        string
+	Cursor           uint64
+	PermitID         string
+	SourceID         string
+	GrantID          string
+	VisitorDeviceRef string
 }
 
-func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer {
-	if c.StaleAfter <= 0 {
-		c.StaleAfter = 30 * time.Second
-	}
-	return &S4RevocationSynchronizer{staleAfter: c.StaleAfter, last: time.Now(), active: make(map[string]map[io.Closer]struct{})}
-}
-func (s *S4RevocationSynchronizer) Track(content string, c io.Closer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active[content] == nil {
-		s.active[content] = make(map[io.Closer]struct{})
-	}
-	s.active[content][c] = struct{}{}
-}
-func (s *S4RevocationSynchronizer) Apply(e S4RevocationEvent) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e.Cursor <= s.cursor {
-		return errors.New("invalid S4 revocation cursor")
-	}
-	s.cursor = e.Cursor
-	s.last = time.Now()
-	for c := range s.active[e.ContentID] {
-		_ = c.Close()
-		delete(s.active[e.ContentID], c)
-	}
-	return nil
-}
-func (s *S4RevocationSynchronizer) Enforce(now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if now.Sub(s.last) < s.staleAfter {
-		return
-	}
-	for _, set := range s.active {
-		for c := range set {
-			_ = c.Close()
-		}
-	}
-	s.active = make(map[string]map[io.Closer]struct{})
-}
 func S4TorrentClientConfig(dataDir string) torrent.ClientConfig {
 	return torrent.ClientConfig{DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true, DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true, DialForPeerConns: true, DisableIPv6: true, DisableIPv4: true, DisableIPv4Peers: true, NoUpload: true}
 }

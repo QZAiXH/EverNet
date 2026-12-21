@@ -240,7 +240,10 @@ func convertS4RevocationBatch(batch *v1.S4FileRevocationBatch) (S4RevocationBatc
 			return S4RevocationBatch{}, errInvalidRevocationBatch
 		}
 		previous = cursor
-		out.Events = append(out.Events, S4RevocationEvent{Cursor: cursor, ContentID: event.GetContentId()})
+		out.Events = append(out.Events, S4RevocationEvent{
+			Cursor: cursor, ContentID: event.GetContentId(), PermitID: event.GetPermitId(),
+			SourceID: event.GetSourceId(), GrantID: event.GetGrantId(), VisitorDeviceRef: event.GetVisitorDeviceRef(),
+		})
 	}
 	return out, nil
 }
