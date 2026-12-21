@@ -809,6 +809,7 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "rusqlite",
+ "rustix",
  "security-framework",
  "serde",
  "serde_json",

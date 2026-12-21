@@ -1574,7 +1574,7 @@ mod tests {
 
         const ROOM: &str = "!messages:example.test";
         const USER: &str = "@alice:example.test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open = async |device| stored_messaging(root.path(), &secrets, USER, device).await;
         let (sender, storage) = open("SENDER").await;
@@ -1721,7 +1721,7 @@ mod tests {
 
         const USER: &str = "@alice:example.test";
         const ROOM: &str = "!messages:example.test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open = async || stored_messaging(root.path(), &secrets, USER, "SENDER").await;
         let (account, storage) = open().await;
@@ -1815,7 +1815,7 @@ mod tests {
             exports::http,
         };
 
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) =
             stored_messaging_at(root.path(), &secrets, "@viewer:test", "VIEWER", origin).await;
@@ -2645,7 +2645,7 @@ mod tests {
         };
 
         const USER: &str = "@viewer:test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) = stored_messaging(root.path(), &secrets, USER, "VIEWER").await;
         let joined = json!({"type":"m.room.member","state_key":USER,"event_id":"$join",
@@ -2724,11 +2724,12 @@ mod tests {
         use matrix_sdk_crypto::{olm::ExportedRoomKey, store::types::BackupDecryptionKey};
         use std::sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
         };
 
         let room = room_id!("!messages:example.test");
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open_reader =
             async || stored_messaging(root.path(), &secrets, "@alice:example.test", "reader").await;
@@ -2795,8 +2796,11 @@ mod tests {
         let remote = fixture.clone();
         let queries = Arc::new(AtomicUsize::new(0));
         let observed = queries.clone();
-        let slow_context = Arc::new(AtomicBool::new(false));
-        let slow = slow_context.clone();
+        const CLOCK_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+        let context_trigger = Arc::new(Mutex::new(None::<mpsc::Sender<()>>));
+        let server_trigger = context_trigger.clone();
+        let (clock_advanced_tx, clock_advanced_rx) = mpsc::channel();
+        let clock_advanced_rx = Mutex::new(clock_advanced_rx);
         matrix_transport::TEST_SERVER
             .scope(
                 Box::new(move |request| {
@@ -2805,8 +2809,13 @@ mod tests {
                         observed.fetch_add(1, Ordering::Relaxed);
                         return Ok((reqwest::StatusCode::OK, server.lock().unwrap().clone()));
                     }
-                    if slow.load(Ordering::Relaxed) && url.path().ends_with("/context/$visible") {
-                        std::thread::sleep(Duration::from_millis(300));
+                    if url.path().ends_with("/context/$visible")
+                        && let Some(context_reached_tx) = server_trigger.lock().unwrap().take()
+                    {
+                        context_reached_tx.send(()).unwrap();
+                        clock_advanced_rx.lock().unwrap()
+                            .recv_timeout(CLOCK_SYNC_TIMEOUT)
+                            .expect("clock did not advance at $visible");
                     }
                     let (status, response) = remote.lock().unwrap().respond(
                         request.method().as_str(),
@@ -2869,11 +2878,24 @@ mod tests {
                     queries.store(0, Ordering::Relaxed);
                     assert_eq!(reader.private_unread(room, None).await.unwrap()["unread_count"], 2);
                     assert_eq!(queries.load(Ordering::Relaxed), 2);
-                    slow_context.store(true, Ordering::Relaxed);
-                    let partial = reader.list_unread(room, Instant::now()+Duration::from_millis(250)).await.unwrap();
+                    // The blocking task prevents Tokio auto-advance during SQLite I/O.
+                    // Expire only when the scan reaches $visible after counting $second.
+                    let budget = Duration::from_millis(250);
+                    let (context_reached_tx, context_reached_rx) = mpsc::channel();
+                    *context_trigger.lock().unwrap() = Some(context_reached_tx);
+                    tokio::time::pause();
+                    let clock = tokio::task::spawn_blocking(move || {
+                        context_reached_rx.recv_timeout(CLOCK_SYNC_TIMEOUT)
+                            .expect("unread scan did not reach $visible");
+                        tokio::runtime::Handle::current().block_on(tokio::time::advance(budget));
+                        clock_advanced_tx.send(()).unwrap();
+                    });
+                    let partial = reader.list_unread(room, Instant::now() + budget).await.unwrap();
+                    tokio::time::resume();
+                    assert!(context_trigger.lock().unwrap().is_none());
+                    clock.await.unwrap();
                     assert_eq!(partial["unread_count"], 1);
                     assert_eq!(partial["unread_count_is_lower_bound"], true);
-                    slow_context.store(false, Ordering::Relaxed);
                     assert!(reader.decrypt(room, &unsigned_event).await.is_none());
                     for (field, value) in [
                         (SEND_GENERATION, json!("other")),
@@ -3013,7 +3035,7 @@ mod tests {
         const OWNER: &str = "@owner:test";
         const VIEWER: &str = "@viewer:test";
         const ROOT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) = stored_messaging(root.path(), &secrets, VIEWER, "VIEWER").await;
         let rooms = (1..=9).map(|index| (

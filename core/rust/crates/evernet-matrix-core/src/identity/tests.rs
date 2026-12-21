@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     dispatch,
     secrets::{MemorySecretStore, SecretError},
+    storage::rpc_profile_root,
 };
 
 const USER: &str = "@alice:example.test";
@@ -126,7 +127,7 @@ pub(super) async fn add_contact_keys(
 async fn contacts_require_independent_sdk_signature_upload_and_fresh_readback() {
     let server = MatrixFixture::start();
     server.state.lock().unwrap().room_admission = true;
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let bob_id = "@bob:example.test";
     let mut alice = contact_account(root.path(), "alice", USER, &server).await;
     let mut bob = contact_account(root.path(), "bob", bob_id, &server).await;
@@ -219,11 +220,11 @@ async fn file_binding_requires_the_live_cross_signed_matrix_device_and_both_sign
     use crate::matrix_transport::TEST_SERVER;
     use matrix_sdk_crypto::UserIdentity;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let origin = "http://127.0.0.1:1";
     let mut alice = contact_account_at(root.path(), "alice", USER, origin.into(), None).await;
     let mut bob = contact_account_at(root.path(), "bob", MESSAGING_PEER, origin.into(), None).await;
-    let spoofed_root = tempfile::tempdir().unwrap();
+    let spoofed_root = rpc_profile_root();
     let mut spoof = contact_account_at(
         spoofed_root.path(),
         "bob",
@@ -361,7 +362,7 @@ async fn production_sync_counts_private_unread_and_restores_only_authorized_back
     use matrix_sdk_crypto::store::types::BackupDecryptionKey;
 
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     {
         let mut state = server.state.lock().unwrap();
         state.room_admission = true;
@@ -545,7 +546,7 @@ async fn file_stdio_session_roundtrips_max_snapshot_and_bounds_expanded_replies(
 
     const CHILD: &str = "EVERNET_TEST_FILE_STDIO";
     if std::env::var_os(CHILD).is_some() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rpc_profile_root();
         let mut service = contact_account_at(
             directory.path(),
             "reader",
@@ -623,7 +624,7 @@ async fn production_timeline_small_attachment_page_continues_and_hides_revoked_k
     use super::files::ATTACHMENT_TYPE;
     use matrix_sdk::ruma::serde::{Base64, base64::UrlSafe};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let mut viewer = contact_account_at(
         root.path(),
         "reader",
@@ -825,7 +826,7 @@ async fn production_timeline_small_attachment_page_continues_and_hides_revoked_k
 #[tokio::test]
 async fn production_http_shrinks_oversized_timeline_and_restore_from_original_cursor() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let mut viewer = contact_account(root.path(), "reader", USER, &server).await;
     let generation = viewer.account.as_ref().unwrap().session_generation;
     let olm = viewer.storage().unwrap().olm_machine().await.unwrap();
@@ -1075,7 +1076,7 @@ async fn restore_distinguishes_unavailable_keychain_from_profile_and_session_err
 async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_restore_keeps_the_device()
  {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut first, mut events) = session(root.path().to_owned(), "first");
     let (mut second, _events) = session(root.path().to_owned(), "second");
     let homeserver = format!("http://{}", server.address);
@@ -1309,7 +1310,7 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
 #[tokio::test]
 async fn offline_and_soft_logout_sync_keep_the_profile() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut service, _events) = session(root.path().to_owned(), "first");
     register_fixture_device(&mut service, server.address).await;
     service.close().await.unwrap();
@@ -1415,7 +1416,7 @@ async fn recovered_logout_cleanup_excludes_other_owners() {
 
 async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let secrets = FailingSecretStore::default();
     let (sender, mut events) = mpsc::channel(128);
     let open = || {
@@ -1514,7 +1515,7 @@ async fn active_logout_delivers_the_notification_and_batch_when_reading_resumes(
 
 async fn active_logout_under_output_pressure(resume_reading: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (sender, mut events) = mpsc::channel(16);
     let mut service = MatrixService::new(
         sender.clone(),
@@ -1581,7 +1582,7 @@ async fn active_logout_under_output_pressure(resume_reading: bool) {
 
 async fn revocation_under_output_pressure(resume_reading: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (sender, mut events) = mpsc::channel(16);
     let mut service = MatrixService::new(
         sender.clone(),
@@ -1648,7 +1649,7 @@ async fn revocation_under_output_pressure(resume_reading: bool) {
 async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
     for restart in [false, true] {
         let server = MatrixFixture::start();
-        let root = tempfile::tempdir().unwrap();
+        let root = rpc_profile_root();
         let secrets = FailingSecretStore::default();
         let (sender, mut events) = mpsc::channel(128);
         let open = || {
@@ -1820,7 +1821,7 @@ async fn login_and_restore_answer_legacy_requests_through_the_production_sync_lo
     };
     use matrix_sdk_crypto::{CollectStrategy, EncryptionSettings, OlmMachine};
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut service, _events) = session(root.path().to_owned(), "legacy");
     let login=rpc(&mut service,"auth.login",json!({
         "username":"alice","password":PASSWORD,"homeserverUrl":format!("http://{}",server.address),
@@ -1946,7 +1947,7 @@ async fn login_and_restore_answer_legacy_requests_through_the_production_sync_lo
 #[tokio::test]
 async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endpoints() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut first, mut first_events) = session(root.path().to_owned(), "first");
     let (mut second, mut second_events) = session(root.path().to_owned(), "second");
     let credentials = json!({
@@ -2882,4 +2883,30 @@ fn response(
         }
         _ => not_found(),
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+#[tokio::test]
+async fn logout_removes_linux_fixture_vault() {
+    use crate::linux_fixture_vault::tests::{open, private_root};
+
+    let server = MatrixFixture::start();
+    let parent = rpc_profile_root();
+    let root = private_root(parent.path());
+    let mut master = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(master.as_mut()).unwrap();
+    let vault = open(root.path(), "alice", &master);
+    let path = root.path().join(".vault/alice.vault");
+    let (output, _events) = mpsc::channel(128);
+    let mut service = MatrixService::new(
+        output,
+        "alice".into(),
+        Some(root.path().join("alice")),
+        Ok(Box::new(vault)),
+    );
+    register_fixture_device(&mut service, server.address).await;
+    assert!(path.is_file());
+    let reply = rpc(&mut service, "auth.logout", Value::Null).await;
+    assert_eq!(reply["result"]["loggedOut"], true, "{reply}");
+    assert!(!path.try_exists().unwrap());
 }

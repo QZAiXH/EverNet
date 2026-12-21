@@ -10,20 +10,33 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Helper {
     child: Child,
     replies: Receiver<String>,
+    _scope: Scope,
 }
+
+fn spawn_helper(mut command: Command, stdout: impl Into<Stdio>) -> (Child, Scope) {
+    #[cfg(target_os = "linux")]
+    let scope = Scope::configure(&mut command);
+    #[cfg(not(target_os = "linux"))]
+    let scope = ();
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    (child, scope)
+}
+
+#[cfg(not(target_os = "linux"))]
+type Scope = ();
 
 impl Helper {
     fn start() -> Self {
         Self::start_command(Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper")))
     }
 
-    fn start_command(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    fn start_command(command: Command) -> Self {
+        let (mut child, _scope) = spawn_helper(command, Stdio::piped());
         let stdout = child.stdout.take().unwrap();
         let (sender, replies) = mpsc::channel();
         thread::spawn(move || {
@@ -33,7 +46,11 @@ impl Helper {
                 }
             }
         });
-        Self { child, replies }
+        Self {
+            child,
+            replies,
+            _scope,
+        }
     }
 
     fn send(&mut self, line: &[u8]) {
@@ -86,14 +103,14 @@ impl Drop for Helper {
 #[test]
 fn stdio_broken_stdout_exits_while_stdin_stays_open() {
     let (stdout, mut stdout_probe) = io::pipe().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"))
-        .stdin(Stdio::piped())
-        .stdout(stdout_probe.try_clone().unwrap())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+    let (child, _scope) = spawn_helper(command, stdout_probe.try_clone().unwrap());
     let (_sender, replies) = mpsc::channel();
-    let mut helper = Helper { child, replies };
+    let mut helper = Helper {
+        child,
+        replies,
+        _scope,
+    };
     let (sender, first_reply) = mpsc::channel();
     thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
@@ -492,12 +509,8 @@ fn stdio_live_helper_has_no_network_sockets() {
 
 #[test]
 fn stdio_eof_exits_when_parent_keeps_full_stdout_open() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+    let (mut child, _scope) = spawn_helper(command, Stdio::piped());
     let stdout = child.stdout.take().unwrap();
     #[cfg(target_os = "linux")]
     {
@@ -511,7 +524,11 @@ fn stdio_eof_exits_when_parent_keeps_full_stdout_open() {
     }
     let mut stdin = child.stdin.take().unwrap();
     let (_sender, replies) = mpsc::channel();
-    let mut helper = Helper { child, replies };
+    let mut helper = Helper {
+        child,
+        replies,
+        _scope,
+    };
     let request = r#"{"jsonrpc":"2.0","method":"system.ping","id":1}"#;
     let batch = std::iter::repeat_n(request, 1000)
         .collect::<Vec<_>>()
@@ -535,4 +552,155 @@ fn stdio_eof_exits_when_parent_keeps_full_stdout_open() {
         .unwrap();
     assert!(logs.contains(r#"{"event":"stdin_closed"}"#), "{logs}");
     assert!(logs.contains(r#"{"event":"stdout_stalled"}"#), "{logs}");
+}
+
+#[cfg(target_os = "linux")]
+struct Scope(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Scope {
+    fn configure(command: &mut Command) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut random = zeroize::Zeroizing::new([0u8; 48]);
+        std::fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(random.as_mut())
+            .unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let run = format!("evernet-s4-{}", hex(&random[..16]));
+        let root = std::env::temp_dir().join(format!("{run}-stdio"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        command
+            .env("EVERNET_VERIFY_ROOT", &root)
+            .env("EVERNET_VERIFY_RUN", run)
+            .env("EVERNET_VERIFY_VAULT_KEY", hex(&random[16..]))
+            .env("EVERNET_PROFILE_ID", "alice")
+            .env("EVERNET_DATA_DIR", root.join("alice"));
+        Self(root)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Scope {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).expect("remove Linux fixture directory");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_secret_store_contract() {
+    let mut helper = Helper::start();
+    let caps = helper.rpc("system.capabilities", 1);
+    let restore = helper.rpc("auth.restore_session", 2);
+    if cfg!(feature = "verify-linux-vault") {
+        assert_eq!(caps["result"]["secretStore"], "linux-fixture-vault");
+        assert_eq!(restore.get("result"), Some(&Value::Null));
+    } else {
+        assert_eq!(caps["result"]["secretStore"], "unsupported");
+        assert_eq!(restore["error"]["code"], -32011);
+        let register = helper.call(json!({"jsonrpc":"2.0","id":3,"method":"auth.register",
+            "params":{"homeserverUrl":"https://example.org","username":"alice","password":"test-password"}}));
+        assert_eq!(register["error"]["code"], -32011);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+#[test]
+fn fixture_rejects_invalid_scope_before_processing_input() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    let reject = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"{\"event\":\"invalid_fixture_scope\"}\n");
+    };
+    {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        let scope = Scope::configure(&mut command);
+        let other = Scope::configure(&mut command);
+        reject(
+            command
+                .env("EVERNET_VERIFY_ROOT", &scope.0)
+                .env("EVERNET_DATA_DIR", scope.0.join("alice")),
+        );
+        drop(other);
+    }
+    for (var, bad) in [
+        ("EVERNET_VERIFY_ROOT", "relative"),
+        (
+            "EVERNET_VERIFY_RUN",
+            "evernet-s4-1111111111111111111111111111111g",
+        ),
+        ("EVERNET_VERIFY_VAULT_KEY", "bad"),
+        ("EVERNET_VERIFY_VAULT_KEY", &"g".repeat(64)),
+        ("EVERNET_PROFILE_ID", "../alice"),
+        ("EVERNET_PROFILE_ID", ""),
+        ("EVERNET_PROFILE_ID", "Alice"),
+        ("EVERNET_PROFILE_ID", &"a".repeat(129)),
+        ("EVERNET_DATA_DIR", "/tmp"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        let scope = Scope::configure(&mut command);
+        if var == "EVERNET_PROFILE_ID" {
+            command.env("EVERNET_DATA_DIR", scope.0.join(bad));
+        }
+        reject(command.env_remove(var));
+        match var {
+            "EVERNET_VERIFY_ROOT" => {
+                let relative = std::path::Path::new(scope.0.file_name().unwrap());
+                command
+                    .current_dir(scope.0.parent().unwrap())
+                    .env("EVERNET_DATA_DIR", relative.join("alice"));
+                reject(command.env(var, relative));
+            }
+            "EVERNET_VERIFY_RUN" => {
+                let renamed = scope.0.join(format!("{bad}-stdio"));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&renamed)
+                    .unwrap();
+                command
+                    .env("EVERNET_VERIFY_ROOT", &renamed)
+                    .env("EVERNET_DATA_DIR", renamed.join("alice"));
+                reject(command.env(var, bad));
+            }
+            _ => reject(command.env(var, bad)),
+        }
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+    let scope = Scope::configure(&mut command);
+    let root = &scope.0;
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o750)).unwrap();
+    reject(&mut command);
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["alice", ".vault"] {
+        let path = root.join(name);
+        symlink(root, &path).unwrap();
+        reject(&mut command);
+        std::fs::remove_file(path).unwrap();
+    }
+    let dir = root.join(".vault");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    reject(&mut command);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(root, dir.join("alice.vault")).unwrap();
+    reject(&mut command);
+    std::fs::remove_file(dir.join("alice.vault")).unwrap();
+    let link = root.join(root.file_name().unwrap());
+    reject(
+        command
+            .env("EVERNET_VERIFY_ROOT", &link)
+            .env("EVERNET_DATA_DIR", link.join("alice")),
+    );
+    symlink(root, &link).unwrap();
+    reject(
+        command
+            .env("EVERNET_VERIFY_ROOT", &link)
+            .env("EVERNET_DATA_DIR", link.join("alice")),
+    );
 }

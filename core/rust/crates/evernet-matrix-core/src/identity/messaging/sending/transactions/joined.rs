@@ -315,7 +315,7 @@ async fn sync_group(
 }
 
 async fn joined_boundaries(associated: bool) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let alice = offline_messaging(ALICE, "ALICE").await;
     let bob = offline_messaging(BOB, "BOB").await;
@@ -663,7 +663,7 @@ async fn space_group_preserves_only_actual_join_intervals() {
 
 #[tokio::test]
 async fn stored_rooms_count_private_receipts_and_keep_the_clear_boundary() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let alice = offline_messaging(ALICE, "ALICE").await;
     let (carol, storage) = stored_messaging(root.path(), &secrets, CAROL, "CAROL").await;

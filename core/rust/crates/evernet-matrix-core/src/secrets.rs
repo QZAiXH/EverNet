@@ -8,6 +8,9 @@ pub(crate) const KEYCHAIN_NOT_AVAILABLE: i32 = -25291;
 
 #[derive(Debug, Error)]
 pub enum SecretError {
+    #[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+    #[error("verification vault unavailable")]
+    FixtureVault,
     #[error("native secure storage is unsupported on this platform")]
     UnsupportedPlatform,
     #[error("invalid Keychain service name")]
@@ -19,6 +22,10 @@ pub enum SecretError {
 }
 
 pub trait SecretStore: Send + Sync {
+    fn capability_name(&self) -> &'static str {
+        "unsupported"
+    }
+
     fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError>;
     fn set_secret(&self, account: &str, value: &Zeroizing<Vec<u8>>) -> Result<(), SecretError>;
     fn delete_secret(&self, account: &str) -> Result<(), SecretError>;

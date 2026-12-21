@@ -101,7 +101,7 @@ impl MatrixService {
         Self::with_environment_profile(output, secrets)
     }
 
-    #[cfg(feature = "verify-s1")]
+    #[cfg(any(feature = "verify-s1", feature = "verify-linux-vault"))]
     pub fn with_fixture_secrets(
         output: mpsc::Sender<Frame>,
         secrets: impl SecretStore + 'static,
@@ -210,6 +210,14 @@ impl MatrixService {
             Some(directory) => Profile::open(directory, &self.profile_id),
             None => Profile::from_env(&self.profile_id),
         }
+    }
+
+    pub(crate) fn secret_store_name(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            return "macos-keychain";
+        }
+        self.secrets()
+            .map_or("unsupported", SecretStore::capability_name)
     }
 
     fn secrets(&self) -> Result<&dyn SecretStore, RpcError> {
