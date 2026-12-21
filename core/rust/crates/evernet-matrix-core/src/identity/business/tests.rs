@@ -16,7 +16,10 @@ use matrix_sdk_crypto::{
     vodozemac::{Ed25519PublicKey, base64_encode, olm},
 };
 
-use super::{super::tests::rpc, *};
+use super::{
+    super::tests::{rpc, rpc_profile_root},
+    *,
+};
 use crate::secrets::MemorySecretStore;
 
 const MXID: &str = "@a:example.test";
@@ -107,7 +110,7 @@ async fn registration_uses_the_shared_signing_vector() {
 
 #[tokio::test]
 async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_profiles() {
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
 
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -118,6 +121,7 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
         .env(CHILD_ROOT, root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -132,7 +136,10 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
     let public = receive.recv_timeout(Duration::from_secs(20));
     let killed = child.kill();
     let status = child.wait().unwrap();
-    let public: Value = serde_json::from_str(&public.unwrap().unwrap()).unwrap();
+    let public = public
+        .unwrap_or_else(|err| panic!("waiting for business-public: {err} (child {status})"))
+        .unwrap_or_else(|| panic!("child closed stdout before business-public ({status})"));
+    let public: Value = serde_json::from_str(&public).unwrap();
     killed.unwrap();
     assert!(!status.success());
     let first_path = root.path().join("profiles/first");

@@ -1075,7 +1075,7 @@ async fn restore_distinguishes_unavailable_keychain_from_profile_and_session_err
 async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_restore_keeps_the_device()
  {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut first, mut events) = session(root.path().to_owned(), "first");
     let (mut second, _events) = session(root.path().to_owned(), "second");
     let homeserver = format!("http://{}", server.address);
@@ -1309,7 +1309,7 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
 #[tokio::test]
 async fn offline_and_soft_logout_sync_keep_the_profile() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut service, _events) = session(root.path().to_owned(), "first");
     register_fixture_device(&mut service, server.address).await;
     service.close().await.unwrap();
@@ -1415,7 +1415,7 @@ async fn recovered_logout_cleanup_excludes_other_owners() {
 
 async fn pending_cleanup_excludes_other_owners(recover_marker: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let secrets = FailingSecretStore::default();
     let (sender, mut events) = mpsc::channel(128);
     let open = || {
@@ -1514,7 +1514,7 @@ async fn active_logout_delivers_the_notification_and_batch_when_reading_resumes(
 
 async fn active_logout_under_output_pressure(resume_reading: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (sender, mut events) = mpsc::channel(16);
     let mut service = MatrixService::new(
         sender.clone(),
@@ -1581,7 +1581,7 @@ async fn active_logout_under_output_pressure(resume_reading: bool) {
 
 async fn revocation_under_output_pressure(resume_reading: bool) {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (sender, mut events) = mpsc::channel(16);
     let mut service = MatrixService::new(
         sender.clone(),
@@ -1648,7 +1648,7 @@ async fn revocation_under_output_pressure(resume_reading: bool) {
 async fn permanent_sync_revocation_retries_cleanup_and_survives_close() {
     for restart in [false, true] {
         let server = MatrixFixture::start();
-        let root = tempfile::tempdir().unwrap();
+        let root = rpc_profile_root();
         let secrets = FailingSecretStore::default();
         let (sender, mut events) = mpsc::channel(128);
         let open = || {
@@ -1820,7 +1820,7 @@ async fn login_and_restore_answer_legacy_requests_through_the_production_sync_lo
     };
     use matrix_sdk_crypto::{CollectStrategy, EncryptionSettings, OlmMachine};
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut service, _events) = session(root.path().to_owned(), "legacy");
     let login=rpc(&mut service,"auth.login",json!({
         "username":"alice","password":PASSWORD,"homeserverUrl":format!("http://{}",server.address),
@@ -1946,7 +1946,7 @@ async fn login_and_restore_answer_legacy_requests_through_the_production_sync_lo
 #[tokio::test]
 async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endpoints() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let (mut first, mut first_events) = session(root.path().to_owned(), "first");
     let (mut second, mut second_events) = session(root.path().to_owned(), "second");
     let credentials = json!({
@@ -2213,6 +2213,31 @@ fn session(path: PathBuf, profile: &str) -> (MatrixService, mpsc::Receiver<Frame
         ),
         receiver,
     )
+}
+
+// On busy WSL disks, syncing the five encrypted databases during initial
+// migrations alone can exhaust the RPC deadline. tmpfs keeps real files,
+// WALs and process locks across child termination without disk contention.
+pub(super) fn rpc_profile_root() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        // Leave room for concurrent profiles and their WALs. In particular,
+        // skip the small shared-memory mounts common in containers.
+        const MIN_FREE: u64 = 128 * 1024 * 1024;
+        let shared_root = || -> std::io::Result<tempfile::TempDir> {
+            let stats = rustix::fs::statvfs("/dev/shm")?;
+            let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+            if free < MIN_FREE {
+                return Err(std::io::Error::other(format!("only {free} bytes free")));
+            }
+            tempfile::tempdir_in("/dev/shm")
+        };
+        match shared_root() {
+            Ok(root) => return root,
+            Err(err) => eprintln!("RPC profile: falling back from /dev/shm to temp dir: {err}"),
+        }
+    }
+    tempfile::tempdir().expect("create temporary RPC profile directory")
 }
 
 pub(super) async fn rpc(service: &mut MatrixService, method: &str, params: Value) -> Value {
