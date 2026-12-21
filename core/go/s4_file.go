@@ -406,6 +406,17 @@ func (g *S4FileGate) ServeOverlay(ctx context.Context, listener *OverlayGateList
 	})
 }
 
+// Revocation must interrupt scheduler waits as well as network I/O.
+type s4FlowCloser struct {
+	io.Closer
+	cancel context.CancelFunc
+}
+
+func (c s4FlowCloser) Close() error {
+	c.cancel()
+	return c.Closer.Close()
+}
+
 func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig *tls.Config, overlayKey []byte) {
 	deadline := time.Now().Add(gateHandshakeTimeout)
 	_ = raw.SetDeadline(deadline)
@@ -455,7 +466,9 @@ func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig 
 		return
 	}
 	auth, cancel := context.WithDeadline(ctx, deadline)
-	flow, _, err := g.AdmitFile(auth, raw, permit, pop, seederNonce[:], id[:], "", "")
+	service, stop := context.WithCancel(ctx)
+	defer stop()
+	flow, _, err := g.AdmitFile(auth, s4FlowCloser{raw, stop}, permit, pop, seederNonce[:], id[:], "", "")
 	cancel()
 	if err != nil {
 		switch {
@@ -480,7 +493,7 @@ func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig 
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
-	g.serveBlocks(ctx, conn, flow.ContentID, prefix[4] == 1)
+	g.serveBlocks(service, conn, flow.ContentID, prefix[4] == 1)
 }
 
 // age accepts X25519 identities as Bech32 strings. The envelope stores the raw scalar.

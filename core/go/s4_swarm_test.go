@@ -7,13 +7,24 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+)
+
+const (
+	testPartialLease   = 3 * time.Second
+	testRenewedLease   = 2 * time.Minute
+	testSwarmTimeout   = 10 * time.Second
+	testSharingTimeout = 4 * time.Second
 )
 
 type s4SnapshotSink struct {
@@ -29,7 +40,7 @@ func (s s4SnapshotSink) Put(ctx context.Context, state S4FileState) error {
 	return nil
 }
 
-func sharingFixture(t *testing.T, b *S4Blocks) (S4DownloadOptions, *atomic.Int32) {
+func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4DownloadOptions, *atomic.Int32, <-chan struct{}) {
 	saved := make(chan struct{}, 1)
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -40,6 +51,13 @@ func sharingFixture(t *testing.T, b *S4Blocks) (S4DownloadOptions, *atomic.Int32
 			case <-ctx.Done():
 				return
 			case <-saved:
+				if catchUp != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-catchUp:
+					}
+				}
 				syncer.mu.Lock()
 				cursor := maxS4(1, syncer.cursor)
 				syncer.mu.Unlock()
@@ -51,38 +69,87 @@ func sharingFixture(t *testing.T, b *S4Blocks) (S4DownloadOptions, *atomic.Int32
 	}()
 	var phase atomic.Int32
 	var index uint64
+	var claimed bool
+	var lock sync.Mutex
+	var sequence int
+	var challenge string
+	renewed := make(chan struct{}, 1)
 	client := s4HTTP(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		lock.Lock()
+		defer lock.Unlock()
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/s4/seederChallenges":
 			var req v1.CreateSeederChallengeRequest
-			if err := protojson.Unmarshal(raw, &req); err != nil || req.ContentId != b.id || (req.ClaimedBlockIndex != nil) != (phase.Load() == 0) {
+			if err := protojson.Unmarshal(raw, &req); err != nil || req.ContentId != b.id || phase.Load() == 0 && req.ClaimedBlockIndex == nil {
 				t.Error("challenge", err)
 			}
+			claimed = req.ClaimedBlockIndex != nil
 			index = req.GetClaimedBlockIndex()
 			if req.ClaimedBlockIndex == nil {
 				index = uint64(b.count - 1)
 			}
-			testWriteProto(t, w, &v1.CreateSeederChallengeResponse{ContentId: b.id, ChallengeId: "once", Nonce: "nonce", BlockIndex: index})
-		case "/v1/s4/seeders":
-			var req v1.RegisterSeederRequest
-			if err := protojson.Unmarshal(raw, &req); err != nil {
-				t.Error(err)
+			sequence++
+			challenge = strconv.Itoa(sequence)
+			testWriteProto(t, w, &v1.CreateSeederChallengeResponse{ContentId: b.id, ChallengeId: challenge, Nonce: "nonce", BlockIndex: index})
+		case "/v1/s4/seeders", "/v1/s4/seeders/seed:renew":
+			renew := r.URL.Path == "/v1/s4/seeders/seed:renew"
+			var proof *v1.S4SeederProof
+			if renew {
+				var req v1.RenewSeederRequest
+				if err := protojson.Unmarshal(raw, &req); err != nil || req.SeederId != "seed" || phase.Load() != 1 {
+					t.Error("renew", err)
+					return
+				}
+				proof = req.Proof
+			} else {
+				var req v1.RegisterSeederRequest
+				if err := protojson.Unmarshal(raw, &req); err != nil {
+					t.Error(err)
+					return
+				}
+				proof = req.Proof
+			}
+			if proof == nil || challenge == "" {
+				t.Error("missing proof or fresh challenge")
 				return
 			}
-			proof := req.GetProof()
 			decode := base64.RawURLEncoding.DecodeString
-			leaf, _ := decode(proof.Block)
+			leaf, err := decode(proof.Block)
+			if err != nil || len(leaf) == 0 || len(leaf) > s4MerkleBlockSize {
+				t.Error("block", err, len(leaf))
+				return
+			}
 			p := S4MerkleProof{Leaf: leaf, Index: int(index)}
 			for _, hash := range proof.SiblingHashes {
-				h, _ := decode(hash)
+				h, err := decode(hash)
+				if err != nil || len(h) != 32 {
+					t.Error("sibling", err, len(h))
+					return
+				}
 				p.Siblings = append(p.Siblings, [32]byte(h))
 			}
-			if proof.Nonce != "nonce" || proof.ChallengeId != "once" || !VerifyS4MerkleProof(b.root, p) {
+			if proof.Nonce != "nonce" || proof.ChallengeId != challenge || !VerifyS4MerkleProof(b.root, p) {
 				t.Error("invalid seeder proof")
 			}
+			challenge = ""
+			if renew {
+				if !claimed {
+					t.Error("renewal did not claim a verified block")
+				}
+				testWriteProto(t, w, &v1.RenewSeederResponse{LeaseExp: time.Now().Add(testRenewedLease).Unix()})
+				renewed <- struct{}{}
+				return
+			}
 			partial := phase.Add(1) == 1
-			testWriteProto(t, w, &v1.RegisterSeederResponse{Seeder: &v1.S4Seeder{SeederId: "seed", Partial: partial}, Snapshot: &v1.S4ContentRevocationSnapshot{ContentId: b.id, SnapshotCursor: "0", HeadCursor: "1"}})
+			if partial != claimed {
+				t.Error("unexpected challenge type")
+			}
+			testWriteProto(t, w, &v1.RegisterSeederResponse{Seeder: &v1.S4Seeder{SeederId: "seed", Partial: partial, LeaseExp: time.Now().Add(testPartialLease).Unix()}, Snapshot: &v1.S4ContentRevocationSnapshot{ContentId: b.id, SnapshotCursor: "0", HeadCursor: "1"}})
 		case "/v1/s4/seeders/seed":
 			phase.Store(-1)
 			testWriteProto(t, w, &v1.UnregisterSeederResponse{})
@@ -90,7 +157,7 @@ func sharingFixture(t *testing.T, b *S4Blocks) (S4DownloadOptions, *atomic.Int32
 			t.Error(r.URL.Path)
 		}
 	})
-	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase
+	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase, renewed
 }
 
 type observedSeed struct {
@@ -110,7 +177,7 @@ func (s observedSeed) ReadBlock(id string, i uint32) (S4MerkleProof, bool) {
 
 func waitSharing(t *testing.T, b *S4Blocks) {
 	t.Helper()
-	until := time.Now().Add(4 * time.Second)
+	until := time.Now().Add(testSharingTimeout)
 	for !b.Has(b.id) {
 		if time.Now().After(until) {
 			t.Fatal("partial gate did not open")
@@ -125,7 +192,7 @@ func TestS4Swarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, _ := NewS4Seed(ct)
+	a := mustS4Seed(t, ct)
 	b, err := OpenS4Blocks(t.TempDir(), a.size, a.root)
 	if err != nil {
 		t.Fatal(err)
@@ -137,15 +204,25 @@ func TestS4Swarm(t *testing.T) {
 		}
 	}}, a.id, false, nil)
 	defer close(next)
-	opt, phase := sharingFixture(t, b)
+	catchUp := make(chan struct{})
+	opt, phase, renewed := sharingFixture(t, b, catchUp)
 	relay := startGate(t, b, b.id, true, opt.Seeding.Sync)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		_, err := (S4FileDownloader{b, sha256.Sum256(ct)}).Download(ctx, []S4Source{{Dial: source.dial}}, opt)
 		done <- err
 	}()
+	select {
+	case <-renewed:
+	case <-time.After(testPartialLease):
+		t.Fatal("partial lease not renewed")
+	}
+	if b.Has(b.id) {
+		t.Fatal("shared before catch-up")
+	}
+	close(catchUp)
 	waitSharing(t, b)
 	c, err := relay.dial(ctx, false)
 	if err != nil {
@@ -194,13 +271,13 @@ func TestS4Swarm(t *testing.T) {
 func TestS4ResumeAfterRevocationOrCancel(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		data := make([]byte, 9*s4MerkleBlockSize)
-		a, _ := NewS4Seed(data)
+		a := mustS4Seed(t, data)
 		dir := t.TempDir()
 		b, err := OpenS4Blocks(dir, a.size, a.root)
 		if err != nil {
 			t.Fatal(err)
 		}
-		opt, phase := sharingFixture(t, b)
+		opt, phase, _ := sharingFixture(t, b, nil)
 		unblock := make(chan struct{})
 		h := startGate(t, observedSeed{S4Blocks: a, before: func(i uint32) {
 			if i > 0 {
@@ -208,7 +285,7 @@ func TestS4ResumeAfterRevocationOrCancel(t *testing.T) {
 			}
 		}}, a.id, false, nil)
 		defer close(unblock)
-		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
@@ -245,12 +322,12 @@ func TestS4ResumeAfterRevocationOrCancel(t *testing.T) {
 
 func TestS4ConcurrentCorruptSource(t *testing.T) {
 	data := bytes.Repeat([]byte{3}, 130*s4MerkleBlockSize)
-	seed, _ := NewS4Seed(data)
+	seed := mustS4Seed(t, data)
 	b, err := OpenS4Blocks("", seed.size, seed.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 	defer cancel()
 	started := make(chan struct{}, 1)
 	var badCalls, goodCalls atomic.Int32
@@ -260,7 +337,7 @@ func TestS4ConcurrentCorruptSource(t *testing.T) {
 		}
 	}, true}, seed.id, false, nil)
 	good := startGate(t, observedSeed{seed, func(i uint32) { goodCalls.Add(1) }, false}, seed.id, true, nil)
-	opt, _ := sharingFixture(t, b)
+	opt, _, _ := sharingFixture(t, b, nil)
 	sources := []S4Source{{Dial: bad.dial}, {Dial: func(ctx context.Context, share bool) (*S4Peer, error) {
 		select {
 		case <-started:
@@ -276,9 +353,24 @@ func TestS4ConcurrentCorruptSource(t *testing.T) {
 }
 
 func TestS4B1Competition(t *testing.T) {
-	seed, _ := NewS4Seed(make([]byte, 128*s4MerkleBlockSize))
+	data := make([]byte, 128*s4MerkleBlockSize)
+	for i := range 128 {
+		data[i*s4MerkleBlockSize] = byte(i)
+	}
+	seed := mustS4Seed(t, data)
+	received, err := OpenS4Blocks("", seed.size, seed.root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	order := make(chan uint32, 256)
 	barrier := make(chan struct{})
+	defer func() {
+		select {
+		case <-barrier:
+		default:
+			close(barrier)
+		}
+	}()
 	h := startGate(t, observedSeed{seed, func(i uint32) {
 		order <- i
 		if i == 64 {
@@ -298,6 +390,9 @@ func TestS4B1Competition(t *testing.T) {
 	done := make(chan error, 2)
 	pull := func(p *S4Peer, start, n uint32) {
 		done <- p.pull(start, n, nil, func(proof S4MerkleProof) error {
+			if p == slow {
+				return received.Put(proof)
+			}
 			if !VerifyS4MerkleProof(seed.root, proof) {
 				return errS4InvalidProof
 			}
@@ -307,7 +402,7 @@ func TestS4B1Competition(t *testing.T) {
 	go pull(slow, 64, 8)
 	<-order
 	go pull(fast, 0, 64)
-	time.Sleep(50 * time.Millisecond)
+	waitS4Condition(t, "shared peer not queued", func() bool { return h.queued(1) == 1 })
 	close(barrier)
 	for range 2 {
 		if err = <-done; err != nil {
@@ -324,9 +419,112 @@ func TestS4B1Competition(t *testing.T) {
 			t.Fatalf("private turn lost: %d", i)
 		}
 	}
-	for i := uint32(72); i < 128; i += 8 {
+	for i := uint32(0); i < 128; i += 8 {
+		if i == 64 {
+			continue
+		}
 		pull(slow, i, 8)
 		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := (S4FileDownloader{received, sha256.Sum256(data)}).Download(t.Context(), nil, S4DownloadOptions{})
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatal("private download incomplete", err)
+	}
+}
+
+func TestS4HaveBurst(t *testing.T) {
+	seed := mustS4Seed(t, make([]byte, 160*s4MerkleBlockSize))
+	b, err := OpenS4Blocks("", seed.size, seed.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, stop := b.SubscribeHave(b.id)
+	defer stop()
+	for i := range seed.count {
+		p, ok := seed.ReadBlock(seed.id, i)
+		if !ok {
+			t.Fatal(i)
+		}
+		if err := b.Put(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range seed.count {
+		select {
+		case got, ok := <-events:
+			if !ok || i != got {
+				t.Fatalf("missing Have(%d)", i)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("stalled", i)
+		}
+	}
+}
+
+func TestS4B1Idle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		seed := mustS4Seed(t, make([]byte, 24*s4MerkleBlockSize))
+		gate := NewS4FileGate(S4FileGateConfig{BlockStore: seed})
+		server, client := net.Pipe()
+		defer client.Close()
+		go gate.serveBlocks(t.Context(), server, seed.id, false)
+		peer := S4Peer{Conn: client, Size: seed.size}
+		start := time.Now()
+		for i := uint32(0); i < seed.count; i += 8 {
+			if err := peer.pull(i, 8, nil, func(p S4MerkleProof) error {
+				if !VerifyS4MerkleProof(seed.root, p) {
+					return errS4InvalidProof
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if delay := time.Since(start); delay != 0 {
+			t.Fatalf("idle peer throttled for %s", delay)
+		}
+	})
+}
+
+func TestS4StopWhileVerifying(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		b := mustS4Seed(t, []byte("verified"))
+		opt, phase, _ := sharingFixture(t, b, nil)
+		ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
+		defer cancel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := (S4FileDownloader{Blocks: b}).download(ctx, nil, opt, func(context.Context) ([]byte, error) {
+				close(entered)
+				<-release
+				return nil, nil
+			})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(release)
+			t.Fatal(ctx.Err())
+		}
+		want := context.Canceled
+		if revoke {
+			want = errS4PermitRevoked
+			if err := opt.Seeding.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, VisitorDeviceRef: "self"}}}); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+		} else {
+			cancel()
+		}
+		func() {
+			defer close(release)
+			waitS4Condition(t, "still registered during blocked verification", func() bool { return phase.Load() == -1 && !b.Has(b.id) })
+		}()
+		if err := <-done; !errors.Is(err, want) {
 			t.Fatal(err)
 		}
 	}

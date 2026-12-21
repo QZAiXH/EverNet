@@ -304,8 +304,14 @@ func TestS4AgeVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	decode := base64.RawURLEncoding.DecodeString
-	key, _ := decode(v.Envelope.Plaintext.Key)
-	ct, _ := decode(v.Info.Ciphertext)
+	key, err := decode(v.Envelope.Plaintext.Key)
+	if err != nil || len(key) != 32 {
+		t.Fatal("key", len(key), err)
+	}
+	ct, err := decode(v.Info.Ciphertext)
+	if err != nil || len(ct) == 0 {
+		t.Fatal("ciphertext", len(ct), err)
+	}
 	plain, err := DecryptS4Content(ct, key)
 	if err != nil || string(plain) != "EverNet S4 demo\n" {
 		t.Fatal(err)

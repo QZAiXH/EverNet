@@ -100,7 +100,11 @@ func TestS4ClientContracts(t *testing.T) {
 				if r.Method+" "+strings.TrimPrefix(r.RequestURI, "/v1/s4") != tc.path {
 					t.Error(r.RequestURI)
 				}
-				body, _ := io.ReadAll(r.Body)
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
 				var got, want any
 				if tc.body == "" && len(body) != 0 || tc.body != "" && (json.Unmarshal(body, &got) != nil || json.Unmarshal([]byte(tc.body), &want) != nil || !reflect.DeepEqual(got, want)) {
 					t.Errorf("body %s", body)

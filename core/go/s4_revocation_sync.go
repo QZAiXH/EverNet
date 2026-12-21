@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 var (
@@ -779,4 +781,12 @@ func fmtUint(value uint64) string {
 		value /= 10
 	}
 	return string(digits[index:])
+}
+
+func (syncer *S4RevocationSynchronizer) seedingState(id string, self v1.S4FilePermitClaims) (bool, bool, <-chan struct{}) {
+	syncer.mu.Lock()
+	defer syncer.mu.Unlock()
+	c := syncer.contents[id]
+	flow := &S4FileConnection{GrantID: self.GrantID, VisitorDeviceRef: self.VisitorDeviceRef, PermitID: self.PermitID, SourceID: self.SourceID}
+	return c != nil && c.open && syncer.now().Before(syncer.proofUntil), syncer.closed || c == nil || syncer.isRevokedLocked(flow, c), syncer.changed
 }

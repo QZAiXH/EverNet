@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -35,7 +36,7 @@ type S4GateUploadScheduler struct {
 	queues [2][]chan struct{}
 }
 
-func (s *S4GateUploadScheduler) acquire(sharing, continuing bool) {
+func (s *S4GateUploadScheduler) acquire(ctx context.Context, sharing, continuing bool) bool {
 	turn := make(chan struct{})
 	class := 0
 	if sharing {
@@ -48,12 +49,25 @@ func (s *S4GateUploadScheduler) acquire(sharing, continuing bool) {
 			s.nextLocked()
 		}
 		s.mu.Unlock()
-		<-turn
+		select {
+		case <-turn:
+		case <-ctx.Done():
+			s.mu.Lock()
+			q := s.queues[class]
+			if i := slices.Index(q, turn); i >= 0 {
+				s.queues[class] = slices.Delete(q, i, i+1)
+			} else {
+				// Dispatch won the race. Pass our granted turn on.
+				s.nextLocked()
+			}
+			s.mu.Unlock()
+			return false
+		}
 	} else {
 		s.busy = true
 		s.mu.Unlock()
 	}
-
+	return true
 }
 
 func (s *S4GateUploadScheduler) release() {
@@ -147,7 +161,9 @@ func (g *S4FileGate) serveBlocks(ctx context.Context, c net.Conn, id string, sha
 				return
 			}
 			for i := start; i < start+n; i++ {
-				g.cfg.Scheduler.acquire(sharing, i != start)
+				if !g.cfg.Scheduler.acquire(ctx, sharing, i != start) {
+					return
+				}
 				if ctx.Err() != nil || !store.Has(id) {
 					g.cfg.Scheduler.release()
 					return

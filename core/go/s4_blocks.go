@@ -153,7 +153,8 @@ func (b *S4Blocks) ReadBlock(id string, i uint32) (S4MerkleProof, bool) {
 func (b *S4Blocks) SubscribeHave(id string) (<-chan uint32, func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ch := make(chan uint32, 128)
+	// Put emits once per previously missing block, even if the reader stalls.
+	ch := make(chan uint32, int(b.count)-len(b.proofs))
 	if id == b.id {
 		b.subs[ch] = true
 	} else {
@@ -195,12 +196,29 @@ func (b *S4Blocks) Put(p S4MerkleProof) error {
 	}
 	b.proofs[i] = cloneProof(p)
 	for ch := range b.subs {
-		select {
-		case ch <- i:
-		default:
-			delete(b.subs, ch)
-			close(ch)
-		}
+		ch <- i
 	}
 	return nil
+}
+
+func (b *S4Blocks) firstVerified() (uint32, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for i := range b.proofs {
+		return i, true
+	}
+	return 0, false
+}
+
+func (b *S4Blocks) verified(i uint32) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, ok := b.proofs[i]
+	return ok
+}
+
+func (b *S4Blocks) complete() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.proofs) == int(b.count)
 }

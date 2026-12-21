@@ -26,18 +26,23 @@ type S4FileDownloader struct {
 }
 
 type s4Download struct {
-	lifetime context.Context
-	b        *S4Blocks
-	opt      S4DownloadOptions
-	mu       sync.Mutex
-	pending  map[uint32]bool
-	changed  chan struct{}
-	first    sync.Once
-	startErr error
-	cancel   context.CancelCauseFunc
+	lifetime    context.Context
+	stopRenewal func()
+	b           *S4Blocks
+	opt         S4DownloadOptions
+	mu          sync.Mutex
+	pending     map[uint32]bool
+	changed     chan struct{}
+	first       sync.Once
+	startErr    error
+	cancel      context.CancelCauseFunc
 }
 
 func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt S4DownloadOptions) (data []byte, err error) {
+	return d.download(ctx, sources, opt, d.verify)
+}
+
+func (d S4FileDownloader) download(ctx context.Context, sources []S4Source, opt S4DownloadOptions, verify func(context.Context) ([]byte, error)) (data []byte, err error) {
 	b := d.Blocks
 	if b == nil {
 		return nil, errS4Content
@@ -45,25 +50,26 @@ func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	run := &s4Download{lifetime: ctx, b: b, opt: opt, pending: make(map[uint32]bool), changed: make(chan struct{}), cancel: cancel}
+
+	var cleanup func() error
 	if opt.SharingEnabled {
 		if !opt.Seeding.valid() {
 			return nil, errors.New("missing S4 sharing configuration")
 		}
+		run.stopRenewal = func() {}
+		cleanup = sync.OnceValue(func() error {
+			run.stopRenewal()
+			return opt.Seeding.stop(b)
+		})
 		defer func() {
 			if err != nil {
-				err = errors.Join(err, opt.Seeding.stop(b))
+				err = errors.Join(err, cleanup())
 			}
 		}()
-		b.mu.RLock()
-		var first uint32
-		for i := range b.proofs {
-			first = i
-			break
-		}
-		resumed := len(b.proofs) > 0
-		b.mu.RUnlock()
+
+		first, resumed := b.firstVerified()
 		if resumed {
-			run.start(ctx, first)
+			run.start(first)
 		}
 	}
 	sources = slices.Clone(sources)
@@ -93,11 +99,11 @@ func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt 
 	for range min(workers, len(sources)) {
 		wg.Go(func() {
 			for source := range jobs {
-				if work.Err() != nil || run.complete() {
+				if work.Err() != nil || b.complete() {
 					return
 				}
 				e := run.fetch(work, source)
-				if run.complete() {
+				if b.complete() {
 					stop()
 					return
 				}
@@ -113,19 +119,28 @@ func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt 
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-	if !run.complete() {
+	if !b.complete() {
 		return nil, errors.Join(io.ErrUnexpectedEOF, failure)
 	}
-	for i := range b.count {
-		p, _ := b.ReadBlock(b.id, i)
-		data = append(data, p.Leaf...)
+	if opt.SharingEnabled {
+		// A long verification must not keep a revoked seed online. Disarm
+		// before upgrade so unregister and full registration never overlap.
+		disarm := context.AfterFunc(ctx, func() { cleanup() })
+		data, err = verify(ctx)
+		disarm()
+	} else {
+		data, err = verify(ctx)
 	}
-	tree, err := BuildS4MerkleTree(data)
-	if err != nil || tree.Root() != b.root || sha256.Sum256(data) != d.SHA256 {
-		return nil, errS4Content
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if opt.SharingEnabled {
-		if err = opt.Seeding.register(ctx, b, nil); err != nil {
+		// Join any in-flight renewal before changing the seeder to full.
+		run.stopRenewal()
+		if err = run.register(nil); err != nil {
 			return nil, err
 		}
 	}
@@ -135,35 +150,27 @@ func (d S4FileDownloader) Download(ctx context.Context, sources []S4Source, opt 
 	return data, nil
 }
 
-func (r *s4Download) start(ctx context.Context, i uint32) {
+func (r *s4Download) start(i uint32) {
 	if !r.opt.SharingEnabled {
 		return
 	}
 	r.first.Do(func() {
 		index := uint64(i)
-		r.startErr = r.opt.Seeding.register(ctx, r.b, &index)
+		r.startErr = r.register(&index)
 		if r.startErr != nil {
 			r.cancel(r.startErr)
 			return
 		}
-		go r.opt.Seeding.monitor(ctx, r.b, r.cancel)
+		go r.opt.Seeding.monitor(r.lifetime, r.b, r.cancel)
 	})
-}
-
-func (r *s4Download) complete() bool {
-	r.b.mu.RLock()
-	defer r.b.mu.RUnlock()
-	return len(r.b.proofs) == int(r.b.count)
 }
 
 func (r *s4Download) claim(field []byte, limit uint32) (start, n uint32, wait <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.b.mu.RLock()
-	defer r.b.mu.RUnlock()
+
 	for i := range r.b.count {
-		_, done := r.b.proofs[i]
-		if done || r.pending[i] || field != nil && field[i/8]&(0x80>>(i%8)) == 0 {
+		if r.b.verified(i) || r.pending[i] || field != nil && field[i/8]&(0x80>>(i%8)) == 0 {
 			if n > 0 {
 				break
 			}
@@ -215,7 +222,7 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 		}
 	}
 	limit := batchLimit(p.Sharing)
-	for !r.complete() && ctx.Err() == nil {
+	for !r.b.complete() && ctx.Err() == nil {
 		start, n, wait := r.claim(field, limit)
 		if n == 0 {
 			if wait != nil {
@@ -241,7 +248,7 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 			if err := r.b.Put(proof); err != nil {
 				return err
 			}
-			r.start(r.lifetime, uint32(proof.Index))
+			r.start(uint32(proof.Index))
 			return r.startErr
 		})
 		r.release(start, n)
@@ -360,4 +367,24 @@ func (p *S4Peer) pull(start, n uint32, field []byte, accept func(S4MerkleProof) 
 		}
 	}
 	return nil
+}
+
+func (d S4FileDownloader) verify(ctx context.Context) ([]byte, error) {
+	b := d.Blocks
+	var data []byte
+	for i := range b.count {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		p, ok := b.ReadBlock(b.id, i)
+		if !ok {
+			return nil, errS4Content
+		}
+		data = append(data, p.Leaf...)
+	}
+	tree, err := BuildS4MerkleTree(data)
+	if err != nil || tree.Root() != b.root || sha256.Sum256(data) != d.SHA256 {
+		return nil, errS4Content
+	}
+	return data, nil
 }

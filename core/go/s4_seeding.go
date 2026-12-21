@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"sync"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -22,22 +23,57 @@ func (s *S4Seeding) valid() bool {
 	return s != nil && s.Client != nil && s.Endpoints != nil && s.Sync != nil && s.Sync.store != nil && s.Self.VisitorDeviceRef != ""
 }
 
-func (s *S4Seeding) register(ctx context.Context, b *S4Blocks, index *uint64) error {
+func (s *S4Seeding) challenge(ctx context.Context, b *S4Blocks, index *uint64) (*v1.S4SeederProof, error) {
 	ch, err := s.Client.CreateSeederChallenge(ctx, b.id, index)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if ch.ContentId != b.id || ch.BlockIndex >= uint64(b.count) || index != nil && ch.BlockIndex != *index {
-		return errS4Content
+		return nil, errS4Content
 	}
 	p, ok := b.ReadBlock(b.id, uint32(ch.BlockIndex))
 	if !ok {
-		return errS4InvalidProof
+		return nil, errS4InvalidProof
 	}
 	enc := base64.RawURLEncoding.EncodeToString
 	proof := &v1.S4SeederProof{ChallengeId: ch.ChallengeId, Nonce: ch.Nonce, Block: enc(p.Leaf)}
 	for _, h := range p.Siblings {
 		proof.SiblingHashes = append(proof.SiblingHashes, enc(h[:]))
+	}
+	return proof, nil
+}
+
+func (s *S4Seeding) renewPartial(ctx context.Context, b *S4Blocks, index uint64, expiry time.Time) error {
+	for {
+		remaining := time.Until(expiry)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(remaining / 2):
+		}
+		lease, cancel := context.WithDeadline(ctx, expiry)
+		proof, err := s.challenge(lease, b, &index)
+		if err != nil {
+			cancel()
+			return err
+		}
+		res, err := s.Client.RenewSeeder(lease, s.SeederID, proof)
+		cancel()
+		if err != nil {
+			return err
+		}
+		expiry = time.Unix(res.LeaseExp, 0)
+	}
+}
+
+func (r *s4Download) register(index *uint64) error {
+	s, ctx, b := r.opt.Seeding, r.lifetime, r.b
+	proof, err := s.challenge(ctx, b, index)
+	if err != nil {
+		return err
 	}
 	reg, err := s.Client.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: b.id, Proof: proof, Endpoints: s.Endpoints})
 	if err != nil {
@@ -51,6 +87,21 @@ func (s *S4Seeding) register(ctx context.Context, b *S4Blocks, index *uint64) er
 	if reg.Seeder.Partial != (index != nil) {
 		return errS4Content
 	}
+	// The lease is already running while the snapshot and feed catch up.
+	if index != nil {
+		expiry := time.Unix(reg.Seeder.LeaseExp, 0)
+		if !expiry.After(time.Now()) {
+			return context.DeadlineExceeded
+		}
+		partial, stop := context.WithCancel(ctx)
+		var renewal sync.WaitGroup
+		renewal.Go(func() {
+			if err := s.renewPartial(partial, b, *index, expiry); err != nil && partial.Err() == nil {
+				r.cancel(err)
+			}
+		})
+		r.stopRenewal = sync.OnceFunc(func() { stop(); renewal.Wait() })
+	}
 	snap, err := s4Snapshot(b.id, reg.Snapshot)
 	if err != nil {
 		return err
@@ -59,7 +110,7 @@ func (s *S4Seeding) register(ctx context.Context, b *S4Blocks, index *uint64) er
 		return err
 	}
 	for {
-		ready, revoked, changed := s.state(b.id)
+		ready, revoked, changed := s.Sync.seedingState(b.id, s.Self)
 		if revoked {
 			return errS4PermitRevoked
 		}
@@ -79,18 +130,9 @@ func (s *S4Seeding) register(ctx context.Context, b *S4Blocks, index *uint64) er
 	return nil
 }
 
-func (s *S4Seeding) state(id string) (bool, bool, <-chan struct{}) {
-	syncer := s.Sync
-	syncer.mu.Lock()
-	defer syncer.mu.Unlock()
-	c := syncer.contents[id]
-	flow := &S4FileConnection{GrantID: s.Self.GrantID, VisitorDeviceRef: s.Self.VisitorDeviceRef, PermitID: s.Self.PermitID, SourceID: s.Self.SourceID}
-	return c != nil && c.open && syncer.now().Before(syncer.proofUntil), syncer.closed || c == nil || syncer.isRevokedLocked(flow, c), syncer.changed
-}
-
 func (s *S4Seeding) monitor(ctx context.Context, b *S4Blocks, cancel context.CancelCauseFunc) {
 	for {
-		_, revoked, changed := s.state(b.id)
+		_, revoked, changed := s.Sync.seedingState(b.id, s.Self)
 		if revoked {
 			cancel(errS4PermitRevoked)
 			return
