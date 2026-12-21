@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,10 +24,20 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func startHelper(t *testing.T, root string) *core.Helper {
+func vaultRoot(t *testing.T) string {
+	run := "evernet-s4-" + randomHex(16)
+	root, err := os.MkdirTemp("", run+"-")
+	require(t, "vault root", err)
+	t.Cleanup(func() { require(t, "remove vault", os.RemoveAll(root)) })
+	t.Setenv("EVERNET_VERIFY_ROOT", root)
+	t.Setenv("EVERNET_VERIFY_RUN", run)
+	t.Setenv("EVERNET_VERIFY_VAULT_KEY", randomHex(32))
+	return root
+}
+func startHelper(t *testing.T, profile string) *core.Helper {
 	t.Helper()
-	t.Setenv("EVERNET_DATA_DIR", root)
-	t.Setenv("EVERNET_PROFILE_ID", "s4seeder")
+	t.Setenv("EVERNET_DATA_DIR", filepath.Join(os.Getenv("EVERNET_VERIFY_ROOT"), profile))
+	t.Setenv("EVERNET_PROFILE_ID", profile)
 	h, err := core.StartHelper(t.Context(), *verifyS4Helper, core.HelperOptions{RequestTimeout: 25 * time.Second, ShutdownTimeout: 10 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -44,23 +56,31 @@ func startHelper(t *testing.T, root string) *core.Helper {
 	if err != nil || caps.SQLCipherVersion == "" {
 		t.Fatalf("SQLCipher capabilities: %v", err)
 	}
+	if caps.SecretStore != "linux-fixture-vault" && caps.SecretStore != "macos-keychain" {
+		t.Fatalf("unsupported secretStore=%q, rebuild Helper with --features verify-linux-vault", caps.SecretStore)
+	}
 	t.Logf("Helper SQLCipher=%s secretStore=%s", caps.SQLCipherVersion, caps.SecretStore)
 	return h
 }
 
-func registerHelper(t *testing.T, matrix string) {
+type identity struct {
+	MXID   string `json:"mxid"`
+	Device string `json:"deviceId"`
+}
+
+func (f *fixture) registerHelper(t *testing.T, profile string) (*core.Helper, identity) {
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+randomHex(12))
-	h := startHelper(t, t.TempDir())
-	var session struct {
-		MXID   string `json:"mxid"`
-		Device string `json:"deviceId"`
-	}
-	if err := h.Call(t.Context(), "auth.register", map[string]string{"homeserverUrl": matrix, "username": "s4" + randomHex(8), "password": randomHex(24)}, &session); err != nil {
+	h := startHelper(t, profile)
+	password := randomHex(24)
+	f.samples = append(f.samples, []byte(password))
+	var session identity
+	if err := h.Call(t.Context(), "auth.register", map[string]string{"homeserverUrl": f.matrix.base, "username": "s4" + randomHex(8), "password": password}, &session); err != nil {
 		t.Fatalf("register isolated Helper on Synapse: %v", err)
 	}
 	if session.MXID == "" || session.Device == "" {
 		t.Fatal("missing Matrix session")
 	}
+	return h, session
 }
 
 // A fresh profile must be able to consult secure storage before any login.
@@ -69,7 +89,8 @@ func TestS4HelperStoragePreflight(t *testing.T) {
 		t.Skip("requires real S4 Helper")
 	}
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+randomHex(12))
-	h := startHelper(t, t.TempDir())
+	vaultRoot(t)
+	h := startHelper(t, "preflight")
 	var session any
 	if err := h.Call(t.Context(), "auth.restore_session", nil, &session); err != nil {
 		t.Fatal(err)

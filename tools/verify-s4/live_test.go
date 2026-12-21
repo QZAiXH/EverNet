@@ -3,6 +3,7 @@ package verifys4
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -18,7 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,12 +102,10 @@ func TestS4Live(t *testing.T) {
 	if err := stack.assertControlPlane(ctx); err != nil {
 		t.Fatal(err)
 	}
-	startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
-	t.Run("helper_sqlcipher_restart_recovery", func(t *testing.T) {
-		registerHelper(t, matrix)
-		t.Fatal("S4 recovery checks pending")
-	})
-	t.Fatal("S4 live scenarios incomplete")
+	offline := startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
+	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: vaultRoot(t), offline: offline}
+	f.samples = [][]byte{[]byte(os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password)}
+	t.Run("content_hijack_and_seeder_proof_rejected", f.invalid)
 }
 
 func (s *liveStack) endpoint(t *testing.T, ctx context.Context, service, port string) string {
@@ -152,7 +152,7 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 	return ""
 }
 
-func startProxy(t *testing.T, l net.Listener, upstream string) *atomic.Bool {
+func startProxy(t *testing.T, l net.Listener, upstream string) func(bool) {
 	cert, err := serverCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -166,14 +166,47 @@ func startProxy(t *testing.T, l net.Listener, upstream string) *atomic.Bool {
 		t.Fatal(err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	offline := new(atomic.Bool)
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if strings.HasSuffix(r.Request.URL.Path, "/revocationSnapshot") {
+			data, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				return err
+			}
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			var payload struct {
+				Snapshot struct{ SnapshotCursor, HeadCursor, ContentId string }
+			}
+			if json.Unmarshal(data, &payload) == nil {
+				v := payload.Snapshot
+				t.Logf("GET snapshot HTTP %d matched=%t snapshotCursor=%q headCursor=%q", r.StatusCode, len(v.ContentId) == 64 && strings.Contains(r.Request.URL.Path, v.ContentId), v.SnapshotCursor, v.HeadCursor)
+			}
+		}
+		return nil
+	}
+	var mu sync.Mutex
+	connections := map[net.Conn]bool{}
+	var offline bool
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if offline.Load() {
+		mu.Lock()
+		down := offline
+		mu.Unlock()
+		if down {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		proxy.ServeHTTP(w, r)
 	})}
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch state {
+		case http.StateNew:
+			connections[c] = true
+		case http.StateClosed:
+			delete(connections, c)
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- srv.Serve(tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}))
@@ -186,7 +219,20 @@ func startProxy(t *testing.T, l net.Listener, upstream string) *atomic.Bool {
 			t.Error(err)
 		}
 	})
-	return offline
+	return func(down bool) {
+		mu.Lock()
+		offline = down
+		var active []net.Conn
+		if down {
+			for c := range connections {
+				active = append(active, c)
+			}
+		}
+		mu.Unlock()
+		for _, c := range active {
+			c.Close()
+		}
+	}
 }
 
 func newLiveStack(serverDir, entry string, seed []byte) (*liveStack, error) {
