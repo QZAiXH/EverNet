@@ -122,3 +122,170 @@ func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.
 }
 
 var _ = context.Background
+
+func TestProductionS4RevocationFeedRejectsSnapshotForAnotherContent(t *testing.T) {
+	rpc := makeTestBusinessRPC("DEV-S4-CONTENT-MISMATCH", 7)
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/protojson")
+		testWriteProto(t, writer, &v1.GetContentRevocationSnapshotResponse{Snapshot: &v1.S4ContentRevocationSnapshot{
+			ContentId: "different-content", SnapshotCursor: "1", HeadCursor: "1",
+		}})
+	})
+	registerS3TestDevice(client, rpc.identity())
+	_, err := NewS4RevocationFeed(client, "s3-device").Snapshot(t.Context(), "requested-content")
+	if !errors.Is(err, errInvalidRevocationBatch) {
+		t.Fatalf("snapshot mismatch error = %v, want invalid batch", err)
+	}
+}
+
+func TestProductionS4RevocationFeedRecordsDeviceInvalidationForEveryMethod(t *testing.T) {
+	methods := []struct {
+		name string
+		call func(*ProductionS4RevocationFeed) error
+	}{
+		{name: "snapshot", call: func(feed *ProductionS4RevocationFeed) error {
+			_, err := feed.Snapshot(t.Context(), "content")
+			return err
+		}},
+		{name: "list", call: func(feed *ProductionS4RevocationFeed) error {
+			_, err := feed.List(t.Context(), 0)
+			return err
+		}},
+		{name: "sse", call: func(feed *ProductionS4RevocationFeed) error {
+			return feed.WatchSSE(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+		}},
+		{name: "websocket", call: func(feed *ProductionS4RevocationFeed) error {
+			return feed.WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+		}},
+	}
+	for _, method := range methods {
+		t.Run(method.name, func(t *testing.T) {
+			rpc := makeTestBusinessRPC("DEV-S4-INVALID-"+method.name, 8)
+			client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(http.StatusForbidden)
+				testWriteProto(t, writer, &v1.ErrorResponse{Code: 403, Reason: v1.Reason_REASON_DEVICE_REVOKED.String(), Message: "revoked"})
+			})
+			registerS3TestDevice(client, rpc.identity())
+			err := method.call(NewS4RevocationFeed(client, "s3-device"))
+			var failure *HTTPError
+			if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_DEVICE_REVOKED.String() {
+				t.Fatalf("error = %v, want device revoked", err)
+			}
+			client.mu.Lock()
+			blocked := client.blocked
+			registration := client.registration
+			client.mu.Unlock()
+			if blocked != v1.Reason_REASON_DEVICE_REVOKED.String() || registration != nil {
+				t.Fatalf("device state blocked=%q registration=%v", blocked, registration)
+			}
+		})
+	}
+}
+
+func TestProductionS4RevocationFeedWebSocketHandshakeError(t *testing.T) {
+	rpc := makeTestBusinessRPC("DEV-S4-WS-HANDSHAKE", 9)
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusForbidden)
+		testWriteProto(t, writer, &v1.ErrorResponse{Code: 403, Reason: v1.Reason_REASON_DEVICE_REVOKED.String(), Message: "revoked"})
+	})
+	registerS3TestDevice(client, rpc.identity())
+	feed := NewS4RevocationFeed(client, "s3-device")
+	err := feed.WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+	var failure *HTTPError
+	if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_DEVICE_REVOKED.String() {
+		t.Fatalf("handshake error = %v, want device revoked", err)
+	}
+}
+
+func TestProductionS4RevocationFeedWebSocketErrorFrames(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		reason v1.Reason
+	}{
+		{name: "error frame", reason: v1.Reason_REASON_DEVICE_REVOKED},
+		{name: "cursor invalid", reason: v1.Reason_REASON_REVOCATION_CURSOR_INVALID},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rpc := makeTestBusinessRPC("DEV-S4-WS-ERROR-"+test.name, 10)
+			client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(writer, request, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				data, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Error{
+					Error: &v1.ErrorResponse{Code: 403, Reason: test.reason.String(), Message: "stream failure"},
+				}})
+				_ = conn.WriteMessage(websocket.TextMessage, data)
+			})
+			registerS3TestDevice(client, rpc.identity())
+			err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+			var failure *HTTPError
+			if !errors.As(err, &failure) || failure.Reason != test.reason.String() {
+				t.Fatalf("WS error = %v, want %s", err, test.reason.String())
+			}
+		})
+	}
+}
+
+func TestProductionS4RevocationFeedWebSocketRejectsInvalidServerFrames(t *testing.T) {
+	frames := []struct {
+		name string
+		data []byte
+	}{
+		{name: "invalid cursor", data: func() []byte {
+			value, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Batch{
+				Batch: &v1.S4FileRevocationBatch{Events: []*v1.S4FileRevocationEvent{{Cursor: "bad", ContentId: "c"}}, ScannedThroughCursor: "1", HeadCursor: "1"},
+			}})
+			return value
+		}()},
+		{name: "multiple outcomes", data: []byte(`{"batch":{"events":[],"scannedThroughCursor":"1","headCursor":"1"},"error":{"code":403,"reason":"REASON_DEVICE_REVOKED"}}`)},
+	}
+	for _, test := range frames {
+		t.Run(test.name, func(t *testing.T) {
+			rpc := makeTestBusinessRPC("DEV-S4-WS-BAD-"+test.name, 11)
+			client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(writer, request, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = conn.WriteMessage(websocket.TextMessage, test.data)
+			})
+			registerS3TestDevice(client, rpc.identity())
+			err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+			if err == nil {
+				t.Fatal("invalid WS frame was accepted")
+			}
+		})
+	}
+}
+
+func TestProductionS4RevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.T) {
+	rpc := makeTestBusinessRPC("DEV-S4-WS-SERVER-ONLY", 12)
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		data, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Batch{
+			Batch: &v1.S4FileRevocationBatch{Events: []*v1.S4FileRevocationEvent{{Cursor: "1", ContentId: "c"}}, ScannedThroughCursor: "1", HeadCursor: "1"},
+		}})
+		_ = conn.WriteMessage(websocket.TextMessage, data)
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if _, _, readErr := conn.ReadMessage(); readErr == nil {
+			t.Error("received an unexpected client application frame")
+		}
+	})
+	registerS3TestDevice(client, rpc.identity())
+	err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+	if err == nil {
+		t.Fatal("WS unexpectedly stayed open")
+	}
+}

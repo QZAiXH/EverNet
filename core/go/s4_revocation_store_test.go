@@ -3,33 +3,117 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
+// strictS4RevocationRPC independently models the validation and UPSERT
+// predicate in local/files.rs. It deliberately does not call the production
+// canonicalizer so the adapter tests exercise the boundary contract.
 type strictS4RevocationRPC struct {
-	puts    []S4FileState
-	stored  map[string]S4FileState
-	getNull bool
+	puts         []S4FileState
+	stored       map[string]S4FileState
+	rawSnapshots map[string][]byte
+	getNull      bool
 }
 
 func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4FileState) error {
-	f.puts = append(f.puts, cloneTestS4State(value))
+	stream, cursor, snapshotCursor, headCursor, snapshotJSON, err := validateStrictRustS4State(value)
+	if err != nil {
+		return err
+	}
 	if f.stored == nil {
 		f.stored = make(map[string]S4FileState)
 	}
-	f.stored[value["stream"].(string)] = cloneTestS4State(value)
+	if f.rawSnapshots == nil {
+		f.rawSnapshots = make(map[string][]byte)
+	}
+	if previous := f.stored[stream]; previous != nil {
+		oldCursor, _ := strconv.ParseUint(previous["cursor"].(string), 10, 64)
+		oldSnapshotCursor, _ := strconv.ParseUint(previous["snapshot_cursor"].(string), 10, 64)
+		oldHeadCursor, _ := strconv.ParseUint(previous["head_cursor"].(string), 10, 64)
+		if cursor < oldCursor || snapshotCursor < oldSnapshotCursor || headCursor < oldHeadCursor {
+			return nil
+		}
+		if cursor == oldCursor && !reflect.DeepEqual(f.rawSnapshots[stream], snapshotJSON) {
+			return nil
+		}
+	}
+	f.puts = append(f.puts, cloneTestS4State(value))
+	f.stored[stream] = cloneTestS4State(value)
+	f.rawSnapshots[stream] = append([]byte(nil), snapshotJSON...)
 	return nil
 }
 
 func (f *strictS4RevocationRPC) GetS4RevocationState(_ context.Context, value S4FileState) (S4FileState, error) {
+	stream, ok := value["stream"].(string)
+	if len(value) != 1 || !ok || !strictS4Token(stream) {
+		return nil, errors.New("rust stream query rejected")
+	}
 	if f.getNull {
 		return nil, nil
 	}
-	if state := f.stored[value["stream"].(string)]; state != nil {
+	if state := f.stored[stream]; state != nil {
 		return cloneTestS4State(state), nil
 	}
 	return nil, nil
+}
+
+func validateStrictRustS4State(value S4FileState) (string, uint64, uint64, uint64, []byte, error) {
+	if len(value) != 5 {
+		return "", 0, 0, 0, nil, errors.New("rust state has unknown fields")
+	}
+	stream, ok := value["stream"].(string)
+	if !ok || !strictS4Token(stream) {
+		return "", 0, 0, 0, nil, errors.New("rust stream rejected")
+	}
+	parse := func(key string) (uint64, error) {
+		text, ok := value[key].(string)
+		if !ok || text == "" || (text != "0" && strings.HasPrefix(text, "0")) {
+			return 0, errors.New("rust cursor rejected")
+		}
+		parsed, err := strconv.ParseUint(text, 10, 64)
+		if err != nil || strconv.FormatUint(parsed, 10) != text {
+			return 0, errors.New("rust cursor rejected")
+		}
+		return parsed, nil
+	}
+	cursor, err := parse("cursor")
+	if err != nil {
+		return "", 0, 0, 0, nil, err
+	}
+	snapshotCursor, err := parse("snapshot_cursor")
+	if err != nil {
+		return "", 0, 0, 0, nil, err
+	}
+	headCursor, err := parse("head_cursor")
+	if err != nil || snapshotCursor > cursor || cursor > headCursor {
+		return "", 0, 0, 0, nil, errors.New("rust cursor ordering rejected")
+	}
+	snapshot := value["snapshot"]
+	if snapshot == nil {
+		return "", 0, 0, 0, nil, errors.New("rust snapshot must be an object")
+	}
+	snapshotJSON, err := json.Marshal(snapshot)
+	if err != nil || len(snapshotJSON) > maxS4RevocationSnapshotBytes || len(snapshotJSON) == 0 || snapshotJSON[0] != '{' {
+		return "", 0, 0, 0, nil, errors.New("rust snapshot rejected")
+	}
+	return stream, cursor, snapshotCursor, headCursor, snapshotJSON, nil
+}
+
+func strictS4Token(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("-_:.~", char)) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneTestS4State(value S4FileState) S4FileState {
@@ -39,12 +123,81 @@ func cloneTestS4State(value S4FileState) S4FileState {
 	return out
 }
 
-func TestHelperS4RevocationStoreNormalizesAndSkipsIdenticalWrites(t *testing.T) {
+func TestStrictS4RevocationRPCMatchesRustValidation(t *testing.T) {
+	base := func() S4FileState {
+		return S4FileState{
+			"stream": "content:abc", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "7",
+			"snapshot": S4FileState{"active_revoked_source_ids": []string{"source-1"}},
+		}
+	}
+	for _, test := range []struct {
+		name string
+		edit func(S4FileState)
+	}{
+		{name: "unknown field", edit: func(value S4FileState) { value["extra"] = true }},
+		{name: "invalid token", edit: func(value S4FileState) { value["stream"] = "content/abc" }},
+		{name: "leading zero cursor", edit: func(value S4FileState) { value["cursor"] = "05" }},
+		{name: "snapshot after cursor", edit: func(value S4FileState) { value["snapshot_cursor"] = "6" }},
+		{name: "cursor after head", edit: func(value S4FileState) { value["head_cursor"] = "4" }},
+		{name: "snapshot is not object", edit: func(value S4FileState) { value["snapshot"] = []string{"bad"} }},
+		{name: "snapshot too large", edit: func(value S4FileState) {
+			value["snapshot"] = S4FileState{"large": strings.Repeat("x", maxS4RevocationSnapshotBytes)}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := base()
+			test.edit(value)
+			if err := (&strictS4RevocationRPC{}).PutS4RevocationState(t.Context(), value); err == nil {
+				t.Fatal("strict Rust fake accepted invalid state")
+			}
+		})
+	}
+}
+
+func TestStrictS4RevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	state := S4FileState{
+		"stream": "global", "cursor": "9", "snapshot_cursor": "9", "head_cursor": "10",
+		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device"}},
+	}
+	if err := rpc.PutS4RevocationState(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	conflict := cloneTestS4State(state)
+	conflict["snapshot"] = S4FileState{"active_revoked_device_refs": []string{"other"}}
+	if err := rpc.PutS4RevocationState(t.Context(), conflict); err != nil {
+		t.Fatal(err)
+	}
+	if len(rpc.puts) != 1 || rpc.stored["global"]["snapshot"].(map[string]any)["active_revoked_device_refs"].([]any)[0] != "device" {
+		t.Fatalf("same-cursor conflict changed stored row: %#v", rpc.stored["global"])
+	}
+	rollback := cloneTestS4State(state)
+	rollback["cursor"], rollback["snapshot_cursor"], rollback["head_cursor"] = "8", "8", "9"
+	if err := rpc.PutS4RevocationState(t.Context(), rollback); err != nil {
+		t.Fatal(err)
+	}
+	if len(rpc.puts) != 1 {
+		t.Fatalf("rollback was persisted: %d writes", len(rpc.puts))
+	}
+	loaded, err := rpc.GetS4RevocationState(t.Context(), S4FileState{"stream": "global"})
+	if err != nil || loaded == nil || loaded["head_cursor"] != "10" {
+		t.Fatalf("loaded = %#v, err=%v", loaded, err)
+	}
+	cold := &strictS4RevocationRPC{getNull: true}
+	loaded, err = cold.GetS4RevocationState(t.Context(), S4FileState{"stream": "global"})
+	if err != nil || loaded != nil {
+		t.Fatalf("cold load = %#v, err=%v", loaded, err)
+	}
+	if _, err := cold.GetS4RevocationState(t.Context(), S4FileState{"stream": "bad/value"}); err == nil {
+		t.Fatal("invalid cold-start stream was accepted")
+	}
+}
+
+func TestHelperS4RevocationStoreNormalizesAndUsesFixedSnapshotWire(t *testing.T) {
 	rpc := new(strictS4RevocationRPC)
 	store := NewHelperS4RevocationStore(rpc)
 	state := S4FileState{
-		"stream": "content:abc",
-		"cursor": "5", "snapshot_cursor": "5", "head_cursor": "7",
+		"stream": "content:abc", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "7",
 		"snapshot": S4FileState{
 			"active_revoked_permit_ids":  []string{"z", "a", "z"},
 			"active_revoked_source_ids":  []string{"source-2", "source-1"},
@@ -61,10 +214,10 @@ func TestHelperS4RevocationStoreNormalizesAndSkipsIdenticalWrites(t *testing.T) 
 	if len(rpc.puts) != 1 {
 		t.Fatalf("puts = %d, want one idempotent write", len(rpc.puts))
 	}
-	want := []string{"a", "z"}
-	got := rpc.puts[0]["snapshot"].(map[string]any)["active_revoked_permit_ids"]
-	if !reflect.DeepEqual(got, []any{"a", "z"}) {
-		t.Fatalf("normalized permits = %#v, want %#v", got, want)
+	got := rpc.rawSnapshots["content:abc"]
+	want := `{"active_revoked_permit_ids":["a","z"],"active_revoked_source_ids":["source-1","source-2"],"active_revoked_grant_ids":["grant"],"active_revoked_device_refs":[]}`
+	if string(got) != want {
+		t.Fatalf("snapshot wire = %s, want fixed order %s", got, want)
 	}
 }
 

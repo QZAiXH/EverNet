@@ -150,7 +150,7 @@ func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(snapshot)
+	encoded, err := marshalS4Snapshot(snapshot)
 	if err != nil || len(encoded) > maxS4RevocationSnapshotBytes {
 		return nil, errInvalidS4RevocationState
 	}
@@ -160,7 +160,10 @@ func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
 	}, nil
 }
 
-func canonicalS4Snapshot(value any) (S4FileState, error) {
+func canonicalS4Snapshot(value any) (s4RevocationSnapshotWire, error) {
+	if snapshot, ok := value.(s4RevocationSnapshotWire); ok {
+		return snapshot, nil
+	}
 	var input map[string]any
 	switch snapshot := value.(type) {
 	case S4FileState:
@@ -168,30 +171,36 @@ func canonicalS4Snapshot(value any) (S4FileState, error) {
 	case map[string]any:
 		input = snapshot
 	default:
-		return nil, errInvalidS4RevocationState
+		return s4RevocationSnapshotWire{}, errInvalidS4RevocationState
 	}
 	permitIDs, err := canonicalS4StringSlice(input["active_revoked_permit_ids"])
 	if err != nil {
-		return nil, err
+		return s4RevocationSnapshotWire{}, err
 	}
 	sourceIDs, err := canonicalS4StringSlice(input["active_revoked_source_ids"])
 	if err != nil {
-		return nil, err
+		return s4RevocationSnapshotWire{}, err
 	}
 	grantIDs, err := canonicalS4StringSlice(input["active_revoked_grant_ids"])
 	if err != nil {
-		return nil, err
+		return s4RevocationSnapshotWire{}, err
 	}
 	deviceRefs, err := canonicalS4StringSlice(input["active_revoked_device_refs"])
 	if err != nil {
+		return s4RevocationSnapshotWire{}, err
+	}
+	return s4RevocationSnapshotWire{
+		ActiveRevokedPermitIDs: permitIDs, ActiveRevokedSourceIDs: sourceIDs,
+		ActiveRevokedGrantIDs: grantIDs, ActiveRevokedDeviceRefs: deviceRefs,
+	}, nil
+}
+
+func marshalS4Snapshot(value any) ([]byte, error) {
+	snapshot, err := canonicalS4Snapshot(value)
+	if err != nil {
 		return nil, err
 	}
-	return S4FileState{
-		"active_revoked_permit_ids":  permitIDs,
-		"active_revoked_source_ids":  sourceIDs,
-		"active_revoked_grant_ids":   grantIDs,
-		"active_revoked_device_refs": deviceRefs,
-	}, nil
+	return json.Marshal(snapshot)
 }
 
 func canonicalS4StringSlice(value any) ([]string, error) {
@@ -274,8 +283,8 @@ func sameS4Cursors(left, right S4FileState) bool {
 }
 
 func sameS4Snapshot(left, right S4FileState) bool {
-	l, _ := json.Marshal(left["snapshot"])
-	r, _ := json.Marshal(right["snapshot"])
+	l, _ := marshalS4Snapshot(left["snapshot"])
+	r, _ := marshalS4Snapshot(right["snapshot"])
 	return string(l) == string(r)
 }
 
