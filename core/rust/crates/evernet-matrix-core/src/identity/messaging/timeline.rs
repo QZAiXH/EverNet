@@ -1574,7 +1574,7 @@ mod tests {
 
         const ROOM: &str = "!messages:example.test";
         const USER: &str = "@alice:example.test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open = async |device| stored_messaging(root.path(), &secrets, USER, device).await;
         let (sender, storage) = open("SENDER").await;
@@ -1721,7 +1721,7 @@ mod tests {
 
         const USER: &str = "@alice:example.test";
         const ROOM: &str = "!messages:example.test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open = async || stored_messaging(root.path(), &secrets, USER, "SENDER").await;
         let (account, storage) = open().await;
@@ -1815,7 +1815,7 @@ mod tests {
             exports::http,
         };
 
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) =
             stored_messaging_at(root.path(), &secrets, "@viewer:test", "VIEWER", origin).await;
@@ -2645,7 +2645,7 @@ mod tests {
         };
 
         const USER: &str = "@viewer:test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) = stored_messaging(root.path(), &secrets, USER, "VIEWER").await;
         let joined = json!({"type":"m.room.member","state_key":USER,"event_id":"$join",
@@ -2729,7 +2729,7 @@ mod tests {
         };
 
         let room = room_id!("!messages:example.test");
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let open_reader =
             async || stored_messaging(root.path(), &secrets, "@alice:example.test", "reader").await;
@@ -3035,7 +3035,7 @@ mod tests {
         const OWNER: &str = "@owner:test";
         const VIEWER: &str = "@viewer:test";
         const ROOT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (account, store) = stored_messaging(root.path(), &secrets, VIEWER, "VIEWER").await;
         let rooms = (1..=9).map(|index| (

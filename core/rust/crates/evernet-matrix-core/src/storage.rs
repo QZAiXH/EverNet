@@ -350,6 +350,32 @@ fn sqlite_failure(code: c_int) -> rusqlite::Error {
 }
 
 #[cfg(test)]
+// On busy WSL disks, syncing the five encrypted databases during initial
+// migrations alone can exhaust the RPC deadline. tmpfs keeps real files,
+// WALs and process locks across child termination without disk contention.
+pub(crate) fn rpc_profile_root() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        // Leave room for concurrent profiles and their WALs. In particular,
+        // skip the small shared-memory mounts common in containers.
+        const MIN_FREE: u64 = 128 * 1024 * 1024;
+        let shared_root = || -> std::io::Result<tempfile::TempDir> {
+            let stats = rustix::fs::statvfs("/dev/shm")?;
+            let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+            if free < MIN_FREE {
+                return Err(std::io::Error::other(format!("only {free} bytes free")));
+            }
+            tempfile::tempdir_in("/dev/shm")
+        };
+        match shared_root() {
+            Ok(root) => return root,
+            Err(err) => eprintln!("RPC profile: falling back from /dev/shm to temp dir: {err}"),
+        }
+    }
+    tempfile::tempdir().expect("create temporary RPC profile directory")
+}
+
+#[cfg(test)]
 pub(crate) fn test_local_database(directory: &Path) -> (PathBuf, impl Drop) {
     let path = directory.canonicalize().unwrap();
     let key = RegisteredKey::new(path.clone(), Zeroizing::new(vec![42; 32])).unwrap();
@@ -394,7 +420,7 @@ mod file_tests {
             std::process::exit(77);
         }
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rpc_profile_root();
         let path = directory.path().canonicalize().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit"])
@@ -485,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_store_is_encrypted_and_reopens_with_the_profile_key() {
         println!("PRAGMA cipher_version = {}", sqlcipher_version().unwrap());
-        let root = tempfile::tempdir().unwrap();
+        let root = rpc_profile_root();
         let secrets = MemorySecretStore::default();
         let endpoint = "http://127.0.0.1:19999";
         let first = Profile::open(root.path(), "first").unwrap();

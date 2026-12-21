@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     dispatch,
     secrets::{MemorySecretStore, SecretError},
+    storage::rpc_profile_root,
 };
 
 const USER: &str = "@alice:example.test";
@@ -126,7 +127,7 @@ pub(super) async fn add_contact_keys(
 async fn contacts_require_independent_sdk_signature_upload_and_fresh_readback() {
     let server = MatrixFixture::start();
     server.state.lock().unwrap().room_admission = true;
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let bob_id = "@bob:example.test";
     let mut alice = contact_account(root.path(), "alice", USER, &server).await;
     let mut bob = contact_account(root.path(), "bob", bob_id, &server).await;
@@ -219,11 +220,11 @@ async fn file_binding_requires_the_live_cross_signed_matrix_device_and_both_sign
     use crate::matrix_transport::TEST_SERVER;
     use matrix_sdk_crypto::UserIdentity;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let origin = "http://127.0.0.1:1";
     let mut alice = contact_account_at(root.path(), "alice", USER, origin.into(), None).await;
     let mut bob = contact_account_at(root.path(), "bob", MESSAGING_PEER, origin.into(), None).await;
-    let spoofed_root = tempfile::tempdir().unwrap();
+    let spoofed_root = rpc_profile_root();
     let mut spoof = contact_account_at(
         spoofed_root.path(),
         "bob",
@@ -361,7 +362,7 @@ async fn production_sync_counts_private_unread_and_restores_only_authorized_back
     use matrix_sdk_crypto::store::types::BackupDecryptionKey;
 
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     {
         let mut state = server.state.lock().unwrap();
         state.room_admission = true;
@@ -545,7 +546,7 @@ async fn file_stdio_session_roundtrips_max_snapshot_and_bounds_expanded_replies(
 
     const CHILD: &str = "EVERNET_TEST_FILE_STDIO";
     if std::env::var_os(CHILD).is_some() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rpc_profile_root();
         let mut service = contact_account_at(
             directory.path(),
             "reader",
@@ -623,7 +624,7 @@ async fn production_timeline_small_attachment_page_continues_and_hides_revoked_k
     use super::files::ATTACHMENT_TYPE;
     use matrix_sdk::ruma::serde::{Base64, base64::UrlSafe};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let mut viewer = contact_account_at(
         root.path(),
         "reader",
@@ -825,7 +826,7 @@ async fn production_timeline_small_attachment_page_continues_and_hides_revoked_k
 #[tokio::test]
 async fn production_http_shrinks_oversized_timeline_and_restore_from_original_cursor() {
     let server = MatrixFixture::start();
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
     let mut viewer = contact_account(root.path(), "reader", USER, &server).await;
     let generation = viewer.account.as_ref().unwrap().session_generation;
     let olm = viewer.storage().unwrap().olm_machine().await.unwrap();
@@ -2213,31 +2214,6 @@ fn session(path: PathBuf, profile: &str) -> (MatrixService, mpsc::Receiver<Frame
         ),
         receiver,
     )
-}
-
-// On busy WSL disks, syncing the five encrypted databases during initial
-// migrations alone can exhaust the RPC deadline. tmpfs keeps real files,
-// WALs and process locks across child termination without disk contention.
-pub(super) fn rpc_profile_root() -> tempfile::TempDir {
-    #[cfg(target_os = "linux")]
-    {
-        // Leave room for concurrent profiles and their WALs. In particular,
-        // skip the small shared-memory mounts common in containers.
-        const MIN_FREE: u64 = 128 * 1024 * 1024;
-        let shared_root = || -> std::io::Result<tempfile::TempDir> {
-            let stats = rustix::fs::statvfs("/dev/shm")?;
-            let free = stats.f_bavail.saturating_mul(stats.f_frsize);
-            if free < MIN_FREE {
-                return Err(std::io::Error::other(format!("only {free} bytes free")));
-            }
-            tempfile::tempdir_in("/dev/shm")
-        };
-        match shared_root() {
-            Ok(root) => return root,
-            Err(err) => eprintln!("RPC profile: falling back from /dev/shm to temp dir: {err}"),
-        }
-    }
-    tempfile::tempdir().expect("create temporary RPC profile directory")
 }
 
 pub(super) async fn rpc(service: &mut MatrixService, method: &str, params: Value) -> Value {

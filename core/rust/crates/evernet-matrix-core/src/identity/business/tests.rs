@@ -16,11 +16,8 @@ use matrix_sdk_crypto::{
     vodozemac::{Ed25519PublicKey, base64_encode, olm},
 };
 
-use super::{
-    super::tests::{rpc, rpc_profile_root},
-    *,
-};
-use crate::secrets::MemorySecretStore;
+use super::{super::tests::rpc, *};
+use crate::{secrets::MemorySecretStore, storage::rpc_profile_root};
 
 const MXID: &str = "@a:example.test";
 const AUD: &str = "https://control.example.test";

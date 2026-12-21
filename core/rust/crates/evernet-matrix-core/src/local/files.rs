@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn file_transfer_status_survives_upgrades_updates_and_restart() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::storage::rpc_profile_root();
         let (path, _key) = crate::storage::test_local_database(directory.path());
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn file_revocation_cursors_compare_full_decimal_uint64_after_restart() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::storage::rpc_profile_root();
         let (path, _key) = crate::storage::test_local_database(directory.path());
         let state = |value: &str| {
             json!({"stream":"visitor","cursor":value,"snapshot_cursor":value,
@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn file_revoke_scrubs_outgoing_secrets_and_preserves_idempotency_after_restart() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::storage::rpc_profile_root();
         let (path, _key) = crate::storage::test_local_database(directory.path());
         let local = LocalStore::open(&path).unwrap();
         let content = "ab".repeat(32);

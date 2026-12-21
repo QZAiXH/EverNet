@@ -377,7 +377,7 @@ async fn direct_invite_requires_reciprocal_olm_proofs_and_survives_offline_recep
         exports::http,
     };
 
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let alice = offline_messaging(ALICE, "ALICE").await;
     let (bob, storage) = stored_messaging(root.path(), &secrets, BOB, "BOB").await;
@@ -573,7 +573,7 @@ async fn rooms_list_requires_current_members_trust_and_rotation_for_ready() {
         api::{IncomingResponseExt, client::sync::sync_events},
         exports::http,
     };
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, storage) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let bob = offline_messaging(BOB, "BOB").await;
@@ -742,7 +742,7 @@ async fn room_list_unread_denial_wins_over_backup_key_outage() {
     use std::sync::atomic::AtomicUsize;
 
     let room = room_id!("!messages:example.test");
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, storage) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let bob = offline_messaging(BOB, "BOB").await;
@@ -864,7 +864,7 @@ async fn restored_device_recovers_signed_contacts_and_only_legacy_self_keys() {
         room_id,
     };
     use matrix_sdk_crypto::types::requests::AnyOutgoingRequest;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (first, storage) = stored_messaging(root.path(), &secrets, ALICE, "FIRST").await;
     let (second, _second_store) = stored_messaging(root.path(), &secrets, ALICE, "SECOND").await;
@@ -1490,7 +1490,7 @@ async fn gateway_member_and_device_transport_errors_are_not_denials() {
         }
         seen
     });
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, _store) = stored_messaging_at(root.path(), &secrets, ALICE, "ALICE", &origin).await;
     let state: Admission =
@@ -1750,7 +1750,7 @@ async fn late_admission_403_cannot_clear_the_confirmed_join() {
 
 #[tokio::test]
 async fn offline_queue_keeps_the_observed_join_across_restart_and_never_adopts_one() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let server = queue_server(&alice).await;
@@ -1817,7 +1817,7 @@ async fn offline_queue_keeps_the_observed_join_across_restart_and_never_adopts_o
 async fn legacy_queue_mixed_joins_block_new_submits_only_in_the_affected_scope() {
     use crate::local::{LocalStore, Scope};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let path = root.path().join("queue");
     let scope = |mxid, device| Scope { mxid, device };
     let alice = scope(ALICE, "ONE");
@@ -1856,7 +1856,7 @@ async fn legacy_queue_mixed_joins_block_new_submits_only_in_the_affected_scope()
 
 #[tokio::test]
 async fn legacy_queue_migrates_without_rebinding_and_preserves_reconciliation_and_cancel() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let server = queue_server(&alice).await;
@@ -1967,7 +1967,7 @@ async fn queue_projection_sees_rejoin_before_the_worker_rechecks_a_failed_send()
 
 #[tokio::test]
 async fn queue_projection_keeps_confirmed_join_expiry_after_admission_is_cleared() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let server = queue_server(&alice).await;
@@ -2066,7 +2066,7 @@ async fn queue_projection_keeps_confirmed_join_expiry_after_admission_is_cleared
 
 #[tokio::test]
 async fn queue_projection_blocks_legacy_failures_beyond_the_first_worker_batch() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let server = queue_server(&alice).await;
@@ -2123,7 +2123,7 @@ async fn queue_projection_blocks_legacy_failures_beyond_the_first_worker_batch()
 
 #[tokio::test]
 async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let server = queue_server(&alice).await;
@@ -2294,7 +2294,7 @@ async fn old_join_cannot_replay_prepared_or_queued_operations_after_restart() {
 
 #[tokio::test]
 async fn space_worker_reconciles_after_restart_and_rotates_only_after_compensation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::storage::rpc_profile_root();
     let secrets = crate::secrets::MemorySecretStore::default();
     let (alice, store) = stored_messaging(root.path(), &secrets, ALICE, "ALICE").await;
     let mut keys = json!({"failures":{}});

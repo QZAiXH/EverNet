@@ -1712,7 +1712,7 @@ mod tests {
 
         const ROOM: &str = "!room:example.test";
         const USER: &str = "@sender:example.test";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::storage::rpc_profile_root();
         let secrets = crate::secrets::MemorySecretStore::default();
         let (sender, storage) = stored_messaging(root.path(), &secrets, USER, "SENDER").await;
         let original = Message::Text {
