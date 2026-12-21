@@ -20,15 +20,28 @@ import (
 
 func buildRustHelper(t *testing.T) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	if binary := os.Getenv("EVERNET_TEST_HELPER_BIN"); binary != "" {
+		if _, err := os.Stat(binary); err != nil {
+			t.Fatalf("EVERNET_TEST_HELPER_BIN: %v", err)
+		}
+		return binary
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	build := exec.CommandContext(ctx, "cargo", "build", "--locked", "--bin", "evernet-matrix-helper", "--message-format=json")
 	build.Dir = "../rust"
 	build.Env = os.Environ()
 	if os.Getenv("CARGO_TARGET_DIR") == "" {
-		build.Env = append(build.Env, "CARGO_TARGET_DIR="+t.TempDir())
+		target := os.Getenv("EVERNET_TEST_HELPER_TARGET_DIR")
+		if target == "" {
+			target = filepath.Join(os.TempDir(), "evernet-matrix-helper-target")
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatalf("create helper cargo cache: %v", err)
+		}
+		build.Env = append(build.Env, "CARGO_TARGET_DIR="+target)
 	}
-	output, err := build.Output()
+	output, err := build.CombinedOutput()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
@@ -53,6 +66,9 @@ func buildRustHelper(t *testing.T) string {
 
 func startRustHelper(t *testing.T, path string, opts core.HelperOptions) *core.Helper {
 	t.Helper()
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = 6 * time.Second
+	}
 	helper, err := core.StartHelper(t.Context(), path, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +120,40 @@ func TestGoRustSubprocess(t *testing.T) {
 			if !errors.As(err, &rejected) || rejected.Code != -32002 || len(reply) != 0 {
 				t.Fatalf("%s without a session = %s, %v", method, reply, err)
 			}
+		}
+	})
+	t.Run("s4_file_methods_reach_real_helper_and_require_session", func(t *testing.T) {
+		helper := startRustHelper(t, binary, core.HelperOptions{})
+		capabilities, err := helper.Capabilities(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantMethods := []string{
+			"file.get_encryption_key", "file.sign_encryption_key_binding", "file.verify_peer_device_binding",
+			"file.unwrap_key_envelope", "file.put_transfer", "file.get_transfer", "file.list_transfers",
+			"file.delete_transfer", "file.put_cache", "file.touch_cache", "file.list_cache", "file.delete_cache",
+			"file.put_key", "file.get_key", "file.revoke_key", "file.put_revocation_state",
+			"file.get_revocation_state", "file.put_policy", "file.get_policy",
+		}
+		if !slices.Equal(capabilities.FileMethods, wantMethods) {
+			t.Fatalf("FileMethods = %v, want %v", capabilities.FileMethods, wantMethods)
+		}
+		for _, method := range wantMethods {
+			var reply json.RawMessage
+			err := helper.Call(t.Context(), method, map[string]any{"session_generation": 1}, &reply)
+			var rejected *core.HelperRPCError
+			if !errors.As(err, &rejected) || rejected.Code != -32002 || len(reply) != 0 {
+				t.Fatalf("%s without a session = %s, %v", method, reply, err)
+			}
+		}
+		store := core.NewHelperS4RevocationStore(helper)
+		err = store.Put(t.Context(), core.S4FileState{
+			"stream": "global", "cursor": "1", "snapshot_cursor": "1", "head_cursor": "1",
+			"snapshot": core.S4FileState{},
+		})
+		var rejected *core.HelperRPCError
+		if !errors.As(err, &rejected) || rejected.Code != -32002 {
+			t.Fatalf("HelperS4RevocationStore RPC = %v", err)
 		}
 	})
 	t.Run("homeserver_probe_roundtrip", func(t *testing.T) {
