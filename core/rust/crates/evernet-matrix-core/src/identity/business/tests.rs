@@ -105,6 +105,26 @@ async fn registration_uses_the_shared_signing_vector() {
     );
 }
 
+fn read_business_public(stdout: impl BufRead) -> std::io::Result<Option<String>> {
+    for line in stdout.lines() {
+        if let Some(public) = line?.strip_prefix("business-public ") {
+            return Ok(Some(public.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn business_public_distinguishes_stdout_read_error_from_eof() {
+    assert_eq!(read_business_public(&b"starting\n"[..]).unwrap(), None);
+    assert_eq!(
+        read_business_public(&b"starting\n\xff\n"[..])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
 #[tokio::test]
 async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_profiles() {
     let root = rpc_profile_root();
@@ -124,10 +144,7 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
     let stdout = child.stdout.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let public = BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix("business-public ").map(str::to_owned));
+        let public = read_business_public(BufReader::new(stdout));
         let _ = send.send(public);
     });
     let public = receive.recv_timeout(Duration::from_secs(20));
@@ -135,6 +152,9 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
     let status = child.wait().unwrap();
     let public = public
         .unwrap_or_else(|err| panic!("waiting for business-public: {err} (child {status})"))
+        .unwrap_or_else(|err| {
+            panic!("reading child stdout for business-public: {err} (child {status})")
+        })
         .unwrap_or_else(|| panic!("child closed stdout before business-public ({status})"));
     let public: Value = serde_json::from_str(&public).unwrap();
     killed.unwrap();
