@@ -36,6 +36,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+    let vault = match evernet_matrix_core::linux_fixture_vault::LinuxFixtureVault::from_env() {
+        Ok(vault) => vault,
+        Err(_) => {
+            log("invalid_fixture_scope");
+            return ExitCode::FAILURE;
+        }
+    };
     log("started");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -58,7 +66,16 @@ fn main() -> ExitCode {
                     MatrixService::with_fixture_secrets(output, store)
                 }))
             }
-            #[cfg(not(all(target_os = "macos", feature = "verify-s1")))]
+            #[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+            {
+                runtime.block_on(run(|output| {
+                    MatrixService::with_fixture_secrets(output, vault)
+                }))
+            }
+            #[cfg(not(any(
+                all(target_os = "macos", feature = "verify-s1"),
+                all(target_os = "linux", feature = "verify-linux-vault")
+            )))]
             runtime.block_on(run(MatrixService::from_env))
         }
         Err(_) => {

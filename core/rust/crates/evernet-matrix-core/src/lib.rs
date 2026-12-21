@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
 mod identity;
+#[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+pub mod linux_fixture_vault;
 mod local;
 mod matrix_transport;
 pub mod network;
@@ -274,7 +276,13 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
                 "messagingMethods": identity::messaging::METHODS,
                 "fileMethods": identity::files::METHODS,
                 "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
-                "secretStore": if cfg!(target_os = "macos") { "macos-keychain" } else { "unsupported" },
+                "secretStore": if cfg!(target_os = "macos") {
+                    "macos-keychain"
+                } else if cfg!(all(target_os = "linux", feature = "verify-linux-vault")) {
+                    "linux-fixture-vault"
+                } else {
+                    "unsupported"
+                },
             })),
             false,
         ),

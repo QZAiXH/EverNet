@@ -101,7 +101,7 @@ impl MatrixService {
         Self::with_environment_profile(output, secrets)
     }
 
-    #[cfg(feature = "verify-s1")]
+    #[cfg(any(feature = "verify-s1", feature = "verify-linux-vault"))]
     pub fn with_fixture_secrets(
         output: mpsc::Sender<Frame>,
         secrets: impl SecretStore + 'static,
