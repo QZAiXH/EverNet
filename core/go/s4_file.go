@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -12,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -192,6 +196,7 @@ type S4FileGateConfig struct {
 	Synchronizer    *S4RevocationSynchronizer
 	RevocationSync  *S4RevocationSynchronizer
 	NewTimer        func(time.Duration) *time.Timer
+	SeederTarget    string
 }
 type S4FileConnection struct {
 	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID string
@@ -376,5 +381,103 @@ type S4RevocationEvent struct {
 }
 
 func S4TorrentClientConfig(dataDir string) torrent.ClientConfig {
-	return torrent.ClientConfig{DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true, DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true, DialForPeerConns: true, DisableIPv6: true, DisableIPv4: true, DisableIPv4Peers: true, NoUpload: true}
+	return S4TorrentClientConfigForRole(dataDir, false)
+}
+
+// S4TorrentClientConfigForRole keeps discovery disabled while allowing an
+// explicit local seeder to upload encrypted pieces.
+func S4TorrentClientConfigForRole(dataDir string, seeder bool) torrent.ClientConfig {
+	cfg := torrent.ClientConfig{DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true, DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true, DialForPeerConns: true, DisableIPv6: true, DisableIPv4: false, DisableIPv4Peers: false, NoUpload: !seeder}
+	return cfg
+}
+
+// S4FileGateConfig's SeederTarget is the loopback torrent seeder endpoint.
+// The gate is the only network-facing component and relays the validated
+// handshake unchanged to that endpoint.
+func (g *S4FileGate) ServeDirect(ctx context.Context, listener net.Listener, certificate tls.Certificate) error {
+	if listener == nil || g == nil || g.cfg.SeederTarget == "" || !loopbackEndpoint(g.cfg.SeederTarget) {
+		return errors.New("S4 direct gate requires a loopback seeder target")
+	}
+	if _, err := GateTLSFingerprint(certificate); err != nil {
+		return err
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, SessionTicketsDisabled: true}
+	defer listener.Close()
+	return serveTCP(ctx, listener, func() { _ = listener.Close() }, func(hctx context.Context, raw net.Conn) {
+		g.handleNetwork(hctx, raw, config, nil)
+	})
+}
+
+func (g *S4FileGate) ServeOverlay(ctx context.Context, listener *OverlayGateListener, tier *EasyTier) error {
+	if listener == nil || tier == nil || g == nil || g.cfg.SeederTarget == "" || !loopbackEndpoint(g.cfg.SeederTarget) || !slices.Contains(tier.config.Gates, listener) {
+		return errors.New("S4 overlay gate requires a dedicated EasyTier listener")
+	}
+	listener.mu.Lock()
+	if listener.closed || listener.serving {
+		listener.mu.Unlock()
+		return errors.New("EasyTier Gate listener is closed or already serving")
+	}
+	listener.serving = true
+	listener.mu.Unlock()
+	defer func() { listener.mu.Lock(); listener.serving = false; listener.mu.Unlock() }()
+	return serveTCP(ctx, listener.listener, func() { _ = listener.listener.Close() }, func(hctx context.Context, raw net.Conn) {
+		g.handleNetwork(hctx, raw, nil, tier.gateKey())
+	})
+}
+
+func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig *tls.Config, overlayKey []byte) {
+	deadline := time.Now().Add(gateHandshakeTimeout)
+	_ = raw.SetDeadline(deadline)
+	conn := raw
+	if tlsConfig != nil {
+		tlsConn := tls.Server(raw, tlsConfig)
+		if tlsConn.HandshakeContext(ctx) != nil {
+			return
+		}
+		conn = tlsConn
+	}
+	var seederNonce [32]byte
+	if _, err := io.ReadFull(rand.Reader, seederNonce[:]); err != nil {
+		return
+	}
+	if _, err := conn.Write(seederNonce[:]); err != nil {
+		return
+	}
+	if overlayKey != nil {
+		var visitor [32]byte
+		if _, err := io.ReadFull(conn, visitor[:]); err != nil {
+			return
+		}
+		proof := hmac.New(sha256.New, overlayKey)
+		proof.Write([]byte("evernet.s4.easytier-file-gate.v1\n"))
+		proof.Write(seederNonce[:])
+		proof.Write(visitor[:])
+		proof.Write([]byte(g.cfg.SeederRef))
+		if _, err := conn.Write(proof.Sum(nil)); err != nil {
+			return
+		}
+	}
+	permit, pop, err := readGateProof(conn)
+	if err != nil {
+		return
+	}
+	handshake := make([]byte, 68)
+	if _, err = io.ReadFull(conn, handshake); err != nil {
+		return
+	}
+	flow, replay, err := g.AdmitFile(ctx, raw, permit, pop, seederNonce[:], handshake, "", "")
+	if err != nil {
+		return
+	}
+	defer flow.release()
+	target, err := (&net.Dialer{}).DialContext(ctx, "tcp", g.cfg.SeederTarget)
+	if err != nil {
+		return
+	}
+	defer target.Close()
+	if _, err = target.Write(replay); err != nil {
+		return
+	}
+	_ = raw.SetDeadline(time.Time{})
+	relayTCP(conn, target)
 }
