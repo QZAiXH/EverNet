@@ -107,3 +107,11 @@ verify-s1:
 
 verify-s1-desktop:
 	@python3 -B tools/verify-s1/desktop.py
+
+.PHONY: verify-s4
+verify-s4:
+	@GOWORK=off go test ./tools/verify-s4 -run TestS4Live -count=1 -args \
+		-verify-s4 \
+		-verify-s4-server "$(VERIFY_S4_SERVER)" \
+		-verify-s4-image "$(VERIFY_S4_IMAGE)" \
+		-verify-s4-easytier "$(VERIFY_S4_EASYTIER)"
