@@ -269,7 +269,15 @@ export interface IssueChatAttachmentPermitResponse {
 }
 
 export interface CreateSeederChallengeRequest {
-  contentId?: string | undefined;
+  contentId?:
+    | string
+    | undefined;
+  /**
+   * Omit for a random server challenge to a full seeder. A partial seeder
+   * specifies a verified block index, including zero. The server still checks
+   * the one-time nonce and BEP 52 Merkle proof for the actual 16 KiB ciphertext block.
+   */
+  claimedBlockIndex?: number | undefined;
 }
 
 export interface CreateSeederChallengeResponse {
@@ -317,7 +325,11 @@ export interface S4Seeder {
     | string
     | undefined;
   /** B64 Ed25519 key for authentication of the overlay File Gate. */
-  seederDevicePub?: string | undefined;
+  seederDevicePub?:
+    | string
+    | undefined;
+  /** True while sharing verified blocks during download, false for a full seeder. */
+  partial?: boolean | undefined;
 }
 
 export interface RegisterSeederRequest {

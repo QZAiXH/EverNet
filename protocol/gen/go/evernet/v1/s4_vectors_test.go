@@ -167,7 +167,13 @@ func TestS4CryptographicVectors(t *testing.T) {
 	nonce := [32]byte(decode(pop.Nonce, 32))
 	verify(v1.S4FilePoPSigningText(pop.SeederRef, pop.ContentID, pop.ResourceRef, nonce, pop.Permit), pop.SigningText, binding.GetDevicePub(), pop.Signature)
 
-	if len(vectors.Permits) != 2 || pop.Permit != vectors.Permits[0].Compact {
+	wantPermits := []struct {
+		grantID, resourceRef string
+	}{
+		{grantID: "grant-a", resourceRef: manifest.GetResourceRef()},
+		{grantID: "", resourceRef: "chat:source-a"},
+	}
+	if len(vectors.Permits) != len(wantPermits) || pop.Permit != vectors.Permits[0].Compact {
 		t.Fatal("missing private/chat permit samples or mismatched PoP input")
 	}
 	for index, sample := range vectors.Permits {
@@ -184,9 +190,9 @@ func TestS4CryptographicVectors(t *testing.T) {
 		if err := json.Unmarshal(payload, &claims); err != nil {
 			t.Fatal(err)
 		}
-		wantGrant := []string{"grant-a", ""}[index]
-		if claims.VisitorDeviceRef != "device-visitor-b" || claims.GrantID != wantGrant {
-			t.Fatalf("permit %d identity = (%q, %q), want (device-visitor-b, %q)", index, claims.VisitorDeviceRef, claims.GrantID, wantGrant)
+		want := wantPermits[index]
+		if claims.VisitorDeviceRef != "device-visitor-b" || claims.GrantID != want.grantID {
+			t.Fatalf("permit %d identity = (%q, %q), want (device-visitor-b, %q)", index, claims.VisitorDeviceRef, claims.GrantID, want.grantID)
 		}
 		encodedClaims := marshal(claims)
 		if !bytes.Equal(encodedClaims, payload) {
@@ -195,9 +201,11 @@ func TestS4CryptographicVectors(t *testing.T) {
 		if !bytes.Equal(marshal(header), marshal(sample.ProtectedHeader)) || !bytes.Equal(encodedClaims, marshal(sample.Payload)) {
 			t.Fatal("serialized Permit header or claims differ from the fixture")
 		}
-		resource := []string{manifest.GetResourceRef(), "chat:" + claims.SourceID}[index]
+		if want.grantID == "" && claims.ResourceRef != "chat:"+claims.SourceID {
+			t.Fatal("chat permit resource does not match its source")
+		}
 		if header.Typ != v1.S4FilePermitType || header.Alg != "Ed25519" || header.Kid == "" ||
-			claims.ResourceRef != resource || claims.Aud != "file:"+resource || claims.Exp > claims.HardExp ||
+			claims.ResourceRef != want.resourceRef || claims.Aud != "file:"+want.resourceRef || claims.Exp > claims.HardExp ||
 			claims.ContentID != content.GetContentId() || claims.StateVersion != "9007199254740993" ||
 			!ed25519.Verify(decode(vectors.IssuerPublicKey, 32), []byte(strings.Join(segments[:2], ".")), decode(segments[2], 64)) {
 			t.Fatal("invalid file Permit fixture")

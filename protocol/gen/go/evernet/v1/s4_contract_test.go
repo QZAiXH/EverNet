@@ -20,6 +20,7 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"google.golang.org/genproto/googleapis/api/annotations"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 )
@@ -456,5 +457,32 @@ func checkS4Media(t *testing.T, container any, types ...string) {
 		if content[media] == nil {
 			t.Fatalf("missing %s in %v", media, content)
 		}
+	}
+}
+
+func TestS4PartialSeedingProtoJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		message     proto.Message
+		input, want string
+	}{
+		{"random challenge", &v1.CreateSeederChallengeRequest{}, `{}`, `{}`},
+		{"first block", &v1.CreateSeederChallengeRequest{}, `{"claimed_block_index":"0"}`, `{"claimedBlockIndex":"0"}`},
+		{"later block", &v1.CreateSeederChallengeRequest{}, `{"claimed_block_index":"42"}`, `{"claimedBlockIndex":"42"}`},
+		{"full seeder", &v1.S4Seeder{}, `{"partial":false}`, `{}`},
+		{"partial seeder", &v1.S4Seeder{}, `{"partial":true}`, `{"partial":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := protojson.Unmarshal([]byte(tc.input), tc.message); err != nil {
+				t.Fatal(err)
+			}
+			got, err := protojson.Marshal(tc.message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

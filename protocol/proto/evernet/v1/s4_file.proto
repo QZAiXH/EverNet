@@ -315,7 +315,13 @@ message IssueChatAttachmentPermitRequest {
 }
 message IssueChatAttachmentPermitResponse { string file_permit = 1; }
 
-message CreateSeederChallengeRequest { string content_id = 1; }
+message CreateSeederChallengeRequest {
+  string content_id = 1;
+  // Omit for a random server challenge to a full seeder. A partial seeder
+  // specifies a verified block index, including zero. The server still checks
+  // the one-time nonce and BEP 52 Merkle proof for the actual 16 KiB ciphertext block.
+  optional uint64 claimed_block_index = 2;
+}
 message CreateSeederChallengeResponse {
   string challenge_id = 1;
   string content_id = 2;
@@ -347,6 +353,8 @@ message S4Seeder {
   int64 lease_exp = 4;
   // B64 Ed25519 key for authentication of the overlay File Gate.
   string seeder_device_pub = 5;
+  // True while sharing verified blocks during download, false for a full seeder.
+  bool partial = 6;
 }
 message RegisterSeederRequest {
   string content_id = 1;

@@ -2287,10 +2287,14 @@ func (x *IssueChatAttachmentPermitResponse) GetFilePermit() string {
 }
 
 type CreateSeederChallengeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ContentId     string                 `protobuf:"bytes,1,opt,name=content_id,json=contentId,proto3" json:"content_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	ContentId string                 `protobuf:"bytes,1,opt,name=content_id,json=contentId,proto3" json:"content_id,omitempty"`
+	// Omit for a random server challenge to a full seeder. A partial seeder
+	// specifies a verified block index, including zero. The server still checks
+	// the one-time nonce and BEP 52 Merkle proof for the actual 16 KiB ciphertext block.
+	ClaimedBlockIndex *uint64 `protobuf:"varint,2,opt,name=claimed_block_index,json=claimedBlockIndex,proto3,oneof" json:"claimed_block_index,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateSeederChallengeRequest) Reset() {
@@ -2328,6 +2332,13 @@ func (x *CreateSeederChallengeRequest) GetContentId() string {
 		return x.ContentId
 	}
 	return ""
+}
+
+func (x *CreateSeederChallengeRequest) GetClaimedBlockIndex() uint64 {
+	if x != nil && x.ClaimedBlockIndex != nil {
+		return *x.ClaimedBlockIndex
+	}
+	return 0
 }
 
 type CreateSeederChallengeResponse struct {
@@ -2555,8 +2566,10 @@ type S4Seeder struct {
 	LeaseExp        int64                  `protobuf:"varint,4,opt,name=lease_exp,json=leaseExp,proto3" json:"lease_exp,omitempty"`
 	// B64 Ed25519 key for authentication of the overlay File Gate.
 	SeederDevicePub string `protobuf:"bytes,5,opt,name=seeder_device_pub,json=seederDevicePub,proto3" json:"seeder_device_pub,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// True while sharing verified blocks during download, false for a full seeder.
+	Partial       bool `protobuf:"varint,6,opt,name=partial,proto3" json:"partial,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *S4Seeder) Reset() {
@@ -2622,6 +2635,13 @@ func (x *S4Seeder) GetSeederDevicePub() string {
 		return x.SeederDevicePub
 	}
 	return ""
+}
+
+func (x *S4Seeder) GetPartial() bool {
+	if x != nil {
+		return x.Partial
+	}
+	return false
 }
 
 type RegisterSeederRequest struct {
@@ -3943,10 +3963,12 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\rsource_secret\x18\x02 \x01(\tR\fsourceSecret\"D\n" +
 	"!IssueChatAttachmentPermitResponse\x12\x1f\n" +
 	"\vfile_permit\x18\x01 \x01(\tR\n" +
-	"filePermit\"=\n" +
+	"filePermit\"\x8a\x01\n" +
 	"\x1cCreateSeederChallengeRequest\x12\x1d\n" +
 	"\n" +
-	"content_id\x18\x01 \x01(\tR\tcontentId\"\xd6\x01\n" +
+	"content_id\x18\x01 \x01(\tR\tcontentId\x123\n" +
+	"\x13claimed_block_index\x18\x02 \x01(\x04H\x00R\x11claimedBlockIndex\x88\x01\x01B\x16\n" +
+	"\x14_claimed_block_index\"\xd6\x01\n" +
 	"\x1dCreateSeederChallengeResponse\x12!\n" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12\x1d\n" +
 	"\n" +
@@ -3964,13 +3986,14 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\x11S4SeederEndpoints\x12%\n" +
 	"\x0edirect_address\x18\x01 \x01(\tR\rdirectAddress\x12,\n" +
 	"\x12direct_spki_sha256\x18\x02 \x01(\tR\x10directSpkiSha256\x12'\n" +
-	"\x0foverlay_address\x18\x03 \x01(\tR\x0eoverlayAddress\"\xd9\x01\n" +
+	"\x0foverlay_address\x18\x03 \x01(\tR\x0eoverlayAddress\"\xf3\x01\n" +
 	"\bS4Seeder\x12\x1b\n" +
 	"\tseeder_id\x18\x01 \x01(\tR\bseederId\x12*\n" +
 	"\x11seeder_device_ref\x18\x02 \x01(\tR\x0fseederDeviceRef\x12;\n" +
 	"\tendpoints\x18\x03 \x01(\v2\x1d.evernet.v1.S4SeederEndpointsR\tendpoints\x12\x1b\n" +
 	"\tlease_exp\x18\x04 \x01(\x03R\bleaseExp\x12*\n" +
-	"\x11seeder_device_pub\x18\x05 \x01(\tR\x0fseederDevicePub\"\xa4\x01\n" +
+	"\x11seeder_device_pub\x18\x05 \x01(\tR\x0fseederDevicePub\x12\x18\n" +
+	"\apartial\x18\x06 \x01(\bR\apartial\"\xa4\x01\n" +
 	"\x15RegisterSeederRequest\x12\x1d\n" +
 	"\n" +
 	"content_id\x18\x01 \x01(\tR\tcontentId\x12/\n" +
@@ -4284,6 +4307,7 @@ func file_evernet_v1_s4_file_proto_init() {
 		(*CreateFileSourceRequest_VisitorDeviceRef)(nil),
 	}
 	file_evernet_v1_s4_file_proto_msgTypes[26].OneofWrappers = []any{}
+	file_evernet_v1_s4_file_proto_msgTypes[39].OneofWrappers = []any{}
 	file_evernet_v1_s4_file_proto_msgTypes[50].OneofWrappers = []any{}
 	file_evernet_v1_s4_file_proto_msgTypes[57].OneofWrappers = []any{}
 	file_evernet_v1_s4_file_proto_msgTypes[64].OneofWrappers = []any{

@@ -2447,6 +2447,12 @@ components:
             properties:
                 contentId:
                     type: string
+                claimedBlockIndex:
+                    type: string
+                    description: |-
+                        Omit for a random server challenge to a full seeder. A partial seeder
+                         specifies a verified block index, including zero. The server still checks
+                         the one-time nonce and BEP 52 Merkle proof for the actual 16 KiB ciphertext block.
         CreateSeederChallengeResponse:
             type: object
             properties:
@@ -3261,6 +3267,9 @@ components:
                 seederDevicePub:
                     type: string
                     description: B64 Ed25519 key for authentication of the overlay File Gate.
+                partial:
+                    type: boolean
+                    description: True while sharing verified blocks during download, false for a full seeder.
         S4SeederEndpoints:
             type: object
             properties:
