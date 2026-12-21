@@ -31,14 +31,14 @@ import (
 
 const (
 	postgres19Pattern = `^19[0-9]{4}$`
-	maxScanBytes      = 64 << 20
 )
 
 var requiredStages = []string{
 	"postgresql19_synapse_matrix_entry_control_plane",
 	"multi_device_direct_tls13_spki_pin",
 	"easytier_no_tun_ciphertext_transport",
-	"bep52_infohash_hijack_rejected",
+	"partial_seeding_swarm",
+	"enf1_32byte_content_hijack_rejected",
 	"seeder_merkle_possession_rejected",
 	"revoke_device_realtime_disconnect",
 	"synapse_silent_root_rotation_disconnect",
@@ -218,7 +218,12 @@ func serverCertificate() (tls.Certificate, error) {
 }
 
 func scanPlaintext(root string, needles [][]byte) error {
-	var scanned int64
+	// Retain enough trailing bytes for matches split between reads.
+	overlap := 0
+	for _, needle := range needles {
+		overlap = max(overlap, len(needle)-1)
+	}
+	buf := make([]byte, 64*1024+overlap)
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -226,25 +231,29 @@ func scanPlaintext(root string, needles [][]byte) error {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if scanned >= maxScanBytes {
-			return filepath.SkipAll
-		}
 		file, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(file, maxScanBytes-scanned+1))
-		_ = file.Close()
-		if readErr != nil {
-			return readErr
-		}
-		scanned += int64(len(data))
-		for _, needle := range needles {
-			if len(needle) > 0 && bytes.Contains(data, needle) {
-				return fmt.Errorf("plaintext marker found in %s", path)
+		defer file.Close()
+		kept := 0
+		for {
+			n, err := file.Read(buf[kept:])
+			data := buf[:kept+n]
+			for _, needle := range needles {
+				if len(needle) > 0 && bytes.Contains(data, needle) {
+					return fmt.Errorf("plaintext marker found in %s", path)
+				}
 			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			kept = min(overlap, len(data))
+			copy(buf, data[len(data)-kept:])
 		}
-		return nil
 	})
 }
 

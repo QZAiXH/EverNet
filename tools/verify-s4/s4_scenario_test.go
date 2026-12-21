@@ -37,7 +37,7 @@ func (c *s4ScenarioCloser) isClosed() bool {
 
 func signScenarioPermit(t *testing.T, key ed25519.PrivateKey, claims v1.S4FilePermitClaims) string {
 	t.Helper()
-	header, err := json.Marshal(v1.PermitProtectedHeader{Typ: v1.S4FilePermitType, Alg: "Ed25519", Kid: "s4-test"})
+	header, err := json.Marshal(v1.PermitProtectedHeader{Typ: v1.S4FilePermitType, Alg: "Ed25519", Kid: digest(key.Public().(ed25519.PublicKey))})
 	if err != nil {
 		t.Fatal(err)
 	}

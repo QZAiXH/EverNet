@@ -1,15 +1,24 @@
 package verifys4
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -74,46 +83,132 @@ func TestS4Live(t *testing.T) {
 			t.Errorf("S4 cleanup proof: %v", err)
 		}
 	})
-	if err := stack.up(ctx, composeFile, *verifyS4Image); err != nil {
+	listener := mustListen(t)
+	origin := "https://" + listener.Addr().String()
+	stack.env = append(stack.env, "EVERNET_S2_ORIGIN="+origin, "EVERNET_MATRIX_ENTRY_KEY="+randomHex(32), "EVERNET_CONTROL_PLANE_IMAGE="+*verifyS4Image, "EVERNET_S2_SYNAPSE_TOKEN=")
+	if err := stack.up(ctx, "postgres", "synapse"); err != nil {
 		t.Fatal(err)
 	}
 	if err := stack.assertPostgres19(ctx); err != nil {
 		t.Fatal(err)
 	}
+	matrix := stack.endpoint(t, ctx, "synapse", "8008")
+	stack.env = append(stack.env, "EVERNET_S2_SYNAPSE_TOKEN="+readerToken(t, ctx, matrix), "EVERNET_DEFAULT_HOMESERVER_URL="+matrix)
+	if err := stack.up(ctx, "control-plane"); err != nil {
+		t.Fatal(err)
+	}
 	if err := stack.assertControlPlane(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// The network actor currently cannot complete the production handshake. The
-	// client branch sends file_pop before reading ServeDirect's server nonce.
-	// Keep this as an explicit blocker instead of turning a Compose smoke test
-	// into a false green E2E result.
-	t.Fatal("S4-0 live blocker: 04b DialS4FileGateDirect does not read ServeDirect's 32-byte file_pop nonce, so a real file_pop cannot be signed before the gate proof")
+	startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
+	t.Run("helper_sqlcipher_restart_recovery", func(t *testing.T) {
+		registerHelper(t, matrix)
+		t.Fatal("S4 recovery checks pending")
+	})
+	t.Fatal("S4 live scenarios incomplete")
+}
+
+func (s *liveStack) endpoint(t *testing.T, ctx context.Context, service, port string) string {
+	out, err := s.compose(ctx, "port", service, port)
+	addr := strings.TrimSpace(string(out))
+	host, _, splitErr := net.SplitHostPort(addr)
+	if err != nil || splitErr != nil || host != "127.0.0.1" {
+		t.Fatalf("missing loopback port for %s", service)
+	}
+	return "http://" + addr
+}
+
+func readerToken(t *testing.T, ctx context.Context, matrix string) string {
+	body := map[string]any{"username": "reader" + randomHex(8), "password": randomHex(24)}
+	for i := 0; i < 2; i++ {
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", matrix+"/_matrix/client/v3/register", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r struct {
+			Token   string `json:"access_token"`
+			Session string
+		}
+		err = json.NewDecoder(resp.Body).Decode(&r)
+		resp.Body.Close()
+		if err == nil && resp.StatusCode == 200 && r.Token != "" {
+			return r.Token
+		}
+		if err != nil || resp.StatusCode != 401 || r.Session == "" {
+			t.Fatalf("Synapse reader registration HTTP %d", resp.StatusCode)
+		}
+		body["auth"] = map[string]string{"type": "m.login.dummy", "session": r.Session}
+	}
+	t.Fatal("missing Synapse reader token")
+	return ""
+}
+
+func startProxy(t *testing.T, l net.Listener, upstream string) *atomic.Bool {
+	cert, err := serverCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.Leaf)
+	x509.SetFallbackRoots(pool)
+	target, err := url.Parse(upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	offline := new(atomic.Bool)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}))
+	}()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; err != http.ErrServerClosed {
+			t.Error(err)
+		}
+	})
+	return offline
 }
 
 func newLiveStack(serverDir, entry string, seed []byte) (*liveStack, error) {
 	digest := sha256.Sum256(seed)
 	project := "evernet-s4-" + hex.EncodeToString(digest[:6])
 	env := usePermitSeed(os.Environ(), seed)
-	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+hex.EncodeToString(seed), "SYNAPSE_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008", "EVERNET_MATRIX_ENTRY_BINARY="+entry, "SYNAPSE_REGISTRATION_MODE=open", "EVERNET_DEFAULT_HOMESERVER_URL=")
+	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+randomHex(32), "SYNAPSE_DB_PASSWORD="+randomHex(32), "EVERNET_DB_PASSWORD="+randomHex(32), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008", "EVERNET_MATRIX_ENTRY_BINARY="+entry, "SYNAPSE_REGISTRATION_MODE=open", "EVERNET_DEFAULT_HOMESERVER_URL=")
 	return &liveStack{project: project, dir: serverDir, env: env}, nil
 }
 
 func (s *liveStack) compose(ctx context.Context, args ...string) ([]byte, error) {
-	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml")}
+	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml"), "-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml")}
 	cmd := exec.CommandContext(ctx, "docker", append(base, args...)...)
 	cmd.Dir, cmd.Env = s.dir, s.env
 	return cmd.CombinedOutput()
 }
 
-func (s *liveStack) up(ctx context.Context, composeFile, image string) error {
-	if image != "" && !strings.HasPrefix(image, "sha256:") {
-		return fmt.Errorf("-verify-s4-image must be an immutable sha256 digest, got %q", image)
-	}
-	args := []string{"-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml"), "up", "-d", "--pull", "never", "--wait", "--wait-timeout", "180", "postgres", "synapse", "control-plane"}
-	s.env = append(s.env, "EVERNET_CONTROL_PLANE_IMAGE="+image)
-	out, err := s.compose(ctx, args...)
+func (s *liveStack) up(ctx context.Context, services ...string) error {
+	args := append([]string{"up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180"}, services...)
+	_, err := s.compose(ctx, args...)
 	if err != nil {
-		return fmt.Errorf("start isolated PostgreSQL/Synapse stack: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("start isolated %v: %w", services, err)
 	}
 	return nil
 }

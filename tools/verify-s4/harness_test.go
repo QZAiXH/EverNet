@@ -19,7 +19,8 @@ func TestS4StageManifestIsComplete(t *testing.T) {
 		"postgresql19_synapse_matrix_entry_control_plane",
 		"multi_device_direct_tls13_spki_pin",
 		"easytier_no_tun_ciphertext_transport",
-		"bep52_infohash_hijack_rejected",
+		"partial_seeding_swarm",
+		"enf1_32byte_content_hijack_rejected",
 		"seeder_merkle_possession_rejected",
 		"revoke_device_realtime_disconnect",
 		"synapse_silent_root_rotation_disconnect",
@@ -66,7 +67,7 @@ func TestS4PermitSeedIsRandomAndSized(t *testing.T) {
 
 func TestS4TLS13SPKIPin(t *testing.T) { tls13PinnedRoundTrip(t) }
 
-func TestS4RejectsBEP52InfohashHijack(t *testing.T) {
+func TestS4RejectsENF1ContentHijack(t *testing.T) {
 	objectA, err := core.BuildS4CanonicalObject(bytes.Repeat([]byte("A"), 16384))
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +77,7 @@ func TestS4RejectsBEP52InfohashHijack(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := core.ValidateS4ContentID(s4ScenarioHandshake(t, objectB.ContentID), objectA.ContentID); err == nil {
-		t.Fatal("content B infohash was accepted for content A")
+		t.Fatal("content B ID was accepted for content A")
 	}
 }
 
@@ -155,5 +156,25 @@ func TestS4LiveInputsRequireAllExplicitArtifacts(t *testing.T) {
 	}
 	if err := validateLiveInputs(t.TempDir(), "", "", "sha256:"+strings.Repeat("a", 64)); err == nil || !strings.Contains(err.Error(), "-verify-s4-entry") {
 		t.Fatalf("missing matrix-entry input was accepted: %v", err)
+	}
+}
+
+func TestS4AuditScansPast64MiBAndAcrossBuffers(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "session.db-wal")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := []byte("s4-plaintext-marker")
+	_, err = f.WriteAt(marker, (65<<20)-3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = scanPlaintext(root, [][]byte{marker}); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("missed late WAL marker: %v", err)
 	}
 }
