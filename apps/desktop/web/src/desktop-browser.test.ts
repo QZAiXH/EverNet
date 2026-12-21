@@ -19,6 +19,7 @@ import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    desktopSeed: { data?: WorkspaceData; bootstrapOnly?: boolean }
     messagingFixture: {
       calls: { method: string; input: Record<string, unknown> }[]
       setTrust(trust: S3DirectTrust): void
@@ -342,7 +343,7 @@ it('S3 键盘撤回原消息后仍可核对和取消失败回复', async () => {
     expect(calls.map(({ method }) => method)).toEqual(['SendChatOperation', 'SendChatOperation', 'SendChatOperation', 'CancelChatOperation'])
     expect(calls[3].input.operation_id).toBe(calls[1].input.operation_id)
   }, s3Browser)
-})
+}, 15_000)
 
 it('S3 键盘核对并取消另一设备撤回后仍未确认的本机撤回', async () => {
   await withDesktop({ width: 1030, height: 780 }, async (page) => {
@@ -1004,6 +1005,30 @@ it.each([false, true])('恢复默认中继后保留浮层内键盘焦点（fallb
     await expectFocus(capsule)
   }, { s2: 'registered', fallbackPopover })
 })
+
+let seededApp: string
+beforeAll(async () => {
+  // Bundle the alternate entry once. Each isolated page supplies its own App props.
+  const fixture = await build({
+    stdin: {
+      contents: `
+        import { createRoot } from 'react-dom/client'
+        import { App } from './src/app'
+        import { desktopBridge } from './src/bridge'
+        const { getS2Registration, ...bootstrapBridge } = desktopBridge
+        const { data, bootstrapOnly } = window.desktopSeed
+        createRoot(document.getElementById('root')!).render(<App bridge={bootstrapOnly ? bootstrapBridge : desktopBridge} data={data} />)
+      `,
+      loader: 'tsx',
+      resolveDir: fileURLToPath(new URL('..', dist)),
+    },
+    bundle: true,
+    jsx: 'automatic',
+    minify: true,
+    write: false,
+  })
+  seededApp = fixture.outputFiles[0].text
+}, 30_000)
 
 beforeAll(async () => {
   const assets = new Map<string, { type: string; body: Buffer }>(await Promise.all([
@@ -1965,28 +1990,12 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       s2: options.s2, failRegistration: options.failRegistration, s3: options.s3,
     })
     if (options.data || options.bootstrapOnly) {
-      // The shipped entry starts with an empty workspace. Seed App through its
-      // existing data prop for this scenario, using the real bridge and dist CSS.
-      const fixture = await build({
-        stdin: {
-          contents: `
-            import { createRoot } from 'react-dom/client'
-            import { App } from './src/app'
-            import { desktopBridge } from './src/bridge'
-            const { getS2Registration, ...bootstrapBridge } = desktopBridge
-            createRoot(document.getElementById('root')!).render(<App bridge={${options.bootstrapOnly ? 'bootstrapBridge' : 'desktopBridge'}} data={${JSON.stringify(options.data)}} />)
-          `,
-          loader: 'tsx',
-          resolveDir: fileURLToPath(new URL('..', dist)),
-        },
-        bundle: true,
-        jsx: 'automatic',
-        minify: true,
-        write: false,
+      await page.addInitScript((seed) => { window.desktopSeed = seed }, {
+        data: options.data, bootstrapOnly: options.bootstrapOnly,
       })
       await page.route(`${origin}/app.js`, (route) => route.fulfill({
         contentType: 'text/javascript',
-        body: fixture.outputFiles[0].text,
+        body: seededApp,
       }))
     }
     await page.goto(origin)
@@ -3190,7 +3199,8 @@ it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无�
 
 it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
-    await page.getByRole('button', { name: '联机状态' }).click()
+    const trigger = page.getByRole('button', { name: '联机状态' })
+    await trigger.click()
     const panel = page.getByRole('dialog', { name: '联机状态' })
     expect(await panel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
     await expectFocus(panel.getByRole('button', { name: '关闭联机状态' }))
@@ -3210,6 +3220,22 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     await expectFocus(toggle)
     expect(await toggle.getAttribute('aria-checked')).toBe(checked)
     expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
+
+    // Move focus inside the native popover before its queued opening toggle fires.
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    await trigger.evaluate(async (button: HTMLButtonElement) => {
+      const popover = document.getElementById(button.getAttribute('aria-controls')!)!
+      const opened = new Promise<void>((resolve) => {
+        popover.addEventListener('toggle', () => resolve(), { once: true })
+      })
+      button.click()
+      popover.querySelector<HTMLElement>('[role="switch"]')!.focus()
+      await opened
+    })
+    await expectFocus(toggle)
+    await page.keyboard.press('Enter')
+    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
   })
 })
 

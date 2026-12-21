@@ -7644,6 +7644,7 @@ let resize: () => void
 let writeText: ReturnType<typeof vi.fn>
 const overrides: [object, PropertyKey][] = [
   [HTMLElement.prototype, 'scrollIntoView'],
+  [HTMLElement.prototype, 'showPopover'],
   [HTMLDialogElement.prototype, 'showModal'],
   [HTMLDialogElement.prototype, 'close'],
   [navigator, 'clipboard'],
@@ -8004,6 +8005,22 @@ describe('独立登录页', () => {
 })
 
 describe('聊天工作区', () => {
+  it('原生联机浮层的打开事件晚到时保留开关焦点', async () => {
+    // jsdom lacks native popovers. Deliver the opening toggle after focus moves inside.
+    Object.defineProperty(HTMLElement.prototype, 'showPopover', { configurable: true, value: vi.fn() })
+    render(<App bridge={mockBridge({ account })} />)
+    const trigger = await screen.findByRole('button', { name: '联机状态' })
+    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
+    panel.style.display = 'block'
+    const toggle = within(panel).getByRole('switch', { name: '允许游戏客户端联机' })
+    const matches = panel.matches.bind(panel)
+    vi.spyOn(panel, 'matches').mockImplementation((selector) => selector === ':popover-open' || matches(selector))
+    toggle.focus()
+    fireEvent(panel, new Event('toggle'))
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(toggle)
+  })
+
   it.each([
     ['online', '联机运行中'], ['connecting', '联机连接中'], ['offline', '联机已离线'], ['error', '联机运行异常'],
   ] as const)('联机胶囊映射宿主 no-TUN 状态 %s，切换中继显示宿主回执', async (state, label) => {
