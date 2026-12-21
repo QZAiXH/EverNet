@@ -59,7 +59,9 @@ func (f *strictS4RevocationRPC) GetS4RevocationState(_ context.Context, value S4
 		return nil, nil
 	}
 	if state := f.stored[stream]; state != nil {
-		return cloneTestS4State(state), nil
+		result := cloneTestS4State(state)
+		delete(result, "stream")
+		return result, nil
 	}
 	return nil, nil
 }
@@ -273,5 +275,18 @@ func TestHelperS4RevocationStoreSkipsPartialCursorRollback(t *testing.T) {
 	}
 	if rpc.putCalls != 1 {
 		t.Fatalf("partial cursor rollback called Helper Put %d times", rpc.putCalls)
+	}
+}
+
+type mismatchedStreamRPC struct{ strictS4RevocationRPC }
+
+func (*mismatchedStreamRPC) GetS4RevocationState(context.Context, S4FileState) (S4FileState, error) {
+	return S4FileState{"stream": "content:other", "cursor": "0", "snapshot_cursor": "0", "head_cursor": "0", "snapshot": map[string]any{}}, nil
+}
+
+func TestHelperS4RevocationStoreRejectsDifferentResponseStream(t *testing.T) {
+	store := NewHelperS4RevocationStore(new(mismatchedStreamRPC))
+	if _, found, err := store.Load(t.Context(), S4FileState{"stream": "global"}); found || !errors.Is(err, errInvalidS4RevocationState) {
+		t.Fatalf("mismatched stream: found=%t err=%v", found, err)
 	}
 }

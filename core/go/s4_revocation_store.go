@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,12 @@ func (s *HelperS4RevocationStore) Load(ctx context.Context, query S4FileState) (
 	if state == nil {
 		return nil, false, nil
 	}
+	// Rust returns only the cursors and snapshot for the queried stream.
+	if returned, present := state["stream"]; present && returned != stream {
+		return nil, false, errInvalidS4RevocationState
+	}
+	state = maps.Clone(state)
+	state["stream"] = stream
 	canonical, err := canonicalS4RevocationState(state)
 	if err != nil {
 		return nil, false, err
