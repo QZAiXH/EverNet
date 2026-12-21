@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,7 +26,6 @@ import (
 
 	"filippo.io/age"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
-	"github.com/anacrolix/torrent"
 )
 
 const s4MerkleBlockSize = 16 * 1024
@@ -36,6 +37,7 @@ type S4MerkleProof struct {
 	Index    int
 	Siblings [][32]byte
 }
+
 type S4MerkleTree struct {
 	leaves [][32]byte
 	blocks [][]byte
@@ -43,7 +45,9 @@ type S4MerkleTree struct {
 }
 
 func (t *S4MerkleTree) Leaves() [][32]byte { return append([][32]byte(nil), t.leaves...) }
-func (t *S4MerkleTree) Root() [32]byte     { return t.levels[len(t.levels)-1][0] }
+
+func (t *S4MerkleTree) Root() [32]byte { return t.levels[len(t.levels)-1][0] }
+
 func (t *S4MerkleTree) Proof(index int) (S4MerkleProof, error) {
 	if index < 0 || index >= len(t.blocks) {
 		return S4MerkleProof{}, errS4InvalidProof
@@ -52,13 +56,16 @@ func (t *S4MerkleTree) Proof(index int) (S4MerkleProof, error) {
 	for level, at := 0, index; level < len(t.levels)-1; level++ {
 		s := at ^ 1
 		if s >= len(t.levels[level]) {
-			s = at
+			p.Siblings = append(p.Siblings, s4Zero(level))
+			at /= 2
+			continue
 		}
 		p.Siblings = append(p.Siblings, t.levels[level][s])
 		at /= 2
 	}
 	return p, nil
 }
+
 func BuildS4MerkleTree(data []byte) (*S4MerkleTree, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty ciphertext")
@@ -79,7 +86,7 @@ func BuildS4MerkleTree(data []byte) (*S4MerkleTree, error) {
 		prev := levels[len(levels)-1]
 		next := make([][32]byte, 0, (len(prev)+1)/2)
 		for i := 0; i < len(prev); i += 2 {
-			right := [32]byte{}
+			right := s4Zero(len(levels) - 1)
 			if i+1 < len(prev) {
 				right = prev[i+1]
 			}
@@ -90,6 +97,7 @@ func BuildS4MerkleTree(data []byte) (*S4MerkleTree, error) {
 	}
 	return &S4MerkleTree{leaves: leaves, blocks: blocks, levels: levels}, nil
 }
+
 func VerifyS4MerkleProof(root [32]byte, p S4MerkleProof) bool {
 	if len(p.Leaf) == 0 || p.Index < 0 {
 		return false
@@ -106,7 +114,7 @@ func VerifyS4MerkleProof(root [32]byte, p S4MerkleProof) bool {
 		cur = sha256.Sum256(x)
 		at /= 2
 	}
-	return cur == root
+	return at == 0 && cur == root
 }
 
 type S4CanonicalObject struct {
@@ -159,6 +167,7 @@ func EncryptS4Blob(dir string, plaintext io.Reader, passphrase ...string) (strin
 	}
 	return name, nil
 }
+
 func DecryptS4Blob(path string, passphrase ...string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -175,6 +184,7 @@ func DecryptS4Blob(path string, passphrase ...string) ([]byte, error) {
 	}
 	return io.ReadAll(r)
 }
+
 func s4DefaultPassphrase(p []string) string {
 	if len(p) > 0 && p[0] != "" {
 		return p[0]
@@ -186,6 +196,7 @@ type S4Permit struct {
 	ContentID string
 	HardExp   time.Time
 }
+
 type S4FileGateConfig struct {
 	PermitPublicKey ed25519.PublicKey
 	PermitIssuer    string
@@ -196,8 +207,10 @@ type S4FileGateConfig struct {
 	Synchronizer    *S4RevocationSynchronizer
 	RevocationSync  *S4RevocationSynchronizer
 	NewTimer        func(time.Duration) *time.Timer
-	SeederTarget    string
+	BlockStore      S4BlockStore
+	Scheduler       *S4GateUploadScheduler
 }
+
 type S4FileConnection struct {
 	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID string
 	StateVersion                                             uint64
@@ -208,6 +221,7 @@ type S4FileConnection struct {
 	stopTimer                                                func()
 	closed                                                   bool
 }
+
 type S4FileGate struct {
 	cfg S4FileGateConfig
 }
@@ -222,46 +236,45 @@ func NewS4FileGate(cfg S4FileGateConfig) *S4FileGate {
 	if cfg.NewTimer == nil {
 		cfg.NewTimer = time.NewTimer
 	}
+	if cfg.Scheduler == nil {
+		cfg.Scheduler = new(S4GateUploadScheduler)
+	}
 	return &S4FileGate{cfg: cfg}
 }
 
-// AdmitFile performs the three file-gate checks before a connection is handed
-// frozen protocol helper text. The complete raw handshake is returned for
-// lossless replay into the torrent stack.
 func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string, popSignature, nonce, handshake []byte, grantID, visitorDeviceRef string) (*S4FileConnection, []byte, error) {
 	select {
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	default:
 	}
-	permit, err := verifyS4Permit(g.cfg.PermitPublicKey, token)
-	if err != nil {
-		return nil, nil, err
-	}
 	claims, err := VerifyS4Permit(g.cfg.PermitPublicKey, token)
 	if err != nil || g.cfg.PermitIssuer == "" || claims.Issuer == "" || claims.Issuer != g.cfg.PermitIssuer || claims.Aud == "" || claims.Aud != "file:"+claims.ResourceRef || (g.cfg.PermitAudience != "" && claims.Aud != g.cfg.PermitAudience) || claims.Exp <= g.cfg.Now().Unix() {
 		return nil, nil, errors.New("S4 permit expired, issuer, or audience mismatch")
 	}
-	if permit.HardExp.Before(g.cfg.Now()) || (len(g.cfg.ContentIDs) > 0 && !hasS4Content(g.cfg.ContentIDs, permit.ContentID)) {
-		return nil, nil, errors.New("S4 permit is not admitted for this seeder")
+	if (grantID != "" && grantID != claims.GrantID) || (visitorDeviceRef != "" && visitorDeviceRef != claims.VisitorDeviceRef) {
+		return nil, nil, errors.New("S4 identity mismatch")
 	}
 	if len(popSignature) != ed25519.SignatureSize || len(nonce) != 32 {
 		return nil, nil, errors.New("invalid S4 file_pop")
 	}
 	public, ok := decodeS4DevicePublic(claims.DevicePub)
-	if !ok || g.cfg.SeederRef == "" || !ed25519.Verify(public, v1.S4FilePoPSigningText(g.cfg.SeederRef, permit.ContentID, claims.ResourceRef, array32(nonce), token), popSignature) {
+	if !ok || g.cfg.SeederRef == "" || !ed25519.Verify(public, v1.S4FilePoPSigningText(g.cfg.SeederRef, claims.ContentID, claims.ResourceRef, array32(nonce), token), popSignature) {
 		return nil, nil, errors.New("invalid S4 file_pop")
 	}
-	if err := ValidateS4BTHandshake(handshake, permit.ContentID); err != nil {
+	if err := ValidateS4ContentID(handshake, claims.ContentID); err != nil {
 		return nil, nil, err
+	}
+	if len(g.cfg.ContentIDs) > 0 && !hasS4Content(g.cfg.ContentIDs, claims.ContentID) || g.cfg.BlockStore != nil && !g.cfg.BlockStore.Has(claims.ContentID) {
+		return nil, nil, errS4Content
 	}
 	stateVersion, ok := parseS2Cursor(claims.StateVersion)
 	if !ok {
 		return nil, nil, errors.New("invalid S4 state_version")
 	}
-	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: grantID, VisitorDeviceRef: visitorDeviceRef, ContentID: permit.ContentID, StateVersion: stateVersion, HardExp: permit.HardExp, conn: conn}
+	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: claims.GrantID, VisitorDeviceRef: claims.VisitorDeviceRef, ContentID: claims.ContentID, StateVersion: stateVersion, HardExp: time.Unix(claims.HardExp, 0), conn: conn}
 	if g.cfg.Synchronizer == nil {
-		return nil, nil, errors.New("S4 revocation synchronizer unavailable")
+		return nil, nil, errS4RevocationsUnavailable
 	}
 	release, err := g.cfg.Synchronizer.Admit(ctx, flow)
 	if err != nil {
@@ -270,50 +283,38 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 	flow.release = func() { flow.releaseOnce.Do(release) }
 	return flow, append([]byte(nil), handshake...), nil
 }
+
 func (g *S4FileGate) RevokeAll() {
 	if g.cfg.Synchronizer != nil {
 		g.cfg.Synchronizer.FailClosed()
 	}
 }
+
 func (g *S4FileGate) Disconnect(match func(*S4FileConnection) bool) {
 	if g.cfg.Synchronizer != nil {
 		g.cfg.Synchronizer.Disconnect(match)
 	}
 }
+
 func hasS4Content(contents map[string]struct{}, content string) bool {
 	_, ok := contents[content]
 	return ok
 }
+
 func array32(b []byte) [32]byte { var out [32]byte; copy(out[:], b); return out }
+
 func decodeS4DevicePublic(value string) (ed25519.PublicKey, bool) {
 	b, ok := decodeS2Bytes(value, ed25519.PublicKeySize)
 	return ed25519.PublicKey(b), ok
 }
 
-// ValidateS4BTHandshake checks the complete raw BEP handshake and returns the
-// exact 68 bytes so callers can replay them losslessly into torrent.
-func ValidateS4BTHandshake(handshake []byte, contentID string) error {
-	if len(handshake) != 68 || handshake[0] != 19 || string(handshake[1:20]) != "BitTorrent protocol" {
-		return errors.New("invalid BitTorrent v2 handshake")
-	}
-	raw, err := hex.DecodeString(contentID)
-	if err != nil || len(raw) != 32 || !bytes.Equal(handshake[28:48], raw[:20]) {
-		return errors.New("S4 handshake infohash mismatch")
+var errS4Content = errors.New("S4 content mismatch or unavailable")
+
+func ValidateS4ContentID(raw []byte, id string) error {
+	if len(raw) != 32 || hex.EncodeToString(raw) != id {
+		return errS4Content
 	}
 	return nil
-}
-
-// ReadS4BTHandshake consumes exactly one raw handshake. The returned slice is
-// suitable for replay into the torrent connection without re-encoding it.
-func ReadS4BTHandshake(r io.Reader, contentID string) ([]byte, error) {
-	handshake := make([]byte, 68)
-	if _, err := io.ReadFull(r, handshake); err != nil {
-		return nil, err
-	}
-	if err := ValidateS4BTHandshake(handshake, contentID); err != nil {
-		return nil, err
-	}
-	return handshake, nil
 }
 
 // S4PinnedTLSConfig is the direct-entry client policy. The pin is the
@@ -336,6 +337,7 @@ func S4PinnedTLSConfig(spkiSHA256 string) (*tls.Config, error) {
 		},
 	}, nil
 }
+
 func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims, error) {
 	var out v1.S4FilePermitClaims
 	parts := strings.Split(token, ".")
@@ -351,24 +353,17 @@ func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims,
 		return out, err
 	}
 	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
-	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+	if err != nil || len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
 		return out, errors.New("invalid S4 permit signature")
 	}
 	var header v1.PermitProtectedHeader
 	if json.Unmarshal(h, &header) != nil || header.Typ != v1.S4FilePermitType || header.Alg != "Ed25519" {
 		return out, errors.New("invalid S4 permit header")
 	}
-	if err = json.Unmarshal(p, &out); err != nil || out.ContentID == "" || out.HardExp < out.Exp {
+	if err = json.Unmarshal(p, &out); err != nil || strings.TrimSpace(out.VisitorDeviceRef) == "" || out.ContentID == "" || out.HardExp < out.Exp {
 		return out, errors.New("invalid S4 permit claims")
 	}
 	return out, nil
-}
-func verifyS4Permit(pub ed25519.PublicKey, token string) (S4Permit, error) {
-	c, err := VerifyS4Permit(pub, token)
-	if err != nil {
-		return S4Permit{}, err
-	}
-	return S4Permit{ContentID: c.ContentID, HardExp: time.Unix(c.HardExp, 0)}, nil
 }
 
 type S4RevocationEvent struct {
@@ -380,23 +375,9 @@ type S4RevocationEvent struct {
 	VisitorDeviceRef string
 }
 
-func S4TorrentClientConfig(dataDir string) torrent.ClientConfig {
-	return S4TorrentClientConfigForRole(dataDir, false)
-}
-
-// S4TorrentClientConfigForRole keeps discovery disabled while allowing an
-// explicit local seeder to upload encrypted pieces.
-func S4TorrentClientConfigForRole(dataDir string, seeder bool) torrent.ClientConfig {
-	cfg := torrent.ClientConfig{DataDir: dataDir, NoDHT: true, DisableTrackers: true, DisablePEX: true, DisableUTP: true, DisableTCP: false, NoDefaultPortForwarding: true, DialForPeerConns: true, DisableIPv6: true, DisableIPv4: false, DisableIPv4Peers: false, NoUpload: !seeder}
-	return cfg
-}
-
-// S4FileGateConfig's SeederTarget is the loopback torrent seeder endpoint.
-// The gate is the only network-facing component and relays the validated
-// handshake unchanged to that endpoint.
 func (g *S4FileGate) ServeDirect(ctx context.Context, listener net.Listener, certificate tls.Certificate) error {
-	if listener == nil || g == nil || g.cfg.SeederTarget == "" || !loopbackEndpoint(g.cfg.SeederTarget) {
-		return errors.New("S4 direct gate requires a loopback seeder target")
+	if listener == nil || g == nil || g.cfg.BlockStore == nil {
+		return errors.New("S4 direct gate requires a block store")
 	}
 	if _, err := GateTLSFingerprint(certificate); err != nil {
 		return err
@@ -409,7 +390,7 @@ func (g *S4FileGate) ServeDirect(ctx context.Context, listener net.Listener, cer
 }
 
 func (g *S4FileGate) ServeOverlay(ctx context.Context, listener *OverlayGateListener, tier *EasyTier) error {
-	if listener == nil || tier == nil || g == nil || g.cfg.SeederTarget == "" || !loopbackEndpoint(g.cfg.SeederTarget) || !slices.Contains(tier.config.Gates, listener) {
+	if listener == nil || tier == nil || g == nil || g.cfg.BlockStore == nil || !slices.Contains(tier.config.Gates, listener) {
 		return errors.New("S4 overlay gate requires a dedicated EasyTier listener")
 	}
 	listener.mu.Lock()
@@ -457,27 +438,131 @@ func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig 
 			return
 		}
 	}
+	var prefix [5]byte
+	reject := func(status byte) { conn.Write([]byte{status}) }
+	if _, err := io.ReadFull(conn, prefix[:]); err != nil || string(prefix[:4]) != "ENF1" || prefix[4] > 1 {
+		reject(1)
+		return
+	}
 	permit, pop, err := readGateProof(conn)
 	if err != nil {
+		reject(1)
 		return
 	}
-	handshake := make([]byte, 68)
-	if _, err = io.ReadFull(conn, handshake); err != nil {
+	var id [32]byte
+	if _, err = io.ReadFull(conn, id[:]); err != nil {
+		reject(2)
 		return
 	}
-	flow, replay, err := g.AdmitFile(ctx, raw, permit, pop, seederNonce[:], handshake, "", "")
+	auth, cancel := context.WithDeadline(ctx, deadline)
+	flow, _, err := g.AdmitFile(auth, raw, permit, pop, seederNonce[:], id[:], "", "")
+	cancel()
 	if err != nil {
+		switch {
+		case errors.Is(err, errS4Content):
+			reject(2)
+		case errors.Is(err, errS4PermitRevoked), errors.Is(err, errS4RevocationsUnavailable), errors.Is(err, context.DeadlineExceeded):
+			reject(3)
+		default:
+			reject(1)
+		}
 		return
 	}
 	defer flow.release()
-	target, err := (&net.Dialer{}).DialContext(ctx, "tcp", g.cfg.SeederTarget)
-	if err != nil {
-		return
+	store := g.cfg.BlockStore
+	hdr := make([]byte, 14)
+	if store.IsPartial(flow.ContentID) {
+		hdr[1] = 1
 	}
-	defer target.Close()
-	if _, err = target.Write(replay); err != nil {
+	binary.BigEndian.PutUint64(hdr[2:], store.Size(flow.ContentID))
+	binary.BigEndian.PutUint32(hdr[10:], s4MerkleBlockSize)
+	if _, err = conn.Write(hdr); err != nil {
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
-	relayTCP(conn, target)
+	g.serveBlocks(ctx, conn, flow.ContentID, prefix[4] == 1)
+}
+
+// age accepts X25519 identities as Bech32 strings. The envelope stores the raw scalar.
+func s4Identity(key []byte) (*age.X25519Identity, error) {
+	if len(key) != 32 {
+		return nil, errors.New("invalid S4 file key")
+	}
+	const hrp = "age-secret-key-"
+	const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	words := base32.NewEncoding(alphabet).WithPadding(base32.NoPadding).EncodeToString(key)
+	check := uint32(1)
+	step := func(v byte) {
+		top := check >> 25
+		check = (check&0x1ffffff)<<5 ^ uint32(v)
+		for i, g := range []uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3} {
+			if top&(1<<i) != 0 {
+				check ^= g
+			}
+		}
+	}
+	for i := range hrp {
+		step(hrp[i] >> 5)
+	}
+	step(0)
+	for i := range hrp {
+		step(hrp[i] & 31)
+	}
+	for i := range words {
+		step(byte(strings.IndexByte(alphabet, words[i])))
+	}
+	for range 6 {
+		step(0)
+	}
+	check ^= 1
+	for i := 25; i >= 0; i -= 5 {
+		words += string(alphabet[(check>>i)&31])
+	}
+	return age.ParseX25519Identity(strings.ToUpper(hrp + "1" + words))
+}
+
+func EncryptS4Content(plain []byte) (ciphertext, key []byte, err error) {
+	key = make([]byte, 32)
+	if _, err = rand.Read(key); err != nil {
+		return nil, nil, err
+	}
+	id, err := s4Identity(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out bytes.Buffer
+	w, err := age.Encrypt(&out, id.Recipient())
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = w.Write(plain); err != nil {
+		return nil, nil, err
+	}
+	if err = w.Close(); err != nil {
+		return nil, nil, err
+	}
+	return out.Bytes(), key, nil
+}
+
+func DecryptS4Content(ciphertext, key []byte) ([]byte, error) {
+	id, err := s4Identity(key)
+	if err != nil {
+		return nil, err
+	}
+	r, err := age.Decrypt(bytes.NewReader(ciphertext), id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func s4Zero(level int) (z [32]byte) {
+	for range level {
+		z = sha256.Sum256(append(z[:], z[:]...))
+	}
+	return z
 }

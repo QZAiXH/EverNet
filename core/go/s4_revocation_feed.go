@@ -61,7 +61,10 @@ func (feed *ProductionS4RevocationFeed) Snapshot(ctx context.Context, contentID 
 	if err := v1.ReadS4Page(response.Body, &output); err != nil {
 		return S4RevocationSnapshot{}, &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode, cause: err}
 	}
-	responseSnapshot := output.GetSnapshot()
+	return s4Snapshot(contentID, output.GetSnapshot())
+}
+
+func s4Snapshot(contentID string, responseSnapshot *v1.S4ContentRevocationSnapshot) (S4RevocationSnapshot, error) {
 	if responseSnapshot == nil {
 		return S4RevocationSnapshot{}, errInvalidRevocationBatch
 	}

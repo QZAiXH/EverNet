@@ -52,15 +52,11 @@ func signScenarioPermit(t *testing.T, key ed25519.PrivateKey, claims v1.S4FilePe
 
 func s4ScenarioHandshake(t *testing.T, contentID string) []byte {
 	t.Helper()
-	handshake := make([]byte, 68)
-	handshake[0] = 19
-	copy(handshake[1:20], "BitTorrent protocol")
 	raw := make([]byte, 32)
 	if _, err := hexDecode(raw, contentID); err != nil {
 		t.Fatal(err)
 	}
-	copy(handshake[28:48], raw[:20])
-	return handshake
+	return raw
 }
 
 func hexDecode(dst []byte, value string) ([]byte, error) {
@@ -90,7 +86,7 @@ func TestS4GateTransportAndRevocationScenario(t *testing.T) {
 	}
 	now := time.Now().Truncate(time.Second)
 	claims := v1.S4FilePermitClaims{
-		PermitID: "permit-s4-0", MXID: "@visitor:example.test", DeviceID: "device-s4-0",
+		VisitorDeviceRef: "device-ref-s4-0", GrantID: "grant-s4-0", PermitID: "permit-s4-0", MXID: "@visitor:example.test", DeviceID: "device-s4-0",
 		DevicePub: base64.RawURLEncoding.EncodeToString(visitorPub), ResourceRef: "priv:s4-0",
 		ContentID: object.ContentID, SourceID: "source-s4-0", Issuer: "https://control.example.test",
 		Aud: "file:priv:s4-0", Exp: now.Add(time.Minute).Unix(), HardExp: now.Add(time.Hour).Unix(), StateVersion: "0",
@@ -111,15 +107,12 @@ func TestS4GateTransportAndRevocationScenario(t *testing.T) {
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder-s4-0", object.ContentID, claims.ResourceRef, [32]byte(nonce), token))
 	closer := new(s4ScenarioCloser)
 	flow, replay, err := gate.AdmitFile(t.Context(), closer, token, pop, nonce, s4ScenarioHandshake(t, object.ContentID), "grant-s4-0", "device-ref-s4-0")
-	if err != nil || flow == nil || len(replay) != 68 {
+	if err != nil || flow == nil || len(replay) != 32 {
 		t.Fatalf("valid encrypted transport was not admitted: %v", err)
 	}
 	if err := syncer.ApplyBatch(core.S4RevocationBatch{Events: []core.S4RevocationEvent{{Cursor: 1, ContentID: object.ContentID, VisitorDeviceRef: "device-ref-s4-0"}}, ScannedThrough: 1, Head: 1}); err != nil {
 		t.Fatal(err)
 	}
-	// The production feed applies the event and the gate coordinator performs
-	// the connection cut as one revocation action.
-	syncer.Disconnect(nil)
 	if !closer.isClosed() {
 		t.Fatal("device revocation did not disconnect the active transport")
 	}

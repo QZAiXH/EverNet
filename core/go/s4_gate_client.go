@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -20,8 +22,8 @@ const s4OverlayGateDomain = "evernet.s4.easytier-file-gate.v1\n"
 type S4FilePopSigner func(seederNonce [32]byte) ([]byte, error)
 
 // DialS4FileGateDirect authenticates a direct File Gate and returns the
-// connection after the permit proof and raw BT handshake have been accepted.
-func DialS4FileGateDirect(ctx context.Context, address, spkiPin, permit string, signFilePop S4FilePopSigner, handshake []byte) (net.Conn, error) {
+// connection after the permit proof and ENF1 request have been accepted.
+func DialS4FileGateDirect(ctx context.Context, address, spkiPin, permit string, signFilePop S4FilePopSigner, rawID []byte, sharing bool) (*S4Peer, error) {
 	cfg, err := S4PinnedTLSConfig(spkiPin)
 	if err != nil {
 		return nil, err
@@ -31,22 +33,25 @@ func DialS4FileGateDirect(ctx context.Context, address, spkiPin, permit string, 
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(gateHandshakeTimeout))
 	var seederNonce [32]byte
 	if _, err := io.ReadFull(conn, seederNonce[:]); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	if err := completeS4GateHandshake(conn, permit, signFilePop, seederNonce, handshake); err != nil {
+	peer, err := completeS4GateHandshake(conn, permit, signFilePop, seederNonce, rawID, sharing)
+	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	return peer, nil
 }
 
 // DialS4FileGateOverlay authenticates an EasyTier File Gate using its
 // per-connection nonce and domain-separated HMAC proof.
-func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, seederRef, permit string, signFilePop S4FilePopSigner, handshake []byte) (net.Conn, error) {
+func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, seederRef, permit string, signFilePop S4FilePopSigner, rawID []byte, sharing bool) (*S4Peer, error) {
 	if len(gateKey) == 0 || seederRef == "" {
 		return nil, errors.New("invalid S4 overlay credentials")
 	}
@@ -54,6 +59,8 @@ func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, 
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(gateHandshakeTimeout))
 	var seederNonce [32]byte
 	if _, err = io.ReadFull(conn, seederNonce[:]); err != nil {
@@ -83,44 +90,63 @@ func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, 
 		_ = conn.Close()
 		return nil, errors.New("S4 overlay proof mismatch")
 	}
-	if err := completeS4GateHandshake(conn, permit, signFilePop, seederNonce, handshake); err != nil {
+	peer, err := completeS4GateHandshake(conn, permit, signFilePop, seederNonce, rawID, sharing)
+	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	return peer, nil
 }
 
-func completeS4GateHandshake(conn net.Conn, permit string, signFilePop S4FilePopSigner, seederNonce [32]byte, handshake []byte) error {
-	if strings.TrimSpace(permit) == "" || signFilePop == nil || len(handshake) != 68 {
-		return errors.New("invalid S4 gate handshake")
+type S4Peer struct {
+	net.Conn
+	Size    uint64
+	Partial bool
+	Sharing bool
+}
+
+func completeS4GateHandshake(conn net.Conn, permit string, signFilePop S4FilePopSigner, seederNonce [32]byte, rawID []byte, sharing bool) (*S4Peer, error) {
+	if strings.TrimSpace(permit) == "" || signFilePop == nil || len(rawID) != 32 {
+		return nil, errors.New("invalid S4 gate handshake")
 	}
 	if len(permit) > maxPermitBytes {
-		return errors.New("S4 permit too large")
+		return nil, errors.New("S4 permit too large")
 	}
 	filePop, err := signFilePop(seederNonce)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(filePop) != 64 {
-		return errors.New("invalid S4 file_pop")
+		return nil, errors.New("invalid S4 file_pop")
 	}
-	var size [2]byte
-	size[0] = byte(len(permit) >> 8)
-	size[1] = byte(len(permit))
-	if _, err := conn.Write(size[:]); err != nil {
-		return err
+	frame := []byte("ENF1\x00")
+	if sharing {
+		frame[4] = 1
 	}
-	if _, err := io.WriteString(conn, permit); err != nil {
-		return err
+	frame = binary.BigEndian.AppendUint16(frame, uint16(len(permit)))
+	frame = append(frame, permit...)
+	frame = append(frame, filePop...)
+	if _, err = conn.Write(append(frame, rawID...)); err != nil {
+		return nil, err
 	}
-	if _, err := conn.Write(filePop); err != nil {
-		return err
+	var hdr [14]byte
+	if _, err = io.ReadFull(conn, hdr[:1]); err != nil {
+		return nil, err
 	}
-	_, err = conn.Write(handshake)
-	if err == nil {
-		_ = conn.SetDeadline(time.Time{})
+	if hdr[0] != 0 {
+		return nil, fmt.Errorf("ENF1 status %d", hdr[0])
 	}
-	return err
+	if _, err = io.ReadFull(conn, hdr[1:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint64(hdr[2:])
+	if hdr[1] > 1 || size == 0 || size > uint64(^uint32(0))*s4MerkleBlockSize || binary.BigEndian.Uint32(hdr[10:]) != s4MerkleBlockSize {
+		return nil, errors.New("invalid ENF1 metadata")
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	return &S4Peer{conn, size, hdr[1] == 1, sharing}, nil
 }
 
 // randReader adapts crypto/rand without exposing a mutable package variable.

@@ -35,12 +35,12 @@ func (client *S2Client) RegisterFileContent(ctx context.Context, content *v1.S4F
 	return result, client.signed(ctx, http.MethodPost, s4FileContentsPath, &v1.RegisterFileContentRequest{Content: content}, result)
 }
 
-func (client *S2Client) CreateSeederChallenge(ctx context.Context, contentID string) (*v1.CreateSeederChallengeResponse, error) {
+func (client *S2Client) CreateSeederChallenge(ctx context.Context, contentID string, claimedBlockIndex *uint64) (*v1.CreateSeederChallengeResponse, error) {
 	result := new(v1.CreateSeederChallengeResponse)
 	if len(contentID) != 64 {
 		return result, errInvalidS3Input
 	}
-	return result, client.signed(ctx, http.MethodPost, "/v1/s4/seederChallenges", &v1.CreateSeederChallengeRequest{ContentId: contentID}, result)
+	return result, client.signed(ctx, http.MethodPost, "/v1/s4/seederChallenges", &v1.CreateSeederChallengeRequest{ContentId: contentID, ClaimedBlockIndex: claimedBlockIndex}, result)
 }
 
 func (client *S2Client) RegisterSeeder(ctx context.Context, request *v1.RegisterSeederRequest) (*v1.RegisterSeederResponse, error) {

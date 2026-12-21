@@ -75,11 +75,7 @@ func TestS4RejectsBEP52InfohashHijack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handshake := make([]byte, 68)
-	handshake[0] = 19
-	copy(handshake[1:20], "BitTorrent protocol")
-	copy(handshake[28:48], objectB.Infohash20[:])
-	if err := core.ValidateS4BTHandshake(handshake, objectA.ContentID); err == nil {
+	if err := core.ValidateS4ContentID(s4ScenarioHandshake(t, objectB.ContentID), objectA.ContentID); err == nil {
 		t.Fatal("content B infohash was accepted for content A")
 	}
 }

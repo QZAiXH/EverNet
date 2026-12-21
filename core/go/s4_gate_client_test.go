@@ -35,7 +35,7 @@ func TestDialS4FileGateDirectSignsFilePopWithSeederNonce(t *testing.T) {
 
 	seederNonce := [32]byte{1, 2, 3, 4}
 	permit := "compact-permit"
-	handshake := bytes.Repeat([]byte{0x68}, 68)
+	handshake := bytes.Repeat([]byte{0x68}, 32)
 	pop := bytes.Repeat([]byte{0x70}, 64)
 	proof := make(chan s4DirectGateFrame, 1)
 	go func() {
@@ -57,6 +57,11 @@ func TestDialS4FileGateDirectSignsFilePopWithSeederNonce(t *testing.T) {
 			fail(err)
 			return
 		}
+		var prefix [5]byte
+		if _, err := io.ReadFull(conn, prefix[:]); err != nil || string(prefix[:]) != "ENF1\x00" {
+			t.Error("missing ENF1")
+			return
+		}
 		var length [2]byte
 		if _, err := io.ReadFull(conn, length[:]); err != nil {
 			fail(err)
@@ -68,14 +73,15 @@ func TestDialS4FileGateDirectSignsFilePopWithSeederNonce(t *testing.T) {
 			return
 		}
 		popBytes := make([]byte, 64)
-		btHandshake := make([]byte, 68)
+		rawID := make([]byte, 32)
 		_, popErr := io.ReadFull(conn, popBytes)
-		_, handshakeErr := io.ReadFull(conn, btHandshake)
+		_, handshakeErr := io.ReadFull(conn, rawID)
+		conn.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 64, 0})
 		if popErr != nil {
 			fail(popErr)
 			return
 		}
-		proof <- s4DirectGateFrame{permit: string(permitBytes), pop: popBytes, handshake: btHandshake, err: handshakeErr}
+		proof <- s4DirectGateFrame{permit: string(permitBytes), pop: popBytes, handshake: rawID, err: handshakeErr}
 	}()
 
 	conn, err := DialS4FileGateDirect(context.Background(), listener.Addr().String(), spkiPin, permit,
@@ -84,7 +90,7 @@ func TestDialS4FileGateDirectSignsFilePopWithSeederNonce(t *testing.T) {
 				t.Fatalf("file_pop signer received nonce %x, want %x", got, seederNonce)
 			}
 			return pop, nil
-		}, handshake)
+		}, handshake, false)
 	if err != nil {
 		t.Fatal(err)
 	}
