@@ -68,7 +68,9 @@ function CapsulePopover({ kind, title, description, icon, children, blocked }: {
       onToggle={native ? (event) => {
         const shown = event.currentTarget.matches(':popover-open')
         setOpen(shown)
-        if (shown) dismiss.current?.focus({ preventScroll: true })
+        if (shown && !event.currentTarget.contains(document.activeElement)) {
+          dismiss.current?.focus({ preventScroll: true })
+        }
       } : undefined}>
       <header className="capsule-popover-heading">
         <h2 id={`${id}-title`}>{title}</h2>
