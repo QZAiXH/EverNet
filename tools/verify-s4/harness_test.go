@@ -152,3 +152,12 @@ func TestS4DockerProbeReturnsConcreteFailure(t *testing.T) {
 		t.Logf("Docker preflight evidence: %v", err)
 	}
 }
+
+func TestS4LiveInputsRequireAllExplicitArtifacts(t *testing.T) {
+	if err := validateLiveInputs("", "", "", ""); err == nil || !strings.Contains(err.Error(), "-verify-s4-server") {
+		t.Fatalf("missing server input was accepted: %v", err)
+	}
+	if err := validateLiveInputs(t.TempDir(), "", "", "sha256:"+strings.Repeat("a", 64)); err == nil || !strings.Contains(err.Error(), "-verify-s4-entry") {
+		t.Fatalf("missing matrix-entry input was accepted: %v", err)
+	}
+}

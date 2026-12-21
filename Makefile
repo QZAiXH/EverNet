@@ -110,8 +110,15 @@ verify-s1-desktop:
 
 .PHONY: verify-s4
 verify-s4:
-	@GOWORK=off go test ./tools/verify-s4 -run TestS4Live -count=1 -args \
+	@test -n "$(VERIFY_S4_SERVER)" || { printf '%s\n' 'VERIFY_S4_SERVER is required' >&2; exit 2; }
+	@test -n "$(VERIFY_S4_IMAGE)" || { printf '%s\n' 'VERIFY_S4_IMAGE is required' >&2; exit 2; }
+	@test -n "$(VERIFY_S4_ENTRY)" || { printf '%s\n' 'VERIFY_S4_ENTRY is required' >&2; exit 2; }
+	@test -n "$(VERIFY_S4_HELPER)" || { printf '%s\n' 'VERIFY_S4_HELPER is required' >&2; exit 2; }
+	@test -n "$(VERIFY_S4_EASYTIER)" || { printf '%s\n' 'VERIFY_S4_EASYTIER is required' >&2; exit 2; }
+	@GOWORK=off go test -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 -run '^TestS4Live$$' -args \
 		-verify-s4 \
 		-verify-s4-server "$(VERIFY_S4_SERVER)" \
 		-verify-s4-image "$(VERIFY_S4_IMAGE)" \
+		-verify-s4-entry "$(VERIFY_S4_ENTRY)" \
+		-verify-s4-helper "$(VERIFY_S4_HELPER)" \
 		-verify-s4-easytier "$(VERIFY_S4_EASYTIER)"

@@ -99,6 +99,38 @@ func validateEasyTierBundle(dir string) error {
 			return err
 		}
 	}
+	manifest, err := os.ReadFile(filepath.Join(dir, "evernet-easytier.json"))
+	if err != nil {
+		return fmt.Errorf("read EasyTier manifest: %w", err)
+	}
+	if !bytes.Contains(manifest, []byte(`"version":"v2.7.1"`)) {
+		return fmt.Errorf("EasyTier manifest is not the patched v2.7.1 bundle")
+	}
+	return nil
+}
+
+func validateLiveInputs(server, entry, helper, image string) error {
+	if server == "" {
+		return errors.New("-verify-s4-server is required")
+	}
+	if entry == "" {
+		return errors.New("-verify-s4-entry is required for the black-box matrix-entry path")
+	}
+	if helper == "" {
+		return errors.New("-verify-s4-helper is required for the real SQLCipher Helper path")
+	}
+	if image == "" || !regexp.MustCompile(`^(?:[A-Za-z0-9_./:-]+@)?sha256:[a-f0-9]{64}$`).MatchString(image) {
+		return fmt.Errorf("-verify-s4-image must be an immutable sha256 image ID or digest, got %q", image)
+	}
+	if err := requireExecutable(entry, "matrix-entry"); err != nil {
+		return err
+	}
+	if err := requireExecutable(helper, "evernet-matrix-helper"); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(server, "deploy", "docker-compose.yml")); err != nil {
+		return fmt.Errorf("EverNet-server deployment missing: %w", err)
+	}
 	return nil
 }
 

@@ -18,6 +18,8 @@ var (
 	verifyS4Enabled  = flag.Bool("verify-s4", false, "run the real S4-0 cross-repository suite")
 	verifyS4Server   = flag.String("verify-s4-server", "", "EverNet-server checkout containing deploy/docker-compose.yml")
 	verifyS4Image    = flag.String("verify-s4-image", "", "immutable EverNet-server image ID or digest")
+	verifyS4Entry    = flag.String("verify-s4-entry", "", "black-box matrix-entry executable for the Synapse container architecture")
+	verifyS4Helper   = flag.String("verify-s4-helper", "", "precompiled evernet-matrix-helper executable")
 	verifyS4EasyTier = flag.String("verify-s4-easytier", "", "patched EasyTier no-TUN bundle")
 )
 
@@ -36,12 +38,12 @@ func TestS4Live(t *testing.T) {
 	if _, err := requireLocalDocker(ctx); err != nil {
 		t.Fatal("real S4-0 preflight: " + err.Error())
 	}
+	if err := validateLiveInputs(*verifyS4Server, *verifyS4Entry, *verifyS4Helper, *verifyS4Image); err != nil {
+		t.Fatal("real S4-0 preflight: " + err.Error())
+	}
 	serverDir, err := filepath.Abs(*verifyS4Server)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if *verifyS4Server == "" {
-		t.Fatal("-verify-s4-server is required because the E2E suite must use the feature server checkout")
 	}
 	composeFile := filepath.Join(serverDir, "deploy", "docker-compose.yml")
 	if _, err := os.Stat(composeFile); err != nil {
@@ -54,7 +56,11 @@ func TestS4Live(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stack, err := newLiveStack(serverDir, seed)
+	entry, err := filepath.Abs(*verifyS4Entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack, err := newLiveStack(serverDir, entry, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,20 +80,21 @@ func TestS4Live(t *testing.T) {
 	if err := stack.assertPostgres19(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, stage := range requiredStages {
-		t.Logf("S4-0 stage=%s requires real client/server assertion", stage)
+	if err := stack.assertControlPlane(ctx); err != nil {
+		t.Fatal(err)
 	}
-	// The live stack is intentionally a hard gate. It must never report a partial
-	// Compose smoke test as a green S4 E2E result. Client actors and real S4
-	// permit/signature flows are added here as each production seam is exposed.
-	t.Fatal("S4-0 live actors are unavailable in this checkout: refusing to report a partial stack smoke test as E2E green")
+	// The network actor currently cannot complete the production handshake. The
+	// client branch sends file_pop before reading ServeDirect's server nonce.
+	// Keep this as an explicit blocker instead of turning a Compose smoke test
+	// into a false green E2E result.
+	t.Fatal("S4-0 live blocker: 04b DialS4FileGateDirect does not read ServeDirect's 32-byte file_pop nonce, so a real file_pop cannot be signed before the gate proof")
 }
 
-func newLiveStack(serverDir string, seed []byte) (*liveStack, error) {
+func newLiveStack(serverDir, entry string, seed []byte) (*liveStack, error) {
 	digest := sha256.Sum256(seed)
 	project := "evernet-s4-" + hex.EncodeToString(digest[:6])
 	env := usePermitSeed(os.Environ(), seed)
-	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+hex.EncodeToString(seed), "SYNAPSE_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008")
+	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+hex.EncodeToString(seed), "SYNAPSE_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_DB_PASSWORD="+hex.EncodeToString(seed), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008", "EVERNET_MATRIX_ENTRY_BINARY="+entry, "SYNAPSE_REGISTRATION_MODE=open", "EVERNET_DEFAULT_HOMESERVER_URL=")
 	return &liveStack{project: project, dir: serverDir, env: env}, nil
 }
 
@@ -102,10 +109,19 @@ func (s *liveStack) up(ctx context.Context, composeFile, image string) error {
 	if image != "" && !strings.HasPrefix(image, "sha256:") {
 		return fmt.Errorf("-verify-s4-image must be an immutable sha256 digest, got %q", image)
 	}
-	args := []string{"up", "-d", "--wait", "--wait-timeout", "180", "postgres", "synapse"}
+	args := []string{"-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml"), "up", "-d", "--pull", "never", "--wait", "--wait-timeout", "180", "postgres", "synapse", "control-plane"}
+	s.env = append(s.env, "EVERNET_CONTROL_PLANE_IMAGE="+image)
 	out, err := s.compose(ctx, args...)
 	if err != nil {
 		return fmt.Errorf("start isolated PostgreSQL/Synapse stack: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (s *liveStack) assertControlPlane(ctx context.Context) error {
+	out, err := s.compose(ctx, "exec", "-T", "control-plane", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/health")
+	if err != nil {
+		return fmt.Errorf("control-plane health check failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
