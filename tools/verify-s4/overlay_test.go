@@ -223,7 +223,7 @@ func (f *fixture) transfer(t *testing.T) {
 	eventually(t, ctx, 20*time.Second, "private relay route", func() error {
 		st := node.Status(ctx)
 		if !st.Ready || !st.RelayConnected || st.Relay != r.address {
-			return errors.New("relay unavailable")
+			return fmt.Errorf("relay unavailable ready=%t running=%t err=%s", st.Ready, st.Running, st.Error)
 		}
 		cmd := exec.CommandContext(ctx, filepath.Join(bundle, "easytier-cli"), "--rpc-portal-unix", "relay.sock", "-o", "json", "route", "list")
 		cmd.Dir, cmd.Env = r.dir, relayEnv()

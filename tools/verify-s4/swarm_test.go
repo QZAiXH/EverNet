@@ -175,7 +175,11 @@ func (f *fixture) revoke(t *testing.T) {
 			}
 			_, err = c.discover(t.Context())
 			var failure *core.HTTPError
-			if !errors.As(err, &failure) || (failure.StatusCode != 401 && failure.StatusCode != 403) {
+			want := v1.ErrorReasonDeviceRevoked("")
+			if rotation {
+				want = v1.ErrorReasonAccountKeyFrozen("")
+			}
+			if !errors.As(err, &failure) || failure.StatusCode != int(want.Code) || failure.Reason != want.Reason {
 				t.Fatalf("expected revoked discovery rejection: %v", err)
 			}
 		})

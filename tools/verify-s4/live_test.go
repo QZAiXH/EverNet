@@ -35,9 +35,10 @@ var (
 )
 
 type liveStack struct {
-	project string
-	dir     string
-	env     []string
+	override string
+	project  string
+	dir      string
+	env      []string
 }
 
 func TestS4Live(t *testing.T) {
@@ -75,6 +76,17 @@ func TestS4Live(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each scenario registers fresh accounts through the same loopback IP.
+	dir := t.TempDir()
+	config, err := os.ReadFile(filepath.Join(serverDir, "deploy/synapse/homeserver.yaml"))
+	require(t, "read Synapse config", err)
+	path := filepath.Join(dir, "homeserver.yaml")
+	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\n")...)
+	require(t, "write isolated Synapse config", os.WriteFile(path, config, 0644))
+	stack.override = filepath.Join(dir, "compose.json")
+	override, err := json.Marshal(map[string]any{"services": map[string]any{"synapse": map[string]any{"volumes": []string{path + ":/etc/evernet/synapse/homeserver.yaml:ro"}}}})
+	require(t, "encode override", err)
+	require(t, "write override", os.WriteFile(stack.override, override, 0600))
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cleanupCancel()
@@ -105,6 +117,10 @@ func TestS4Live(t *testing.T) {
 	offline := startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
 	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: vaultRoot(t), offline: offline}
 	f.samples = [][]byte{[]byte(os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password)}
+	t.Run("direct_and_overlay_transfer", f.transfer)
+	t.Run("partial_seeding_swarm", f.swarm)
+	t.Run("revoke_device_and_silent_root_rotation", f.revoke)
+	t.Run("fail_closed_30s", f.failClosed)
 	t.Run("content_hijack_and_seeder_proof_rejected", f.invalid)
 }
 
@@ -244,7 +260,7 @@ func newLiveStack(serverDir, entry string, seed []byte) (*liveStack, error) {
 }
 
 func (s *liveStack) compose(ctx context.Context, args ...string) ([]byte, error) {
-	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml"), "-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml")}
+	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml"), "-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml"), "-f", s.override}
 	cmd := exec.CommandContext(ctx, "docker", append(base, args...)...)
 	cmd.Dir, cmd.Env = s.dir, s.env
 	return cmd.CombinedOutput()
