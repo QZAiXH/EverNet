@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,26 +60,67 @@ func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, 
 	if err != nil {
 		return nil, err
 	}
+	return handshakeS4OverlayConn(ctx, conn, nil, gateKey, seederRef, permit, signFilePop, rawID, sharing)
+}
+
+// DialS4FileGateViaEasyTier opens a route-checked forward for the lifetime of the peer.
+func DialS4FileGateViaEasyTier(ctx context.Context, tier *EasyTier, overlayAddr, seederRef, permit string, signFilePop S4FilePopSigner, rawID []byte, sharing bool) (*S4Peer, error) {
+	if tier == nil || seederRef == "" {
+		return nil, errors.New("invalid S4 overlay tier or seeder")
+	}
+	destination, err := overlayAddress(overlayAddr)
+	if err != nil {
+		return nil, err
+	}
+	bind, release, err := tier.forwardGate(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := tier.dialGate(ctx, destination, bind)
+	if err != nil {
+		return nil, errors.Join(err, release())
+	}
+	return handshakeS4OverlayConn(ctx, conn, release, tier.gateKey(), seederRef, permit, signFilePop, rawID, sharing)
+}
+
+type s4ForwardConn struct {
+	net.Conn
+	closeOnce func() error
+}
+
+func (c *s4ForwardConn) Close() error { return c.closeOnce() }
+
+func handshakeS4OverlayConn(ctx context.Context, conn net.Conn, release func() error, gateKey []byte, seederRef, permit string, signFilePop S4FilePopSigner, rawID []byte, sharing bool) (peer *S4Peer, err error) {
+	if release != nil {
+		raw := conn
+		conn = &s4ForwardConn{Conn: raw, closeOnce: sync.OnceValue(func() error {
+			return errors.Join(raw.Close(), release())
+		})}
+	}
+	defer func() {
+		if err != nil {
+			// The original overlay API returns the handshake error unchanged.
+			if closeErr := conn.Close(); release != nil && closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(gateHandshakeTimeout))
 	var seederNonce [32]byte
-	if _, err = io.ReadFull(conn, seederNonce[:]); err != nil {
-		_ = conn.Close()
+	if _, err := io.ReadFull(conn, seederNonce[:]); err != nil {
 		return nil, err
 	}
 	var visitorNonce [32]byte
-	if _, err = io.ReadFull(randReader{}, visitorNonce[:]); err != nil {
-		_ = conn.Close()
+	if _, err := io.ReadFull(randReader{}, visitorNonce[:]); err != nil {
 		return nil, err
 	}
-	if _, err = conn.Write(visitorNonce[:]); err != nil {
-		_ = conn.Close()
+	if _, err := conn.Write(visitorNonce[:]); err != nil {
 		return nil, err
 	}
 	got := make([]byte, sha256.Size)
-	if _, err = io.ReadFull(conn, got); err != nil {
-		_ = conn.Close()
+	if _, err := io.ReadFull(conn, got); err != nil {
 		return nil, err
 	}
 	mac := hmac.New(sha256.New, gateKey)
@@ -87,15 +129,9 @@ func DialS4FileGateOverlay(ctx context.Context, address string, gateKey []byte, 
 	mac.Write(visitorNonce[:])
 	mac.Write([]byte(seederRef))
 	if !hmac.Equal(got, mac.Sum(nil)) {
-		_ = conn.Close()
 		return nil, errors.New("S4 overlay proof mismatch")
 	}
-	peer, err := completeS4GateHandshake(conn, permit, signFilePop, seederNonce, rawID, sharing)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return peer, nil
+	return completeS4GateHandshake(conn, permit, signFilePop, seederNonce, rawID, sharing)
 }
 
 type S4Peer struct {

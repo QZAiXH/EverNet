@@ -163,7 +163,7 @@ func (tier *EasyTier) configLocked() string {
 	fmt.Fprintf(&config, "\n[network_identity]\nnetwork_name = %s\nnetwork_secret = %s\n",
 		easyTierTOMLString(tier.config.NetworkName), easyTierTOMLString(tier.config.NetworkSecret))
 	fmt.Fprintf(&config, "\n[[peer]]\nuri = %s\n", easyTierTOMLString(tier.config.Relay))
-	config.WriteString("\n[flags]\nno_tun = true\nuse_smoltcp = true\ndisable_p2p = true\ndisable_udp_hole_punching = true\ndisable_tcp_hole_punching = true\ndisable_upnp = true\nenable_ipv6 = false\naccept_dns = false\nprivate_mode = true\nenable_encryption = true\nencryption_algorithm = \"aes-gcm\"\n")
+	config.WriteString("\n[flags]\nno_tun = true\nbind_device = false\nuse_smoltcp = true\ndisable_p2p = true\ndisable_udp_hole_punching = true\ndisable_tcp_hole_punching = true\ndisable_upnp = true\nenable_ipv6 = false\naccept_dns = false\nprivate_mode = true\nenable_encryption = true\nencryption_algorithm = \"aes-gcm\"\n")
 	for bind, dest := range tier.forwards {
 		fmt.Fprintf(&config, "\n[[port_forward]]\nproto = \"tcp\"\nbind_addr = %q\ndst_addr = %q\n", bind, dest.String())
 	}
