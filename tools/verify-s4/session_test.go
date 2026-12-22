@@ -76,7 +76,17 @@ func (f *fixture) registerHelper(t *testing.T, profile string) *core.Helper {
 	password := randomHex(24)
 	f.samples = append(f.samples, []byte(password))
 	registerSession(t, h, f.matrix.base, password)
+	f.scanLiveHelper(t, h, "after registration")
 	return h
+}
+
+func (f *fixture) scanLiveHelper(t *testing.T, h *core.Helper, phase string) {
+	t.Helper()
+	require(t, phase, scanPlaintext(f.root, f.samples))
+	// A successful RPC after the walk proves the Helper survived the scan.
+	_, err := h.Capabilities(t.Context())
+	require(t, "live Helper after scan", err)
+	t.Logf("full fixture scan %s: Helper live", phase)
 }
 
 func registerSession(t *testing.T, h *core.Helper, matrix, password string) identity {
@@ -106,5 +116,23 @@ func TestS4HelperStoragePreflight(t *testing.T) {
 	}
 	if session != nil {
 		t.Fatal("unexpected pre-existing Helper session")
+	}
+}
+
+func TestVaultSamplesDetectBothForms(t *testing.T) {
+	raw := make([]byte, 32)
+	rand.Read(raw)
+	key := hex.EncodeToString(raw)
+	samples := vaultSamples(t, key)
+	root := t.TempDir()
+	path := filepath.Join(root, "synthetic.db-wal")
+	for name, data := range map[string][]byte{"hex": []byte(key), "raw": raw} {
+		t.Run(name, func(t *testing.T) {
+			require(t, "write synthetic WAL", os.WriteFile(path, data, 0600))
+			require(t, "control scan", scanPlaintext(root, nil))
+			if scanPlaintext(root, samples) == nil {
+				t.Fatal("missed synthetic vault sample")
+			}
+		})
 	}
 }

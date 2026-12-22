@@ -10,6 +10,7 @@ import (
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,15 +101,19 @@ func serveDirect(t *testing.T, g *core.S4FileGate) (addr, pin string) {
 	return l.Addr().String(), pin
 }
 
-func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) {
+func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) func() {
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- s.Run(t.Context()) }()
-	t.Cleanup(func() {
+	go func() { done <- s.Run(ctx) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
 		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 			t.Error(err)
 		}
 		require(t, "stop sync", s.Close())
 	})
+	t.Cleanup(stop)
+	return stop
 }
 func (f *fileCase) listen(t *testing.T, d *participant, b core.S4BlockStore, index *uint64) *endpoint {
 	feed := core.NewS4RevocationFeed(d.S2Client, d.ref)

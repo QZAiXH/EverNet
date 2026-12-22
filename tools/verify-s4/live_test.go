@@ -122,7 +122,7 @@ func TestS4Live(t *testing.T) {
 	}
 	offline := startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
 	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline}
-	f.samples = [][]byte{[]byte(os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password)}
+	f.samples = append(vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password))
 	t.Run("direct_and_overlay_transfer", f.transfer)
 	t.Run("partial_seeding_swarm", f.swarm)
 	t.Run("revoke_device_and_silent_root_rotation", f.revoke)
@@ -308,4 +308,13 @@ func (s *liveStack) down(ctx context.Context) error {
 		return fmt.Errorf("docker compose down: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func vaultSamples(t *testing.T, key string) [][]byte {
+	t.Helper()
+	raw, err := hex.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		t.Fatal("invalid fixture vault sample")
+	}
+	return [][]byte{[]byte(key), raw}
 }

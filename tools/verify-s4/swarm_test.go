@@ -44,7 +44,7 @@ func (x *fileCase) pausedSource(t *testing.T) (*endpoint, func()) {
 	return x.listen(t, x.owner, seed, nil), release
 }
 
-func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release func()) (*endpoint, func()) {
+func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release func()) (*endpoint, func(), func()) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	b := x.permit(t, x.account(t, 1)[0])
 	src := a.source(b, x.ContentID)
@@ -52,11 +52,18 @@ func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release f
 	blocks := x.cache(t)
 	h := x.registerHelper(t, "swarm"+randomHex(5))
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: core.NewS4RevocationFeed(b.S2Client, b.ref), Store: core.NewHelperS4RevocationStore(h)})
-	runFeed(t, s)
+	stopFeed := runFeed(t, s)
 	relay := x.serve(t, b.participant, blocks, s)
 	opt := core.S4DownloadOptions{SharingEnabled: true, Seeding: &core.S4Seeding{Client: b.S2Client, Endpoints: relay.S4SeederEndpoints, Sync: s, Self: b.claims}}
 	done := x.startDownload(ctx, blocks, src, opt)
-	t.Cleanup(func() { release(); cancel(); <-done })
+	stopDownload := func() { release(); cancel(); <-done }
+	t.Cleanup(stopDownload)
+	scanBeforeExit := func() {
+		// Quiesce both writers while the Helper still owns its WAL.
+		stopDownload()
+		stopFeed()
+		x.scanLiveHelper(t, h, "before swarm Helper exit")
+	}
 	waitFirstBlock(t, ctx, "first block registered", done, func() bool {
 		return blocks.Has(x.ContentID)
 	})
@@ -91,13 +98,13 @@ func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release f
 		if id == "" || check(false) != id {
 			t.Fatal("lease replaced on upgrade")
 		}
-	}
+	}, scanBeforeExit
 }
 func (f *fixture) swarm(t *testing.T) {
 	x := f.file(t)
 	c := x.permit(t, f.account(t, 1)[0])
 	a, release := x.pausedSource(t)
-	b, finish := x.partial(t, c, a, release)
+	b, finish, scanBeforeExit := x.partial(t, c, a, release)
 	src := b.source(c, x.ContentID)
 	src.Partial = true
 	blocks := x.cache(t)
@@ -117,6 +124,7 @@ func (f *fixture) swarm(t *testing.T) {
 	}
 	finish()
 	require(t, "C download from B", <-done)
+	scanBeforeExit()
 }
 func (x *fileCase) active(t *testing.T, src core.S4Source, partial bool) *core.S4Peer {
 	p := connect(t, src)
@@ -174,7 +182,7 @@ func (f *fixture) revoke(t *testing.T) {
 			a, release := x.pausedSource(t)
 			sa := a.source(c, x.ContentID)
 			pa := x.active(t, sa, false)
-			b, _ := x.partial(t, c, a, release)
+			b, _, scanBeforeExit := x.partial(t, c, a, release)
 			sb := b.source(c, x.ContentID)
 			pb := x.active(t, sb, true)
 			if rotation {
@@ -207,6 +215,7 @@ func (f *fixture) revoke(t *testing.T) {
 			if !errors.As(err, &failure) || failure.StatusCode != int(want.Code) || failure.Reason != want.Reason {
 				t.Fatalf("expected revoked discovery rejection: %v", err)
 			}
+			scanBeforeExit()
 		})
 	}
 }

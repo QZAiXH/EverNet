@@ -230,10 +230,8 @@ func loopbackOnly(t *testing.T, phase, role string, pid int) {
 
 func (f *fixture) transfer(t *testing.T) {
 	x := f.file(t)
-	seed := pausedSeed{x.seed, make(chan struct{})}
-	release := sync.OnceFunc(func() { close(seed.resume) })
+	a, release := x.pausedSource(t)
 	defer release()
-	a := x.listen(t, x.owner, seed, nil)
 	b := x.permit(t, f.account(t, 1)[0])
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
