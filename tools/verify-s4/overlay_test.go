@@ -193,38 +193,71 @@ func checkSocket(kind, state, local, remote string) (connected bool, err error) 
 	return state == "01", nil
 }
 
-// Cross-check each sidecar's own sockets against Linux network tables.
-func loopbackOnly(t *testing.T, phase, role string, pid int) {
-	t.Helper()
-	label := "EasyTier phase=" + phase + " role=" + role
-	dir := fmt.Sprintf("/proc/%d/fd", pid)
-	entries, err := os.ReadDir(dir)
-	require(t, label+" sidecar descriptors", err)
-	sockets := map[string]bool{}
-	for _, e := range entries {
-		target, err := os.Readlink(filepath.Join(dir, e.Name()))
-		require(t, label+" read sidecar descriptor", err)
-		sockets[target] = true
-	}
+type socketTable struct {
+	kind, data string
+}
+
+type socketSnapshot struct {
+	descriptors map[string]bool
+	tables      []socketTable
+}
+
+func (s socketSnapshot) check() (int, error) {
 	active := 0
-	for _, kind := range []string{"tcp", "udp", "tcp6", "udp6"} {
-		data, err := os.ReadFile("/proc/net/" + kind)
-		require(t, label+" network table", err)
-		for _, line := range strings.Split(string(data), "\n") {
+	for _, table := range s.tables {
+		kind := table.kind
+		for _, line := range strings.Split(table.data, "\n") {
 			fields := strings.Fields(line)
-			if len(fields) < 10 || !sockets["socket:["+fields[9]+"]"] {
+			if len(fields) < 10 || !s.descriptors["socket:["+fields[9]+"]"] {
 				continue
 			}
 			connected, err := checkSocket(kind, fields[3], fields[1], fields[2])
-			require(t, label+" "+kind, err)
+			if err != nil {
+				return 0, fmt.Errorf("%s: %w", kind, err)
+			}
 			if connected {
 				active++
 			}
 		}
 	}
 	if active == 0 {
-		t.Fatal(label + ": no live EasyTier sockets")
+		return 0, errors.New("no live EasyTier sockets")
 	}
+	return active, nil
+}
+
+func collectSockets(root string, pid int) (socketSnapshot, error) {
+	dir := filepath.Join(root, strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return socketSnapshot{}, fmt.Errorf("sidecar descriptors: %w", err)
+	}
+	s := socketSnapshot{descriptors: make(map[string]bool)}
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return socketSnapshot{}, fmt.Errorf("read sidecar descriptor: %w", err)
+		}
+		s.descriptors[target] = true
+	}
+	for _, kind := range []string{"tcp", "udp", "tcp6", "udp6"} {
+		data, err := os.ReadFile(filepath.Join(root, "net", kind))
+		if err != nil {
+			return socketSnapshot{}, fmt.Errorf("%s network table: %w", kind, err)
+		}
+		s.tables = append(s.tables, socketTable{kind, string(data)})
+	}
+	return s, nil
+}
+
+// Cross-check each sidecar's own sockets against Linux network tables.
+func loopbackOnly(t *testing.T, phase, role string, pid int) {
+	t.Helper()
+	label := "EasyTier phase=" + phase + " role=" + role
+	snapshot, err := collectSockets("/proc", pid)
+	require(t, label, err)
+	active, err := snapshot.check()
+	require(t, label, err)
 	t.Logf("%s loopback-only active=%d", label, active)
 }
 
