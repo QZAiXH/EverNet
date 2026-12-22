@@ -325,6 +325,7 @@ func TestMakefileCargoTarget(t *testing.T) {
 		"go":                   "#!/bin/sh\nexit 0\n",
 		"cargo": `#!/bin/sh
 set -eu
+[ "$1" = test ]
 mkdir -p "$CARGO_TARGET_DIR"
 cd "$CARGO_TARGET_DIR"
 pwd > "$FIXTURE/target"
@@ -338,6 +339,7 @@ exit "$TEST_STATUS"
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FIXTURE", dir)
+	t.Setenv("MAKEFLAGS", "")
 	t.Setenv("CARGO_TARGET_DIR", "")
 	run := func(status string, args ...string) string {
 		t.Helper()
