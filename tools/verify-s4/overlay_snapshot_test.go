@@ -43,7 +43,7 @@ func TestOverlaySnapshotActivity(t *testing.T) {
 		problem string
 	}{
 		{"empty", nil, 0, "no live"},
-		{"listener only", []socketTable{{"tcp", listener}}, 0, "no live"},
+		{"listener only", []socketTable{{"tcp", listener}, {"udp6", ""}}, 0, "no live EasyTier sockets (inspected: [tcp udp6])"},
 		{"both families", []socketTable{{"tcp", listener + live4}, {"udp6", live6}}, 2, ""},
 		{"wildcard despite activity", []socketTable{{"tcp", live4}, {"udp", wildcard}}, 0, "udp: non-loopback local"},
 		{"external peer despite activity", []socketTable{{"tcp", live4 + external}}, 0, "tcp: invalid or non-loopback peer"},

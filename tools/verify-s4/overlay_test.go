@@ -221,7 +221,11 @@ func (s socketSnapshot) check() (int, error) {
 		}
 	}
 	if active == 0 {
-		return 0, errors.New("no live EasyTier sockets")
+		kinds := make([]string, len(s.tables))
+		for i, table := range s.tables {
+			kinds[i] = table.kind
+		}
+		return 0, fmt.Errorf("no live EasyTier sockets (inspected: %v)", kinds)
 	}
 	return active, nil
 }
