@@ -724,6 +724,19 @@ func loadKeysInto(dst map[s4RevocationKey]struct{}, value any) {
 	if dst == nil {
 		return
 	}
+	// HelperS4RevocationStore returns the canonical wire struct even when
+	// the underlying RPC decoded a JSON object.
+	if wire, ok := value.(s4RevocationSnapshotWire); ok {
+		for key := range snapshotKeys(S4RevocationSnapshot{
+			ActiveRevokedPermitIDs:  wire.ActiveRevokedPermitIDs,
+			ActiveRevokedSourceIDs:  wire.ActiveRevokedSourceIDs,
+			ActiveRevokedGrantIDs:   wire.ActiveRevokedGrantIDs,
+			ActiveRevokedDeviceRefs: wire.ActiveRevokedDeviceRefs,
+		}) {
+			dst[key] = struct{}{}
+		}
+		return
+	}
 	snapshot, ok := value.(map[string]any)
 	if !ok {
 		if typed, ok := value.(S4FileState); ok {

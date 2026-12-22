@@ -1,28 +1,56 @@
 # verify-s4
 
-`verify-s4` 是 S4-0 的真实跨仓验真编排底座。默认只运行本地、无外部副作用的契约测试。真实套件必须显式开启 `-verify-s4`，并要求 Docker 本地 Unix socket、EverNet-server checkout、PostgreSQL 19 Compose 服务、黑盒 Synapse 和 EasyTier no-TUN bundle。
+在 Linux / WSL2 上从 EverNet 工作树根目录运行。默认 `go test ./tools/verify-s4` 只检查本地契约。真栈需要本机 Docker Unix socket、Compose、EverNet-server checkout、PostgreSQL 19、黑盒 Synapse、matrix-entry、指定控制面镜像和 EasyTier v2.7.1 no-TUN bundle。三进程连接检查依赖 Linux 的 `/proc/net` 和 `/proc/<pid>/fd`。
+
+## 准备 Linux 测试 Helper
+
+仅在需要重建缓存时运行。单独的构建目录和文件名可避免覆盖生产 Helper。
 
 ```sh
-make verify-s4 \
-  VERIFY_S4_SERVER=/absolute/path/to/EverNet-server \
-  VERIFY_S4_IMAGE=sha256:... \
-  VERIFY_S4_ENTRY=/absolute/path/to/matrix-entry \
-  VERIFY_S4_HELPER=/absolute/path/to/evernet-matrix-helper \
-  VERIFY_S4_EASYTIER=/absolute/path/to/easytier-v2.7.1
+(
+  set -e
+  cd core/rust
+  export CARGO_TARGET_DIR="$HOME/.cache/evernet/s4-04/helper-target"
+  cargo build --release --locked -p evernet-matrix-helper --features verify-linux-vault
+  install -m 700 "$CARGO_TARGET_DIR/release/evernet-matrix-helper" \
+    "$HOME/.cache/evernet/s4-04/evernet-matrix-helper-verify-linux-vault"
+)
 ```
 
-也可以直接运行
+`verify-linux-vault` 仅供隔离验真，禁止打包到生产版本。每次运行生成 `evernet-s4-<32hex>` 运行标识、以该标识开头的私有 0700 临时根目录和一次性 64 hex 保险库密钥。各 profile 拥有独立数据目录，重启时复用同一 profile。共享栈启动前及每次 Helper 登录前均检查 SQLCipher 版本与 `secretStore`，只接受 `linux-fixture-vault` 或 `macos-keychain`。Linux 返回 `unsupported` 时按上方命令重建并检查产物路径。无需手工设置或打印密钥。隔离控制面与测试签发器使用同一随机许可种子。
+
+## 运行七个场景
+
+以下路径对应外层工作区的 `.worktree/EverNet-s4-04`，镜像为 04j 的本地不可变 ID。
 
 ```sh
-GOWORK=off go test ./tools/verify-s4 -run TestS4Live -count=1 -args \
-  -verify-s4 \
-  -verify-s4-server /absolute/path/to/EverNet-server \
-  -verify-s4-image sha256:... \
-  -verify-s4-entry /absolute/path/to/matrix-entry \
-  -verify-s4-helper /absolute/path/to/evernet-matrix-helper \
-  -verify-s4-easytier /absolute/path/to/easytier-bundle
+export VERIFY_S4_SERVER="$(realpath ../../repo/EverNet-server)"
+export VERIFY_S4_IMAGE=sha256:894b0ba9f12cdd4847233c5ddd280118676a5a1a6d82440a2fe031ddf0f702bd
+export VERIFY_S4_ENTRY="$HOME/.cache/evernet/s4-04/matrix-entry"
+export VERIFY_S4_HELPER="$HOME/.cache/evernet/s4-04/evernet-matrix-helper-verify-linux-vault"
+export VERIFY_S4_EASYTIER="$HOME/.cache/evernet/easytier-v2.7.1"
+GOFLAGS=-v make verify-s4
 ```
 
-`EVERNET_S2_PERMIT_SEED` 只注入隔离 Compose 服务的环境，不写入命令行、日志、文件或生产配置。套件为每次运行生成新的种子。任何缺少的真实依赖会在启动前报告具体路径或命令证据，避免把模拟流量报告为 E2E 通过。
+在同一 shell 中可以按名称单独复跑。
 
-实时阶段清单包含 PostgreSQL 19、Synapse 与指定的黑盒 matrix-entry、指定不可变镜像的 EverNet-server、多设备隔离、TLS 1.3 SPKI pin、EasyTier v2.7.1 no-TUN、密文传输、infohash 劫持拒绝、Seeder Merkle 持有证明拒绝、`RevokeDevice`、Synapse 静默换根、30 秒 fail-closed、真实 Helper SQLCipher 重启恢复、初始拒放和原始数据库/WAL/缓存零明文扫描。缺少任意输入或任意 actor 尚未完成时，测试失败并保留具体阻塞证据。容器、网络、卷、Helper 和测试进程均由运行账本跟踪，测试退出路径统一回收。
+```sh
+scenario=helper_sqlcipher_restart_recovery
+GOWORK=off go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
+  -run "^TestS4Live\$/^${scenario}\$" -args -verify-s4 \
+  -verify-s4-server "$VERIFY_S4_SERVER" -verify-s4-image "$VERIFY_S4_IMAGE" \
+  -verify-s4-entry "$VERIFY_S4_ENTRY" -verify-s4-helper "$VERIFY_S4_HELPER" \
+  -verify-s4-easytier "$VERIFY_S4_EASYTIER"
+```
+
+| 子场景 | 实测行为 |
+| --- | --- |
+| `direct_and_overlay_transfer` | TLS 1.3 SPKI 钉扎和访客侧 `DialS4FileGateViaEasyTier` 分别拉取三个 ENF1 密文块，验证 Merkle 证明及 age 解密结果。做种端和访客经私有中继连接，首块落盘后暂停供块，下载完成后再复查。两次均检查三个进程的 TCP 监听、UDP 绑定和连接本地地址为回环，连接对端也须为回环。未连接 UDP 和 TCP 监听不计入活动连接。 |
+| `partial_seeding_swarm` | B 收齐首块即注册部分做种，C 只连 B，跟随 Bitfield / Have 收齐内容，验证租约原地升级与默认不共享。 |
+| `content_hijack_and_seeder_proof_rejected` | 拦截许可与完整 32 字节 content_id 不匹配的请求，拒绝缺密文或伪造证明的全量和部分做种。 |
+| `revoke_device_and_silent_root_rotation` | 设备撤权和 Synapse 静默换根分别切断全量与部分连接，验证旧许可在闸门与发现接口均被拒绝。 |
+| `fail_closed_30s` | HTTPS 反代断开存量连接并阻断重连，使用生产 30 秒阈值，限 35 秒内断流并拒新。 |
+| `helper_sqlcipher_restart_recovery` | 首个做种子进程和 Helper 退出后重开同一会话，核对 global 与 content 流的游标和撤权集合。首次追平前拒放，追平后仅放行有效许可。 |
+| `zero_plaintext_disk_audit` | 独立生成真实下载和 SQLCipher 写入，检查数据库、WAL、SHM、密文缓存和 Linux .vault，在 Helper 运行时及关闭后扫描整棵客户端数据目录，匹配明文标记、文件密钥、保险库密钥与会话凭据。 |
+
+套件仅在临时 Synapse 配置中放宽单一回环来源的注册限额。EasyTier 私有中继关闭 `bind_device`，优先监听 `127.0.0.2`，绑定失败时回退到 `127.0.0.1`。正常结束和测试失败均通过清理回调回收子进程与临时目录，执行 Compose down 并核查项目容器、网络和卷是否归零。

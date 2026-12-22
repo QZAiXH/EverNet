@@ -36,6 +36,7 @@ func (f *fixture) file(t *testing.T) *fileCase {
 	plain := bytes.Repeat(marker, 800)
 	data, k, err := core.EncryptS4Content(plain)
 	require(t, "encrypt", err)
+	f.samples = append(f.samples, k, []byte(encode(k)))
 	obj, err := core.BuildS4CanonicalObject(data)
 	require(t, "canonical", err)
 	seed, err := core.NewS4Seed(data)
@@ -131,9 +132,19 @@ func (f *fileCase) proof(t *testing.T, d *participant, index *uint64) *v1.S4Seed
 	}
 	return pr
 }
+func decodeContentID(id string) ([]byte, error) {
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != sha256.Size {
+		return nil, errors.New("expected a 32-byte hexadecimal content ID")
+	}
+	return raw, nil
+}
 func (e *endpoint) source(a *access, id string) core.S4Source {
-	raw, _ := hex.DecodeString(id)
+	raw, err := decodeContentID(id)
 	return core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {
+		if err != nil {
+			return nil, err
+		}
 		return core.DialS4FileGateDirect(ctx, e.addr, e.DirectSpkiSha256, a.token, a.sign(e.ref), raw, sharing)
 	}}
 }
@@ -209,5 +220,17 @@ func (f *fixture) invalid(t *testing.T) {
 	require(t, "discover", err)
 	if len(r.Seeders) != 1 || r.Seeders[0].SeederDeviceRef != e.ref {
 		t.Fatal("unexpected seeders after rejected proofs")
+	}
+}
+
+func TestTransferContentID(t *testing.T) {
+	id := hex.EncodeToString(make([]byte, sha256.Size))
+	for _, bad := range []string{id[:62], id + "00", id + "zz"} {
+		if _, err := decodeContentID(bad); err == nil {
+			t.Error("accepted malformed content ID")
+		}
+	}
+	if raw, err := decodeContentID(id); err != nil || len(raw) != sha256.Size {
+		t.Error("rejected valid content ID")
 	}
 }

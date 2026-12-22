@@ -76,6 +76,10 @@ func TestS4Live(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+randomHex(12))
+	root := vaultRoot(t)
+	probe := startHelper(t, "preflight")
+	require(t, "stop preflight Helper", probe.Close())
 	// Each scenario registers fresh accounts through the same loopback IP.
 	dir := t.TempDir()
 	config, err := os.ReadFile(filepath.Join(serverDir, "deploy/synapse/homeserver.yaml"))
@@ -115,13 +119,15 @@ func TestS4Live(t *testing.T) {
 		t.Fatal(err)
 	}
 	offline := startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
-	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: vaultRoot(t), offline: offline}
+	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline}
 	f.samples = [][]byte{[]byte(os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password)}
 	t.Run("direct_and_overlay_transfer", f.transfer)
 	t.Run("partial_seeding_swarm", f.swarm)
 	t.Run("revoke_device_and_silent_root_rotation", f.revoke)
 	t.Run("fail_closed_30s", f.failClosed)
 	t.Run("content_hijack_and_seeder_proof_rejected", f.invalid)
+	t.Run("helper_sqlcipher_restart_recovery", f.recovery)
+	t.Run("zero_plaintext_disk_audit", f.audit)
 }
 
 func (s *liveStack) endpoint(t *testing.T, ctx context.Context, service, port string) string {

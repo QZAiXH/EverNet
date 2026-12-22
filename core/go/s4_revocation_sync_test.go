@@ -356,3 +356,30 @@ func TestS4PersistEmptyBatchProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestHelperStoreRestoreDeniesHistoricalRevocationsAfterCatchup(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	store := NewHelperS4RevocationStore(rpc)
+	for stream, ref := range map[string]string{"global": "global-device", "content:abc": "content-device"} {
+		if err := store.Put(t.Context(), S4FileState{"stream": stream, "cursor": "7", "snapshot_cursor": "7", "head_cursor": "7", "snapshot": S4FileState{"active_revoked_device_refs": []string{ref}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: NewHelperS4RevocationStore(rpc)})
+	defer s.Close()
+	if err := s.Restore(t.Context(), []string{"abc"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 7, Head: 7}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"global-device", "content-device"} {
+		release, err := s.Admit(t.Context(), &S4FileConnection{ContentID: "abc", VisitorDeviceRef: ref, HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}})
+		if release != nil {
+			release()
+		}
+		if !errors.Is(err, errS4PermitRevoked) {
+			t.Errorf("restored %s admission: %v", ref, err)
+		}
+	}
+}

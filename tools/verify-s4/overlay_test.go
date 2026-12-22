@@ -2,16 +2,15 @@ package verifys4
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	core "github.com/QZAiXH/EverNet/core/go"
-	"io"
+
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
 )
 
 type relayProcess struct {
@@ -46,7 +47,10 @@ func (relay *relayProcess) cli(ctx context.Context, args ...string) error {
 
 func newRelay(t *testing.T, bundle, network, secret string) *relayProcess {
 	t.Helper()
-	listener := mustListen(t)
+	listener, err := net.Listen("tcp4", "127.0.0.2:0")
+	if err != nil {
+		listener = mustListen(t)
+	}
 	address := "tcp://" + listener.Addr().String()
 	require(t, "release relay listen address", listener.Close())
 	dir, err := os.MkdirTemp("", "evernet-s4-relay-")
@@ -63,6 +67,7 @@ network_secret = %s
 
 [flags]
 no_tun = true
+bind_device = false
 use_smoltcp = true
 disable_p2p = true
 disable_udp_hole_punching = true
@@ -156,10 +161,35 @@ func eventually(t *testing.T, parent context.Context, within time.Duration, step
 	}
 }
 
-func gateRelayKey(network, secret string) []byte {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = io.WriteString(mac, "evernet.s2.easytier-gate-key.v1\n"+network)
-	return mac.Sum(nil)
+func procLoopback(endpoint string) bool {
+	ip, _, ok := strings.Cut(endpoint, ":")
+	raw, err := hex.DecodeString(ip)
+	if !ok || err != nil || (len(raw) != 4 && len(raw) != 16) {
+		return false
+	}
+	// procfs prints each 32-bit word in host order.
+	for i := 0; i < len(raw); i += 4 {
+		binary.BigEndian.PutUint32(raw[i:], binary.NativeEndian.Uint32(raw[i:]))
+	}
+	addr, ok := netip.AddrFromSlice(raw)
+	return ok && addr.IsLoopback()
+}
+
+func checkSocket(kind, state, local, remote string) (connected bool, err error) {
+	if !procLoopback(local) {
+		return false, errors.New("non-loopback local address")
+	}
+	// TCP LISTEN and unconnected UDP have no peer. Neither proves a live connection.
+	if (strings.HasPrefix(kind, "tcp") && state == "0A") || (strings.HasPrefix(kind, "udp") && state == "07") {
+		if remote != "00000000:0000" && remote != "00000000000000000000000000000000:0000" {
+			return false, errors.New("unexpected peer")
+		}
+		return false, nil
+	}
+	if !procLoopback(remote) || strings.HasSuffix(remote, ":0000") {
+		return false, errors.New("invalid or non-loopback peer")
+	}
+	return true, nil
 }
 
 // Cross-check each sidecar's own sockets against Linux network tables.
@@ -169,7 +199,8 @@ func loopbackOnly(t *testing.T, pid int) {
 	require(t, "sidecar descriptors", err)
 	sockets := map[string]bool{}
 	for _, e := range entries {
-		target, _ := os.Readlink(filepath.Join(dir, e.Name()))
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		require(t, "read sidecar descriptor", err)
 		sockets[target] = true
 	}
 	seen := false
@@ -181,14 +212,9 @@ func loopbackOnly(t *testing.T, pid int) {
 			if len(fields) < 10 || !sockets["socket:["+fields[9]+"]"] {
 				continue
 			}
-			ip, port, _ := strings.Cut(fields[2], ":")
-			if port == "0000" {
-				continue
-			}
-			if ip != "0100007F" && ip != "0000000000000000FFFF00000100007F" && ip != "00000000000000000000000001000000" {
-				t.Fatal("non-loopback EasyTier traffic")
-			}
-			seen = true
+			connected, err := checkSocket(kind, fields[3], fields[1], fields[2])
+			require(t, "EasyTier "+kind, err)
+			seen = seen || connected
 		}
 	}
 	if !seen {
@@ -197,7 +223,10 @@ func loopbackOnly(t *testing.T, pid int) {
 }
 func (f *fixture) transfer(t *testing.T) {
 	x := f.file(t)
-	a := x.listen(t, x.owner, x.seed, nil)
+	seed := pausedSeed{x.seed, make(chan struct{})}
+	release := sync.OnceFunc(func() { close(seed.resume) })
+	defer release()
+	a := x.listen(t, x.owner, seed, nil)
 	b := x.permit(t, f.account(t, 1)[0])
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -207,7 +236,7 @@ func (f *fixture) transfer(t *testing.T) {
 		t.Fatal("TLS version")
 	}
 	peer.Close()
-	require(t, "pinned download", x.download(ctx, x.cache(t), direct, core.S4DownloadOptions{}))
+
 	l, err := core.ListenOverlayGate()
 	require(t, "overlay listener", err)
 	t.Cleanup(func() { l.Close() })
@@ -216,14 +245,19 @@ func (f *fixture) transfer(t *testing.T) {
 	require(t, "bundle", err)
 	r := newRelay(t, bundle, network, secret)
 	r.start(t, t.Context())
-	node := startTier(t, t.Context(), core.EasyTierConfig{CorePath: filepath.Join(bundle, "easytier-core"), CLIPath: filepath.Join(bundle, "easytier-cli"), NetworkName: network, NetworkSecret: secret, Relay: r.address, VirtualIPv4: "198.18.77.2/24", Gates: []*core.OverlayGateListener{l}})
+	cfg := core.EasyTierConfig{CorePath: filepath.Join(bundle, "easytier-core"), CLIPath: filepath.Join(bundle, "easytier-cli"), NetworkName: network, NetworkSecret: secret, Relay: r.address, VirtualIPv4: "198.18.77.2/24"}
+	visitor := startTier(t, t.Context(), core.EasyTierConfig{CorePath: cfg.CorePath, CLIPath: cfg.CLIPath, NetworkName: network, NetworkSecret: secret, Relay: r.address, VirtualIPv4: "198.18.77.3/24"})
+	cfg.Gates = []*core.OverlayGateListener{l}
+	node := startTier(t, t.Context(), cfg)
 	done := make(chan error, 1)
 	go func() { done <- a.gate.ServeOverlay(t.Context(), l, node) }()
 	t.Cleanup(func() { require(t, "stop overlay", <-done) })
 	eventually(t, ctx, 20*time.Second, "private relay route", func() error {
-		st := node.Status(ctx)
-		if !st.Ready || !st.RelayConnected || st.Relay != r.address {
-			return fmt.Errorf("relay unavailable ready=%t running=%t err=%s", st.Ready, st.Running, st.Error)
+		for _, tier := range []*core.EasyTier{node, visitor} {
+			st := tier.Status(ctx)
+			if !st.Ready || !st.RelayConnected || st.Relay != r.address {
+				return fmt.Errorf("relay unavailable ready=%t running=%t err=%s", st.Ready, st.Running, st.Error)
+			}
 		}
 		cmd := exec.CommandContext(ctx, filepath.Join(bundle, "easytier-cli"), "--rpc-portal-unix", "relay.sock", "-o", "json", "route", "list")
 		cmd.Dir, cmd.Env = r.dir, relayEnv()
@@ -238,26 +272,76 @@ func (f *fixture) transfer(t *testing.T) {
 		if err = json.Unmarshal(out, &routes); err != nil {
 			return err
 		}
+		missing := map[string]bool{"198.18.77.2": true, "198.18.77.3": true}
 		for _, route := range routes {
-			if strings.Split(route.IP, "/")[0] == "198.18.77.2" && route.Length > 0 {
-				return nil
+			if route.Length > 0 {
+				delete(missing, strings.Split(route.IP, "/")[0])
 			}
+		}
+		if len(missing) == 0 {
+			return nil
 		}
 		return errors.New("missing overlay route")
 	})
-	local := mustListen(t)
-	bind := local.Addr().String()
-	local.Close()
 	dst := net.JoinHostPort("198.18.77.2", strconv.Itoa(int(l.Port())))
-	require(t, "forward", r.cli(ctx, "port-forward", "add", "tcp", bind, dst))
-	defer func() { require(t, "remove forward", r.cli(ctx, "port-forward", "remove", "tcp", bind, dst)) }()
-	raw, _ := hex.DecodeString(x.ContentID)
+	raw, err := decodeContentID(x.ContentID)
+	require(t, "overlay content ID", err)
 	src := core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {
-		return core.DialS4FileGateOverlay(ctx, bind, gateRelayKey(network, secret), a.ref, b.token, b.sign(a.ref), raw, sharing)
+		return core.DialS4FileGateViaEasyTier(ctx, visitor, dst, a.ref, b.token, b.sign(a.ref), raw, sharing)
 	}}
-	p := active(t, src)
-	loopbackOnly(t, node.Status(ctx).PID)
-	loopbackOnly(t, r.pid)
-	p.Close()
-	require(t, "overlay download", x.download(ctx, x.cache(t), src, core.S4DownloadOptions{}))
+	checkLoopback := func() {
+		t.Helper()
+		loopbackOnly(t, node.Status(ctx).PID)
+		loopbackOnly(t, r.pid)
+		loopbackOnly(t, visitor.Status(ctx).PID)
+	}
+	// Hold the second block until all three processes have been checked.
+	blocks := x.cache(t)
+	downloaded := make(chan error, 1)
+	go func() { downloaded <- x.download(ctx, blocks, src, core.S4DownloadOptions{}); close(downloaded) }()
+	defer func() { release(); cancel(); <-downloaded }()
+	waitUntil(t, ctx, "first overlay block", func() bool {
+		select {
+		case err := <-downloaded:
+			t.Fatalf("premature overlay completion: %v", err)
+		default:
+		}
+		_, ok := blocks.ReadBlock(x.ContentID, 0)
+		return ok
+	})
+	checkLoopback()
+	release()
+	require(t, "overlay download", <-downloaded)
+	checkLoopback()
+	require(t, "pinned download", x.download(ctx, x.cache(t), direct, core.S4DownloadOptions{}))
+}
+
+func TestProcLoopback(t *testing.T) {
+	for endpoint, want := range map[string]bool{"0200007F:1234": true, "0000000000000000FFFF00000200007F:1234": true, "00000000000000000000000001000000:1234": true, "0101A8C0:1234": false, "invalid": false} {
+		if procLoopback(endpoint) != want {
+			t.Errorf("wrong classification for %s", endpoint)
+		}
+	}
+}
+
+func TestEasyTierSockets(t *testing.T) {
+	const local, anyAddr, external = "0200007F:1234", "00000000:0000", "0101A8C0:1234"
+	for _, tc := range []struct {
+		kind, state, bind, peer string
+		connected, valid        bool
+	}{
+		{"tcp", "0A", local, anyAddr, false, true},
+		{"tcp", "0A", "00000000:1234", anyAddr, false, false},
+		{"tcp", "01", local, anyAddr, false, false},
+		{"udp", "07", local, anyAddr, false, true},
+		{"udp", "07", external, anyAddr, false, false},
+		{"udp", "01", local, external, false, false},
+		{"tcp", "01", local, local, true, true},
+		{"udp", "01", local, local, true, true},
+	} {
+		connected, err := checkSocket(tc.kind, tc.state, tc.bind, tc.peer)
+		if connected != tc.connected || (err == nil) != tc.valid {
+			t.Errorf("wrong socket classification %+v", tc)
+		}
+	}
 }
