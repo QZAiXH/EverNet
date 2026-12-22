@@ -63,13 +63,9 @@ func TestS4ChatDownload(t *testing.T) {
 			case 2:
 				w.WriteHeader(404)
 			case 3:
-				if _, err := w.Write(make([]byte, len(data))); err != nil {
-					t.Error(err)
-				}
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(make([]byte, len(data))))
 			default:
-				if _, err := w.Write(data); err != nil {
-					t.Error(err)
-				}
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 			}
 		case "/v1/s4/seeders:discover":
 			page := &v1.DiscoverFileSeedersResponse{Content: content}

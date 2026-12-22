@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"encoding/hex"
-	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 const chatSourcesPath = "/v1/s4/chatAttachmentSources"
@@ -75,8 +77,12 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 		return err
 	}
 	req.Header.Set(header, credential)
+	wantStatus := http.StatusPartialContent
 	if data != nil {
+		wantStatus = http.StatusNoContent
 		req.Header.Set("Content-Type", "application/octet-stream")
+	} else {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
 	}
 	transport := c.plane.transport.Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
@@ -87,11 +93,15 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 		return httpIOError(ctx, err, 0, HTTPNetwork)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && !(data != nil && (resp.StatusCode == 201 || resp.StatusCode == 204)) {
+	if resp.StatusCode != wantStatus {
 		return &HTTPError{Kind: HTTPStatus, StatusCode: resp.StatusCode}
 	}
 	if data != nil {
 		return nil
+	}
+	ranges := resp.Header.Values("Content-Range")
+	if len(ranges) != 1 || ranges[0] != fmt.Sprintf("bytes 0-%d/%d", size-1, size) || resp.ContentLength != size {
+		return errS4Content
 	}
 	if _, err = io.CopyN(dst, resp.Body, size); err != nil {
 		return err
