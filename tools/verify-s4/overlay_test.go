@@ -189,38 +189,45 @@ func checkSocket(kind, state, local, remote string) (connected bool, err error) 
 	if !procLoopback(remote) || strings.HasSuffix(remote, ":0000") {
 		return false, errors.New("invalid or non-loopback peer")
 	}
-	return true, nil
+	// Only ESTABLISHED (also connected UDP) proves activity.
+	return state == "01", nil
 }
 
 // Cross-check each sidecar's own sockets against Linux network tables.
-func loopbackOnly(t *testing.T, pid int) {
+func loopbackOnly(t *testing.T, phase, role string, pid int) {
+	t.Helper()
+	label := "EasyTier phase=" + phase + " role=" + role
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	entries, err := os.ReadDir(dir)
-	require(t, "sidecar descriptors", err)
+	require(t, label+" sidecar descriptors", err)
 	sockets := map[string]bool{}
 	for _, e := range entries {
 		target, err := os.Readlink(filepath.Join(dir, e.Name()))
-		require(t, "read sidecar descriptor", err)
+		require(t, label+" read sidecar descriptor", err)
 		sockets[target] = true
 	}
-	seen := false
+	active := 0
 	for _, kind := range []string{"tcp", "udp", "tcp6", "udp6"} {
 		data, err := os.ReadFile("/proc/net/" + kind)
-		require(t, "network table", err)
+		require(t, label+" network table", err)
 		for _, line := range strings.Split(string(data), "\n") {
 			fields := strings.Fields(line)
 			if len(fields) < 10 || !sockets["socket:["+fields[9]+"]"] {
 				continue
 			}
 			connected, err := checkSocket(kind, fields[3], fields[1], fields[2])
-			require(t, "EasyTier "+kind, err)
-			seen = seen || connected
+			require(t, label+" "+kind, err)
+			if connected {
+				active++
+			}
 		}
 	}
-	if !seen {
-		t.Fatal("no live EasyTier sockets")
+	if active == 0 {
+		t.Fatal(label + ": no live EasyTier sockets")
 	}
+	t.Logf("%s loopback-only active=%d", label, active)
 }
+
 func (f *fixture) transfer(t *testing.T) {
 	x := f.file(t)
 	seed := pausedSeed{x.seed, make(chan struct{})}
@@ -289,11 +296,11 @@ func (f *fixture) transfer(t *testing.T) {
 	src := core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {
 		return core.DialS4FileGateViaEasyTier(ctx, visitor, dst, a.ref, b.token, b.sign(a.ref), raw, sharing)
 	}}
-	checkLoopback := func() {
+	checkLoopback := func(phase string) {
 		t.Helper()
-		loopbackOnly(t, node.Status(ctx).PID)
-		loopbackOnly(t, r.pid)
-		loopbackOnly(t, visitor.Status(ctx).PID)
+		loopbackOnly(t, phase, "seeder", node.Status(ctx).PID)
+		loopbackOnly(t, phase, "relay", r.pid)
+		loopbackOnly(t, phase, "visitor", visitor.Status(ctx).PID)
 	}
 	// Hold the second block until all three processes have been checked.
 	blocks := x.cache(t)
@@ -309,10 +316,10 @@ func (f *fixture) transfer(t *testing.T) {
 		_, ok := blocks.ReadBlock(x.ContentID, 0)
 		return ok
 	})
-	checkLoopback()
+	checkLoopback("first-block-paused")
 	release()
 	require(t, "overlay download", <-downloaded)
-	checkLoopback()
+	checkLoopback("complete")
 	require(t, "pinned download", x.download(ctx, x.cache(t), direct, core.S4DownloadOptions{}))
 }
 
@@ -337,6 +344,11 @@ func TestEasyTierSockets(t *testing.T) {
 		{"udp", "07", external, anyAddr, false, false},
 		{"udp", "01", local, external, false, false},
 		{"tcp", "01", local, local, true, true},
+		{"tcp", "08", local, local, false, true}, // CLOSE_WAIT cannot prove an active connection.
+		{"tcp6", "0A", "00000000000000000000000000000000:1234", "00000000000000000000000000000000:0000", false, false},
+		{"udp6", "07", "00000000000000000000000000000000:1234", "00000000000000000000000000000000:0000", false, false},
+		{"udp", "07", "00000000:1234", anyAddr, false, false},
+		{"tcp", "01", local, external, false, false},
 		{"udp", "01", local, local, true, true},
 	} {
 		connected, err := checkSocket(tc.kind, tc.state, tc.bind, tc.peer)

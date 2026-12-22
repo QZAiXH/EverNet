@@ -28,19 +28,29 @@ export VERIFY_S4_SERVER="$(realpath ../../repo/EverNet-server)"
 export VERIFY_S4_IMAGE=sha256:894b0ba9f12cdd4847233c5ddd280118676a5a1a6d82440a2fe031ddf0f702bd
 export VERIFY_S4_ENTRY="$HOME/.cache/evernet/s4-04/matrix-entry"
 export VERIFY_S4_HELPER="$HOME/.cache/evernet/s4-04/evernet-matrix-helper-verify-linux-vault"
-export VERIFY_S4_EASYTIER="$HOME/.cache/evernet/easytier-v2.7.1"
-GOFLAGS=-v make verify-s4
+export VERIFY_S4_EASYTIER="$HOME/.cache/evernet/easytier-v2.7.1-s4-04l-r2"
+export EVERNET_TEST_EASYTIER_BUNDLE="$VERIFY_S4_EASYTIER"
+unset EVERNET_TEST_EASYTIER_RELAY_CORE
+set -eu
+echo "8b413729c4f910d00ca0c79f78371b62256df935241701fdbb87942434f9a99f  $VERIFY_S4_EASYTIER/evernet-easytier.json" | sha256sum -c -
+GOWORK=off go test -count=1 -v ./core/go -run '^TestEasyTierInstalledBinaryAcceptsS2Flags$'
 ```
 
-在同一 shell 中可以按名称单独复跑。
+同版旧包的访客 TCP 端口预留会监听通配地址。先确认上述 04l 清单和生产宿主测试通过且未跳过，再在同一 shell 定向复跑。更换 scenario 可单跑其他场景。
 
 ```sh
-scenario=helper_sqlcipher_restart_recovery
+scenario=direct_and_overlay_transfer
 GOWORK=off go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
   -run "^TestS4Live\$/^${scenario}\$" -args -verify-s4 \
   -verify-s4-server "$VERIFY_S4_SERVER" -verify-s4-image "$VERIFY_S4_IMAGE" \
   -verify-s4-entry "$VERIFY_S4_ENTRY" -verify-s4-helper "$VERIFY_S4_HELPER" \
   -verify-s4-easytier "$VERIFY_S4_EASYTIER"
+```
+
+确认 first-block-paused 和 complete 各有 relay、seeder、visitor 三条记录。每个进程逐一核查 tcp、tcp6、udp、udp6，拒绝 0.0.0.0 和 :: 绑定，至少一条已建立的回环连接才算通过。保持同一套产物和默认网络运行全套。
+
+```sh
+GOFLAGS=-v make verify-s4
 ```
 
 | 子场景 | 实测行为 |

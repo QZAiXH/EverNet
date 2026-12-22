@@ -99,6 +99,8 @@ func TestS4Live(t *testing.T) {
 		}
 		if err := inspectComposeResources(cleanupCtx, stack.project); err != nil {
 			t.Errorf("S4 cleanup proof: %v", err)
+		} else {
+			t.Log("S4 cleanup: containers=0 networks=0 volumes=0")
 		}
 	})
 	listener := mustListen(t)
