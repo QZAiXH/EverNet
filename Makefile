@@ -28,7 +28,9 @@ test:
 			mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
 		fi; \
 		code=0; \
-		(cd "$$rust" && CARGO_TARGET_DIR="$$tmp/target" CARGO_TERM_COLOR=never \
+		target="$${CARGO_TARGET_DIR:-$$tmp/target}"; \
+		case "$$target" in /*) ;; *) target="$$PWD/$$target" ;; esac; \
+		(cd "$$rust" && CARGO_TARGET_DIR="$$target" CARGO_TERM_COLOR=never \
 			cargo test --workspace --no-fail-fast $$locked) > "$$tmp/cargo.log" 2>&1 || code=$$?; \
 		if [ "$$code" -ne 0 ]; then cat "$$tmp/cargo.log" >&2; status=1; fi; \
 		set -- "$$@" -runner "rust=$$code=rust=$$tmp/cargo.log"; \

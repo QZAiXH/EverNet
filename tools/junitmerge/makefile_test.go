@@ -307,3 +307,72 @@ esac
 		})
 	}
 }
+
+func TestMakefileCargoTarget(t *testing.T) {
+	dir := t.TempDir()
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"protocol", "core/rust"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"core/rust/Cargo.toml": "",
+		"core/rust/Cargo.lock": "",
+		"go":                   "#!/bin/sh\nexit 0\n",
+		"cargo": `#!/bin/sh
+set -eu
+mkdir -p "$CARGO_TARGET_DIR"
+cd "$CARGO_TARGET_DIR"
+pwd > "$FIXTURE/target"
+echo run >> calls
+exit "$TEST_STATUS"
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FIXTURE", dir)
+	t.Setenv("CARGO_TARGET_DIR", "")
+	run := func(status string, args ...string) string {
+		t.Helper()
+		command := exec.Command("make", append([]string{"-f", makefile, "test"}, args...)...)
+		command.Dir = dir
+		command.Env = append(command.Environ(), "TEST_STATUS="+status)
+		if out, err := command.CombinedOutput(); (err != nil) != (status != "0") {
+			t.Fatalf("cargo status %s: make returned %v\n%s", status, err, out)
+		}
+		target, err := os.ReadFile(filepath.Join(dir, "target"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(string(target), "\n")
+	}
+
+	cache := filepath.Join(dir, "cargo cache")
+	if got := run("0", "CARGO_TARGET_DIR=cargo cache"); got != cache {
+		t.Fatalf("cargo used %q, want %q", got, cache)
+	}
+	t.Setenv("CARGO_TARGET_DIR", cache)
+	run("1")
+	if calls, err := os.ReadFile(filepath.Join(cache, "calls")); err != nil || string(calls) != "run\nrun\n" {
+		t.Fatalf("cargo calls in persistent target: %q, %v", calls, err)
+	}
+	if err := os.Unsetenv("CARGO_TARGET_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range [][]string{{"CARGO_TARGET_DIR="}, nil} {
+		target := run("0", arg...)
+		if target == "" {
+			t.Fatal("missing temporary target")
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temporary target %q was not cleaned up: %v", target, err)
+		}
+	}
+}
