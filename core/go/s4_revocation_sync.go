@@ -17,6 +17,11 @@ var (
 	errS4InvalidBatch           = errors.New("invalid S4 revocation batch")
 )
 
+// IsS4PermitRevoked reports whether err indicates a revoked file permit.
+func IsS4PermitRevoked(err error) bool {
+	return errors.Is(err, errS4PermitRevoked)
+}
+
 type S4RevocationFeed interface {
 	Snapshot(context.Context, string) (S4RevocationSnapshot, error)
 	List(context.Context, uint64) (S4RevocationBatch, error)

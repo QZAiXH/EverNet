@@ -66,9 +66,9 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 	if session, ok := ctx.Value(s3SessionKey{}).(*s3Session); ok && (device.Mxid != session.mxid || device.DeviceId != session.deviceID) {
 		return errS3StaleSession
 	}
-	method, header := http.MethodGet, v1.S4FilePermitHeader
+	method, header, wantStatus := http.MethodGet, v1.S4FilePermitHeader, http.StatusPartialContent
 	if data != nil {
-		method, header = http.MethodPut, v1.S4UploadTicketHeader
+		method, header, wantStatus = http.MethodPut, v1.S4UploadTicketHeader, http.StatusNoContent
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -77,9 +77,7 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 		return err
 	}
 	req.Header.Set(header, credential)
-	wantStatus := http.StatusPartialContent
 	if data != nil {
-		wantStatus = http.StatusNoContent
 		req.Header.Set("Content-Type", "application/octet-stream")
 	} else {
 		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))

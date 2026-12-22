@@ -4,15 +4,120 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestS4SendRequiresDelivery(t *testing.T) {
+	publishFailed := errors.New("seeder unavailable")
+	for _, tc := range []struct {
+		name         string
+		size         int
+		ticket       string
+		uploadStatus int
+		publish      bool
+		publishErr   error
+		wantSend     bool
+	}{
+		{name: "no ticket", size: 1},
+		{name: "above cache limit", size: chatCacheLimit + 1, ticket: "ticket"},
+		{name: "upload failed", size: 1, ticket: "ticket", uploadStatus: http.StatusServiceUnavailable},
+		{name: "cache only", size: 1, ticket: "ticket", uploadStatus: http.StatusNoContent, wantSend: true},
+		{name: "seed with failed upload", size: 1, ticket: "ticket", uploadStatus: http.StatusServiceUnavailable, publish: true, wantSend: true},
+		{name: "cache with failed publish", size: 1, ticket: "ticket", uploadStatus: http.StatusNoContent, publish: true, publishErr: publishFailed, wantSend: true},
+		{name: "both failed", size: 1, ticket: "ticket", uploadStatus: http.StatusServiceUnavailable, publish: true, publishErr: publishFailed},
+		{name: "failed publish without ticket", size: 1, publish: true, publishErr: publishFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sample.bin")
+			if err := os.WriteFile(path, make([]byte, tc.size), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var uploaded, publishAttempted, enqueued atomic.Bool
+			var key any
+			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == s4FileContentsPath:
+					if _, err := io.Copy(w, r.Body); err != nil {
+						t.Error(err)
+					}
+				case r.URL.Path == chatSourcesPath:
+					source := map[string]string{"sourceId": "src", "sourceSecret": s2Base64(make([]byte, 32)), "uploadTicket": tc.ticket}
+					if err := json.NewEncoder(w).Encode(source); err != nil {
+						t.Error(err)
+					}
+				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/s4/offlineCache/"):
+					uploaded.Store(true)
+					if tc.uploadStatus == 0 {
+						t.Error("unexpected upload")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(tc.uploadStatus)
+				default:
+					noS3Departures(t, w, r)
+				}
+			}, func(ctx context.Context, method string, input, out any) error {
+				switch method {
+				case "file.list_transfers":
+					return s3TestReply(out, map[string]any{"items": []any{}})
+				case "file.put_key":
+					key = input
+				case "file.get_key":
+					return s3TestReply(out, key)
+				case "file.put_cache":
+				case "message.enqueue":
+					enqueued.Store(true)
+					return s3SessionTestReply(out, 1, map[string]any{
+						"operation_id": "send", "txn_id": "send", "room_id": "!chat:test",
+						"state": "sending", "action": map[string]string{"kind": "attachment"},
+					})
+				default:
+					return &HelperRPCError{Code: -32001}
+				}
+				return s3TestReply(out, map[string]bool{"ok": true})
+			})
+			cfg := S4ChatConfig{CacheDir: t.TempDir()}
+			if tc.publish {
+				cfg.Publish = func(ctx context.Context, seed *S4Blocks) error {
+					publishAttempted.Store(seed.Has(seed.ContentID()))
+					return tc.publishErr
+				}
+			}
+			core := new(S3Core)
+			gen := startS3TestSession(t, core, client, identity)
+			chat, err := core.OpenS4Chat(t.Context(), gen, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chat.Close()
+			_, err = chat.SendChatAttachmentFromPath(t.Context(), "!chat:test", "send", "file", path)
+			if uploaded.Load() != (tc.uploadStatus != 0) || publishAttempted.Load() != tc.publish {
+				t.Fatalf("uploaded=%t publishAttempted=%t err=%v", uploaded.Load(), publishAttempted.Load(), err)
+			}
+			if (err == nil) != tc.wantSend || enqueued.Load() != tc.wantSend {
+				t.Fatalf("enqueued=%t err=%v", enqueued.Load(), err)
+			}
+			if !tc.wantSend && tc.publishErr != nil && !errors.Is(err, tc.publishErr) {
+				t.Fatalf("missing publish error: %v", err)
+			}
+			if !tc.wantSend && tc.uploadStatus != 0 {
+				var response *HTTPError
+				if !errors.As(err, &response) || response.StatusCode != tc.uploadStatus {
+					t.Fatalf("missing upload status %d: %v", tc.uploadStatus, err)
+				}
+			}
+		})
+	}
+}
 
 func TestS4SendPreviewSaveAndRevoke(t *testing.T) {
 	var plain bytes.Buffer

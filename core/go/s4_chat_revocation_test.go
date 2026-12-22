@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -94,9 +95,13 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		if err := cfg.Sync.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := chat.SaveFileToPath(ctx, chatRef(source), filepath.Join(t.TempDir(), "out")); !errors.Is(err, errS4PermitRevoked) {
+		err := chat.SaveFileToPath(ctx, chatRef(source), filepath.Join(t.TempDir(), "out"))
+		if !IsS4PermitRevoked(err) || !IsS4PermitRevoked(fmt.Errorf("save: %w", err)) {
 			t.Fatal("save did not check content revocation", err)
 		}
+	}
+	if IsS4PermitRevoked(nil) || IsS4PermitRevoked(errors.New("S4 permit revoked")) {
+		t.Fatal("unrelated result classified as revocation")
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -169,6 +174,7 @@ func testChatMP3(t *testing.T, async bool) {
 	ctx := t.Context()
 	gen := startS3TestSession(t, core, client, identity)
 	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewS4RevocationSynchronizer(S4RevocationConfig{})}
+	cfg.Publish = func(context.Context, *S4Blocks) error { return nil }
 	defer cfg.Sync.Close()
 	chat, err := core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {

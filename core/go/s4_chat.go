@@ -336,8 +336,12 @@ func (c *S4Chat) SendChatAttachmentFromPath(ctx context.Context, room, op, kind,
 		return empty, err
 	}
 	a.Content, a.CipherSize, a.Source, a.Secret, a.Key = content.ContentId, int64(size), source.SourceId, source.SourceSecret, s2Base64(key)
-	if _, ok := decodeS2Bytes(a.Secret, 32); !ok {
+	if _, ok := decodeS2Bytes(a.Secret, 32); !ok || !chatRef(a.Source).valid() {
 		return empty, ErrHelperProtocol
+	}
+	// Establish a delivery route before tracking a pending Matrix operation.
+	if err := c.publishAttachment(ctx, a.Content, source.UploadTicket, data); err != nil {
+		return empty, err
 	}
 	index := chatIndex{Attachment: a, Room: room, OperationID: op, CipherDigest: content.CiphertextSha256}
 	if err = c.rememberAttachment(ctx, index); err != nil {
@@ -345,20 +349,6 @@ func (c *S4Chat) SendChatAttachmentFromPath(ctx context.Context, room, op, kind,
 	}
 	if err = c.cache(ctx, a, data); err != nil {
 		return empty, err
-	}
-	if c.cfg.Publish != nil {
-		seed, err := NewS4Seed(data)
-		if err != nil {
-			return empty, err
-		}
-		if err = c.cfg.Publish(ctx, seed); err != nil {
-			return empty, err
-		}
-	}
-	if small && source.UploadTicket != "" {
-		if err = client.PutOfflineCache(ctx, a.Content, source.UploadTicket, data); err != nil && ctx.Err() != nil {
-			return empty, ctx.Err()
-		}
 	}
 	action := struct {
 		Kind string `json:"kind"`
@@ -370,6 +360,31 @@ func (c *S4Chat) SendChatAttachmentFromPath(ctx context.Context, room, op, kind,
 		err = c.rememberAttachment(ctx, index)
 	}
 	return result, err
+}
+
+func (c *S4Chat) publishAttachment(ctx context.Context, id, ticket string, data []byte) error {
+	seedErr := errors.New("S4 attachment seeder unavailable")
+	if c.cfg.Publish != nil {
+		var seed *S4Blocks
+		seed, seedErr = NewS4Seed(data)
+		if seedErr == nil {
+			seedErr = c.cfg.Publish(ctx, seed)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(data) > chatCacheLimit || ticket == "" {
+		return seedErr
+	}
+	uploadErr := c.session.client.PutOfflineCache(ctx, id, ticket, data)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if seedErr != nil && uploadErr != nil {
+		return errors.Join(seedErr, uploadErr)
+	}
+	return nil
 }
 
 func verifyChatData(a chatAttachment, data, key []byte, digest string) (io.ReaderAt, error) {

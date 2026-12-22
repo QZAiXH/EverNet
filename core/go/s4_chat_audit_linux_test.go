@@ -121,7 +121,10 @@ func TestS4ChatLiveStorageMarkers(t *testing.T) {
 	core := new(S3Core)
 	gen := startS3TestSession(t, core, client, identity)
 	dir := t.TempDir()
-	chat, err := core.OpenS4Chat(ctx, gen, S4ChatConfig{CacheDir: dir})
+	chat, err := core.OpenS4Chat(ctx, gen, S4ChatConfig{
+		CacheDir: dir,
+		Publish:  func(context.Context, *S4Blocks) error { return nil },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
