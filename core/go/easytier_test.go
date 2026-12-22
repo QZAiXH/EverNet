@@ -70,7 +70,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"no_tun = true", `tcp_whitelist = ["0"]`, `udp_whitelist = ["0"]`,
+	for _, expected := range []string{"no_tun = true", "bind_device = false", `tcp_whitelist = ["0"]`, `udp_whitelist = ["0"]`,
 		`network_secret = "fixture-secret"`} {
 		if !strings.Contains(string(config), expected) {
 			t.Errorf("missing private config setting %q", expected)
@@ -551,9 +551,9 @@ func easyTierTestRelay(t *testing.T, fallback string) string {
 	return fallback
 }
 
-func startTestRelay(t *testing.T, core, network, secret string) string {
+func startTestRelay(t *testing.T, core, network, secret string, extra ...string) string {
 	t.Helper()
-	address, err := reserveLoopbackAddress()
+	address, err := reserveEasyTierListenerAddress()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,9 +563,10 @@ func startTestRelay(t *testing.T, core, network, secret string) string {
 	}
 	relay := "tcp://" + address
 	ctx, cancel := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(ctx, core, "--no-tun", "true", "--listeners", relay, "--rpc-portal", portal,
+	cmd := exec.CommandContext(ctx, core, "--no-tun", "true", "--bind-device", "false", "--listeners", relay, "--rpc-portal", portal,
 		"--disable-upnp", "true", "--disable-ipv6", "true", "--network-name", network,
 		"--encryption-algorithm", "aes-gcm", "--stun-servers", "--stun-servers-v6")
+	cmd.Args = append(cmd.Args, extra...)
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(easyTierEnv(), "ET_NETWORK_SECRET="+secret)
 	if err := cmd.Start(); err != nil {

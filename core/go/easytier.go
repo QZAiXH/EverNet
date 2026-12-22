@@ -118,6 +118,16 @@ func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 	return supervisor, nil
 }
 
+func reserveEasyTierListenerAddress() (string, error) {
+	// WSL2 mirrored networking can route 127.0.0.1 via loopback0 while EasyTier listens on lo.
+	if runtime.GOOS == "linux" {
+		if l, err := net.Listen("tcp4", "127.0.0.2:0"); err == nil {
+			return l.Addr().String(), l.Close()
+		}
+	}
+	return reserveLoopbackAddress()
+}
+
 func reserveLoopbackAddress() (string, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -163,7 +173,7 @@ func (tier *EasyTier) configLocked() string {
 	fmt.Fprintf(&config, "\n[network_identity]\nnetwork_name = %s\nnetwork_secret = %s\n",
 		easyTierTOMLString(tier.config.NetworkName), easyTierTOMLString(tier.config.NetworkSecret))
 	fmt.Fprintf(&config, "\n[[peer]]\nuri = %s\n", easyTierTOMLString(tier.config.Relay))
-	config.WriteString("\n[flags]\nno_tun = true\nuse_smoltcp = true\ndisable_p2p = true\ndisable_udp_hole_punching = true\ndisable_tcp_hole_punching = true\ndisable_upnp = true\nenable_ipv6 = false\naccept_dns = false\nprivate_mode = true\nenable_encryption = true\nencryption_algorithm = \"aes-gcm\"\n")
+	config.WriteString("\n[flags]\nno_tun = true\nbind_device = false\nuse_smoltcp = true\ndisable_p2p = true\ndisable_udp_hole_punching = true\ndisable_tcp_hole_punching = true\ndisable_upnp = true\nenable_ipv6 = false\naccept_dns = false\nprivate_mode = true\nenable_encryption = true\nencryption_algorithm = \"aes-gcm\"\n")
 	for bind, dest := range tier.forwards {
 		fmt.Fprintf(&config, "\n[[port_forward]]\nproto = \"tcp\"\nbind_addr = %q\ndst_addr = %q\n", bind, dest.String())
 	}
@@ -338,7 +348,7 @@ func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPor
 	if destination.Addr() == local.Addr() {
 		return "", nil, errors.New("EasyTier Visitor requires a remote Gate")
 	}
-	bind, err := reserveLoopbackAddress()
+	bind, err := reserveEasyTierListenerAddress()
 	if err != nil {
 		return "", nil, err
 	}
