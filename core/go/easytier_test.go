@@ -551,19 +551,9 @@ func easyTierTestRelay(t *testing.T, fallback string) string {
 	return fallback
 }
 
-func reserveRelayAddress() (string, error) {
-	// WSL2 mirrored networking can route 127.0.0.1 via loopback0 while EasyTier listens on lo.
-	if runtime.GOOS == "linux" {
-		if l, err := net.Listen("tcp4", "127.0.0.2:0"); err == nil {
-			return l.Addr().String(), l.Close()
-		}
-	}
-	return reserveLoopbackAddress()
-}
-
 func startTestRelay(t *testing.T, core, network, secret string, extra ...string) string {
 	t.Helper()
-	address, err := reserveRelayAddress()
+	address, err := reserveEasyTierListenerAddress()
 	if err != nil {
 		t.Fatal(err)
 	}

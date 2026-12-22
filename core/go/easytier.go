@@ -118,6 +118,16 @@ func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 	return supervisor, nil
 }
 
+func reserveEasyTierListenerAddress() (string, error) {
+	// WSL2 mirrored networking can route 127.0.0.1 via loopback0 while EasyTier listens on lo.
+	if runtime.GOOS == "linux" {
+		if l, err := net.Listen("tcp4", "127.0.0.2:0"); err == nil {
+			return l.Addr().String(), l.Close()
+		}
+	}
+	return reserveLoopbackAddress()
+}
+
 func reserveLoopbackAddress() (string, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -338,7 +348,7 @@ func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPor
 	if destination.Addr() == local.Addr() {
 		return "", nil, errors.New("EasyTier Visitor requires a remote Gate")
 	}
-	bind, err := reserveLoopbackAddress()
+	bind, err := reserveEasyTierListenerAddress()
 	if err != nil {
 		return "", nil, err
 	}
