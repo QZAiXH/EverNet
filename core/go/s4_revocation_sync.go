@@ -494,6 +494,7 @@ func (s *S4RevocationSynchronizer) applyBatch(batch S4RevocationBatch, proofUnti
 	if len(batch.Events) > 0 {
 		revoked = s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.isRevokedLocked(f, s.contents[f.ContentID]) })
 	}
+	persist := len(batch.Events) > 0 || batch.ScannedThrough != s.cursor || batch.Head != s.head
 	s.cursor, s.head = batch.ScannedThrough, batch.Head
 	if s.cursor == s.head && s.cursor >= s.wanted {
 		s.proofUntil = proofUntil
@@ -514,7 +515,7 @@ func (s *S4RevocationSynchronizer) applyBatch(batch S4RevocationBatch, proofUnti
 	s.mu.Unlock()
 	closeS4Closers(revoked)
 	if s.store != nil {
-		if len(batch.Events) > 0 || batch.ScannedThrough != batch.Head {
+		if persist {
 			if err := s.store.Put(context.Background(), state); err != nil {
 				return err
 			}

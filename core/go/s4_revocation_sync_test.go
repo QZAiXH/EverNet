@@ -319,3 +319,40 @@ func TestS4SynchronizerCursorInvalidRebuildsEveryContentAfterStreamFallback(t *t
 		t.Fatalf("snapshot calls = %v, want both contents rebuilt", feed.snapshotCalls)
 	}
 }
+
+type batchWrites struct {
+	s4MapStore
+	count int
+}
+
+func (w *batchWrites) Put(_ context.Context, state S4FileState) error {
+	w.count++
+	w.s4MapStore[state["stream"].(string)] = state
+	return nil
+}
+
+func TestS4PersistEmptyBatchProgress(t *testing.T) {
+	w := &batchWrites{s4MapStore: make(s4MapStore)}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: w})
+	defer s.Close()
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "file"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		cursor, head uint64
+		writes       int
+	}{{2, 2, 2}, {2, 4, 2}, {2, 4, 0}, {4, 4, 2}, {4, 4, 0}} {
+		w.count = 0
+		if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: step.cursor, Head: step.head}); err != nil {
+			t.Fatal(err)
+		}
+		if w.count != step.writes {
+			t.Fatalf("batch %+v: wrote %d", step, w.count)
+		}
+		for _, name := range []string{"global", "content:file"} {
+			if w.s4MapStore[name]["cursor"] != formatS4Cursor(step.cursor) || w.s4MapStore[name]["head_cursor"] != formatS4Cursor(step.head) {
+				t.Fatalf("stale %s after %+v", name, step)
+			}
+		}
+	}
+}
