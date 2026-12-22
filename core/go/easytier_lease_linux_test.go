@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -82,14 +83,38 @@ func readGuestTCP(t *testing.T, pid int, phase string, entry *net.TCPAddr) guest
 }
 
 func TestEasyTierOverlayTCPPortLeaseLoopback(t *testing.T) {
+	t.Run("transfer", func(t *testing.T) { checkOverlayLeases(t, false) })
+	t.Run("failed_handshake", func(t *testing.T) { checkOverlayLeases(t, true) })
+}
+
+func checkOverlayLeases(t *testing.T, failHandshake bool) {
+	t.Helper()
 	_, visitor, listener, dst := startS4OverlayPair(t)
+	closeTCP := func(c io.Closer) {
+		t.Helper()
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error("TCP close failed")
+		}
+	}
+	requireLeases := func(phase string, want, observed map[string]uint16) {
+		t.Helper()
+		for id, port := range want {
+			if observed[id] != port {
+				t.Fatalf("visitor %s TCP LISTEN identity mismatch", phase)
+			}
+		}
+	}
 	pid := visitor.Status(t.Context()).PID
 	baseline := readGuestTCP(t, pid, "baseline", nil).listeners
 	bind, release, err := visitor.forwardGate(t.Context(), dst)
 	if err != nil {
 		t.Fatal("visitor TCP forward failed")
 	}
-	t.Cleanup(func() { release() })
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error("visitor TCP release failed")
+		}
+	})
 	ep, err := net.ResolveTCPAddr("tcp4", bind)
 	if err != nil || !ep.IP.IsLoopback() {
 		t.Fatal("visitor TCP invalid entry")
@@ -97,10 +122,8 @@ func TestEasyTierOverlayTCPPortLeaseLoopback(t *testing.T) {
 	port := uint16(ep.Port)
 	sample := func(phase string) guestTCP {
 		s := readGuestTCP(t, pid, phase, ep)
-		for inode, p := range baseline {
-			if s.listeners[inode] != p {
-				t.Fatalf("visitor %s TCP baseline lost", phase)
-			}
+		requireLeases(phase, baseline, s.listeners)
+		for inode := range baseline {
 			delete(s.listeners, inode)
 		}
 		return s
@@ -116,40 +139,48 @@ func TestEasyTierOverlayTCPPortLeaseLoopback(t *testing.T) {
 		return entrance != "" && len(s.listeners) == 1
 	})
 	leases := map[string]uint16{}
-	var streams []net.Conn
-	for i, phase := range []string{"single", "concurrent"} {
+	phases := []string{"single", "concurrent"}
+	if failHandshake {
+		phases = []string{"handshake"}
+	}
+	var streams []*net.TCPConn
+	for i, phase := range phases {
 		deadline := time.Now().Add(8 * time.Second)
 		c, err := visitor.dialGate(t.Context(), dst, bind)
 		if err != nil {
 			t.Fatal("visitor TCP dial failed")
 		}
-		t.Cleanup(func() { c.Close() })
-		c.SetDeadline(deadline)
-		if _, err := c.Write([]byte{1}); err != nil {
-			t.Fatal("visitor TCP write failed")
+		t.Cleanup(func() { closeTCP(c) })
+		if err := c.SetDeadline(deadline); err != nil {
+			t.Fatal("visitor TCP deadline failed")
 		}
-		listener.listener.SetDeadline(deadline)
+		if err := listener.listener.SetDeadline(deadline); err != nil {
+			t.Fatal("provider TCP accept deadline failed")
+		}
 		peer, err := listener.listener.AcceptTCP()
 		if err != nil {
 			t.Fatal("provider TCP accept failed")
 		}
-		t.Cleanup(func() { peer.Close() })
-		peer.SetDeadline(deadline)
-		var b [1]byte
-		if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != 1 {
-			t.Fatal("provider TCP read failed")
+		t.Cleanup(func() { closeTCP(peer) })
+		if err := peer.SetDeadline(deadline); err != nil {
+			t.Fatal("provider TCP deadline failed")
 		}
-		streams = append(streams, c, peer)
+		if !failHandshake {
+			if _, err := c.Write([]byte{1}); err != nil {
+				t.Fatal("visitor TCP write failed")
+			}
+			var b [1]byte
+			if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != 1 {
+				t.Fatal("provider TCP read failed")
+			}
+		}
+		streams = append(streams, c.(*net.TCPConn), peer)
 		s := sample(phase)
 		if s.active != i+1 || s.listeners[entrance] != port || len(s.listeners) != i+2 {
 			t.Fatalf("visitor %s TCP missing ESTABLISHED or LISTEN", phase)
 		}
 		delete(s.listeners, entrance)
-		for id, p := range leases {
-			if s.listeners[id] != p {
-				t.Fatal("visitor concurrent TCP lease lost")
-			}
-		}
+		requireLeases(phase, leases, s.listeners)
 		seen := map[uint16]bool{port: true}
 		for _, p := range s.listeners {
 			if seen[p] {
@@ -159,37 +190,44 @@ func TestEasyTierOverlayTCPPortLeaseLoopback(t *testing.T) {
 		}
 		leases = s.listeners
 	}
-	for _, c := range streams {
-		if err := c.Close(); err != nil {
-			t.Fatal("TCP close failed")
+	client, provider := streams[0], streams[1]
+	if failHandshake {
+		// A nonce followed by an invalid proof exercises the real failure cleanup.
+		if _, err := provider.Write(make([]byte, 64)); err != nil {
+			t.Fatal("provider handshake TCP write failed")
 		}
-	}
-	if err := release(); err != nil {
-		t.Fatal("visitor TCP release failed")
+		peer, err := handshakeS4OverlayConn(t.Context(), client, release, visitor.gateKey(), "seed", "permit", nil, nil, false)
+		if err == nil || peer != nil || err.Error() != "S4 overlay proof mismatch" {
+			t.Fatal("visitor TCP handshake rejection missed")
+		}
+		closeTCP(provider)
+	} else {
+		if err := client.CloseWrite(); err != nil {
+			t.Fatal("visitor TCP half-close failed")
+		}
+		var b [1]byte
+		if n, err := provider.Read(b[:]); n != 0 || err != io.EOF {
+			t.Fatal("provider TCP FIN missed")
+		}
+		// The reverse direction is still open. Sample before either peer
+		// completes teardown so independent FIN timers cannot race the check.
+		closing := sample("closing")
+		requireLeases("closing", leases, closing.listeners)
+		for _, conn := range streams {
+			closeTCP(conn)
+		}
+		if err := release(); err != nil {
+			t.Fatal("visitor TCP release failed")
+		}
 	}
 	rebound, err := net.Listen("tcp4", bind)
 	if err != nil {
 		t.Fatal("visitor TCP entry still bound")
 	}
-	defer rebound.Close()
-	closing := sample("closing")
-	// FIN processing is independent per flow. Require a positive observation
-	// during teardown, even if the other reservation has already gone.
-	if len(closing.listeners) == 0 {
-		t.Fatal("visitor closing TCP LISTEN missed")
-	}
-	for id, p := range closing.listeners {
-		if leases[id] != p {
-			t.Fatal("visitor closing TCP unexpected LISTEN")
-		}
-	}
+	defer closeTCP(rebound)
 	waitEasyTierTest(t, 45*time.Second, func() bool {
 		s := sample("release")
-		for id, p := range s.listeners {
-			if leases[id] != p {
-				t.Fatal("visitor release TCP unexpected LISTEN")
-			}
-		}
+		requireLeases("release", s.listeners, leases)
 		return len(s.listeners) == 0 && s.active == 0
 	})
 	if visitor.Status(t.Context()).PID != pid {
