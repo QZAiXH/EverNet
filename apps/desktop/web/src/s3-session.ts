@@ -1096,6 +1096,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   let revision = -1
   const revisions = new Map<string, number>()
   const subscribers = new Set<(reconnected: boolean) => void>()
+  const revokedSources = new Set<string>()
   const input = { session_generation: generation }
   const drafts = new Map<string, string>()
   const clearing = new Set<string>()
@@ -1297,7 +1298,14 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   return {
-    bridge, drafts, clearing, read, rooms, roomMembers, members, bindings: spaceRooms, departures, exits, spaceAccess,
+    revokedSources,
+    revokeSource(sourceId: string) {
+      if (active && !revokedSources.has(sourceId)) {
+        revokedSources.add(sourceId)
+        changed()
+      }
+    },
+    bridge, generation, drafts, clearing, read, rooms, roomMembers, members, bindings: spaceRooms, departures, exits, spaceAccess,
     currentRoom,
     checkSpaceOwner(spaceId: string, mxid: string, membershipId: string | undefined) {
       if (!active || !isVerifiedSession() || !online || !canQueue(online) || !membershipId ||
@@ -1394,9 +1402,9 @@ export function useAccessList<Item>(session: MessagingSession | undefined, key: 
 export function useMessagingQuery<Value>(session: MessagingSession | undefined, key: string | undefined,
   load: (session: MessagingSession, progress: () => void) => Promise<Value>,
   { interval = 2000, retainOnError = false, retainOnUnavailable = false, local = false, readOnceOffline = false,
-    paused = false, pages = 1, spaceList = false, sanitize }: {
+    paused = false, pages = 1, refreshKey, spaceList = false, sanitize }: {
     interval?: number; retainOnError?: boolean; retainOnUnavailable?: boolean; local?: boolean; readOnceOffline?: boolean
-    paused?: boolean; pages?: number; spaceList?: boolean; sanitize?: (value: Value) => Value
+    paused?: boolean; pages?: number; refreshKey?: string; spaceList?: boolean; sanitize?: (value: Value) => Value
   } = {}) {
   const [result, setResult] = useState<{
     session: MessagingSession; key: string; value?: Value; error?: string; unavailable?: boolean; rechecking?: boolean
@@ -1446,7 +1454,7 @@ export function useMessagingQuery<Value>(session: MessagingSession | undefined, 
       unsubscribe()
       clearInterval(timer)
     }
-  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages, spaceList])
+  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages, refreshKey, spaceList])
   const refresh = useCallback(() => refreshRef.current?.(), [])
   const current = result?.session === session && result?.key === key ? result : undefined
   const value = current?.value !== undefined && sanitize ? sanitize(current.value) : current?.value

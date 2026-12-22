@@ -610,6 +610,22 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .s3-queue li > span:first-child { display: inline-flex; align-items: center; gap: 4px; }
 .s3-messages { flex: 1; min-block-size: 0; overflow: auto; padding: 4px 16px; }
 .s3-messages .message-list { padding-inline: 0; overflow: visible; }
+.attachment-actions { margin-block-end: 6px; }
+.attachment-card {
+  display: grid;
+  gap: 6px;
+  inline-size: min(100%, 22rem);
+  margin-block: 6px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.attachment-card > span { color: var(--muted); font-size: 12px; }
+.attachment-card > img { max-inline-size: 100%; max-block-size: 12rem; border-radius: 5px; }
+.attachment-preview { width: fit-content; overflow-wrap: anywhere; }
+.attachment-preview img { max-inline-size: 100%; max-block-size: calc(100vh - 90px); object-fit: contain; margin: auto; }
+.attachment-preview audio, .attachment-preview p { max-inline-size: 100%; padding: 10px; }
 .s3-recovery { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; margin: 6px 0 0; }
 .s3-recovery dt { color: var(--muted); }
 .s3-recovery dd { margin: 0; overflow-wrap: anywhere; }

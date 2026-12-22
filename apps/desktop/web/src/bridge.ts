@@ -1,4 +1,4 @@
-import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
+import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, S4Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
@@ -25,7 +25,9 @@ const messagingMethods = [
   'clearRoomHistory', 'restoreRoomHistory', 'createS3SpaceInvite', 'listSpaceInvites', 'revokeSpaceInvite',
   'listSpaceMembers', 'listSpaceRooms', 'unbindSpaceRoom', 'leaveSpace', 'removeSpaceMember',
   'listSpaceDepartures', 'confirmSpaceDeparture',
-] as const satisfies readonly (keyof S3Bridge)[]
+  'chooseS4File', 'sendChatAttachment', 'listAttachmentCards', 'saveS4File', 'revokeChatAttachment',
+  'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction',
+] as const satisfies readonly (keyof S4Bridge)[]
 
 type MessagingMethod = typeof messagingMethods[number]
 
@@ -36,9 +38,9 @@ function call<T>(method: Method | Capitalize<MessagingMethod>, ...args: unknown[
 
 const messaging = Object.fromEntries(messagingMethods.map((name) => [
   name, (input: unknown) => call(`${name[0].toUpperCase()}${name.slice(1)}` as Capitalize<MessagingMethod>, input),
-])) as Pick<S3Bridge, MessagingMethod>
+])) as Pick<S4Bridge, MessagingMethod>
 
-export const desktopBridge: S3Bridge = {
+export const desktopBridge: S3Bridge & typeof messaging = {
   ...messaging,
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),

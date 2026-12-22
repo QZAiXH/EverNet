@@ -1,8 +1,12 @@
 import { Activity, Download, X } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode, RefObject } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
 import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/shared-ts'
+import type { S4Bridge, S4TransferSnapshot, S4TransferTask } from '@evernet/shared-ts'
+import { useMessagingQuery, type MessagingSession } from './s3-session'
+import { sourceResult } from './s4-attachments'
+import { useMessagingAction } from './s3-controls'
 import { s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Field, Status, Switch, submitOnEnter } from './ui'
@@ -10,13 +14,15 @@ import { S2Feedback } from './workspace-dialogs'
 
 export const gameConnectionHint = '仅在局域网游戏内搜不到房间时开启。'
 
-function CapsulePopover({ kind, title, description, icon, children, blocked }: {
+function CapsulePopover({ kind, title, description, icon, children, blocked, dismissRef }: {
+  dismissRef?: RefObject<HTMLButtonElement | null>
   kind: 'status' | 'transfers'; title: string; description?: string; icon: ReactNode; children: ReactNode; blocked: boolean
 }) {
   const id = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLElement>(null)
-  const dismiss = useRef<HTMLButtonElement>(null)
+  const localDismiss = useRef<HTMLButtonElement>(null)
+  const dismiss = dismissRef ?? localDismiss
   const [open, setOpen] = useState(false)
   const native = 'showPopover' in HTMLElement.prototype
 
@@ -167,7 +173,13 @@ function RelayControls({ s2, paths }: { s2: S2Workspace; paths: string[] }) {
   </div>
 }
 
-export function TransfersPopover({ tasks, blocked }: { tasks: TransferTask[]; blocked: boolean }) {
+export function TransfersPopover({ session, tasks, blocked }: {
+  session?: MessagingSession; tasks: TransferTask[]; blocked: boolean
+}) {
+  const bridge: Partial<S4Bridge> | undefined = session?.bridge
+  if (session && bridge?.getS4TransferSnapshot) {
+    return <LiveTransfers key={session.generation} session={session} blocked={blocked} />
+  }
   return <CapsulePopover kind="transfers" title="传输任务" icon={<Download aria-hidden />} blocked={blocked}>
     {tasks.length ? <ul className="transfer-list">{tasks.map((task) => <TransferRow key={task.id} task={task} />)}</ul> : <p>暂无传输任务</p>}
   </CapsulePopover>
@@ -204,5 +216,106 @@ function TransferRow({ task }: { task: TransferTask }) {
         </>}
       </div>}
     </>}
+  </li>
+}
+
+function LiveTransfers({ session, blocked }: { session: MessagingSession; blocked: boolean }) {
+  const dismiss = useRef<HTMLButtonElement>(null)
+  const revision = useRef(-1)
+  const [latest, setLatest] = useState<S4TransferSnapshot>()
+  const bridge = session.bridge as S4Bridge
+  const query = useMessagingQuery(session, 'transfers', async (current) => {
+    const result = await bridge.getS4TransferSnapshot({ session_generation: current.generation })
+    if (!result.ok) throw new Error()
+    const snapshot = result.value
+    // Forced refreshes may finish before a poll with a newer host revision.
+    if (snapshot.session_generation !== current.generation || snapshot.revision <= revision.current) return
+    revision.current = snapshot.revision
+    setLatest(snapshot)
+    for (const task of snapshot.tasks) {
+      if (task.status === 'revoked' || task.error?.reason === 'REASON_FILE_CLOSED') {
+        current.revokeSource(task.source.source_id)
+      }
+    }
+  }, { interval: 1000, local: true })
+
+  const counts = latest?.capsule
+  const summary = counts && `进行中 ${counts.active} · 已暂停 ${counts.paused} · 失败 ${counts.failed}`
+  const state = query.error || counts?.failed ? 'core-error' : counts?.active ? 'online' : counts?.paused ? 'connecting' : undefined
+  const tasks = latest?.tasks
+  return <CapsulePopover kind="transfers" title="传输任务" description={summary} blocked={blocked} dismissRef={dismiss}
+    icon={<><Download aria-hidden />{state && <span className="capsule-mark" data-state={state} aria-hidden />}</>}>
+    {query.error && <p role="alert" className="field-error">传输状态更新失败 <Button onClick={query.refresh}>重新读取</Button></p>}
+    {summary && <p>{summary}</p>}
+    {tasks?.length ? <ul className="transfer-list">{tasks.map((task) =>
+      <LiveTransferRow key={task.task_id} session={session} task={task} refresh={query.refresh} dismiss={dismiss} />)}</ul> :
+      !query.error && <p>{tasks ? '暂无传输任务' : '正在读取传输任务…'}</p>}
+  </CapsulePopover>
+}
+
+const stages = { authorization: '授权', transport: '传输', verification: '校验', save: '保存' }
+const directions = { upload: '上传中', download: '下载中', seed: '做种中' }
+const states = { queued: '排队中', paused: '已暂停', failed: '失败', revoked: '已撤权', completed: '已完成' }
+const commands = { pause: '暂停', resume: '继续', retry: '重试', cancel: '确认取消' }
+
+function LiveTransferRow({ session, task, refresh, dismiss }: {
+  session: MessagingSession; task: S4TransferTask; refresh(): void; dismiss: RefObject<HTMLButtonElement | null>
+}) {
+  const id = useId()
+  const action = useMessagingAction()
+  const [confirm, setConfirm] = useState(false)
+  const cancel = useRef<HTMLButtonElement>(null)
+  const keep = useRef<HTMLButtonElement>(null)
+  const restoreCancel = useRef(false)
+  const trackControls = useCallback((controls: HTMLDivElement | null) => {
+    if (!controls) return
+    return () => {
+      if (controls.contains(document.activeElement)) dismiss.current?.focus()
+    }
+  }, [dismiss])
+  useLayoutEffect(() => {
+    if (confirm) keep.current?.focus()
+    else if (restoreCancel.current) {
+      restoreCancel.current = false
+      cancel.current?.focus()
+    }
+  }, [confirm])
+  const revoked = task.status === 'revoked' || session.revokedSources.has(task.source.source_id)
+  if (revoked) return <li className="transfer-row">已撤权</li>
+  const percent = task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
+  const command = task.status === 'paused' ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
+  function submit(name: keyof typeof commands) {
+    void action.run(async () => {
+      const result = await (session.bridge as S4Bridge).setFileTaskAction({
+        session_generation: session.generation, task_id: task.task_id, action: name,
+      })
+      refresh()
+      sourceResult(session, task.source.source_id, result)
+      if (name === 'cancel') {
+        dismiss.current?.focus()
+        setConfirm(false)
+      }
+    })
+  }
+  return <li className="transfer-row">
+    <strong id={id}>{task.filename}</strong>
+    <progress aria-labelledby={id} max={100} value={percent} data-paused={task.status === 'paused'} />
+    <div className="popover-row">
+      <span>{task.status === 'active' ? directions[task.direction] : states[task.status]}</span><span>{percent}%</span>
+    </div>
+    {task.error && <p role="alert" className="field-error">{stages[task.error.stage]}失败</p>}
+    {action.error && <p role="alert" className="field-error">任务操作失败，请重试。</p>}
+    {task.status !== 'completed' && <div ref={trackControls} className="transfer-actions">
+      {confirm ? <>
+        <Button ref={keep} disabled={action.busy} onClick={() => {
+          restoreCancel.current = true
+          setConfirm(false)
+        }}>保留</Button>
+        <Button variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
+      </> : <>
+        <Button aria-disabled={action.busy} onClick={() => submit(command)}>{commands[command]}</Button>
+        <Button ref={cancel} disabled={action.busy} onClick={() => setConfirm(true)}>取消</Button>
+      </>}
+    </div>}
   </li>
 }

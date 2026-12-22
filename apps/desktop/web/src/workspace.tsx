@@ -347,7 +347,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           <div className="rail-capsules">
             <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
-            <TransfersPopover tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
+            <TransfersPopover session={messaging} tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
               aria-haspopup="dialog" onClick={(event) => openModal('settings', event.currentTarget)}><SettingsIcon aria-hidden /></Button>
           </div>
