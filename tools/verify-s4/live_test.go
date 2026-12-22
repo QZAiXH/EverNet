@@ -41,13 +41,37 @@ type liveStack struct {
 	env      []string
 }
 
+// Pin the daemon for all subprocesses through stack cleanup, even if the
+// selected context changes after preflight.
+func requireLocalDocker(t *testing.T, ctx context.Context) error {
+	t.Helper()
+	host := os.Getenv("DOCKER_HOST")
+	if host == "" || os.Getenv("DOCKER_CONTEXT") != "" {
+		cmd := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+		out, err := cmd.Output()
+		if err != nil {
+			return fmt.Errorf("cannot resolve Docker context endpoint: %w", err)
+		}
+		host = strings.TrimSuffix(string(out), "\n")
+	}
+	if !strings.HasPrefix(host, "unix:///") || host == "unix:///" || strings.ContainsAny(host, "\r\n\x00") {
+		return fmt.Errorf("effective Docker endpoint must use a local Unix socket (check DOCKER_CONTEXT and DOCKER_HOST)")
+	}
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", host)
+	if err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run(); err != nil {
+		return fmt.Errorf("local docker info failed: %w", err)
+	}
+	return nil
+}
+
 func TestS4Live(t *testing.T) {
 	if !*verifyS4Enabled {
 		t.Skip("enable with -args -verify-s4 -verify-s4-server <checkout> -verify-s4-easytier <bundle>")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
-	if _, err := requireLocalDocker(ctx); err != nil {
+	if err := requireLocalDocker(t, ctx); err != nil {
 		t.Fatal("real S4-0 preflight: " + err.Error())
 	}
 	if err := validateLiveInputs(*verifyS4Server, *verifyS4Entry, *verifyS4Helper, *verifyS4Image); err != nil {

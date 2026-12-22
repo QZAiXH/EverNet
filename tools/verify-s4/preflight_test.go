@@ -97,3 +97,46 @@ exit 1
 		t.Errorf("non-executable helper: %v", err)
 	}
 }
+
+func TestS4DockerEndpoint(t *testing.T) {
+	const local = "unix:///run/docker.sock"
+	const remote = "ssh://secret@example.org"
+	for _, tc := range []struct{ name, host, context, endpoint, want string }{
+		{"remote active", "", "", remote, ""},
+		{"remote override", local, "remote", remote, ""},
+		{"explicit remote", remote, "", local, ""},
+		{"local active", "", "", local, local},
+		{"explicit local", local, "", remote, local},
+		{"local override", remote, "desktop", local, local},
+		{"missing endpoint", "", "", "", ""},
+		{"lookup failed", "", "broken", local, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("DOCKER_HOST", tc.host)
+			t.Setenv("DOCKER_CONTEXT", tc.context)
+			t.Setenv("ENDPOINT", tc.endpoint)
+			t.Setenv("MARK", filepath.Join(dir, "called"))
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(`#!/bin/sh
+if [ "$1 $2" = "context inspect" ]; then
+  [ "$DOCKER_CONTEXT" != broken ] || { echo secret >&2; exit 1; }
+  echo "$ENDPOINT"
+  exit 0
+fi
+echo "$DOCKER_HOST:$DOCKER_CONTEXT:$1" > "$MARK"
+`), 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := requireLocalDocker(t, t.Context())
+			data, readErr := os.ReadFile(os.Getenv("MARK"))
+			if tc.want == "" {
+				if err == nil || strings.Contains(err.Error(), "secret") || !os.IsNotExist(readErr) {
+					t.Fatalf("expected safe refusal before daemon access, got %v, %v", err, readErr)
+				}
+			} else if err != nil || string(data) != tc.want+"::info\n" {
+				t.Fatalf("expected pinned local info, got %q, %v", data, err)
+			}
+		})
+	}
+}

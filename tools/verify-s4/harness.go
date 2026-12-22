@@ -56,18 +56,6 @@ type stageResult struct {
 
 func stageNames() []string { return append([]string(nil), requiredStages...) }
 
-func requireLocalDocker(ctx context.Context) (string, error) {
-	if host := os.Getenv("DOCKER_HOST"); host != "" && !strings.HasPrefix(host, "unix://") {
-		return "", fmt.Errorf("DOCKER_HOST must use a local Unix socket, got %q", host)
-	}
-	cmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("docker info failed: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
 func requireExecutable(path, name string) error {
 	if path == "" {
 		return fmt.Errorf("%s path is empty", name)

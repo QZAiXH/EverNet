@@ -144,7 +144,7 @@ func TestS4ProcessLedgerCleanup(t *testing.T) {
 func TestS4DockerProbeReturnsConcreteFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	_, err := requireLocalDocker(ctx)
+	err := requireLocalDocker(t, ctx)
 	if err != nil {
 		t.Logf("Docker preflight evidence: %v", err)
 	}
