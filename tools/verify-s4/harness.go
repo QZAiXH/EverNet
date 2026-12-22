@@ -86,25 +86,8 @@ func requireExecutable(path, name string) error {
 }
 
 func validateEasyTierBundle(dir string) error {
-	if dir == "" {
-		return errors.New("-verify-s4-easytier is required for the real overlay path")
-	}
-	for _, name := range []string{"easytier-core", "easytier-cli", "evernet-easytier.json"} {
-		if err := requireExecutable(filepath.Join(dir, name), "EasyTier "+name); err != nil {
-			if name == "evernet-easytier.json" {
-				if _, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
-					continue
-				}
-			}
-			return err
-		}
-	}
-	manifest, err := os.ReadFile(filepath.Join(dir, "evernet-easytier.json"))
-	if err != nil {
-		return fmt.Errorf("read EasyTier manifest: %w", err)
-	}
-	if !bytes.Contains(manifest, []byte(`"version":"v2.7.1"`)) {
-		return fmt.Errorf("EasyTier manifest is not the patched v2.7.1 bundle")
+	if err := core.ValidateEasyTierBundle(dir); err != nil {
+		return fmt.Errorf("-verify-s4-easytier requires the 04l bundle: %w", err)
 	}
 	return nil
 }
@@ -130,6 +113,14 @@ func validateLiveInputs(server, entry, helper, image string) error {
 	}
 	if _, err := os.Stat(filepath.Join(server, "deploy", "docker-compose.yml")); err != nil {
 		return fmt.Errorf("EverNet-server deployment missing: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "image", "inspect", "--", image)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("-verify-s4-image %q: local docker image inspect failed: %w: %s", image, err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }
