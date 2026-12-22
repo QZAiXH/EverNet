@@ -96,10 +96,10 @@ func checkOverlayLeases(t *testing.T, failHandshake bool) {
 			t.Error("TCP close failed")
 		}
 	}
-	requireLeases := func(phase string, want, observed map[string]uint16) {
+	requireLeaseSubset := func(phase string, subset, superset map[string]uint16) {
 		t.Helper()
-		for id, port := range want {
-			if observed[id] != port {
+		for id, port := range subset {
+			if superset[id] != port {
 				t.Fatalf("visitor %s TCP LISTEN identity mismatch", phase)
 			}
 		}
@@ -122,7 +122,7 @@ func checkOverlayLeases(t *testing.T, failHandshake bool) {
 	port := uint16(ep.Port)
 	sample := func(phase string) guestTCP {
 		s := readGuestTCP(t, pid, phase, ep)
-		requireLeases(phase, baseline, s.listeners)
+		requireLeaseSubset(phase, baseline, s.listeners)
 		for inode := range baseline {
 			delete(s.listeners, inode)
 		}
@@ -180,7 +180,7 @@ func checkOverlayLeases(t *testing.T, failHandshake bool) {
 			t.Fatalf("visitor %s TCP missing ESTABLISHED or LISTEN", phase)
 		}
 		delete(s.listeners, entrance)
-		requireLeases(phase, leases, s.listeners)
+		requireLeaseSubset(phase, leases, s.listeners)
 		seen := map[uint16]bool{port: true}
 		for _, p := range s.listeners {
 			if seen[p] {
@@ -212,7 +212,7 @@ func checkOverlayLeases(t *testing.T, failHandshake bool) {
 		// The reverse direction is still open. Sample before either peer
 		// completes teardown so independent FIN timers cannot race the check.
 		closing := sample("closing")
-		requireLeases("closing", leases, closing.listeners)
+		requireLeaseSubset("closing", leases, closing.listeners)
 		for _, conn := range streams {
 			closeTCP(conn)
 		}
@@ -227,7 +227,7 @@ func checkOverlayLeases(t *testing.T, failHandshake bool) {
 	defer closeTCP(rebound)
 	waitEasyTierTest(t, 45*time.Second, func() bool {
 		s := sample("release")
-		requireLeases("release", s.listeners, leases)
+		requireLeaseSubset("release", s.listeners, leases)
 		return len(s.listeners) == 0 && s.active == 0
 	})
 	if visitor.Status(t.Context()).PID != pid {
