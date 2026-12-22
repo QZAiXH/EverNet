@@ -15,6 +15,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Service, S2Space, S2SpaceInvite, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
+import { s4DesktopCSP } from '@evernet/shared-ts'
 import { preferenceKey } from './theme'
 
 declare global {
@@ -1478,7 +1479,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   registrationMode?: Snapshot['homeserver']['registrationMode']
   holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
-  s3?: boolean
+  s3?: boolean; s4?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -1490,7 +1491,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3 }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -1544,6 +1545,8 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       const s3Timeline: Record<string, S3TimelineItem[]> = { '!temp': [{
         event_id: '$old', kind: 'message', text: '另一条已授权消息', timestamp_ms: 1, sender_mxid: peer, edited: false,
       }] }
+      if (s4) s3Timeline['!temp'][0] = { event_id: '$photo', kind: 'message', text: '[附件]',
+        timestamp_ms: 1, sender_mxid: peer, edited: false }
       const originalTimeline = s3Timeline['!temp'].slice()
       let s3Revision = 1
       let departure: S3SpaceDeparture | undefined
@@ -1610,6 +1613,22 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           }))
           case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
             [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
+          case 'ListAttachmentCards': return { ok: true, value: { next_cursor: null, items: [{
+            event_id: '$photo', resource_ref: 'chat:photo', source_id: 'mountain', access: 'available', media_kind: 'image',
+            filename: '山脊.png', mime_type: 'image/png', plaintext_size: 40000,
+            thumbnail_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8_x8AAwMCAO-rRl8AAAAASUVORK5CYII',
+          }] } }
+          case 'OpenFilePreview': return { ok: true, value: { session_generation: 41,
+            token: 'ridge', url: 'mygo://localhost/__evernet_preview/ridge', mime_type: 'image/png', expires_at: 2000000000 } }
+          case 'CloseFilePreview': return { ok: true, value: null }
+          case 'GetS4TransferSnapshot': return { ok: true, value: { session_generation: 41, revision: 1,
+            capsule: { active: s4 ? 1 : 0, failed: 0, paused: 0 },
+            policy: { contribute: false, rate_limit_bytes_per_second: null, cache_quota_bytes: 100,
+              allow_on_battery: false, allow_metered_network: false },
+            tasks: s4 ? [{ task_id: 'peak', source: { resource_ref: 'chat:photo', source_id: 'mountain' },
+              filename: '山脊.png', direction: 'download', status: 'active', bytes_transferred: 20000, total_bytes: 40000 }] : [],
+          } }
+          case 'SetFileTaskAction': return { ok: true, value: null }
           case 'ListTimeline': return page(s3Timeline[roomId] ?? [])
           case 'ListChatOperations': return page([...operations.values()].filter((operation) => operation.room_id === roomId))
           case 'MarkReadPrivately': return response(unread)
@@ -1987,7 +2006,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
-      s2: options.s2, failRegistration: options.failRegistration, s3: options.s3,
+      s2: options.s2, failRegistration: options.failRegistration, s3: options.s3, s4: options.s4,
     })
     if (options.data || options.bootstrapOnly) {
       await page.addInitScript((seed) => { window.desktopSeed = seed }, {
@@ -3282,4 +3301,44 @@ it.each([
     expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
     expect(await savedPreferences()).toBe(saved)
   })
+})
+
+it('S4 attachment thumbnail, preview and transfer controls support keyboard navigation', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    expect(await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content')).toBe(s4DesktopCSP)
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const thumbnail = page.getByRole('img', { name: '图片缩略图' })
+    expect(await thumbnail.getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => thumbnail.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(1)
+    const trigger = page.getByRole('button', { name: '查看原图' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '山脊.png' })
+    await expectFocus(dialog.getByRole('button', { name: '关闭山脊.png' }))
+    expect(await dialog.getByRole('img').getAttribute('src')).toBe('mygo://localhost/__evernet_preview/ridge')
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    const transfers = page.getByRole('button', { name: '传输任务' })
+    await transfers.press('Enter')
+    const panel = page.getByRole('dialog', { name: '传输任务' })
+    await expectFocus(panel.getByRole('button', { name: '关闭传输任务' }))
+    await panel.getByRole('button', { name: '暂停' }).press('Enter')
+    const cancel = panel.getByRole('button', { name: '取消', exact: true })
+    await cancel.press('Enter')
+    await expectFocus(panel.getByRole('button', { name: '保留' }))
+    await page.keyboard.press('Enter')
+    await expectFocus(cancel)
+    await cancel.press('Enter')
+    await panel.getByRole('button', { name: '确认取消' }).press('Enter')
+    await expectFocus(panel.getByRole('button', { name: '关闭传输任务' }))
+    const calls = await page.evaluate(() => window.messagingFixture.calls)
+    expect(calls).toContainEqual({ method: 'OpenFilePreview', input: { session_generation: 41, resource_ref: 'chat:photo', source_id: 'mountain' } })
+    expect(calls).toContainEqual({ method: 'CloseFilePreview', input: { session_generation: 41, token: 'ridge' } })
+    expect(calls.filter(({ method }) => method === 'SetFileTaskAction').map(({ input }) => input)).toEqual([
+      { session_generation: 41, task_id: 'peak', action: 'pause' },
+      { session_generation: 41, task_id: 'peak', action: 'cancel' },
+    ])
+    await page.keyboard.press('Escape')
+    await expectFocus(transfers)
+  }, { ...s3Browser, s4: true })
 })

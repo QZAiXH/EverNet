@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, BootstrapBridge, DeviceInfo, S2Bridge, S2Grant, S2NetworkStatus, S2Registration, S2Result, S2Service, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import type { S3Bridge, S3ChatAction, S3Operation, S3Result, S3Room, S3RoomMember, S3RoomSendState, S3SpaceDeparture, S3SpaceMember, S3TimelineItem } from '@evernet/shared-ts'
+import type { S4Bridge, S4AttachmentCard, S4TransferSnapshot } from '@evernet/shared-ts'
 import { App } from './app'
 import { AuthScreen } from './auth'
 import { readTheme } from './theme'
@@ -9074,3 +9075,315 @@ it('320px 默认收起会话栏，可打开并用 Escape 恢复标题栏焦点',
   expect(screen.getByRole('main').hasAttribute('inert')).toBe(false)
   await waitFor(() => expect(document.activeElement).toBe(trigger))
 })
+
+const picture = { event_id: '$photo', resource_ref: 'chat:photo', source_id: 'source', access: 'available',
+  media_kind: 'image', filename: '山脊.png', mime_type: 'image/png', plaintext_size: 4096 } as const satisfies S4AttachmentCard
+
+function attachmentFixture(room: S3Room = s3Group) {
+  const { bridge, host } = s3SpaceFixture()
+  host.room = room
+  host.timeline = [picture.event_id, '$file', '$audio'].map((event_id) => ({
+    event_id, sender_mxid: account.mxid, timestamp_ms: 10, kind: 'message', text: '[附件]', edited: false,
+  } as S3TimelineItem))
+  const cards: S4AttachmentCard[] = [picture,
+    { ...picture, event_id: '$file', resource_ref: 'chat:file', source_id: 'file', media_kind: 'file', filename: '路线.gpx', mime_type: 'application/gpx+xml' },
+    { ...picture, event_id: '$audio', resource_ref: 'chat:audio', source_id: 'audio', media_kind: 'audio', filename: '风声.mp3', mime_type: 'audio/mpeg', duration_ms: 63000 }]
+  return Object.assign(bridge, {
+    listAttachmentCards: vi.fn<S4Bridge['listAttachmentCards']>(async ({ cursor }) => ({ ok: true,
+      value: { items: cursor ? cards.slice(1) : cards.slice(0, 1), next_cursor: cursor ? null : 'more' } })),
+    openFilePreview: vi.fn<S4Bridge['openFilePreview']>(),
+    closeFilePreview: vi.fn<S4Bridge['closeFilePreview']>().mockResolvedValue({ ok: true, value: null }),
+  })
+}
+
+it.each([s3Group, verifiedDirect, { ...s3Group, kind: 'space_room', space_id: 'space-a', binding_id: 'binding-a' } as const])(
+  'renders paged attachment metadata without edit actions in $kind', async (room) => {
+    const bridge = attachmentFixture(room)
+    render(<App bridge={bridge} />)
+    if (room.kind === 'space_room') await openS3Space()
+    else await openS3Room()
+    await screen.findByText('山脊.png')
+    screen.getByText('路线.gpx')
+    screen.getByText(/1:03/)
+    expect(screen.queryByRole('button', { name: '编辑' })).toBeNull()
+    expect(bridge.listAttachmentCards).toHaveBeenCalledWith(expect.objectContaining({ session_generation: 42, room_id: room.room_id, cursor: 'more' }))
+  })
+
+const preview = { session_generation: 42, token: 'valid', url: 'mygo://localhost/__evernet_preview/valid',
+  mime_type: 'image/png', expires_at: 2000000000 } as const
+
+it('paged attachment closes its source on revocation and discards stale access', async () => {
+  const poll = observeS3Polling()
+  const bridge = attachmentFixture()
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: preview })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
+  const dialog = await screen.findByRole('dialog', { name: '山脊.png' })
+  expect(within(dialog).getByRole('img').getAttribute('src')).toBe(preview.url)
+  bridge.listAttachmentCards.mockResolvedValueOnce({ ok: true, value: { items: [{ ...picture, access: 'revoked' }], next_cursor: null } })
+  await poll(2000)
+  await poll(2000)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByText(picture.filename)).toBeNull()
+  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: 'valid' })
+})
+
+it('paged attachment releases a preview returned after leaving the room', async () => {
+  const bridge = attachmentFixture()
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['openFilePreview']>>>()
+  bridge.openFilePreview.mockReturnValue(pending.promise)
+  const view = render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '播放音频' }))
+  view.unmount()
+  await act(async () => pending.finish({ ok: true, value: { ...preview, mime_type: 'audio/mpeg' } }))
+  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: 'valid' })
+})
+
+it('paged attachment rejects a URL for another token', async () => {
+  const bridge = attachmentFixture()
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: { ...preview, token: 'different' } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
+  await screen.findByText('预览失败，请重试。')
+  expect(screen.queryByRole('img', { name: picture.filename })).toBeNull()
+  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: 'different' })
+})
+
+it('paged attachment uses native tokens and source-bound save and revoke', async () => {
+  const bridge = Object.assign(attachmentFixture(), {
+    chooseS4File: vi.fn<S4Bridge['chooseS4File']>(async ({ media_kind }) => ({ ok: true,
+      value: { selection_token: media_kind, filename: 'local', size: 55 } })),
+    sendChatAttachment: vi.fn<S4Bridge['sendChatAttachment']>(async ({ room_id, operation_id }) => ({ ok: true,
+      value: { room_id, operation_id, action: { kind: 'text', text: '[附件]' }, state: 'sent', event_id: '$new' } })),
+    saveS4File: vi.fn<S4Bridge['saveS4File']>().mockResolvedValue({ ok: true, value: { status: 'saved' } }),
+    revokeChatAttachment: vi.fn<S4Bridge['revokeChatAttachment']>().mockResolvedValue({ ok: true, value: null }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(picture.filename)
+  for (const [name, media_kind] of [['发送图片', 'image'], ['发送文件', 'file'], ['发送音频', 'audio']]) {
+    await act(async () => click(name))
+    expect(bridge.chooseS4File).toHaveBeenLastCalledWith({ session_generation: 42, media_kind })
+    expect(bridge.sendChatAttachment).toHaveBeenLastCalledWith({ session_generation: 42, media_kind,
+      room_id: s3Group.room_id, operation_id: expect.any(String), selection_token: media_kind })
+  }
+  const image = within(screen.getByRole('region', { name: '图片' }))
+  fireEvent.click(image.getByRole('button', { name: '另存为' }))
+  await image.findByText('已保存')
+  const source = { session_generation: 42, resource_ref: picture.resource_ref, source_id: picture.source_id }
+  expect(bridge.saveS4File).toHaveBeenCalledExactlyOnceWith(source)
+  fireEvent.click(image.getByRole('button', { name: '撤回附件' }))
+  await act(async () => click('确认撤回'))
+  expect(bridge.revokeChatAttachment).toHaveBeenCalledExactlyOnceWith({ ...source, room_id: s3Group.room_id, event_id: picture.event_id })
+  expect(bridge.sendChatOperation).not.toHaveBeenCalled()
+  screen.getByText('附件已撤回')
+})
+
+it('paged attachment discards a native selection after a room switch', async () => {
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['chooseS4File']>>>()
+  const bridge = Object.assign(attachmentFixture(), {
+    chooseS4File: vi.fn<S4Bridge['chooseS4File']>().mockReturnValue(pending.promise),
+    sendChatAttachment: vi.fn<S4Bridge['sendChatAttachment']>(),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(picture.filename)
+  click('发送图片')
+  expect(bridge.chooseS4File).toHaveBeenCalledOnce()
+  await act(async () => click('空间'))
+  await act(async () => pending.finish({ ok: true, value: { filename: 'x', selection_token: 'old', size: 2 } }))
+  expect(bridge.sendChatAttachment).not.toHaveBeenCalled()
+})
+
+it('paged attachment transfer capsule accepts only newer session snapshots and sends task actions', async () => {
+  const poll = observeS3Polling()
+  const { task, snapshot } = transferFixture()
+  let current = snapshot
+  const bridge = Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>(async () => ({ ok: true, value: current })),
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>().mockResolvedValue({ ok: true, value: null }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  await screen.findByText(task.filename)
+  for (const [session_generation, revision] of [[41, 99], [42, 6], [42, 7]]) {
+    current = { ...snapshot, session_generation, revision, tasks: [] }
+    await poll(1000)
+    screen.getByText('31%')
+  }
+  const command = async (label: string, action: string) => {
+    await act(async () => click(label))
+    expect(bridge.setFileTaskAction).toHaveBeenLastCalledWith({ session_generation: 42, task_id: 'download', action })
+  }
+  await command('暂停', 'pause')
+  screen.getByText('下载中')
+  current = { ...snapshot, revision: 8, tasks: [{ ...task, status: 'paused' }], capsule: { active: 0, paused: 1, failed: 0 } }
+  await poll(1000)
+  await command('继续', 'resume')
+  click('取消')
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: '保留' }))
+  click('保留')
+  expect(bridge.setFileTaskAction).toHaveBeenCalledTimes(2)
+  click('取消')
+  await command('确认取消', 'cancel')
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: '关闭传输任务' }))
+  current = { ...snapshot, revision: 9, capsule: { active: 0, failed: 1, paused: 0 },
+    tasks: [{ ...task, status: 'failed', error: { stage: 'verification', reason: 'REASON_FILE_CONTENT_INVALID' } }] }
+  await poll(1000)
+  screen.getByText('校验失败')
+  await command('重试', 'retry')
+  current = { ...snapshot, revision: 10, tasks: [{ ...task, status: 'revoked' }] }
+  await poll(1000)
+  screen.getByText('附件已撤回')
+  expect(screen.queryByText(task.filename)).toBeNull()
+})
+
+it('paged attachment resolves literal text separately and hides edit and redact during same-size page replacement', async () => {
+  const poll = observeS3Polling()
+  const bridge = attachmentFixture()
+  const literal = { event_id: '$literal', sender_mxid: account.mxid, timestamp_ms: 10,
+    kind: 'message', text: '[附件]', edited: false } as const
+  bridge.listTimeline.mockResolvedValue({ ok: true, session_generation: 42, revision: 1,
+    value: { items: [literal], next_cursor: null } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '编辑' })
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['listAttachmentCards']>>>()
+  bridge.listAttachmentCards.mockReturnValue(pending.promise)
+  bridge.listTimeline.mockResolvedValue({ ok: true, session_generation: 42, revision: 2,
+    value: { items: [{ ...literal, event_id: picture.event_id }], next_cursor: null } })
+  await poll(2000)
+  expect(screen.queryByRole('button', { name: '编辑' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '撤回' })).toBeNull()
+  await act(async () => pending.finish({ ok: true, value: { items: [picture], next_cursor: null } }))
+  await screen.findByText(picture.filename)
+})
+
+it.each(['snapshot', 'action'])('paged attachment closes a preview for REASON_FILE_CLOSED from %s', async (origin) => {
+  const poll = observeS3Polling()
+  const task = { task_id: 'active', source: { resource_ref: picture.resource_ref, source_id: picture.source_id },
+    direction: 'download', filename: picture.filename, bytes_transferred: 1, total_bytes: 100 } as const
+  let failed = false
+  const bridge = Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>(async () => ({ ok: true, value: {
+      session_generation: 42, revision: failed ? 2 : 1, capsule: { active: failed ? 0 : 1, paused: 0, failed: failed ? 1 : 0 },
+      tasks: [failed ? { ...task, status: 'failed', error: { stage: 'authorization', reason: 'REASON_FILE_CLOSED' } } :
+        { ...task, status: 'active' }], policy: { contribute: false, rate_limit_bytes_per_second: null, cache_quota_bytes: 100,
+        allow_on_battery: false, allow_metered_network: false },
+    } })),
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>(),
+  })
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['setFileTaskAction']>>>()
+  bridge.setFileTaskAction.mockReturnValue(pending.promise)
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: preview })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByRole('button', { name: '查看原图' })
+  if (origin === 'action') {
+    click('传输任务')
+    click('暂停')
+    click('关闭传输任务')
+  }
+  click('查看原图')
+  await screen.findByRole('img', { name: picture.filename })
+  if (origin === 'snapshot') {
+    failed = true
+    await poll(1000)
+  } else await act(async () => pending.finish({ ok: false, reason: 'REASON_FILE_CLOSED' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: preview.token })
+  screen.getByText('附件已撤回')
+})
+
+it.each(['reject', 'result'])('paged attachment sanitizes preview close failure via %s', async (mode) => {
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const bridge = attachmentFixture()
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: preview })
+  if (mode === 'reject') bridge.closeFilePreview.mockRejectedValue(new Error(preview.url))
+  else bridge.closeFilePreview.mockResolvedValue({ ok: false, reason: 'REASON_UNAVAILABLE' })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
+  await screen.findByRole('img', { name: picture.filename })
+  click('关闭山脊.png')
+  await waitFor(() => expect(warning).toHaveBeenCalledExactlyOnceWith('附件预览关闭未确认。'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+function transferFixture() {
+  const task = { task_id: 'download', source: { source_id: picture.source_id, resource_ref: picture.resource_ref },
+    direction: 'download', status: 'active', filename: '雪峰.png', bytes_transferred: 31, total_bytes: 100 } as const
+  const snapshot: S4TransferSnapshot = { session_generation: 42, revision: 7, capsule: { active: 1, paused: 0, failed: 0 },
+    tasks: [task], policy: { contribute: false, rate_limit_bytes_per_second: null, cache_quota_bytes: 100,
+      allow_on_battery: false, allow_metered_network: false } }
+  return { task, snapshot }
+}
+
+it('paged attachment applies a higher revoked revision from an earlier poll after a forced refresh', async () => {
+  const poll = observeS3Polling()
+  const { task, snapshot } = transferFixture()
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['getS4TransferSnapshot']>>>()
+  const bridge = Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: snapshot }),
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>().mockResolvedValue({ ok: true, value: null }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  await screen.findByText(task.filename)
+  bridge.getS4TransferSnapshot.mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: true,
+    value: { ...snapshot, revision: 8, tasks: [{ ...task, status: 'paused' }] } })
+  await poll(1000)
+  await act(async () => click('暂停'))
+  screen.getByText('已暂停')
+  await act(async () => pending.finish({ ok: true, value: { ...snapshot, revision: 9, tasks: [{ ...task, status: 'revoked' }] } }))
+  screen.getByText('已撤权')
+  screen.getByText('附件已撤回')
+})
+
+it('paged attachment keeps playing visible audio while another attachment resolves', async () => {
+  const poll = observeS3Polling()
+  const bridge = attachmentFixture()
+  const audio = { ...currentMessage, event_id: '$audio', text: '[附件]' } as const
+  bridge.listTimeline.mockResolvedValue({ ok: true, session_generation: 42, revision: 1,
+    value: { items: [audio], next_cursor: null } })
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: { ...preview, mime_type: 'audio/mpeg' } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '播放音频' }))
+  const player = await screen.findByLabelText('风声.mp3', { selector: 'audio' })
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['listAttachmentCards']>>>()
+  bridge.listAttachmentCards.mockReturnValue(pending.promise)
+  bridge.listTimeline.mockResolvedValue({ ok: true, session_generation: 42, revision: 2,
+    value: { items: [{ ...audio, event_id: picture.event_id }, audio], next_cursor: null } })
+  await poll(2000)
+  expect(player.isConnected).toBe(true)
+  expect(bridge.closeFilePreview).not.toHaveBeenCalled()
+  await act(async () => pending.finish({ ok: true, value: { items: [picture, {
+    ...picture, event_id: '$audio', resource_ref: 'chat:audio', source_id: 'audio', media_kind: 'audio',
+    filename: '风声.mp3', mime_type: 'audio/mpeg', duration_ms: 63000 }], next_cursor: null } }))
+  expect(player.isConnected).toBe(true)
+  expect(bridge.openFilePreview).toHaveBeenCalledOnce()
+})
+
+it.each(['completed', 'revoked', 'removed'] as const)(
+  'paged attachment restores focus when the focused transfer is %s', async (status) => {
+    const poll = observeS3Polling()
+    const { task, snapshot } = transferFixture()
+    const bridge = Object.assign(attachmentFixture(), {
+      getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: snapshot }),
+    })
+    render(<App bridge={bridge} />)
+    await openS3Room()
+    click('传输任务')
+    const pause = await screen.findByRole('button', { name: '暂停' })
+    pause.focus()
+    bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, revision: 8,
+      tasks: status === 'removed' ? [] : [{ ...task, status }] } })
+    await poll(1000)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '关闭传输任务' }))
+  })

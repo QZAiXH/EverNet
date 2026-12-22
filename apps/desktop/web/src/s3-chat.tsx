@@ -2,6 +2,7 @@ import { CircleAlert, Send } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { S3ChatAction, S3MatrixEventId, S3Page, S3PrivateUnread, S3RecoveryResult, S3Room, S3RoomInvite, S3TimelineItem } from '@evernet/shared-ts'
+import { AttachmentCard, AttachmentComposer, useAttachments } from './s4-attachments'
 import { Button, submitOnEnter } from './ui'
 import { useConfirmation, useMessagingAction } from './s3-controls'
 import { actionIdentity, hasMembershipEvent, MessagingError, messagingError, readMessagingPages, readRooms, roomScope, s3PageSize, sendBlock, useMessagingQuery } from './s3-session'
@@ -292,6 +293,7 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     }
   }, [])
 
+  const attachments = useAttachments(session, roomId, historyVersion, visible, clearing || offline)
   const latest = visible.find((item) => item.kind === 'message')?.event_id
   useEffect(() => {
     if (!readVisible || clearing || confirmation.open || !focused || !latest || !room.unread.unread_count ||
@@ -315,7 +317,7 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     }
   }, [draft])
 
-  const targetHidden = target && history.hidden(target.eventId)
+  const targetHidden = target && (history.hidden(target.eventId) || (target.kind === 'edit' && attachments.cards.has(target.eventId)))
   const activeTarget = target && !targetHidden && messages.get(target.eventId)?.kind === 'message' ? target : undefined
   useLayoutEffect(() => {
     if (targetHidden) {
@@ -431,10 +433,12 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
     <HistoryControls key={`history-${history.directVersion}`} room={room} scopeKey={scopeKey} session={session} mxid={mxid}
       offline={offline} clearing={clearing} clearHistory={clearHistory} />
     <div className="s3-messages" ref={chat} tabIndex={-1} aria-label="会话时间线">
+      {attachments.error && <p role="alert" className="field-error">附件读取失败 <Button onClick={attachments.refresh}>重试读取附件</Button></p>}
       {timeline.error && <div role="alert">{timeline.error} <Button disabled={offline || clearing} onClick={timeline.refresh}>重试读取消息</Button></div>}
       {timeline.value?.next_cursor && <Button disabled={offline || clearing} onClick={() => setPages((count) => count + 1)}>加载较早消息</Button>}
       {unique.length > 0 ? <ol className="message-list" aria-label="聊天消息">
         {unique.map((message) => <ChatMessage key={message.event_id} message={message} mxid={mxid}
+          attachments={attachments}
           blocked={(kind) => noSubmit || !queueReady || operations.hasTarget(message.event_id, kind)}
           onTarget={(kind) => {
             setTarget({ kind, eventId: message.event_id })
@@ -483,6 +487,9 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
         <span>{activeTarget ? target.kind === 'edit' ? '正在编辑消息' : '正在回复消息' : '目标消息已不可用'}</span>
         <Button onClick={() => { setTarget(undefined); setDraft(drafts.get(scopeKey) ?? ''); field.current?.focus() }}>取消{target.kind === 'edit' ? '编辑' : '回复'}</Button>
       </div>}
+      {attachments.bridge?.chooseS4File && <AttachmentComposer session={session} roomId={roomId} operationId={operationId}
+        disabled={Boolean(blocked || offline || clearing || target)}
+        canSend={() => session.online && historyVersion === history.version && session.canSubmit(room, mxid, membershipId, false)} />}
       <form aria-label="消息输入" onKeyDown={submitOnEnter} onSubmit={submit}>
         <label className="sr-only" htmlFor={blockId}>{composingQueued ? '待发消息' : '消息'}</label>
         <textarea ref={field} id={blockId} rows={1} placeholder={`发送消息至 ${room.name || roomId}`}
@@ -504,18 +511,22 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
   </>
 }
 
-function ChatMessage({ message, mxid, blocked, onTarget, onRedact }: {
+function ChatMessage({ message, mxid, blocked, onTarget, onRedact, attachments }: {
+  attachments: ReturnType<typeof useAttachments>
   message: S3TimelineItem; mxid: string; blocked(kind: 'reply' | 'edit' | 'redact'): boolean
   onTarget(kind: 'reply' | 'edit'): void; onRedact(control: HTMLElement): void
 }) {
+  const card = message.kind === 'message' && attachments.cards.get(message.event_id)
   return <li>
     <div><strong>{message.sender_mxid}</strong><span>{new Date(message.timestamp_ms).toLocaleTimeString('zh-CN', {
       hour: '2-digit', minute: '2-digit',
     })}</span>{message.kind === 'message' && message.edited && <span>已编辑</span>}</div>
-    <p>{message.kind === 'message' ? message.text : message.kind === 'redacted' ? '消息已撤回' : '消息暂无法解密'}</p>
+    {card ? <AttachmentCard key={card.source_id} card={card} session={attachments.session}
+      roomId={attachments.roomId} own={message.sender_mxid === mxid} blocked={blocked('redact')} /> :
+      <p>{message.kind === 'message' ? message.text : message.kind === 'redacted' ? '消息已撤回' : '消息暂无法解密'}</p>}
     {message.kind === 'message' && <div className="s3-actions">
       <Button variant="ghost" disabled={blocked('reply')} onClick={() => onTarget('reply')}>回复</Button>
-      {message.sender_mxid === mxid && <>
+      {!card && !attachments.unresolved(message.event_id) && message.sender_mxid === mxid && <>
         <Button variant="ghost" disabled={blocked('edit')} onClick={() => onTarget('edit')}>编辑</Button>
         <Button variant="ghost" disabled={blocked('redact')} onClick={(event) => onRedact(event.currentTarget)}>撤回</Button>
       </>}
