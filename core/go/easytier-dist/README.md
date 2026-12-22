@@ -1,10 +1,10 @@
 # EverNet 的 EasyTier v2.7.1 发行
 
-EverNet 于 2026 年 12 月 11 日将 `overlay-only.patch` 和 `private-management.patch` 纳入此发行。前者令 TCP 转发只通过远端 EasyTier 虚拟路由，拒绝转发到宿主直拨地址和本节点虚拟地址。后者为 EasyTier 子进程提供私有 Unix 管理套接字。完整修改见随包补丁。
+EverNet 于 2026 年 12 月 11 日将 `overlay-only.patch` 和 `private-management.patch` 纳入此发行。前者令 TCP 转发只通过远端 EasyTier 虚拟路由，拒绝转发到宿主直拨地址和本节点虚拟地址。远端覆层 TCP 转发为每条流在宿主 `127.0.0.1:0` 预留随机端口，虚拟源地址及 TCP 关闭时的释放机制保持不变。后者为 EasyTier 子进程提供私有 Unix 管理套接字。完整修改见随包补丁。
 
 - 上游仓库 `https://github.com/EasyTier/EasyTier.git`
 - 上游提交 `0d9c52b169dc2112687ddefcf571cd01d383193c`
-- `overlay-only.patch` SHA-256 `26dd75b6f7d168882f1935eea0ae05308fc88fb7f82246e4cf2cd754d0e04cb9`
+- `overlay-only.patch` SHA-256 `57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb`
 - `private-management.patch` SHA-256 `2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f`
 
 ## 构建

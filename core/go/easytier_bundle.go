@@ -16,7 +16,7 @@ const (
 	easyTierBundleManifest        = "evernet-easytier.json"
 	easyTierVersion               = "v2.7.1"
 	easyTierRevision              = "0d9c52b169dc2112687ddefcf571cd01d383193c"
-	easyTierPatchSHA256           = "26dd75b6f7d168882f1935eea0ae05308fc88fb7f82246e4cf2cd754d0e04cb9"
+	easyTierPatchSHA256           = "57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb"
 	easyTierManagementPatchSHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
 )
 
