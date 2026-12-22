@@ -304,8 +304,7 @@ func (f *fixture) transfer(t *testing.T) {
 	}
 	// Hold the second block until all three processes have been checked.
 	blocks := x.cache(t)
-	downloaded := make(chan error, 1)
-	go func() { downloaded <- x.download(ctx, blocks, src, core.S4DownloadOptions{}); close(downloaded) }()
+	downloaded := x.startDownload(ctx, blocks, src, core.S4DownloadOptions{})
 	defer func() { release(); cancel(); <-downloaded }()
 	waitFirstBlock(t, ctx, "first overlay block", downloaded, func() bool {
 		_, ok := blocks.ReadBlock(x.ContentID, 0)

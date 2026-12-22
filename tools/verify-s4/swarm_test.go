@@ -52,8 +52,7 @@ func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint,
 	runFeed(t, s)
 	relay := x.serve(t, b.participant, blocks, s)
 	opt := core.S4DownloadOptions{SharingEnabled: true, Seeding: &core.S4Seeding{Client: b.S2Client, Endpoints: relay.S4SeederEndpoints, Sync: s, Self: b.claims}}
-	done := make(chan error, 1)
-	go func() { done <- x.download(ctx, blocks, src, opt); close(done) }()
+	done := x.startDownload(ctx, blocks, src, opt)
 	t.Cleanup(func() { release(); cancel(); <-done })
 	waitFirstBlock(t, ctx, "first block registered", done, func() bool {
 		return blocks.Has(x.ContentID)
@@ -100,8 +99,7 @@ func (f *fixture) swarm(t *testing.T) {
 	blocks := x.cache(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- x.download(ctx, blocks, src, core.S4DownloadOptions{}); close(done) }()
+	done := x.startDownload(ctx, blocks, src, core.S4DownloadOptions{})
 	t.Cleanup(func() { <-done })
 	waitFirstBlock(t, ctx, "C first block via B", done, func() bool {
 		return bytes.Equal(blocks.Bitfield(x.ContentID), []byte{128})

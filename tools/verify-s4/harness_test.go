@@ -167,7 +167,9 @@ func TestS4AuditScansPast64MiBAndAcrossBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := []byte("s4-plaintext-marker")
-	_, err = f.WriteAt(marker, (65<<20)-3)
+	// First read includes overlap, then each read adds 64 KiB.
+	overlap := len(marker) - 1 // longer than both session fields
+	_, err = f.WriteAt(marker, (65<<20)+int64(overlap)-3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,10 @@ func TestSessionPlaintext(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "fixture.vault")
-			data := append(bytes.Repeat([]byte{' '}, 65533), []byte(`{"`+field+`":"`+randomHex(12)+`"}`)...)
+			const overlap = len(`"refresh_token":`) - 1
+			// Put the first three bytes of the field before the boundary.
+			const padding = 64*1024 + overlap - 3 - len("{")
+			data := append(bytes.Repeat([]byte{' '}, padding), []byte(`{"`+field+`":"`+randomHex(12)+`"}`)...)
 			require(t, "plant synthetic session", os.WriteFile(path, data, 0600))
 			if err := scanPlaintext(root, nil); err == nil || !strings.Contains(err.Error(), path) {
 				t.Fatal("missed plaintext session field")

@@ -185,6 +185,15 @@ func reject(t *testing.T, src core.S4Source, status string) {
 		t.Fatalf("expected ENF1 status %s, got %v", status, err)
 	}
 }
+func (f *fileCase) startDownload(ctx context.Context, blocks *core.S4Blocks, src core.S4Source, opt core.S4DownloadOptions) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- f.download(ctx, blocks, src, opt)
+	}()
+	return done
+}
+
 func (f *fileCase) download(ctx context.Context, b *core.S4Blocks, src core.S4Source, opt core.S4DownloadOptions) error {
 	data, err := (core.S4FileDownloader{Blocks: b, SHA256: sha256.Sum256(f.Ciphertext)}).Download(ctx, []core.S4Source{src}, opt)
 	if err != nil {

@@ -68,12 +68,15 @@ func (f *fixture) recovery(t *testing.T) {
 		}
 		require(t, "apply revocation", send.Encode(delta))
 		disconnected(t, p, time.Now().Add(10*time.Second))
+		require(t, "scan before seeder shutdown", scanPlaintext(f.root, f.samples))
 		require(t, "confirm disconnect before seeder exits", send.Encode(true))
 		require(t, "persisted states", recv.Decode(&rows))
 	}) {
 		return
 	}
 
+	require(t, "scan after seeder shutdown", scanPlaintext(f.root, f.samples))
+	t.Cleanup(func() { require(t, "scan after restored Helper exit", scanPlaintext(f.root, f.samples)) })
 	h := startHelper(t, input.Profile)
 	var restored identity
 	require(t, "restore Synapse session", h.Call(t.Context(), "auth.restore_session", nil, &restored))
