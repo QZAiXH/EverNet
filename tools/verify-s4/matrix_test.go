@@ -284,6 +284,9 @@ func register(t *testing.T, ctx context.Context, client *core.S2Client) *v1.Regi
 func require(t *testing.T, op string, err error) {
 	t.Helper()
 	if err != nil {
+		if failure, ok := err.(*core.HTTPError); ok {
+			t.Fatalf("%s: HTTP %d reason=%s", op, failure.StatusCode, failure.Reason)
+		}
 		t.Fatalf("%s: %v", op, err)
 	}
 }
