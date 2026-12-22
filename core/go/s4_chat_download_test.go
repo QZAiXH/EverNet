@@ -1,0 +1,227 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+)
+
+func TestS4ChatDownload(t *testing.T) {
+	ctx := t.Context()
+	plain := bytes.Repeat([]byte("never-cache-this"), 24000)
+	data, key, err := EncryptS4Content(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := BuildS4CanonicalObject(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := uint64(len(data))
+	content := &v1.S4FileContent{ContentId: obj.ContentID, CiphertextSize: size, CiphertextSha256: s2Digest(data), PiecesRoot: s2Base64(obj.PiecesRoot[:]), PieceLength: v1.S4PieceLength(size)}
+	a := chatAttachment{Kind: "file", Filename: "classified.txt", Size: int64(len(plain)), MIME: "text/plain", Digest: s2Digest(plain), Key: s2Base64(key), Source: "src", Secret: s2Base64(make([]byte, 32)), Content: obj.ContentID, CipherSize: int64(size)}
+	gate := startGate(t, mustS4Seed(t, data), obj.ContentID, false, nil)
+	priv := gate.control
+	pub := priv.Public().(ed25519.PublicKey)
+	var p2p atomic.Bool
+	var requests atomic.Int32
+	var redacted atomic.Bool
+	var mu sync.Mutex
+	var savedKey, task any
+	var revision atomic.Uint64
+	started := make(chan struct{})
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/s4/chatAttachmentPermits":
+			id := makeTestBusinessRPC("DEV-S3", 3).identity()
+			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:src", StateVersion: "1", SourceID: "src", ContentID: a.Content, ResourceRef: "chat:src", VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: time.Now().Unix() + 120, HardExp: time.Now().Unix() + 3600})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			body := s2Base64([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519"}`)) + "." + s2Base64(claims)
+			testWriteProto(t, w, &v1.IssueChatAttachmentPermitResponse{FilePermit: body + "." + s2Base64(ed25519.Sign(priv, []byte(body)))})
+		case "/v1/s4/offlineCache/" + a.Content:
+			if p2p.Load() {
+				w.WriteHeader(404)
+				return
+			}
+			switch requests.Add(1) {
+			case 1:
+				close(started)
+				<-r.Context().Done()
+			case 2:
+				w.WriteHeader(404)
+			case 3:
+				if _, err := w.Write(make([]byte, len(data))); err != nil {
+					t.Error(err)
+				}
+			default:
+				if _, err := w.Write(data); err != nil {
+					t.Error(err)
+				}
+			}
+		case "/v1/s4/seeders:discover":
+			page := &v1.DiscoverFileSeedersResponse{Content: content}
+			if p2p.Load() {
+				page.Seeders = []*v1.S4Seeder{{SeederDeviceRef: "seed", Endpoints: &v1.S4SeederEndpoints{DirectAddress: gate.addr, DirectSpkiSha256: gate.pin}}}
+			}
+			testWriteProto(t, w, page)
+		default:
+			noS3Departures(t, w, r)
+		}
+	}, func(ctx context.Context, method string, params, result any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "room.timeline":
+			item := map[string]any{"kind": "attachment", "event_id": "$msg", "attachment": a}
+			if redacted.Load() {
+				item = map[string]any{"kind": "redacted", "event_id": "$msg"}
+			}
+			return s3SessionTestReply(result, revision.Add(1), map[string]any{"items": []any{item}})
+		case "file.list_transfers":
+			rows := []any{}
+			if task != nil {
+				rows = append(rows, task)
+			}
+			return s3TestReply(result, map[string]any{"items": rows})
+		case "file.put_key":
+			savedKey = params
+		case "file.get_key":
+			return s3TestReply(result, savedKey)
+		case "file.revoke_key":
+			savedKey = nil
+		case "file.put_transfer":
+			task = params
+		case "file.delete_transfer":
+			task = nil
+		case "file.put_cache":
+		default:
+			return &HelperRPCError{Code: -32001}
+		}
+		return s3TestReply(result, map[string]any{"ok": true})
+	})
+	baseRPC := client.rpc
+	client.rpc = s3TestRPC(func(ctx context.Context, method string, params, result any) error {
+		if proof, ok := params.(map[string]string); ok && proof["purpose"] == "file_pop" {
+			message := "evernet.s4.file-pop.v1\n" + s2Base64([]byte(proof["seeder_device_ref"])) + "\n" + s2Base64([]byte(proof["content_id"])) + "\n" + s2Base64([]byte(proof["resource_ref"])) + "\n" + proof["challenge_nonce"] + "\n" + proof["permit_sha256"] + "\n"
+			signature := ed25519.Sign(makeTestBusinessRPC("DEV-S3", 3).key, []byte(message))
+			return s3TestReply(result, map[string]string{"business_signature": s2Base64(signature)})
+		}
+		return baseRPC.Call(ctx, method, params, result)
+	})
+	core := new(S3Core)
+	gen := startS3TestSession(t, core, client, identity)
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), PermitKey: pub}
+	chat, err := core.OpenS4Chat(ctx, gen, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { chat.Close() }()
+	cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{})
+	if err != nil || len(cards.Items) != 1 {
+		t.Fatal(cards, err)
+	}
+	raw, err := json.Marshal(cards)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(a.Key)) || bytes.Contains(raw, []byte(a.Secret)) {
+		t.Fatal("secret in card")
+	}
+	ref := cards.Items[0].S4SourceRef
+	id, err := chat.StartFileDownload(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal(chat.GetS4TransferSnapshot())
+	}
+	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	chat.Close()
+	chat, err = core.OpenS4Chat(ctx, gen, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat.GetS4TransferSnapshot().Tasks[0].Status != "paused" {
+		t.Fatal("lost pause")
+	}
+	for _, step := range []struct{ action, status, stage string }{{"resume", "failed", "transport"}, {"retry", "failed", "verification"}, {"retry", "completed", ""}} {
+		if err := chat.SetFileTaskAction(ctx, id, step.action); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			snap, changed := chat.WatchTransfers()
+			if snap.Tasks[0].Status == step.status {
+				if step.stage != "" && (snap.Tasks[0].Error == nil || snap.Tasks[0].Error.Stage != step.stage) {
+					t.Fatal(snap.Tasks[0].Error)
+				}
+				break
+			}
+			select {
+			case <-changed:
+			case <-time.After(3 * time.Second):
+				t.Fatal(step, snap)
+			}
+		}
+	}
+	dst := filepath.Join(t.TempDir(), "save")
+	if err := chat.SaveFileToPath(ctx, ref, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, plain) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cfg.CacheDir, a.Content+".age")); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(cfg.CacheDir, a.Content+".age")
+	if err := os.Symlink(cache, cache); err == nil {
+		if _, err := chat.StartFileDownload(ctx, ref); err == nil {
+			t.Fatal("ignored cache stat failure")
+		}
+		if err := os.Remove(cache); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p2p.Store(true)
+	if _, err := chat.StartFileDownload(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		snap, changed := chat.WatchTransfers()
+		if snap.Tasks[0].Status == "completed" {
+			break
+		}
+		select {
+		case <-changed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("P2P", snap.Tasks[0])
+		}
+	}
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-p2p"); err != nil {
+		t.Fatal(err)
+	}
+	redacted.Store(true)
+	if _, err = chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, ref, dst+"2"); err == nil {
+		t.Fatal("redaction ignored")
+	}
+}

@@ -76,6 +76,8 @@ type s3Session struct {
 	changed           chan struct{}
 	revision          uint64
 	helperRevision    atomic.Uint64
+	transferRevision  atomic.Uint64
+	attachmentEvents  sync.Map // room and event ID to S4SourceRef
 	restoreCursors    []s3RestoreCursor
 	departureCursor   int
 	pendingDepartures []s3DepartureRequest

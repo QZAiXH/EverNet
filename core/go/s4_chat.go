@@ -1,0 +1,447 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"filippo.io/age"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+)
+
+const chatCacheLimit = 10 << 20
+
+type chatEvent struct{ room, event string }
+
+type S4SourceRef struct {
+	ResourceRef string `json:"resource_ref"`
+	SourceID    string `json:"source_id"`
+}
+
+func chatRef(source string) S4SourceRef { return S4SourceRef{"chat:" + source, source} }
+func (r S4SourceRef) valid() bool {
+	return validS2Ref(r.SourceID) && len(r.SourceID) <= 128 && r == chatRef(r.SourceID)
+}
+func (r S4SourceRef) metadataName() string { return "chat-" + r.SourceID + ".meta" }
+
+func (r S4SourceRef) id() string { return s2Digest([]byte(r.ResourceRef)) }
+
+type S4ChatConfig struct {
+	// CacheDir belongs to one local account and device.
+	CacheDir  string
+	PermitKey ed25519.PublicKey
+	Tier      *EasyTier
+	Sync      *S4RevocationSynchronizer
+	// Publish registers locally sent seeds with the host's running file gate.
+	Publish func(context.Context, *S4Blocks) error
+}
+
+type chatSend struct{ room, operation string }
+
+type S4Chat struct {
+	cfg      S4ChatConfig
+	session  *s3Session
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	previews map[*S4Preview]S4SourceRef
+	revoked  map[S4SourceRef]bool
+	contents map[S4SourceRef]string
+	pending  map[S4SourceRef]string
+	awaiting map[S4SourceRef]chatSend
+	wake     chan struct{}
+
+	tasks    map[string]*chatTask
+	actions  sync.Mutex
+	revision uint64
+	changed  chan struct{}
+}
+
+func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4ChatConfig) (*S4Chat, error) {
+	core.mu.Lock()
+	s := core.session
+	core.mu.Unlock()
+	if s == nil || s.generation != generation || s.ctx.Err() != nil {
+		return nil, errS3StaleSession
+	}
+	if !filepath.IsAbs(cfg.CacheDir) {
+		return nil, errInvalidS3Input
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0700); err != nil {
+		return nil, err
+	}
+	lifetime, cancel := context.WithCancel(context.WithValue(s.ctx, s3SessionKey{}, s))
+	c := &S4Chat{cfg: cfg, session: s, ctx: lifetime, cancel: cancel, previews: make(map[*S4Preview]S4SourceRef), revoked: make(map[S4SourceRef]bool)}
+	c.awaiting = make(map[S4SourceRef]chatSend)
+	c.contents = make(map[S4SourceRef]string)
+	c.pending = make(map[S4SourceRef]string)
+	c.wake = make(chan struct{}, 1)
+	if err := c.restoreAttachments(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
+	c.tasks = make(map[string]*chatTask)
+	c.changed = make(chan struct{})
+	if err := c.restore(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
+	context.AfterFunc(lifetime, c.Close)
+	go c.watchRevocations()
+	return c, nil
+}
+
+func (c *S4Chat) Close() {
+	c.cancel()
+	c.mu.Lock()
+	var waits []chan struct{}
+	for _, task := range c.tasks {
+		if task.done != nil {
+			waits = append(waits, task.done)
+		}
+	}
+	for p := range c.previews {
+		p.closeLocked()
+	}
+	c.mu.Unlock()
+	for _, done := range waits {
+		<-done
+	}
+}
+
+func (c *S4Chat) request(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, s3SessionKey{}, c.session))
+	stop := context.AfterFunc(c.ctx, cancel)
+	if c.ctx.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+func (c *S4Chat) file(ctx context.Context, method string, input, output any) error {
+	ctx, cancel := context.WithTimeout(ctx, s3RPCTimeout)
+	defer cancel()
+	if c.ctx.Err() != nil {
+		return errS3StaleSession
+	}
+	if output == nil {
+		output = &struct{}{}
+	}
+	if err := c.session.client.rpc.Call(ctx, "file."+method, input, output); err != nil {
+		return err
+	}
+	if c.ctx.Err() != nil {
+		return errS3StaleSession
+	}
+	return ctx.Err()
+}
+
+type chatAttachment struct {
+	Kind       string `json:"media_kind"`
+	Filename   string `json:"filename"`
+	MIME       string `json:"mime_type"`
+	Size       int64  `json:"plaintext_size"`
+	Digest     string `json:"plaintext_sha256"`
+	CipherSize int64  `json:"ciphertext_size"`
+	Content    string `json:"content_id"`
+	Source     string `json:"source_id"`
+	Secret     string `json:"source_secret"`
+	Key        string `json:"age_key,omitempty"`
+	Thumbnail  string `json:"thumbnail,omitempty"`
+	Duration   int64  `json:"duration_ms,omitempty"`
+}
+
+// Only the helper holds the key. The encrypted index lets a restarted task
+// recover its Matrix metadata and original deadline without a room scan.
+type chatIndex struct {
+	Attachment                             chatAttachment
+	Room, Event, OperationID, CipherDigest string
+	HardExp                                int64
+}
+
+func (c *S4Chat) path(name string) string { return filepath.Join(c.cfg.CacheDir, name) }
+func (c *S4Chat) write(name string, data []byte) error {
+	f, err := os.CreateTemp(c.cfg.CacheDir, ".age-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), c.path(name))
+}
+
+func (c *S4Chat) storeIndex(index chatIndex, key []byte) error {
+	index.Attachment.Key = ""
+	raw, err := json.Marshal(index)
+	if err != nil {
+		return err
+	}
+	id, err := s4Identity(key)
+	if err != nil {
+		return err
+	}
+	var data bytes.Buffer
+	w, err := age.Encrypt(&data, id.Recipient())
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(raw); err != nil {
+		return err
+	}
+	if err = w.Close(); err != nil {
+		return err
+	}
+	return c.write(chatRef(index.Attachment.Source).metadataName(), data.Bytes())
+}
+
+func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, error) {
+	var index chatIndex
+	if !ref.valid() {
+		return index, nil, errInvalidS3Input
+	}
+	var row struct {
+		Key     string `json:"age_key"`
+		Content string `json:"content_id"`
+		Revoked bool
+	}
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
+		return index, nil, err
+	}
+	key, ok := decodeS2Bytes(row.Key, 32)
+	if row.Revoked || !ok || !validContentID(row.Content) {
+		return index, nil, errS4PermitRevoked
+	}
+	encrypted, err := os.ReadFile(c.path(ref.metadataName()))
+	if err != nil {
+		return index, nil, err
+	}
+	data, err := DecryptS4Content(encrypted, key)
+	if err != nil || json.Unmarshal(data, &index) != nil || index.Attachment.Content != row.Content || index.Attachment.Source != ref.SourceID {
+		return index, nil, errS4Content
+	}
+	return index, key, nil
+}
+
+func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error {
+	a := index.Attachment
+	ref := chatRef(a.Source)
+	key, ok := decodeS2Bytes(a.Key, 32)
+	if !ok || !ref.valid() || !validContentID(a.Content) {
+		return errS4Content
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.revoked[ref] {
+		return errS4PermitRevoked
+	}
+	if err := c.file(ctx, "put_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": a.Source, "content_id": a.Content, "age_key": a.Key}, nil); err != nil {
+		return err
+	}
+	if old, _, err := c.load(ctx, ref); err == nil {
+		if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
+			return errS4Content
+		}
+		index.OperationID = old.OperationID
+		index.HardExp = old.HardExp
+		index.CipherDigest = old.CipherDigest
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := c.storeIndex(index, key); err != nil {
+		return err
+	}
+	c.track(index)
+	return nil
+}
+
+func (c *S4Chat) cache(ctx context.Context, a chatAttachment, data []byte) error {
+	if err := c.write(a.Content+".age", data); err != nil {
+		return err
+	}
+	return c.file(ctx, "put_cache", S4FileState{"content_id": a.Content, "ciphertext_size": len(data), "accessed_at": time.Now().Unix()}, nil)
+}
+
+func (c *S4Chat) enqueue(ctx context.Context, room, op string, action any) (S3Operation, error) {
+	if !acquireS3(ctx, c.session.serial) {
+		return S3Operation{}, ctx.Err()
+	}
+	defer func() { <-c.session.serial }()
+	var reply s3OperationWire
+	if err := c.session.rpc(ctx, "message.enqueue", map[string]any{"room_id": room, "operation_id": op, "action": action}, &reply); err != nil {
+		return S3Operation{}, err
+	}
+	if reply.Action != nil && reply.Action.Kind == "attachment" {
+		text := "[附件]"
+		reply.Action = &S3ChatAction{Kind: "text", Text: &text}
+	}
+	result, err := reply.project()
+	if err != nil || result == nil || result.RoomID != room || result.OperationID != op {
+		return S3Operation{}, ErrHelperProtocol
+	}
+	c.session.requestRefresh()
+	return *result, nil
+}
+
+func (c *S4Chat) SendChatAttachmentFromPath(ctx context.Context, room, op, kind, path string) (S3Operation, error) {
+	var empty S3Operation
+	if !validS3MatrixID(room, '!') || !validS3Segment(op) || !filepath.IsAbs(path) {
+		return empty, errInvalidS3Input
+	}
+	ctx, done := c.request(ctx)
+	defer done()
+	plain, err := os.ReadFile(path)
+	if err != nil {
+		return empty, err
+	}
+	defer clear(plain)
+	a, err := describeAttachment(kind, filepath.Base(path), plain)
+	if err != nil {
+		return empty, err
+	}
+	data, key, err := EncryptS4Content(plain)
+	if err != nil {
+		return empty, err
+	}
+	defer clear(key)
+	object, err := BuildS4CanonicalObject(data)
+	if err != nil {
+		return empty, err
+	}
+	size := uint64(len(data))
+	content := &v1.S4FileContent{ContentId: object.ContentID, CiphertextSize: size, PieceLength: v1.S4PieceLength(size), PiecesRoot: s2Base64(object.PiecesRoot[:]), CiphertextSha256: s2Digest(data)}
+	client := c.session.client
+	reg, err := client.RegisterFileContent(ctx, content)
+	if err != nil {
+		return empty, err
+	}
+	if reg.GetContent().ValidateCanonicalInfo() != nil || reg.GetContent().GetContentId() != content.ContentId || reg.Content.CiphertextSha256 != content.CiphertextSha256 {
+		return empty, errS4Content
+	}
+	small := size <= chatCacheLimit
+	source, err := client.CreateChatAttachmentSource(ctx, room, content.ContentId, small)
+	if err != nil {
+		return empty, err
+	}
+	a.Content, a.CipherSize, a.Source, a.Secret, a.Key = content.ContentId, int64(size), source.SourceId, source.SourceSecret, s2Base64(key)
+	if _, ok := decodeS2Bytes(a.Secret, 32); !ok {
+		return empty, ErrHelperProtocol
+	}
+	index := chatIndex{Attachment: a, Room: room, OperationID: op, CipherDigest: content.CiphertextSha256}
+	if err = c.rememberAttachment(ctx, index); err != nil {
+		return empty, err
+	}
+	if err = c.cache(ctx, a, data); err != nil {
+		return empty, err
+	}
+	if c.cfg.Publish != nil {
+		seed, err := NewS4Seed(data)
+		if err != nil {
+			return empty, err
+		}
+		if err = c.cfg.Publish(ctx, seed); err != nil {
+			return empty, err
+		}
+	}
+	if small && source.UploadTicket != "" {
+		if err = client.PutOfflineCache(ctx, a.Content, source.UploadTicket, data); err != nil && ctx.Err() != nil {
+			return empty, ctx.Err()
+		}
+	}
+	action := struct {
+		Kind string `json:"kind"`
+		chatAttachment
+	}{"attachment", a}
+	result, err := c.enqueue(ctx, room, op, action)
+	if err == nil && result.EventID != "" {
+		index.Event = result.EventID
+		err = c.rememberAttachment(ctx, index)
+	}
+	return result, err
+}
+
+func verifyChatData(a chatAttachment, data, key []byte, digest string) (io.ReaderAt, error) {
+	if int64(len(data)) != a.CipherSize || s2Digest(data) != digest {
+		return nil, errS4Content
+	}
+	object, err := BuildS4CanonicalObject(data)
+	if err != nil || object.ContentID != a.Content {
+		return nil, errS4Content
+	}
+	id, err := s4Identity(key)
+	if err != nil {
+		return nil, err
+	}
+	reader, size, err := age.DecryptReaderAt(bytes.NewReader(data), int64(len(data)), id)
+	if err != nil || size != a.Size {
+		return nil, errS4Content
+	}
+	hash := sha256.New()
+	if n, err := io.Copy(hash, io.NewSectionReader(reader, 0, size)); err != nil || n != size {
+		return nil, errS4Content
+	}
+	sum := hash.Sum(nil)
+	if a.Digest != s2Base64(sum) && a.Digest != hex.EncodeToString(sum) {
+		return nil, errS4Content
+	}
+	return reader, nil
+}
+
+// The opaque source ID locates the SQLCipher key. Room, event and attachment
+// metadata stay encrypted even for messages with no download task.
+func (c *S4Chat) restoreAttachments(ctx context.Context) error {
+	entries, err := os.ReadDir(c.cfg.CacheDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "chat-") || !strings.HasSuffix(name, ".meta") {
+			continue
+		}
+		ref := chatRef(strings.TrimSuffix(strings.TrimPrefix(name, "chat-"), ".meta"))
+		if !ref.valid() {
+			continue
+		}
+		index, _, err := c.load(ctx, ref)
+		if errors.Is(err, errS4PermitRevoked) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		c.track(index)
+	}
+	return nil
+}
+
+func (c *S4Chat) track(index chatIndex) {
+	ref := chatRef(index.Attachment.Source)
+	c.contents[ref] = index.Attachment.Content
+	if index.Event != "" {
+		c.session.attachmentEvents.Store(chatEvent{index.Room, index.Event}, ref)
+		delete(c.awaiting, ref)
+	} else if index.OperationID != "" {
+		c.awaiting[ref] = chatSend{index.Room, index.OperationID}
+	}
+	c.signalWatcher()
+}
+
+func (c *S4Chat) signalWatcher() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}

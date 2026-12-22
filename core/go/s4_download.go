@@ -18,6 +18,7 @@ type S4Source struct {
 type S4DownloadOptions struct {
 	SharingEnabled bool
 	Seeding        *S4Seeding
+	progress       func() error
 }
 
 type S4FileDownloader struct {
@@ -252,6 +253,12 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 			return r.startErr
 		})
 		r.release(start, n)
+		if err == nil && r.opt.progress != nil {
+			if e := r.opt.progress(); e != nil {
+				r.cancel(e)
+				return e
+			}
+		}
 		if err != nil {
 			return err
 		}

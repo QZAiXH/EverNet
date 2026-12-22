@@ -1,0 +1,220 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestS4ChatRestartAndRevocation(t *testing.T) {
+	ctx := t.Context()
+	// MPEG-1 Layer III at 128 kbit/s, 44.1 kHz without ID3.
+	audio := append([]byte{0xff, 0xfb, 0x90, 0x00}, make([]byte, 413)...)
+	if a, err := describeAttachment("audio", "clip.mp3", audio); err != nil || a.Duration != 26 {
+		t.Fatal(a.Duration, err)
+	}
+	var items []any
+	var mu sync.Mutex
+	keys := map[string]S4FileState{}
+	failures := 0
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "room.timeline":
+			return s3SessionTestReply(out, 1, map[string]any{"items": items})
+		case "file.list_transfers":
+			return s3TestReply(out, map[string]any{"items": []any{}})
+		case "file.put_key":
+			row := input.(S4FileState)
+			keys[row["source_id"].(string)] = row
+		case "file.get_key":
+			return s3TestReply(out, keys[input.(S4SourceRef).SourceID])
+		case "file.revoke_key":
+			source := input.(S4FileState)["source_id"].(string)
+			if source == "one" && failures == 0 {
+				failures++
+				return errors.New("temporary storage failure")
+			}
+			delete(keys, source)
+		default:
+			return &HelperRPCError{Code: -32001}
+		}
+		return s3TestReply(out, map[string]bool{"ok": true})
+	})
+	cfg := S4ChatConfig{CacheDir: t.TempDir()}
+	var contents []string
+	for _, source := range []string{"one", "two", "three"} {
+		data, key, err := EncryptS4Content(audio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj, err := BuildS4CanonicalObject(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents = append(contents, obj.ContentID)
+		a := chatAttachment{Kind: "audio", Filename: "clip.mp3", MIME: "audio/mpeg", Duration: 26, Size: int64(len(audio)), Digest: s2Digest(audio), Key: s2Base64(key), Source: source, Secret: s2Base64(make([]byte, 32)), Content: obj.ContentID, CipherSize: int64(len(data))}
+		items = append(items, map[string]any{"kind": "attachment", "event_id": "$" + source, "attachment": a})
+	}
+	open := func() *S4Chat {
+		core := new(S3Core)
+		gen := startS3TestSession(t, core, client, identity)
+		chat, err := core.OpenS4Chat(ctx, gen, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return chat
+	}
+	chat := open()
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	chat.Close()
+	cfg.Sync = NewS4RevocationSynchronizer(S4RevocationConfig{})
+	defer cfg.Sync.Close()
+	chat = open()
+	defer chat.Close()
+	if err := chat.ApplyChatRedaction(ctx, "!chat:test", "$three"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	_, remaining := keys["three"]
+	mu.Unlock()
+	if remaining {
+		t.Fatal("lost unstarted attachment after restart")
+	}
+	for i, source := range []string{"one", "two"} {
+		if err := cfg.Sync.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := chat.SaveFileToPath(ctx, chatRef(source), filepath.Join(t.TempDir(), "out")); !errors.Is(err, errS4PermitRevoked) {
+			t.Fatal("save did not check content revocation", err)
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		done := len(keys) == 0 && failures == 1
+		mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pending tombstone or independent revocation lost")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestS4ChatMP3Preview(t *testing.T) {
+	t.Run("content snapshot", func(t *testing.T) { testChatMP3(t, false) })
+	t.Run("queued then sent before restart and redacted before timeline", func(t *testing.T) { testChatMP3(t, true) })
+}
+
+func testChatMP3(t *testing.T, async bool) {
+	audio := append([]byte{0xff, 0xfb, 0x90, 0x00}, make([]byte, 413)...)
+	path := filepath.Join(t.TempDir(), "sample.mp3")
+	if err := os.WriteFile(path, audio, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var key any
+	var confirmed, revoked bool
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case s4FileContentsPath:
+			if _, err := io.Copy(w, r.Body); err != nil {
+				t.Error(err)
+			}
+		case chatSourcesPath:
+			if _, err := io.WriteString(w, `{"sourceId":"clip","sourceSecret":"`+s2Base64(make([]byte, 32))+`"}`); err != nil {
+				t.Error(err)
+			}
+		default:
+			noS3Departures(t, w, r)
+		}
+	}, func(ctx context.Context, method string, input, out any) error {
+		switch method {
+		case "file.list_transfers":
+			return s3TestReply(out, map[string]any{"items": []any{}})
+		case "file.put_key":
+			key = input
+		case "file.get_key":
+			return s3TestReply(out, key)
+		case "file.put_cache", "file.put_transfer":
+		case "file.revoke_key":
+			revoked = true
+		case "message.enqueue":
+			if async {
+				return s3SessionTestReply(out, 1, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sending", "action": map[string]string{"kind": "attachment"}})
+			}
+			fallthrough
+		case "message.status":
+			if method == "message.status" && (!confirmed || input.(map[string]any)["operation_id"] != "audio") {
+				return ErrHelperProtocol
+			}
+			return s3SessionTestReply(out, 2, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sent", "event_id": "$audio", "action": map[string]string{"kind": "attachment", "source_id": "clip"}})
+		default:
+			return &HelperRPCError{Code: -32001}
+		}
+		return s3TestReply(out, map[string]bool{"ok": true})
+	})
+	core := new(S3Core)
+	ctx := t.Context()
+	gen := startS3TestSession(t, core, client, identity)
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewS4RevocationSynchronizer(S4RevocationConfig{})}
+	defer cfg.Sync.Close()
+	chat, err := core.OpenS4Chat(ctx, gen, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chat.Close()
+	if _, err := chat.SendChatAttachmentFromPath(ctx, "!chat:test", "audio", "audio", path); err != nil {
+		t.Fatal(err)
+	}
+	if async {
+		confirmed = true
+		chat.Close()
+		core.EndSession(gen)
+		core = new(S3Core)
+		gen = startS3TestSession(t, core, client, identity)
+		chat, err = core.OpenS4Chat(ctx, gen, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer chat.Close()
+	}
+	ref := chatRef("clip")
+	preview, err := chat.OpenPreview(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer preview.Close()
+	if preview.MIMEType != "audio/mpeg" {
+		t.Fatal(preview.MIMEType)
+	}
+	if async {
+		if err := chat.ApplyChatRedaction(ctx, "!chat:test", "$audio"); err != nil || !revoked {
+			t.Fatal("queued attachment redaction lost after restart", err)
+		}
+	} else {
+		content := key.(S4FileState)["content_id"].(string)
+		if err := cfg.Sync.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: content, ActiveRevokedSourceIDs: []string{"clip"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := preview.ReadAt(make([]byte, 1), 0); err == nil {
+		t.Fatal("preview read after snapshot")
+	}
+	select {
+	case <-preview.Revoked():
+	case <-time.After(time.Second):
+		t.Fatal("no preview revocation")
+	}
+}
