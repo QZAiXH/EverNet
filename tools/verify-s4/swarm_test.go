@@ -38,11 +38,14 @@ func waitFirstBlock(t *testing.T, ctx context.Context, what string, done <-chan 
 		}
 	}
 }
-func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint, func()) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+func (x *fileCase) pausedSource(t *testing.T) (*endpoint, func()) {
 	seed := pausedSeed{x.seed, make(chan struct{})}
 	release := sync.OnceFunc(func() { close(seed.resume) })
-	a := x.listen(t, x.owner, seed, nil)
+	return x.listen(t, x.owner, seed, nil), release
+}
+
+func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release func()) (*endpoint, func()) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	b := x.permit(t, x.account(t, 1)[0])
 	src := a.source(b, x.ContentID)
 	connect(t, src).Close()
@@ -82,7 +85,7 @@ func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint,
 		t.Fatal("expected only block zero")
 	}
 	p.Close()
-	return a, relay, func() {
+	return relay, func() {
 		release()
 		require(t, "B download", <-done)
 		if id == "" || check(false) != id {
@@ -93,7 +96,8 @@ func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint,
 func (f *fixture) swarm(t *testing.T) {
 	x := f.file(t)
 	c := x.permit(t, f.account(t, 1)[0])
-	_, b, finish := x.partial(t, c)
+	a, release := x.pausedSource(t)
+	b, finish := x.partial(t, c, a, release)
 	src := b.source(c, x.ContentID)
 	src.Partial = true
 	blocks := x.cache(t)
@@ -165,9 +169,14 @@ func (f *fixture) revoke(t *testing.T) {
 			x := f.file(t)
 			pair := f.account(t, 2)
 			c := x.permit(t, pair[1])
-			a, b, _ := x.partial(t, c)
-			sa, sb := a.source(c, x.ContentID), b.source(c, x.ContentID)
-			pa, pb := x.active(t, sa, false), x.active(t, sb, true)
+			// B pauses inside A's ReadBlock while holding A's upload turn.
+			// Verify A's first block before starting that competing download.
+			a, release := x.pausedSource(t)
+			sa := a.source(c, x.ContentID)
+			pa := x.active(t, sa, false)
+			b, _ := x.partial(t, c, a, release)
+			sb := b.source(c, x.ContentID)
+			pb := x.active(t, sb, true)
 			if rotation {
 				f.matrix.crossSign(t, t.Context(), pair[0].device, pair[1].device)
 			} else {
