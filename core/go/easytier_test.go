@@ -486,7 +486,8 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 	if _, _, err := verifiedEasyTierPair(corePath, filepath.Join(t.TempDir(), cliName)); err == nil {
 		t.Fatal("accepted CLI from a separate bundle")
 	}
-	manifest.PatchSHA256 = strings.Repeat("0", 64)
+	// Previous release allowed wildcard TCP port leases.
+	manifest.PatchSHA256 = "26dd75b6f7d168882f1935eea0ae05308fc88fb7f82246e4cf2cd754d0e04cb9"
 	writeManifest()
 	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
 		t.Fatal("accepted the wrong patch revision")
@@ -498,6 +499,12 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 		t.Fatal("accepted a bundle without private management")
 	}
 	manifest.ManagementPatchSHA256 = easyTierManagementPatchSHA256
+	manifest.CoreSHA256 = strings.Repeat("0", 64)
+	writeManifest()
+	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
+		t.Fatal("accepted the wrong core checksum")
+	}
+	manifest.CoreSHA256 = fmt.Sprintf("%x", sha256.Sum256(coreBytes))
 	writeManifest()
 	if err := os.WriteFile(cliPath, []byte("changed CLI"), 0700); err != nil {
 		t.Fatal(err)

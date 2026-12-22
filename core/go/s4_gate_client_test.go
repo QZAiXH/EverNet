@@ -135,7 +135,8 @@ func TestDialS4FileGateViaEasyTierRejectsInvalidInput(t *testing.T) {
 	}
 }
 
-func TestDialS4FileGateViaEasyTierAcrossRelay(t *testing.T) {
+func startS4OverlayPair(t *testing.T) (*EasyTier, *EasyTier, *OverlayGateListener, netip.AddrPort) {
+	t.Helper()
 	core, cli := easyTierTestPair(t)
 	nonce := s2Nonce()
 	network, secret := "evernet-test-"+s2Base64(nonce[:8]), s2Base64(nonce[8:])
@@ -169,6 +170,11 @@ func TestDialS4FileGateViaEasyTierAcrossRelay(t *testing.T) {
 	waitEasyTierTest(t, 10*time.Second, func() bool {
 		return seeder.Status(t.Context()).RelayConnected && visitor.Status(t.Context()).RelayConnected && visitor.checkGateRoute(t.Context(), dst) == nil
 	})
+	return seeder, visitor, listener, dst
+}
+
+func TestDialS4FileGateViaEasyTierAcrossRelay(t *testing.T) {
+	seeder, visitor, listener, dst := startS4OverlayPair(t)
 
 	data := bytes.Repeat([]byte("ciphertext"), 5000)
 	seed := mustS4Seed(t, data)
