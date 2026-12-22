@@ -144,14 +144,23 @@ func TestDialS4FileGateViaEasyTierAcrossRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
+	t.Cleanup(func() {
+		// ServeOverlay closes the underlying listener when its context is canceled.
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close S4 overlay listener: %v", err)
+		}
+	})
 	start := func(ip string, gates ...*OverlayGateListener) *EasyTier {
 		t.Helper()
 		tier, err := StartEasyTier(t.Context(), EasyTierConfig{CorePath: core, CLIPath: cli, NetworkName: network, NetworkSecret: secret, VirtualIPv4: ip, Relay: relay, Gates: gates})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { tier.Close() })
+		t.Cleanup(func() {
+			if err := tier.Close(); err != nil {
+				t.Errorf("close EasyTier node %s: %v", ip, err)
+			}
+		})
 		return tier
 	}
 	seeder := start("198.18.77.2/24", listener)
