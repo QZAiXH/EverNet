@@ -31,6 +31,25 @@ type easyTierManifest struct {
 	CLISHA256             string `json:"cli_sha256"`
 }
 
+// ValidateEasyTierBundle checks the installed release without starting EasyTier.
+func ValidateEasyTierBundle(dir string) error {
+	if dir == "" {
+		return errors.New("EasyTier bundle directory is required")
+	}
+	name, _ := easyTierExecutableNames()
+	_, _, err := verifiedEasyTierPair(filepath.Join(dir, name), "")
+	return err
+}
+
+func easyTierExecutableNames() (string, string) {
+	coreName, cliName := "easytier-core", "easytier-cli"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+		cliName += ".exe"
+	}
+	return coreName, cliName
+}
+
 func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
 	var dir string
 	switch {
@@ -49,11 +68,7 @@ func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	coreName, cliName := "easytier-core", "easytier-cli"
-	if runtime.GOOS == "windows" {
-		coreName += ".exe"
-		cliName += ".exe"
-	}
+	coreName, cliName := easyTierExecutableNames()
 	coreBinary, cliBinary := filepath.Join(dir, coreName), filepath.Join(dir, cliName)
 	for _, path := range [][2]string{{corePath, coreBinary}, {cliPath, cliBinary}} {
 		if path[0] == "" {
