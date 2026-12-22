@@ -36,7 +36,8 @@ func vaultRoot(t *testing.T) string {
 }
 func startHelper(t *testing.T, profile string) *core.Helper {
 	t.Helper()
-	t.Setenv("EVERNET_DATA_DIR", filepath.Join(os.Getenv("EVERNET_VERIFY_ROOT"), profile))
+	root := os.Getenv("EVERNET_VERIFY_ROOT")
+	t.Setenv("EVERNET_DATA_DIR", filepath.Join(root, profile))
 	t.Setenv("EVERNET_PROFILE_ID", profile)
 	h, err := core.StartHelper(t.Context(), *verifyS4Helper, core.HelperOptions{RequestTimeout: 25 * time.Second, ShutdownTimeout: 10 * time.Second})
 	if err != nil {
@@ -51,6 +52,7 @@ func startHelper(t *testing.T, profile string) *core.Helper {
 		if !h.Reaped() {
 			t.Error("Helper not reaped")
 		}
+		require(t, "session scan after Helper exit", scanPlaintext(root, nil))
 	})
 	caps, err := h.Capabilities(t.Context())
 	if err != nil || caps.SQLCipherVersion == "" {
@@ -68,19 +70,26 @@ type identity struct {
 	Device string `json:"deviceId"`
 }
 
-func (f *fixture) registerHelper(t *testing.T, profile string) (*core.Helper, identity) {
+func (f *fixture) registerHelper(t *testing.T, profile string) *core.Helper {
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+randomHex(12))
 	h := startHelper(t, profile)
 	password := randomHex(24)
 	f.samples = append(f.samples, []byte(password))
+	registerSession(t, h, f.matrix.base, password)
+	return h
+}
+
+func registerSession(t *testing.T, h *core.Helper, matrix, password string) identity {
+	t.Helper()
 	var session identity
-	if err := h.Call(t.Context(), "auth.register", map[string]string{"homeserverUrl": f.matrix.base, "username": "s4" + randomHex(8), "password": password}, &session); err != nil {
+	if err := h.Call(t.Context(), "auth.register", map[string]string{"homeserverUrl": matrix, "username": "s4" + randomHex(8), "password": password}, &session); err != nil {
 		t.Fatalf("register isolated Helper on Synapse: %v", err)
 	}
 	if session.MXID == "" || session.Device == "" {
 		t.Fatal("missing Matrix session")
 	}
-	return h, session
+	require(t, "live session scan", scanPlaintext(os.Getenv("EVERNET_VERIFY_ROOT"), nil))
+	return session
 }
 
 // A fresh profile must be able to consult secure storage before any login.

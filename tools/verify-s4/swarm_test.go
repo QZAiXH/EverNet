@@ -3,12 +3,14 @@ package verifys4
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,10 +26,12 @@ func (b pausedSeed) ReadBlock(id string, i uint32) (core.S4MerkleProof, bool) {
 	}
 	return b.S4Blocks.ReadBlock(id, i)
 }
-func waitUntil(t *testing.T, ctx context.Context, what string, ready func() bool) {
+func waitFirstBlock(t *testing.T, ctx context.Context, what string, done <-chan error, ready func() bool) {
 	t.Helper()
 	for !ready() {
 		select {
+		case err := <-done:
+			t.Fatalf("download ended before %s: %v", what, err)
 		case <-ctx.Done():
 			t.Fatalf("timeout: %s", what)
 		case <-time.After(30 * time.Millisecond):
@@ -43,7 +47,7 @@ func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint,
 	src := a.source(b, x.ContentID)
 	connect(t, src).Close()
 	blocks := x.cache(t)
-	h, _ := x.registerHelper(t, "swarm"+randomHex(5))
+	h := x.registerHelper(t, "swarm"+randomHex(5))
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: core.NewS4RevocationFeed(b.S2Client, b.ref), Store: core.NewHelperS4RevocationStore(h)})
 	runFeed(t, s)
 	relay := x.serve(t, b.participant, blocks, s)
@@ -51,12 +55,7 @@ func (x *fileCase) partial(t *testing.T, visitor *access) (*endpoint, *endpoint,
 	done := make(chan error, 1)
 	go func() { done <- x.download(ctx, blocks, src, opt); close(done) }()
 	t.Cleanup(func() { release(); cancel(); <-done })
-	waitUntil(t, ctx, "first block registered", func() bool {
-		select {
-		case err := <-done:
-			t.Fatalf("premature B completion: %v", err)
-		default:
-		}
+	waitFirstBlock(t, ctx, "first block registered", done, func() bool {
 		return blocks.Has(x.ContentID)
 	})
 	check := func(partial bool) string {
@@ -104,12 +103,7 @@ func (f *fixture) swarm(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- x.download(ctx, blocks, src, core.S4DownloadOptions{}); close(done) }()
 	t.Cleanup(func() { <-done })
-	waitUntil(t, ctx, "C first block via B", func() bool {
-		select {
-		case err := <-done:
-			t.Fatalf("premature C completion: %v", err)
-		default:
-		}
+	waitFirstBlock(t, ctx, "C first block via B", done, func() bool {
 		return bytes.Equal(blocks.Bitfield(x.ContentID), []byte{128})
 	})
 	r, err := c.discover(ctx)
@@ -122,10 +116,35 @@ func (f *fixture) swarm(t *testing.T) {
 	finish()
 	require(t, "C download from B", <-done)
 }
-func active(t *testing.T, src core.S4Source) *core.S4Peer {
+func (x *fileCase) active(t *testing.T, src core.S4Source, partial bool) *core.S4Peer {
 	p := connect(t, src)
-	_, err := p.Subscribe()
+	bits, err := p.Subscribe()
 	require(t, "subscribe", err)
+	if p.Partial != partial || len(bits) == 0 || bits[0]&0x80 == 0 {
+		t.Fatal("unexpected seeder role or missing first block")
+	}
+	// Request only block zero. Compare the entire ENF1 BlockData frame
+	// against the known seed proof, leaving the same connection open.
+	proof, ok := x.seed.ReadBlock(x.ContentID, 0)
+	if !ok || !core.VerifyS4MerkleProof(x.PiecesRoot, proof) || uint64(len(proof.Leaf)) >= p.Size {
+		t.Fatal("expected a verified first block of a larger file")
+	}
+	const getBlocks, blockData = 0x01, 0x10
+	_, err = p.Write([]byte{getBlocks, 0, 0, 0, 0, 0, 0, 0, 1})
+	require(t, "request block zero", err)
+	want := binary.BigEndian.AppendUint32([]byte{blockData, 0, 0, 0, 0}, uint32(len(proof.Leaf)))
+	want = append(want, proof.Leaf...)
+	want = append(want, byte(len(proof.Siblings)))
+	for _, sibling := range proof.Siblings {
+		want = append(want, sibling[:]...)
+	}
+	got := make([]byte, len(want))
+	_, err = io.ReadFull(p, got)
+	require(t, "read block zero", err)
+	if !bytes.Equal(got, want) {
+		t.Fatal("first ciphertext block or Merkle proof mismatch")
+	}
+	t.Logf("ENF1 partial=%t verified=1/3", partial)
 	require(t, "clear deadline", p.SetDeadline(time.Time{}))
 	return p
 }
@@ -133,9 +152,8 @@ func disconnected(t *testing.T, p *core.S4Peer, deadline time.Time) {
 	t.Helper()
 	require(t, "observe close", p.SetReadDeadline(deadline))
 	var buf [1]byte
-	_, err := p.Read(buf[:])
-	var ne net.Error
-	if err == nil || errors.As(err, &ne) && ne.Timeout() || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &ne)) {
+	n, err := p.Read(buf[:])
+	if n != 0 || !remoteDisconnect(err) {
 		t.Fatalf("expected peer disconnect: %v", err)
 	}
 }
@@ -151,7 +169,7 @@ func (f *fixture) revoke(t *testing.T) {
 			c := x.permit(t, pair[1])
 			a, b, _ := x.partial(t, c)
 			sa, sb := a.source(c, x.ContentID), b.source(c, x.ContentID)
-			pa, pb := active(t, sa), active(t, sb)
+			pa, pb := x.active(t, sa, false), x.active(t, sb, true)
 			if rotation {
 				f.matrix.crossSign(t, t.Context(), pair[0].device, pair[1].device)
 			} else {
@@ -160,8 +178,8 @@ func (f *fixture) revoke(t *testing.T) {
 			deadline := time.Now().Add(15 * time.Second)
 			disconnected(t, pa, deadline)
 			disconnected(t, pb, deadline)
-			reject(t, sa, "3")
-			reject(t, sb, "3")
+			reject(t, sa, enfUnavailable)
+			reject(t, sb, enfUnavailable)
 			batch, err := core.NewS4RevocationFeed(a.S2Client, a.ref).List(t.Context(), 0)
 			require(t, "device events", err)
 			found := false
@@ -189,11 +207,28 @@ func (f *fixture) failClosed(t *testing.T) {
 	x := f.file(t)
 	a := x.listen(t, x.owner, x.seed, nil)
 	src := a.source(x.permit(t, f.account(t, 1)[0]), x.ContentID)
-	p := active(t, src)
+	p := x.active(t, src, false)
 	start := time.Now()
 	f.offline(true)
 	defer f.offline(false)
 	disconnected(t, p, start.Add(35*time.Second))
 	t.Logf("offline disconnect after %s", time.Since(start))
-	reject(t, src, "3")
+	reject(t, src, enfUnavailable)
+}
+
+func TestRemoteDisconnect(t *testing.T) {
+	for _, err := range []error{net.ErrClosed, context.Canceled, context.DeadlineExceeded, &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed}, nil} {
+		if remoteDisconnect(err) {
+			t.Errorf("accepted local or incomplete read: %v", err)
+		}
+	}
+	for _, err := range []error{io.EOF, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}} {
+		if !remoteDisconnect(err) {
+			t.Errorf("rejected remote disconnect: %v", err)
+		}
+	}
+}
+
+func remoteDisconnect(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
 }

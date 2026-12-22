@@ -63,4 +63,8 @@ GOFLAGS=-v make verify-s4
 | `helper_sqlcipher_restart_recovery` | 首个做种子进程和 Helper 退出后重开同一会话，核对 global 与 content 流的游标和撤权集合。首次追平前拒放，追平后仅放行有效许可。 |
 | `zero_plaintext_disk_audit` | 独立生成真实下载和 SQLCipher 写入，检查数据库、WAL、SHM、密文缓存和 Linux .vault，在 Helper 运行时及关闭后扫描整棵客户端数据目录，匹配明文标记、文件密钥、保险库密钥与会话凭据。 |
 
+撤权和失联场景先在待测连接上请求第 0 块，将完整 ENF1 响应与已通过 Merkle 验证的密文块及证明逐字节比对。三块中只取一块，再触发事件。只接受无数据的远端 EOF 或连接重置，本地取消、主动关闭和读超时均失败。重启场景的子进程也会等待断流确认后再退出。
+
+Helper 注册、恢复会话及退出后，扫描隔离根目录下的文件，查找 Rust `Profile::save_session` 写出的紧凑 JSON 字段标记 `"access_token":` 和 `"refresh_token":`。负例使用随机合成数据跨读取边界验证。另在全盘审计中匹配夹具持有的随机样本。检查不请求 Helper 内部令牌，无法识别脱离字段单独写出的未知令牌、其他编码或两次采样间已删除的内容。
+
 套件仅在临时 Synapse 配置中放宽单一回环来源的注册限额。EasyTier 私有中继关闭 `bind_device`，优先监听 `127.0.0.2`，绑定失败时回退到 `127.0.0.1`。正常结束和测试失败均通过清理回调回收子进程与临时目录，执行 Compose down 并核查项目容器、网络和卷是否归零。

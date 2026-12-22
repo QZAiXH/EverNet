@@ -58,7 +58,7 @@ func (f *fixture) recovery(t *testing.T) {
 		require(t, "initial feed", err)
 		require(t, "install snapshot", send.Encode(snap))
 		require(t, "catch up", send.Encode(batch))
-		p := active(t, e.source(bad, x.ContentID))
+		p := x.active(t, e.source(bad, x.ContentID), false)
 		require(t, "revoke visitor", pair[0].RevokeDevice(ctx, bad.ID))
 		delta, err := feed.List(ctx, batch.ScannedThrough)
 		require(t, "revocation delta", err)
@@ -68,6 +68,7 @@ func (f *fixture) recovery(t *testing.T) {
 		}
 		require(t, "apply revocation", send.Encode(delta))
 		disconnected(t, p, time.Now().Add(10*time.Second))
+		require(t, "confirm disconnect before seeder exits", send.Encode(true))
 		require(t, "persisted states", recv.Decode(&rows))
 	}) {
 		return
@@ -79,6 +80,7 @@ func (f *fixture) recovery(t *testing.T) {
 	if restored != before.Session || restored.MXID == "" || restored.Device == "" {
 		t.Fatal("session changed on restart")
 	}
+	require(t, "restored session scan", scanPlaintext(f.root, f.samples))
 	store := core.NewHelperS4RevocationStore(h)
 	after := readRows(t, store, x.ContentID)
 	if !reflect.DeepEqual(rows, after) {
@@ -97,10 +99,10 @@ func (f *fixture) recovery(t *testing.T) {
 	require(t, "restore both streams", s.Restore(t.Context(), []string{x.ContentID}))
 	e := x.serve(t, x.owner, x.seed, s)
 	valid := e.source(good, x.ContentID)
-	reject(t, valid, "3")
+	reject(t, valid, enfUnavailable)
 	runFeed(t, s)
 	connect(t, valid).Close()
-	reject(t, e.source(bad, x.ContentID), "3")
+	reject(t, e.source(bad, x.ContentID), enfUnavailable)
 }
 
 func containsRef(value any, ref string) bool {
@@ -139,8 +141,7 @@ func TestS4SeedProcess(t *testing.T) {
 	var input seedInput
 	require(t, "read setup", recv.Decode(&input))
 	h := startHelper(t, input.Profile)
-	var session identity
-	require(t, "register Synapse session", h.Call(t.Context(), "auth.register", map[string]string{"homeserverUrl": input.Matrix, "username": "s4" + randomHex(8), "password": input.Password}, &session))
+	session := registerSession(t, h, input.Matrix, input.Password)
 	obj, err := core.BuildS4CanonicalObject(input.Ciphertext)
 	require(t, "seed object", err)
 	blocks, err := core.NewS4Seed(input.Ciphertext)
@@ -148,16 +149,9 @@ func TestS4SeedProcess(t *testing.T) {
 	store := core.NewHelperS4RevocationStore(h)
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Store: store})
 	t.Cleanup(func() { require(t, "stop synchronizer", s.Close()) })
-	listener := mustListen(t)
-	cert, err := core.NewGateCertificate()
-	require(t, "gate certificate", err)
-	pin, err := core.GateTLSFingerprint(cert)
-	require(t, "gate pin", err)
 	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: ed25519.PublicKey(input.PublicKey), PermitIssuer: input.Origin, PermitAudience: "file:priv:s4", SeederRef: input.Ref, Synchronizer: s, ContentIDs: map[string]struct{}{obj.ContentID: {}}, BlockStore: blocks})
-	done := make(chan error, 1)
-	go func() { done <- gate.ServeDirect(t.Context(), listener, cert) }()
-	t.Cleanup(func() { require(t, "stop seeder", <-done) })
-	require(t, "publish gate", send.Encode(seedReady{session, listener.Addr().String(), pin}))
+	addr, pin := serveDirect(t, gate)
+	require(t, "publish gate", send.Encode(seedReady{session, addr, pin}))
 	var snap core.S4RevocationSnapshot
 	require(t, "receive snapshot", recv.Decode(&snap))
 	require(t, "install snapshot", s.RegisterContentSnapshot(t.Context(), snap))
@@ -166,5 +160,7 @@ func TestS4SeedProcess(t *testing.T) {
 		require(t, "receive feed", recv.Decode(&batch))
 		require(t, "apply feed", s.ApplyBatch(batch))
 	}
+	var disconnected bool
+	require(t, "wait for disconnect observation", recv.Decode(&disconnected))
 	require(t, "send checkpoint", send.Encode(readRows(t, store, obj.ContentID)))
 }

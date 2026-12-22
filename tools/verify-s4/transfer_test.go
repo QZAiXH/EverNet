@@ -83,18 +83,23 @@ type endpoint struct {
 }
 
 func (f *fileCase) serve(t *testing.T, d *participant, b core.S4BlockStore, s *core.S4RevocationSynchronizer) *endpoint {
+	g := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, PermitAudience: "file:priv:s4", SeederRef: d.ref, Synchronizer: s, ContentIDs: map[string]struct{}{f.ContentID: {}}, BlockStore: b})
+	addr, pin := serveDirect(t, g)
+	return &endpoint{d, &v1.S4SeederEndpoints{DirectAddress: "https://" + addr, DirectSpkiSha256: pin}, g, s, addr}
+}
+func serveDirect(t *testing.T, g *core.S4FileGate) (addr, pin string) {
+	t.Helper()
 	l := mustListen(t)
 	cert, err := core.NewGateCertificate()
 	require(t, "certificate", err)
-	pin, err := core.GateTLSFingerprint(cert)
+	pin, err = core.GateTLSFingerprint(cert)
 	require(t, "pin", err)
-	g := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, PermitAudience: "file:priv:s4", SeederRef: d.ref, Synchronizer: s, ContentIDs: map[string]struct{}{f.ContentID: {}}, BlockStore: b})
 	done := make(chan error, 1)
 	go func() { done <- g.ServeDirect(t.Context(), l, cert) }()
 	t.Cleanup(func() { require(t, "stop gate", <-done) })
-	addr := l.Addr().String()
-	return &endpoint{d, &v1.S4SeederEndpoints{DirectAddress: "https://" + addr, DirectSpkiSha256: pin}, g, s, addr}
+	return l.Addr().String(), pin
 }
+
 func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(t.Context()) }()
@@ -158,12 +163,18 @@ func connect(t *testing.T, src core.S4Source) *core.S4Peer {
 			t.Cleanup(func() { p.Close() })
 			return p
 		}
-		if ctx.Err() != nil || err.Error() != "ENF1 status 3" {
+		if ctx.Err() != nil || err.Error() != "ENF1 status "+enfUnavailable {
 			t.Fatal(err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+const (
+	enfContentMismatch = "2"
+	enfUnavailable     = "3"
+)
+
 func reject(t *testing.T, src core.S4Source, status string) {
 	t.Helper()
 	p, err := src.Dial(t.Context(), false)
@@ -200,7 +211,7 @@ func (f *fixture) invalid(t *testing.T) {
 	a := x.permit(t, f.account(t, 1)[0])
 	connect(t, e.source(a, x.ContentID)).Close()
 	other := f.file(t)
-	reject(t, e.source(a, other.ContentID), "2")
+	reject(t, e.source(a, other.ContentID), enfContentMismatch)
 	for _, index := range []*uint64{nil, new(uint64)} {
 		for _, missing := range []bool{true, false} {
 			p := x.proof(t, a.participant, index)

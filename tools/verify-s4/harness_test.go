@@ -178,3 +178,17 @@ func TestS4AuditScansPast64MiBAndAcrossBuffers(t *testing.T) {
 		t.Fatalf("missed late WAL marker: %v", err)
 	}
 }
+
+func TestSessionPlaintext(t *testing.T) {
+	for _, field := range []string{"access_token", "refresh_token"} {
+		t.Run(field, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "fixture.vault")
+			data := append(bytes.Repeat([]byte{' '}, 65533), []byte(`{"`+field+`":"`+randomHex(12)+`"}`)...)
+			require(t, "plant synthetic session", os.WriteFile(path, data, 0600))
+			if err := scanPlaintext(root, nil); err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatal("missed plaintext session field")
+			}
+		})
+	}
+}

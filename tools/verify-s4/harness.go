@@ -218,6 +218,9 @@ func serverCertificate() (tls.Certificate, error) {
 }
 
 func scanPlaintext(root string, needles [][]byte) error {
+	// Profile::save_session serializes MatrixSession as compact JSON.
+	// Match public field names without requesting any Helper token.
+	needles = append(needles, []byte(`"access_token":`), []byte(`"refresh_token":`))
 	// Retain enough trailing bytes for matches split between reads.
 	overlap := 0
 	for _, needle := range needles {

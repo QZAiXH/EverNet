@@ -23,7 +23,7 @@ func (f *fixture) audit(t *testing.T) {
 	defer cancel()
 	require(t, "populate ciphertext cache", x.download(ctx, x.cache(t), src, core.S4DownloadOptions{}))
 	profile := "audit" + randomHex(5)
-	h, _ := f.registerHelper(t, profile)
+	h := f.registerHelper(t, profile)
 	snap, err := core.NewS4RevocationFeed(x.owner.S2Client, x.owner.ref).Snapshot(t.Context(), x.ContentID)
 	require(t, "fetch audit snapshot", err)
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Store: core.NewHelperS4RevocationStore(h)})

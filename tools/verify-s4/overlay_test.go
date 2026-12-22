@@ -307,12 +307,7 @@ func (f *fixture) transfer(t *testing.T) {
 	downloaded := make(chan error, 1)
 	go func() { downloaded <- x.download(ctx, blocks, src, core.S4DownloadOptions{}); close(downloaded) }()
 	defer func() { release(); cancel(); <-downloaded }()
-	waitUntil(t, ctx, "first overlay block", func() bool {
-		select {
-		case err := <-downloaded:
-			t.Fatalf("premature overlay completion: %v", err)
-		default:
-		}
+	waitFirstBlock(t, ctx, "first overlay block", downloaded, func() bool {
 		_, ok := blocks.ReadBlock(x.ContentID, 0)
 		return ok
 	})
