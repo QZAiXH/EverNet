@@ -634,6 +634,8 @@ func TestBoundMethods(t *testing.T) {
 		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
 		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
 		"ListSpaceDepartures", "ConfirmSpaceDeparture",
+		"ChooseS4File", "SaveS4File", "SendChatAttachment", "ListAttachmentCards", "OpenFilePreview",
+		"CloseFilePreview", "RevokeChatAttachment", "StartFileDownload", "SetFileTaskAction", "GetS4TransferSnapshot",
 	)
 	slices.Sort(want)
 	if !slices.Equal(methods, want) {

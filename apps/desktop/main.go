@@ -18,7 +18,7 @@ import (
 var fallback embed.FS
 
 const frontendURL = "mygo://localhost/"
-const frontendCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'"
+const frontendCSP = bootstrap.DesktopCSP
 
 var launchDesktop = run
 
@@ -60,7 +60,7 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	bridge, stop := bootstrap.StartWithS2(context.Background(), findHelper(installDir), desktopS2Config())
 	defer stop()
 	mygo.App.SetName("EverNet")
-	if err := mygo.Protocol.Handle("mygo", frontendHandler(assets)); err != nil {
+	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
 		return err
 	}
 	// MyGo v0.11.1 supplies its own mygo:window chrome controls when creating a page.

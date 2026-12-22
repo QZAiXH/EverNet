@@ -49,6 +49,7 @@ type BootstrapBridge struct {
 	s2Sessions      sync.WaitGroup
 	s2LogoutUnknown bool
 	s2Withdrawal    *s2ServiceWithdrawal
+	s4Open, s4Save  func() (string, error)
 	s3Core          core.S3Core
 	s3              *desktopS3Session
 	s3Capable       bool
@@ -170,6 +171,8 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		url, _ = core.LoadCustomHomeserverURL(path)
 	}
 	bridge := &BootstrapBridge{
+		s4Open:         chooseNativeFile,
+		s4Save:         saveNativeFile,
 		ctx:            ctx,
 		diagnostics:    summarize(core.Diagnosis{}, valid),
 		logout:         logoutNeedsRestore,

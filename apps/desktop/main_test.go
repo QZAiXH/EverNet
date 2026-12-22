@@ -122,35 +122,45 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 	if len(services) != 1 || services[0][1] != "BootstrapBridge" {
 		t.Fatalf("unexpected application services: %v", services)
 	}
-	for _, method := range []string{"SignOut", "SignUpWithToken", "ClaimOneTimeRecoveryKey", "ConfirmSasVerification"} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing Bridge binding for %s", method)
-		}
+	expected := strings.Fields(`
+		AcceptRoomInvite AcceptVerification ApproveGrant CancelChatOperation CancelVerification
+		ClaimOneTimeRecoveryKey ClearCustomHomeserver ClearRoomHistory CloseService ConfirmSasVerification
+		ConfirmSpaceDeparture ConnectService CreateS3SpaceInvite CreateSource CreateSpace
+		CreateSpaceInvite CreateSpaceRoom CreateTemporaryRoom DeclineRoomInvite DeleteDevice
+		DisconnectService DismissFirstDeviceRecoveryPrompt GetContactCard GetNetworkStatus GetS2Registration
+		GetSanitizedDiagnostics GetSnapshot InspectContactCard InviteToRoom JoinSpace
+		LeaveRoom LeaveSpace ListChatOperations ListDevices ListGrants
+		ListRoomInvites ListRoomMembers ListRooms ListServices ListSpaceDepartures
+		ListSpaceInvites ListSpaceMembers ListSpaceRooms ListSpaces ListTimeline
+		MarkReadPrivately MismatchSasVerification ProbeHomeserver ProbeHomeserverFor PublishService
+		RecoverWithKey RegisterS2Device RemoveRoomMember RemoveSpaceMember RequestGrant
+		RequestSelfVerification ResetCryptoIdentity ResetRecoveryKey RestoreRoomHistory Retry
+		RetryChatOperation RevokeGrant RevokeRoomInvite RevokeS2Device RevokeSource
+		RevokeSpaceInvite SendChatOperation SetCustomHomeserver SetRelay SetupRecoveryKey
+		SignIn SignInForHomeserver SignOut SignUp SignUpForHomeserver
+		SignUpWithToken StartDirectChat StartSasVerification UnbindSpaceRoom VerifyContact
+		ChooseS4File SaveS4File SendChatAttachment ListAttachmentCards OpenFilePreview
+		CloseFilePreview RevokeChatAttachment StartFileDownload SetFileTaskAction GetS4TransferSnapshot
+    `)
+	bound := map[string]bool{}
+	for _, match := range regexp.MustCompile(`BootstrapBridge\.(\w+)`).FindAllStringSubmatch(string(source), -1) {
+		bound[match[1]] = true
 	}
-	for _, method := range []string{
-		"GetS2Registration", "RegisterS2Device", "RevokeS2Device",
-		"ListSpaces", "CreateSpace", "CreateSpaceInvite", "JoinSpace",
-		"ListServices", "PublishService", "CloseService", "CreateSource", "RevokeSource",
-		"ListGrants", "RequestGrant", "ApproveGrant", "RevokeGrant",
-		"ConnectService", "DisconnectService", "GetNetworkStatus", "SetRelay",
-	} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing S2 Bridge binding for %s", method)
+	for _, method := range expected {
+		if !bound[method] {
+			t.Errorf("missing binding %s", method)
 		}
+		delete(bound, method)
 	}
-	for _, method := range []string{
-		"ListRooms", "ListRoomMembers", "ListTimeline", "MarkReadPrivately",
-		"GetContactCard", "InspectContactCard", "VerifyContact", "StartDirectChat",
-		"CreateTemporaryRoom", "CreateSpaceRoom", "InviteToRoom", "ListRoomInvites",
-		"AcceptRoomInvite", "DeclineRoomInvite", "RevokeRoomInvite", "LeaveRoom", "RemoveRoomMember",
-		"SendChatOperation", "ListChatOperations", "RetryChatOperation", "CancelChatOperation",
-		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
-		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
-		"ListSpaceDepartures", "ConfirmSpaceDeparture",
-	} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing S3 Bridge binding for %s", method)
-		}
+	if len(bound) != 0 {
+		t.Errorf("unexpected bindings %v", bound)
+	}
+}
+
+func TestS4DesktopCSP(t *testing.T) {
+	shared, err := os.ReadFile("../../packages/shared-ts/src/index.ts")
+	if err != nil || !strings.Contains(string(shared), `export const s4DesktopCSP = "`+frontendCSP+`"`) {
+		t.Fatal("desktop CSP differs from shared contract", err)
 	}
 }
 

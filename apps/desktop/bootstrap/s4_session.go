@@ -1,0 +1,148 @@
+package bootstrap
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// S4Chat needs the raw verifier. S2's PermitKeys only exposes S2 verification.
+func filePermitKey(ctx context.Context, origin string) (string, ed25519.PublicKey, error) {
+	client := newMatrixHealthClient()
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(origin, "/")+"/v1/s2/permitSigningKeys", nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Accept", "application/protojson")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	var keys v1.GetPermitSigningKeysResponse
+	if err != nil || resp.StatusCode != 200 || len(raw) > 65536 || protojson.Unmarshal(raw, &keys) != nil || keys.Issuer == "" || len(keys.Keys) == 0 {
+		return "", nil, core.ErrHelperProtocol
+	}
+	key := keys.Keys[0]
+	pub, err := base64.RawURLEncoding.Strict().DecodeString(key.GetPublicKey())
+	if err != nil || len(pub) != ed25519.PublicKeySize || key.GetAlg() != "Ed25519" || key.GetKid() == "" {
+		return "", nil, core.ErrHelperProtocol
+	}
+	return keys.Issuer, pub, nil
+}
+
+type fileService struct {
+	ctx  context.Context
+	chat *core.S4Chat
+	done chan struct{}
+}
+
+func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, caller matrixCaller, identity core.S3SessionIdentity, generation uint64) (*fileService, error) {
+	profile := customHomeserverPath()
+	if !filepath.IsAbs(profile) {
+		return nil, core.ErrHelperProtocol
+	}
+	registration, err := session.client.EnsureRegistered(ctx)
+	if err != nil {
+		return nil, err
+	}
+	device := registration.GetDevice()
+	if device.GetDeviceRef() == "" || device.GetMxid() != identity.MXID || device.GetDeviceId() != identity.DeviceID {
+		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_INVALID)
+	}
+	session.mu.Lock()
+	config := session.config
+	session.mu.Unlock()
+	issuer, key, err := filePermitKey(ctx, config.origin)
+	if err != nil {
+		return nil, err
+	}
+	feed := core.NewS4RevocationFeed(session.client, device.DeviceRef)
+	helper, ok := caller.(core.S4RevocationStateRPC)
+	if !ok {
+		return nil, core.ErrHelperProtocol
+	}
+	syncer := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed, Store: core.NewHelperS4RevocationStore(helper)})
+	if err := syncer.Restore(ctx, nil); err != nil {
+		return nil, err
+	}
+	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + config.origin + "\x00" + identity.MXID + "\x00" + identity.DeviceID))
+	cfg := core.S4ChatConfig{CacheDir: filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id)), PermitKey: key, Sync: syncer}
+	lifetime, stop := context.WithCancel(ctx)
+	gate := fileGate{stop: stop, ctx: lifetime, client: session.client, syncer: syncer}
+	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
+		gate.shutdown(ctx)
+		_ = syncer.Close()
+		return nil, err
+	}
+	chat, err := b.s3Core.OpenS4Chat(lifetime, generation, cfg)
+	if err != nil {
+		gate.shutdown(ctx)
+		_ = syncer.Close()
+		return nil, err
+	}
+	service := &fileService{ctx: lifetime, chat: chat, done: make(chan struct{})}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ctx.Err() != nil || b.activeS3Locked() != generation {
+		chat.Close()
+		gate.shutdown(ctx)
+		_ = syncer.Close()
+		return nil, context.Canceled
+	}
+	b.s2Sessions.Go(func() {
+		defer close(service.done)
+		// A terminal sync error must close every reader and force a fresh restore.
+		_ = syncer.Run(lifetime)
+		stop()
+		chat.Close()
+		_ = syncer.Close()
+		gate.shutdown(ctx)
+	})
+	return service, nil
+}
+
+func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(context.Context, *desktopFiles, *core.S4Chat, I) (any, error)) S2Result[any] {
+	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
+		f.init.Lock()
+		var err error
+		if f.service != nil && f.service.ctx.Err() != nil {
+			<-f.service.done
+			f.service = nil
+		}
+		if f.service == nil && ctx.Err() == nil {
+			f.service, err = f.open(ctx)
+		}
+		service := f.service
+		f.init.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if service == nil {
+			return nil, context.Canceled
+		}
+		return call(service.ctx, f, service.chat, in)
+	})
+}
+
+func (b *BootstrapBridge) GetS4TransferSnapshot(raw json.RawMessage) S2Result[any] {
+	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in s3Scope) (any, error) {
+		return struct {
+			core.S4TransferSnapshot
+			Policy map[string]any `json:"policy"`
+		}{chat.GetS4TransferSnapshot(), map[string]any{"contribute": false, "rate_limit_bytes_per_second": nil, "cache_quota_bytes": 2 << 30, "allow_on_battery": false, "allow_metered_network": false}}, nil
+	})
+}

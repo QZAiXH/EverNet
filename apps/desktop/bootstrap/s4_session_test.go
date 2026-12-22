@@ -1,0 +1,342 @@
+package bootstrap
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"image"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+)
+
+// Exercise the desktop session and real S4Chat with local substitutes for
+// the external control plane, Matrix helper and user dialog choices.
+type feedFixture struct {
+	fail      chan struct{}
+	failed    atomic.Bool
+	withdrawn atomic.Bool
+}
+
+func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("EVERNET_DATA_DIR", dir)
+	var photo bytes.Buffer
+	if err := png.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 12, 10))); err != nil {
+		t.Fatal(err)
+	}
+	wave := append([]byte("RIFF\x64\x1f\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x40\x1f\x00\x00"), bytes.Repeat([]byte{128}, 8000)...)
+	choices := make(chan string, 4)
+	for i, data := range [][]byte{photo.Bytes(), []byte("file contents"), wave, photo.Bytes()} {
+		path := filepath.Join(dir, []string{"picture.png", "sample.txt", "sound.wav", "unused.png"}[i])
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		choices <- path
+	}
+	close(choices)
+	encode := base64.RawURLEncoding.EncodeToString
+	pub := encode(make([]byte, 32))
+	signature := encode(make([]byte, 64))
+	const mxid = "@fixture:matrix.example"
+	digest := sha256.Sum256([]byte("evernet.s2.register-device.v1\n" + encode([]byte(mxid)) + "\n" + encode([]byte("fixture")) + "\n" + pub + "\n"))
+	var sources atomic.Uint32
+	var published atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/protojson")
+		switch r.URL.Path {
+		case "/v1/s2/registrationChallenges":
+			fmt.Fprintf(w, `{"challenge":{"aud":"https://%s","challengeId":"id","mxid":"%s","deviceId":"fixture","devicePub":"%s","operationDigest":"%s","nonce":"%s","expiresAt":"%d"}}`, r.Host, mxid, pub, encode(digest[:]), pub, time.Now().Unix()+60)
+		case "/v1/s2/devices":
+			fmt.Fprintf(w, `{"device":{"deviceRef":"fixture","mxid":"%s","deviceId":"fixture","devicePub":"%s"}}`, mxid, pub)
+		case "/v1/s2/permitSigningKeys":
+			fmt.Fprintf(w, `{"issuer":"https://%s","keys":[{"alg":"Ed25519","kid":"key","publicKey":"%s"}]}`, r.Host, pub)
+		case "/v1/s4/fileContents":
+			_, _ = io.Copy(w, r.Body)
+		case "/v1/s4/chatAttachmentSources":
+			fmt.Fprintf(w, `{"sourceId":"src%d","sourceSecret":"%s","uploadTicket":"ticket"}`, sources.Add(1), pub)
+		case "/v1/s4/fileRevocations/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			if feed.failed.Load() {
+				<-r.Context().Done()
+				return
+			}
+			select {
+			case <-feed.fail:
+			case <-r.Context().Done():
+			}
+		case "/v1/s4/fileRevocations":
+			select {
+			case <-feed.fail:
+				if !feed.failed.Load() {
+					fmt.Fprint(w, `{"batch":{"events":[],"scannedThroughCursor":"1","headCursor":"1"}}`)
+					return
+				}
+			default:
+			}
+			fmt.Fprint(w, `{"batch":{"events":[],"scannedThroughCursor":"0","headCursor":"0"}}`)
+		case "/v1/s4/seeders/seed":
+			feed.withdrawn.Store(true)
+			fmt.Fprint(w, "{}")
+		case "/v1/s4/seederChallenges":
+			fmt.Fprintf(w, `{"challengeId":"id","nonce":"%s","blockIndex":"0"}`, pub)
+		case "/v1/s4/seeders":
+			var req struct {
+				Content   string `json:"contentId"`
+				Endpoints struct {
+					DirectAddress string `json:"directAddress"`
+				}
+				Proof struct{ Block string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			published.Store(req.Endpoints.DirectAddress != "" && req.Proof.Block != "")
+			fmt.Fprintf(w, `{"seeder":{"seederId":"seed","leaseExp":"%d"},"snapshot":{"contentId":"%s","snapshotCursor":"0","headCursor":"0"}}`, time.Now().Unix()+300, req.Content)
+		default:
+			if strings.HasPrefix(r.URL.Path, "/v1/s4/offlineCache/") {
+				data, _ := io.ReadAll(r.Body)
+				if !bytes.HasPrefix(data, []byte("age-encryption.org/v1")) {
+					t.Error("unencrypted upload")
+				}
+				w.WriteHeader(204)
+				return
+			}
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	t.Cleanup(server.Close)
+	cert := filepath.Join(dir, "test.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", cert)
+	b := newBootstrapBridge(t.Context(), true)
+	b.s2Config = S2Config{origin: server.URL, DirectListenIP: "127.0.0.1"}
+	b.homeserver.DefaultURL = "https://matrix.example"
+	b.s3Capable = true
+	b.s4Open = func() (string, error) { return <-choices, nil }
+	dest := filepath.Join(dir, "saved")
+	b.s4Save = func() (string, error) { return dest, nil }
+	keys := map[string]any{}
+	items := []any{}
+	var mu sync.Mutex
+	var revision int
+	b.matrix = fileTestHelper{s3MatrixFixture(func(ctx context.Context, method string, params, out any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		revision++
+		raw, _ := json.Marshal(params)
+		var p map[string]any
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return err
+		}
+		reply := map[string]any{"session_generation": 1, "revision": revision}
+		switch method {
+		case "matrix.capabilities":
+			reply["api_version"] = 1
+			reply["room_admission"] = true
+			reply["transaction_request_binding"] = true
+		case "business.getPublicKey":
+			reply["mxid"] = mxid
+			reply["device_id"] = "fixture"
+			reply["device_pub"] = pub
+		case "business.signRegistrationChallenge", "business.sign":
+			reply["business_signature"] = signature
+			reply["matrix_signature"] = signature
+		case "file.get_revocation_state":
+			return json.Unmarshal([]byte("null"), out)
+		case "file.list_transfers", "rooms.list":
+			reply["items"] = []any{}
+		case "file.put_key":
+			keys[p["source_id"].(string)] = p
+		case "file.get_key":
+			reply, _ = keys[p["source_id"].(string)].(map[string]any)
+		case "file.revoke_key":
+			delete(keys, p["source_id"].(string))
+		case "file.put_cache":
+		case "file.put_revocation_state":
+			if p["stream"] == "global" && p["cursor"] == "1" {
+				feed.failed.Store(true)
+				return core.ErrHelperProtocol
+			}
+		case "room.timeline":
+			reply["items"] = items
+		case "message.enqueue":
+			action := p["action"].(map[string]any)
+			event := fmt.Sprintf("$event%d", revision)
+			if action["kind"] == "attachment" {
+				if !published.Load() {
+					t.Error("missing seed publication")
+				}
+				items = append(items, map[string]any{"kind": "attachment", "event_id": event, "attachment": action})
+			}
+			for _, field := range []string{"room_id", "operation_id", "action"} {
+				reply[field] = p[field]
+			}
+			reply["txn_id"] = p["operation_id"]
+			reply["state"] = "sent"
+			reply["event_id"] = event
+		case "auth.logout":
+			reply["loggedOut"] = true
+		default:
+			return &core.HelperRPCError{Code: -32001}
+		}
+		data, err := json.Marshal(reply)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, out)
+	})}
+	t.Cleanup(b.stopS2)
+	setS3TestAccount(b, b.homeserver.DefaultURL)
+	awaitS3TestGeneration(t, b)
+	return b, dest, photo.Bytes()
+}
+
+// The Go root pool is cached process-wide. Isolate the test CA.
+func TestS4SessionTransfer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux test certificate pool")
+	}
+	if os.Getenv("EVERNET_TEST_FILE_SESSION") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestS4SessionTransfer$")
+		cmd.Env = append(os.Environ(), "EVERNET_TEST_FILE_SESSION=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	feed := &feedFixture{fail: make(chan struct{})}
+	b, dest, photo := fileTestSession(t, feed)
+	snapshot := b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`))
+	wire, _ := json.Marshal(snapshot)
+	if !snapshot.OK || !bytes.Contains(wire, []byte(`"tasks":[]`)) || !bytes.Contains(wire, []byte(`"cache_quota_bytes":2147483648`)) {
+		t.Fatal(string(wire))
+	}
+	choose := b.ChooseS4File([]byte(`{"session_generation":1,"media_kind":"image"}`))
+	if !choose.OK {
+		t.Fatal(choose.Reason)
+	}
+	token := (*choose.Value).(map[string]any)["selection_token"]
+	send := fmt.Appendf(nil, `{"session_generation":1,"media_kind":"image","selection_token":"%s","room_id":"!room:test","operation_id":"image"}`, token)
+	result := b.SendChatAttachment(send)
+	if !result.OK {
+		t.Fatal("send", result.Reason)
+	}
+	if b.SendChatAttachment(send).OK {
+		t.Fatal("selection replay")
+	}
+	source := []byte(`{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1"}`)
+	handler := WithFilePreviews(b, http.NotFoundHandler())
+	open := func() string {
+		result := b.OpenFilePreview(source)
+		if !result.OK {
+			t.Fatal("open", result.Reason)
+		}
+		wire, _ := json.Marshal(result)
+		var reply struct{ Value struct{ URL string } }
+		if err := json.Unmarshal(wire, &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Value.URL
+	}
+	read := func(url, span string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", url, nil)
+		r.Header.Set("Range", span)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	url := open()
+	for _, start := range []int{0, 5} {
+		w := read(url, fmt.Sprintf("bytes=%d-%d", start, start+3))
+		if w.Code != 206 || !bytes.Equal(w.Body.Bytes(), photo[start:start+4]) || w.Header().Get("Content-Type") != "image/png" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatal("range", w.Code)
+		}
+	}
+	if read(strings.Replace(url, "localhost", "other", 1), "").Code != 404 {
+		t.Fatal("wrong origin")
+	}
+	if read(url, "bytes=99999-").Code != 416 {
+		t.Fatal("invalid range")
+	}
+	token = strings.TrimPrefix(url, "mygo://localhost/__evernet_preview/")
+	if !b.CloseFilePreview(fmt.Appendf(nil, `{"session_generation":1,"token":"%s"}`, token)).OK || read(url, "").Code != 404 {
+		t.Fatal("closed token")
+	}
+	if result := b.SaveS4File(source); !result.OK {
+		t.Fatal("save", result.Reason)
+	}
+	if data, err := os.ReadFile(dest); err != nil || !bytes.Equal(data, photo) {
+		t.Fatal("export", err)
+	}
+	if b.SaveS4File([]byte(`{"session_generation":2,"resource_ref":"chat:src1","source_id":"src1"}`)).Reason != "stale_session" {
+		t.Fatal("stale save")
+	}
+	url = open()
+	close(feed.fail)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (!feed.withdrawn.Load() || read(url, "").Code != 404) {
+		time.Sleep(time.Millisecond)
+	}
+	if !feed.failed.Load() || !feed.withdrawn.Load() || read(url, "").Code != 404 {
+		t.Fatal("failed feed left the endpoint or preview active", feed.failed.Load(), feed.withdrawn.Load())
+	}
+	url = open()
+	if read(url, "bytes=0-2").Code != 206 {
+		t.Fatal("recovered service did not open the image")
+	}
+	event := (*result.Value).(core.S3Operation).EventID
+	revoke := fmt.Appendf(nil, `{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1","room_id":"!room:test","event_id":"%s"}`, event)
+	if result := b.RevokeChatAttachment(revoke); !result.OK || read(url, "bytes=3-5").Code != 404 {
+		t.Fatal("revocation", result.Reason)
+	}
+	for method, reply := range map[string]S2Result[any]{
+		"preview": b.OpenFilePreview(source), "save": b.SaveS4File(source), "download": b.StartFileDownload(source),
+	} {
+		if reply.OK || reply.Reason != "REASON_FILE_CLOSED" {
+			t.Errorf("%s after revoke: %s", method, reply.Reason)
+		}
+	}
+	b.s4Save = func() (string, error) { return "", nil }
+	canceled, _ := json.Marshal(b.SaveS4File(source))
+	if !bytes.Contains(canceled, []byte(`"status":"canceled"`)) {
+		t.Fatal("save cancellation")
+	}
+	b.s4Save = func() (string, error) { return dest + ".late", b.SignOut() }
+	if reply := b.SaveS4File(source); reply.Reason != "stale_session" {
+		t.Fatal("session expired during dialog", reply.Reason)
+	}
+	if _, err := os.Stat(dest + ".late"); !os.IsNotExist(err) {
+		t.Fatal("stale export")
+	}
+}
+
+type fileTestHelper struct{ s3MatrixFixture }
+
+func (h fileTestHelper) GetS4RevocationState(ctx context.Context, in core.S4FileState) (core.S4FileState, error) {
+	var out core.S4FileState
+	err := h.Call(ctx, "file.get_revocation_state", in, &out)
+	return out, err
+}
+func (h fileTestHelper) PutS4RevocationState(ctx context.Context, in core.S4FileState) error {
+	return h.Call(ctx, "file.put_revocation_state", in, &core.S4FileState{})
+}

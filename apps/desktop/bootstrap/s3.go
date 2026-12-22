@@ -17,6 +17,7 @@ import (
 )
 
 type desktopS3Session struct {
+	files         desktopFiles
 	generation    uint64
 	cancel        context.CancelFunc
 	ctx           context.Context
@@ -152,6 +153,9 @@ func (b *BootstrapBridge) startS3Locked() {
 			stop()
 			b.s3 = nil
 			return
+		}
+		messaging.files.open = func(ctx context.Context) (*fileService, error) {
+			return b.openFiles(ctx, session, caller, identity, generation)
 		}
 		messaging.generation = generation
 	})
