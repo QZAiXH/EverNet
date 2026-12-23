@@ -426,7 +426,7 @@ export interface S3Bridge extends S2Bridge {
 
 export const s4AudioChunkMaxBytes = 64 * 1024
 export const s4PreviewBaseURL = 'mygo://localhost/__evernet_preview/'
-export const s4DesktopCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'"
+export const s4DesktopCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'"
 export const s4DefaultCacheQuotaBytes = 2 * 1024 * 1024 * 1024
 
 export type S4PrivateResourceRef = `priv:${string}`

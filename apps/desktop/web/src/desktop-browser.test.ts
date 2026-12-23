@@ -1545,8 +1545,9 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       const s3Timeline: Record<string, S3TimelineItem[]> = { '!temp': [{
         event_id: '$old', kind: 'message', text: '另一条已授权消息', timestamp_ms: 1, sender_mxid: peer, edited: false,
       }] }
-      if (s4) s3Timeline['!temp'][0] = { event_id: '$photo', kind: 'message', text: '[附件]',
-        timestamp_ms: 1, sender_mxid: peer, edited: false }
+      if (s4) s3Timeline['!temp'] = (['$photo', '$sound'] as const).map((event_id) => ({
+        event_id, kind: 'message', text: '[附件]', timestamp_ms: 1, sender_mxid: peer, edited: false,
+      }))
       const originalTimeline = s3Timeline['!temp'].slice()
       let s3Revision = 1
       let departure: S3SpaceDeparture | undefined
@@ -1617,9 +1618,16 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
             event_id: '$photo', resource_ref: 'chat:photo', source_id: 'mountain', access: 'available', media_kind: 'image',
             filename: '山脊.png', mime_type: 'image/png', plaintext_size: 40000,
             thumbnail_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8_x8AAwMCAO-rRl8AAAAASUVORK5CYII',
+          }, {
+            event_id: '$sound', resource_ref: 'chat:sound', source_id: 'sound', access: 'available', media_kind: 'file',
+            filename: '风声.wav', mime_type: 'audio/wave', plaintext_size: 80044,
           }] } }
-          case 'OpenFilePreview': return { ok: true, value: { session_generation: 41,
-            token: 'ridge', url: 'mygo://localhost/__evernet_preview/ridge', mime_type: 'image/png', expires_at: 2000000000 } }
+          case 'OpenFilePreview': {
+            const sound = input.source_id === 'sound'
+            const token = sound ? 'wind' : 'ridge'
+            return { ok: true, value: { session_generation: 41, token, url: 'mygo://localhost/__evernet_preview/' + token,
+              mime_type: sound ? 'audio/wav' : 'image/png', expires_at: 2000000000 } }
+          }
           case 'CloseFilePreview': return { ok: true, value: null }
           case 'GetS4TransferSnapshot': return { ok: true, value: { session_generation: 41, revision: 1,
             capsule: { active: s4 ? 1 : 0, failed: 0, paused: 0 },
@@ -1794,6 +1802,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       }
       Object.assign(window, {
         mygo: {
+          on(name: string, listener: (value: unknown) => void) {
+            const handler = (event: Event) => listener((event as CustomEvent).detail)
+            window.addEventListener(name, handler)
+            return () => window.removeEventListener(name, handler)
+          },
           async call(method: string, ...args: string[]) {
             switch (method) {
               case 'BootstrapBridge.GetSnapshot': {
@@ -3340,5 +3353,34 @@ it('S4 attachment thumbnail, preview and transfer controls support keyboard navi
     ])
     await page.keyboard.press('Escape')
     await expectFocus(transfers)
+  }, { ...s3Browser, s4: true })
+})
+
+it('S4 file audio plays from memory and returns focus on host revocation', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    const wav = Buffer.alloc(80044, 128)
+    Buffer.from('52494646a438010057415645666d74201000000001000100401f0000401f0000010008006461746180380100', 'hex').copy(wav)
+    await page.route(origin + '/__evernet_preview/wind', (route) => route.fulfill({ contentType: 'audio/wav', body: wav }))
+    await page.evaluate(() => {
+      const request = window.fetch
+      window.fetch = (url, init) => request(url === 'mygo://localhost/__evernet_preview/wind' ? '/__evernet_preview/wind' : url, init)
+    })
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const trigger = page.getByRole('button', { name: '播放音频' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '风声.wav' })
+    await expectFocus(dialog.getByRole('button', { name: '关闭风声.wav' }))
+    const audio = dialog.getByLabel('风声.wav', { exact: true })
+    expect(await audio.getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThan(0)
+    const stopped = await audio.evaluate((node: HTMLAudioElement) => {
+      window.dispatchEvent(new CustomEvent('s4:preview-revoked', {
+        detail: { session_generation: 41, token: 'wind', source_id: 'sound' },
+      }))
+      return node.paused && !node.hasAttribute('src')
+    })
+    expect(stopped).toBe(true)
+    await expectClosed(dialog, trigger)
   }, { ...s3Browser, s4: true })
 })

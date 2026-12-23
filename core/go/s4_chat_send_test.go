@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
@@ -256,13 +257,132 @@ func TestS4SendPreviewSaveAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestS4ChatAudioDuration(t *testing.T) {
-	data := append([]byte("RIFF\x64\x1f\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x40\x1f\x00\x00"), make([]byte, 8000)...)
+	data := chatTestWAV(8000)
 	a, err := describeAttachment("audio", "a.wav", data)
 	if err != nil || a.Duration != 1000 || a.MIME != "audio/wave" {
 		t.Fatal(a.Duration, a.MIME, err)
 	}
 	if _, err := describeAttachment("audio", "a.wav", data[:45]); err == nil {
 		t.Fatal("truncated audio accepted")
+	}
+}
+
+func chatTestWAV(samples int) []byte {
+	data := append([]byte("RIFF____WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data____"), make([]byte, samples)...)
+	binary.LittleEndian.PutUint32(data[4:], uint32(len(data)-8))
+	binary.LittleEndian.PutUint32(data[40:], uint32(samples))
+	return data
+}
+
+func TestS4ChatVoiceLimit(t *testing.T) {
+	invalid := chatTestWAV(61 * 8000)
+	binary.LittleEndian.PutUint32(invalid[28:], 16000)
+	if _, err := describeAttachment("audio", "wrong-rate.wav", invalid); !errors.Is(err, errS4Content) {
+		t.Errorf("invalid PCM byte rate: %v", err)
+	}
+	// MPEG-1 Layer III, 48 kHz, 128 kbit/s, 24 ms per frame.
+	frame := append([]byte{0xff, 0xfb, 0x94, 0}, make([]byte, 380)...)
+	for name, data := range map[string][]byte{"voice.wav": chatTestWAV(60_000 * 8), "voice.mp3": bytes.Repeat(frame, 2500)} {
+		if a, err := describeAttachment("audio", name, data); err != nil || a.Duration != 60000 {
+			t.Errorf("%s: duration %d, error %v", name, a.Duration, err)
+		}
+	}
+	// 2475 frames at 48 kHz plus 23 at 44.1 kHz total 60,000.816 ms.
+	frame441 := append([]byte{0xff, 0xfb, 0x90, 0}, make([]byte, 413)...)
+	for name, data := range map[string][]byte{
+		"voice.wav":        chatTestWAV(60_001 * 8),
+		"extra-sample.wav": chatTestWAV(60_000*8 + 1),
+		"voice.mp3":        bytes.Repeat(frame, 2501),
+		"mixed.mp3":        append(bytes.Repeat(frame, 2475), bytes.Repeat(frame441, 23)...),
+	} {
+		if _, err := describeAttachment("audio", name, data); !errors.Is(err, errS4VoiceTooLong) {
+			t.Errorf("%s: want 60 second limit, got %v", name, err)
+		}
+		if _, err := describeAttachment("file", name, data); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestS4ChatPreviewLimit(t *testing.T) {
+	const limit = 30 << 20
+	for _, tc := range []struct {
+		kind, mime, header string
+		size               int
+		want               bool
+	}{
+		{"file", "audio/mpeg", "\xff\xfb\x90\x00", limit, true},
+		{"file", "audio/wave", "RIFF____WAVE", 512, true},
+		{"file", "audio/wav", "RIFF____WAVE", 512, true},
+		{"file", "audio/mpeg", "not audio", 512, false},
+		{"file", "text/plain; charset=utf-8", "text", 4, false},
+		{"audio", "audio/mpeg", "\xff\xfb\x90\x00", limit, true},
+		{"image", "image/png", "\x89PNG\r\n\x1a\n", limit, true},
+		{"file", "audio/mpeg", "\xff\xfb\x90\x00", limit + 1, false},
+		{"audio", "audio/mpeg", "\xff\xfb\x90\x00", limit + 1, false},
+		{"image", "image/png", "\x89PNG\r\n\x1a\n", limit + 1, false},
+	} {
+		t.Run(tc.kind+"-"+tc.mime, func(t *testing.T) {
+			plain := make([]byte, tc.size)
+			copy(plain, tc.header)
+			data, key, err := EncryptS4Content(plain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := BuildS4CanonicalObject(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
+				switch method {
+				case "file.list_transfers":
+					return s3TestReply(out, map[string]any{"items": []any{}})
+				case "file.get_key":
+					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID})
+				}
+				return &HelperRPCError{Code: -32001}
+			})
+			core := new(S3Core)
+			gen := startS3TestSession(t, core, client, identity)
+			chat, err := core.OpenS4Chat(t.Context(), gen, S4ChatConfig{CacheDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chat.Close()
+			ref := chatRef("sample")
+			a := chatAttachment{Source: ref.SourceID, Kind: tc.kind, MIME: tc.mime, Size: int64(tc.size), Digest: s2Digest(plain), Content: obj.ContentID, CipherSize: int64(len(data))}
+			if err := chat.storeIndex(chatIndex{Attachment: a, CipherDigest: s2Digest(data)}, key); err != nil {
+				t.Fatal(err)
+			}
+			if tc.size > limit {
+				if _, err := chat.OpenPreview(t.Context(), ref); !errors.Is(err, errS4Content) {
+					t.Errorf("expected rejection before ciphertext read, got %v", err)
+				}
+			}
+			if err := chat.write(obj.ContentID+".age", data); err != nil {
+				t.Fatal(err)
+			}
+			p, err := chat.OpenPreview(t.Context(), ref)
+			if p != nil {
+				defer p.Close()
+				if tc.mime == "audio/wav" && p.MIMEType != "audio/wave" {
+					t.Errorf("host expects sniffed WAV type, got %s", p.MIMEType)
+				}
+			}
+			if tc.want && err != nil || !tc.want && !errors.Is(err, errS4Content) {
+				t.Errorf("size %d: want preview=%v, err=%v", tc.size, tc.want, err)
+			}
+			if tc.size > limit {
+				dst := filepath.Join(t.TempDir(), "saved")
+				if err := chat.SaveFileToPath(t.Context(), ref, dst); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, plain) {
+					t.Fatal("save mismatch", err)
+				}
+			}
+		})
 	}
 }

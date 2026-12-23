@@ -10,13 +10,17 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
+
+var errS4VoiceTooLong = errors.New("S4 voice message exceeds 60 seconds")
 
 func describeAttachment(kind, name string, data []byte) (chatAttachment, error) {
 	a := chatAttachment{Kind: kind, Filename: name, Size: int64(len(data)), Digest: s2Digest(data), MIME: chatMIME(data)}
@@ -25,12 +29,17 @@ func describeAttachment(kind, name string, data []byte) (chatAttachment, error) 
 	}
 	switch kind {
 	case "audio":
+		var duration time.Duration
 		switch a.MIME {
 		case "audio/wave":
-			a.Duration = waveDuration(data)
+			duration = waveDuration(data)
 		case "audio/mpeg":
-			a.Duration = mp3Duration(data)
+			duration = mp3Duration(data)
 		}
+		if duration > time.Minute {
+			return a, errS4VoiceTooLong
+		}
+		a.Duration = duration.Milliseconds()
 		if a.Duration <= 0 {
 			return a, errS4Content
 		}
@@ -112,6 +121,9 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 		return nil, err
 	}
 	a := index.Attachment
+	if preview && a.Size > 30<<20 {
+		return nil, errS4Content
+	}
 	data, err := os.ReadFile(c.path(a.Content + ".age"))
 	if err != nil {
 		return nil, err
@@ -125,6 +137,9 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 		n, err := reader.ReadAt(head[:], 0)
 		if err != nil && err != io.EOF {
 			return nil, err
+		}
+		if a.MIME == "audio/wav" {
+			a.MIME = "audio/wave"
 		}
 		if !safeChatMIME(a.Kind, a.MIME) || chatMIME(head[:n]) != a.MIME {
 			return nil, errS4Content
@@ -145,7 +160,7 @@ func safeChatMIME(kind, mime string) bool {
 	case "image/png", "image/jpeg", "image/gif":
 		return kind == "image"
 	case "audio/wave", "audio/mpeg":
-		return kind == "audio"
+		return kind == "audio" || kind == "file"
 	}
 	return false
 }
@@ -244,7 +259,7 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 	return nil
 }
 
-func waveDuration(data []byte) int64 {
+func waveDuration(data []byte) time.Duration {
 	var rate int64
 	for data = data[12:]; len(data) >= 8; {
 		size := int(binary.LittleEndian.Uint32(data[4:]))
@@ -257,9 +272,18 @@ func waveDuration(data []byte) int64 {
 				return 0
 			}
 			rate = int64(binary.LittleEndian.Uint32(data[16:]))
+			if binary.LittleEndian.Uint16(data[8:]) == 1 { // PCM
+				channels := int64(binary.LittleEndian.Uint16(data[10:]))
+				sampleRate := int64(binary.LittleEndian.Uint32(data[12:]))
+				frameSize := int64(binary.LittleEndian.Uint16(data[20:]))
+				bits := int64(binary.LittleEndian.Uint16(data[22:]))
+				if frameSize != channels*((bits+7)/8) || rate != sampleRate*frameSize {
+					return 0
+				}
+			}
 		case "data":
 			if rate > 0 {
-				return int64(size) * 1000 / rate
+				return time.Duration(size) * time.Second / time.Duration(rate)
 			}
 		}
 		if size+8 >= len(data) {
@@ -271,7 +295,7 @@ func waveDuration(data []byte) int64 {
 }
 
 // Layer III may change bitrate at each frame.
-func mp3Duration(data []byte) int64 {
+func mp3Duration(data []byte) time.Duration {
 	if len(data) >= 10 && string(data[:3]) == "ID3" {
 		size := 0
 		for _, b := range data[6:10] {
@@ -312,7 +336,7 @@ func mp3Duration(data []byte) int64 {
 		seconds += float64(samples) / float64(hz)
 		data = data[length:]
 	}
-	return int64(seconds * 1000)
+	return time.Duration(math.Round(seconds * float64(time.Second)))
 }
 
 func chatMIME(data []byte) string {

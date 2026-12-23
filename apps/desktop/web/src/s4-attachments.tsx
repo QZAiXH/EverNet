@@ -1,6 +1,7 @@
 import { useConfirmation, useMessagingAction } from './s3-controls'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { s4PreviewBaseURL } from '@evernet/shared-ts'
+import { onPreviewRevoked } from './bridge'
 import { Button, Dialog } from './ui'
 import type { S3MatrixEventId, S3TimelineItem, S4AttachmentCard, S4Bridge, S4MediaKind, S4Result } from '@evernet/shared-ts'
 import { s3PageSize, useMessagingQuery, type MessagingSession } from './s3-session'
@@ -42,7 +43,10 @@ export function sourceResult<T>(session: MessagingSession, sourceId: string, res
   throw new Error()
 }
 
-const labels = { image: '图片', audio: '音频', file: '文件' }
+const labels = { image: '图片', audio: '语音', file: '文件' }
+
+const previewLimit = 30 << 20
+const audioTypes = new Set(['audio/wav', 'audio/wave', 'audio/mpeg'])
 
 type CardProps = { card: S4AttachmentCard; session: MessagingSession }
 
@@ -73,6 +77,9 @@ export function AttachmentCard({ card, session, roomId, own, blocked }: CardProp
   }
   const [open, setOpen] = useState(false)
   if (card.access === 'revoked' || session.revokedSources.has(card.source_id)) return <p ref={status} role="status" tabIndex={-1}>附件已撤回</p>
+  const image = card.media_kind === 'image'
+  const previewable = image || audioTypes.has(card.mime_type)
+  const oversized = card.plaintext_size > previewLimit
   const seconds = Math.floor((card.duration_ms ?? 0) / 1000)
   return <section className="attachment-card" aria-label={labels[card.media_kind]}>
     {card.thumbnail_base64 && <Thumbnail data={card.thumbnail_base64} />}
@@ -80,16 +87,17 @@ export function AttachmentCard({ card, session, roomId, own, blocked }: CardProp
     <span>{labels[card.media_kind]} · {card.plaintext_size.toLocaleString()} B
       {card.media_kind === 'audio' && ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`}</span>
     <div className="s3-actions">
-      {card.media_kind !== 'file' && <Button onClick={() => setOpen(true)}>
-        {card.media_kind === 'image' ? '查看原图' : '播放音频'}
+      {previewable && !oversized && <Button onClick={() => setOpen(true)}>
+        {image ? '查看原图' : '播放音频'}
       </Button>}
       <Button disabled={save.busy} onClick={() => void save.run(saveAs)}>另存为</Button>
       {own && <Button variant="ghost" disabled={blocked} onClick={(event) => revoke(event.currentTarget)}>撤回附件</Button>}
     </div>
+    {previewable && oversized && <p>超过 30 MiB，请另存为{image ? '查看' : '播放'}</p>}
     {saved && <p role="status">已保存</p>}
     {save.error && <p role="alert" className="field-error">另存失败，请重试。</p>}
     {confirmation.dialog}
-    {open && <Preview card={card} session={session} close={() => setOpen(false)} />}
+    {open && previewable && !oversized && <Preview card={card} session={session} close={() => setOpen(false)} />}
   </section>
 }
 
@@ -111,13 +119,36 @@ function Thumbnail({ data }: { data: string }) {
   return url ? <img src={url} alt="图片缩略图" onError={() => setURL(undefined)} /> : null
 }
 
+async function fetchAudio(url: string, signal: AbortSignal) {
+  const response = await fetch(url, { signal, redirect: 'error', cache: 'no-store' })
+  const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (!response.ok || !response.body || !type || !audioTypes.has(type) ||
+    Number(response.headers.get('Content-Length')) > previewLimit) throw new Error()
+
+  const reader = response.body.getReader()
+  const chunks: BlobPart[] = []
+  let size = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > previewLimit) throw new Error()
+    chunks.push(value)
+  }
+  if (!size) throw new Error()
+  return new Blob(chunks, { type })
+}
+
 function Preview({ card, session, close }: CardProps & { close(): void }) {
   const [url, setURL] = useState<string>()
   const [failed, setFailed] = useState(false)
+  const audio = useRef<HTMLAudioElement>(null)
   const { resource_ref, source_id, media_kind } = card
   useLayoutEffect(() => {
     const bridge = session.bridge as S4Bridge
-    let live = true
+    const controller = new AbortController()
+    const { signal } = controller
+    let blobURL: string | undefined
     let token: string | undefined
     async function release(value: string) {
       try {
@@ -128,28 +159,60 @@ function Preview({ card, session, close }: CardProps & { close(): void }) {
         console.warn('附件预览关闭未确认。')
       }
     }
+    function stop() {
+      if (signal.aborted) return
+      controller.abort()
+      const player = audio.current
+      if (player) {
+        player.pause()
+        player.removeAttribute('src')
+        player.load()
+      }
+      if (blobURL) URL.revokeObjectURL(blobURL)
+      if (token) void release(token)
+    }
     async function open() {
       const result = await bridge.openFilePreview({ session_generation: session.generation, resource_ref, source_id })
       const preview = sourceResult(session, source_id, result)
-      if (!live || preview.session_generation !== session.generation || !/^[A-Za-z0-9_-]+$/.test(preview.token) ||
-        preview.url !== s4PreviewBaseURL + preview.token || !preview.mime_type.startsWith(media_kind + '/')) {
+      if (signal.aborted) {
         void release(preview.token)
-        throw new Error()
+        return
       }
       token = preview.token
-      setURL(preview.url)
+      if (preview.session_generation !== session.generation || !/^[A-Za-z0-9_-]+$/.test(token) ||
+        preview.url !== s4PreviewBaseURL + token) throw new Error()
+      if (media_kind === 'image') {
+        if (!preview.mime_type.startsWith('image/')) throw new Error()
+        setURL(preview.url)
+        return
+      }
+      if (!audioTypes.has(preview.mime_type)) throw new Error()
+      const blob = await fetchAudio(preview.url, signal)
+      if (signal.aborted) return
+      blobURL = URL.createObjectURL(blob)
+      setURL(blobURL)
     }
-    void open().catch(() => { if (live) setFailed(true) })
+    const unsubscribe = onPreviewRevoked((event) => {
+      if (event.session_generation === session.generation && (event.token || event.source_id) &&
+        event.token !== token && event.source_id !== source_id) return
+      stop()
+      close()
+    })
+    void open().catch(() => {
+      if (signal.aborted) return
+      stop()
+      setFailed(true)
+    })
     return () => {
-      live = false
-      if (token) void release(token)
+      unsubscribe?.()
+      stop()
     }
   }, [session, source_id, resource_ref, media_kind])
   return <Dialog title={card.filename} className="attachment-preview" onClose={close}>
     {failed ? <p className="field-error" role="alert">预览失败，请重试。</p> :
       !url ? <p role="status">正在打开附件…</p> :
       media_kind === 'image' ? <img src={url} alt={card.filename} /> :
-        <audio src={url} controls autoPlay aria-label={card.filename} />}
+        <audio ref={audio} src={url} controls autoPlay aria-label={card.filename} />}
   </Dialog>
 }
 
@@ -177,7 +240,7 @@ export function AttachmentComposer({ session, roomId, operationId, canSend, disa
   }
 
   return <div className="s3-actions attachment-actions">
-    {(['image', 'file', 'audio'] as const).map((kind) =>
+    {(['image', 'file'] as const).map((kind) =>
       <Button key={kind} variant="ghost" disabled={disabled || action.busy}
         onClick={() => void action.run(() => send(kind))}>发送{labels[kind]}</Button>)}
     {action.error && <p role="alert" className="field-error">附件发送失败，请重试。</p>}
