@@ -161,8 +161,9 @@ func (c *S4Chat) confirmedEvent(ctx context.Context, ref S4SourceRef, send chatS
 func (c *S4Chat) sourceRevoked(ref S4SourceRef, content string) bool {
 	c.mu.Lock()
 	revoked := c.revoked[ref]
+	access := c.access[ref]
 	c.mu.Unlock()
-	return revoked || c.cfg.Sync.chatSourceRevoked(ref.SourceID, content)
+	return revoked || c.cfg.Sync.fileAccessRevoked(ref.SourceID, content, access)
 }
 
 type transferStage string
@@ -265,7 +266,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 			return err
 		}
 		for _, r := range page.Items {
-			if !r.S4SourceRef.valid() || r.ID != r.S4SourceRef.id() {
+			if (!r.S4SourceRef.valid() && !r.S4SourceRef.private()) || r.ID != r.S4SourceRef.id() {
 				continue
 			}
 			t := &chatTask{row: r}
@@ -312,6 +313,12 @@ func (index chatIndex) expired() bool {
 // Only an explicit new transfer may discard a previous deadline. The worker
 // must obtain and verify a fresh permit before reading any bytes.
 func (c *S4Chat) resetDeadline(index chatIndex, key []byte) error {
+	if index.Manifest != nil {
+		if index.expired() {
+			return errS4PermitRevoked
+		}
+		return nil
+	}
 	if index.HardExp == 0 {
 		return nil
 	}
@@ -325,6 +332,10 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
 		return "", err
+	}
+	defer clear(key)
+	if ref.private() && (index.expired() || c.sourceRevoked(ref, index.Attachment.Content)) {
+		return "", errS4PermitRevoked
 	}
 	a := index.Attachment
 	id := ref.id()
@@ -478,10 +489,11 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		r.Status = "paused"
 	case action == "cancel" && r.Status != "completed" && r.Status != "revoked":
 		r.Status = "paused"
-	case action == "resume" && r.Status == "paused":
+	case action == "resume" && r.Status == "paused" && !r.S4SourceRef.private():
 		r.Status = "active"
-	case action == "retry" && r.Status == "failed":
+	case action == "retry" && r.Status == "failed", action == "resume" && r.Status == "paused":
 		index, key, err := c.load(ctx, r.S4SourceRef)
+		defer clear(key)
 		if err == nil && index.expired() {
 			err = c.resetDeadline(index, key)
 		}

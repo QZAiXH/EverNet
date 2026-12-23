@@ -509,7 +509,10 @@ func s4Identity(key []byte) (*age.X25519Identity, error) {
 	if len(key) != 32 {
 		return nil, errors.New("invalid S4 file key")
 	}
-	const hrp = "age-secret-key-"
+	return age.ParseX25519Identity(strings.ToUpper(s4Bech32("age-secret-key-", key)))
+}
+
+func s4Bech32(hrp string, key []byte) string {
 	const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 	words := base32.NewEncoding(alphabet).WithPadding(base32.NoPadding).EncodeToString(key)
 	check := uint32(1)
@@ -539,7 +542,7 @@ func s4Identity(key []byte) (*age.X25519Identity, error) {
 	for i := 25; i >= 0; i -= 5 {
 		words += string(alphabet[(check>>i)&31])
 	}
-	return age.ParseX25519Identity(strings.ToUpper(hrp + "1" + words))
+	return hrp + "1" + words
 }
 
 func EncryptS4Content(plain []byte) (ciphertext, key []byte, err error) {

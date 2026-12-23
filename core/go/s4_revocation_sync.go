@@ -810,7 +810,7 @@ func (syncer *S4RevocationSynchronizer) seedingState(id string, self v1.S4FilePe
 	return c != nil && c.open && syncer.now().Before(syncer.proofUntil), syncer.closed || c == nil || syncer.isRevokedLocked(flow, c), syncer.changed
 }
 
-func (s *S4RevocationSynchronizer) chatSourceRevoked(source, content string) bool {
+func (s *S4RevocationSynchronizer) fileAccessRevoked(source, content string, access privateAccess) bool {
 	if s == nil {
 		return false
 	}
@@ -820,7 +820,7 @@ func (s *S4RevocationSynchronizer) chatSourceRevoked(source, content string) boo
 	if state == nil {
 		state = &s4ContentState{}
 	}
-	return s.isRevokedLocked(&S4FileConnection{SourceID: source}, state)
+	return s.isRevokedLocked(&S4FileConnection{SourceID: source, GrantID: access.GrantID, VisitorDeviceRef: access.Visitor}, state)
 }
 
 func (s *S4RevocationSynchronizer) chatChanges() <-chan struct{} {
