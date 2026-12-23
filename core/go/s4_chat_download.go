@@ -158,7 +158,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 	var cache bytes.Buffer
 	hit := false
 	if row.S4SourceRef.isChat() {
-		err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
+		err := client.offlineCache(ctx, row.Content, token, nil, row.Total, &cache, &c.downloadRate)
 		hit = err == nil
 		var status *HTTPError
 		if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
@@ -189,7 +189,30 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 		return nil, "", stageSave, err
 	}
 	d := S4FileDownloader{Blocks: blocks, SHA256: [32]byte(digest)}
-	opt := S4DownloadOptions{progress: func() error { return c.checkpoint(ctx, row, blocks) }}
+	opt := S4DownloadOptions{rate: &c.downloadRate, progress: func() error { return c.checkpoint(ctx, row, blocks) }}
+	c.mu.Lock()
+	sharing := c.sharingLocked()
+	c.mu.Unlock()
+	if sharing {
+		var partial *seedLease
+		opt.shareVerified = func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if ctx.Err() == nil && c.sharingLocked() && c.leases[row.Content] == nil {
+				partial = c.startSeedLocked(row.Content, blocks, true)
+			}
+		}
+		if _, ok := blocks.firstVerified(); ok {
+			opt.shareVerified()
+		}
+		defer func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if partial != nil && c.leases[row.Content] == partial {
+				c.stopSeedLocked(row.Content)
+			}
+		}()
+	}
 	for {
 		sources := make([]S4Source, 0, len(page.Seeders))
 		for _, seed := range page.Seeders {

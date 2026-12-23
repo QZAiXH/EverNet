@@ -171,6 +171,12 @@ func (g *S4FileGate) serveBlocks(ctx context.Context, c net.Conn, id string, sha
 				p, ok := store.ReadBlock(id, i)
 				frame := indexedFrame(blockUnavailable, i)
 				if ok {
+					if pool, managed := store.(*S4SeedPool); managed {
+						if err := pool.waitUpload(ctx, id, len(p.Leaf)); err != nil || !pool.Has(id) {
+							g.cfg.Scheduler.release()
+							return
+						}
+					}
 					frame[0] = blockData
 					frame = enf.AppendUint32(frame, uint32(len(p.Leaf)))
 					frame = append(frame, p.Leaf...)

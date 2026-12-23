@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"filippo.io/age"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -54,6 +53,9 @@ func (r S4SourceRef) id() string {
 }
 
 type S4ChatConfig struct {
+	Seeds                  *S4SeedPool
+	PowerStateProvider     PowerStateProvider
+	NetworkMeteredProvider NetworkMeteredProvider
 	// CacheDir belongs to one local account and device.
 	CacheDir  string
 	PermitKey ed25519.PublicKey
@@ -66,23 +68,30 @@ type S4ChatConfig struct {
 type chatSend struct{ room, operation string }
 
 type S4Chat struct {
-	cfg       S4ChatConfig
-	session   *s3Session
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	recording *audioRecording
-	previews  map[*S4Preview]S4SourceRef
-	revoked   map[S4SourceRef]bool
-	contents  map[S4SourceRef]string
-	pending   map[S4SourceRef]string
-	awaiting  map[S4SourceRef]chatSend
-	wake      chan struct{}
+	publishing           map[string]bool
+	foreground           map[S4SourceRef]int
+	upload, downloadRate transferRate
+	leases               map[string]*seedLease
+	pauseReason          string
+	cfg                  S4ChatConfig
+	session              *s3Session
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	mu                   sync.Mutex
+	recording            *audioRecording
+	previews             map[*S4Preview]S4SourceRef
+	revoked              map[S4SourceRef]bool
+	contents             map[S4SourceRef]string
+	pending              map[S4SourceRef]string
+	awaiting             map[S4SourceRef]chatSend
+	wake                 chan struct{}
 
 	listings map[S4SourceRef]*v1.S4FileListing
 	grants   map[string]*v1.S4FileGrant
 	access   map[S4SourceRef]privateAccess
 
+	pool     transferCache
+	policy   S4TransferPolicy
 	tasks    map[string]*chatTask
 	actions  sync.Mutex
 	revision uint64
@@ -104,6 +113,17 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	}
 	lifetime, cancel := context.WithCancel(context.WithValue(s.ctx, s3SessionKey{}, s))
 	c := &S4Chat{cfg: cfg, session: s, ctx: lifetime, cancel: cancel, previews: make(map[*S4Preview]S4SourceRef), revoked: make(map[S4SourceRef]bool)}
+	if cfg.Seeds != nil {
+		if cfg.Sync == nil || cfg.Sync.store == nil || ValidateS4SeederEndpoints(cfg.Seeds.Endpoints) != nil {
+			cancel()
+			return nil, errInvalidS3Input
+		}
+		c.cfg.Publish = c.publishSeed
+	}
+	c.leases = make(map[string]*seedLease)
+	c.foreground = make(map[S4SourceRef]int)
+	c.publishing = make(map[string]bool)
+	c.pool = newTransferCache()
 	c.listings = make(map[S4SourceRef]*v1.S4FileListing)
 	c.grants = make(map[string]*v1.S4FileGrant)
 	c.access = make(map[S4SourceRef]privateAccess)
@@ -111,6 +131,10 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	c.contents = make(map[S4SourceRef]string)
 	c.pending = make(map[S4SourceRef]string)
 	c.wake = make(chan struct{}, 1)
+	if err := c.restorePolicy(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
 	if err := c.restoreAttachments(ctx); err != nil {
 		cancel()
 		return nil, err
@@ -123,6 +147,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	}
 	context.AfterFunc(lifetime, c.Close)
 	go c.watchRevocations()
+	go c.watchPolicy()
 	return c, nil
 }
 
@@ -130,6 +155,9 @@ func (c *S4Chat) Close() {
 	c.cancel()
 	c.mu.Lock()
 	c.clearRecordingLocked()
+	for id := range c.leases {
+		c.stopSeedLocked(id)
+	}
 	var waits []chan struct{}
 	for _, task := range c.tasks {
 		if task.done != nil {
@@ -319,13 +347,6 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	return nil
 }
 
-func (c *S4Chat) cache(ctx context.Context, a chatAttachment, data []byte) error {
-	if err := c.write(a.Content+".age", data); err != nil {
-		return err
-	}
-	return c.file(ctx, "put_cache", S4FileState{"content_id": a.Content, "ciphertext_size": len(data), "accessed_at": time.Now().Unix()}, nil)
-}
-
 func (c *S4Chat) enqueue(ctx context.Context, room, op string, action any) (S3Operation, error) {
 	if !acquireS3(ctx, c.session.serial) {
 		return S3Operation{}, ctx.Err()
@@ -379,6 +400,7 @@ func (c *S4Chat) sendAttachment(ctx context.Context, room, op, kind, name string
 	if err != nil {
 		return empty, err
 	}
+	defer c.beginPublication(content.ContentId)()
 	size := content.CiphertextSize
 	client := c.session.client
 	source, err := client.CreateChatAttachmentSource(ctx, room, content.ContentId, true)
@@ -427,7 +449,7 @@ func (c *S4Chat) publishAttachment(ctx context.Context, id, ticket string, data 
 	if ticket == "" {
 		return seedErr
 	}
-	uploadErr := c.session.client.PutOfflineCache(ctx, id, ticket, data)
+	uploadErr := c.session.client.offlineCache(ctx, id, ticket, data, 0, nil, &c.upload)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -504,7 +526,15 @@ func (c *S4Chat) track(index chatIndex) {
 	if index.Manifest != nil {
 		c.access[ref] = index.Access
 	}
-	c.contents[ref] = index.Attachment.Content
+	id := index.Attachment.Content
+	if old := c.contents[ref]; old != "" && old != id {
+		c.pool.uncertain[old] = true
+		c.pool.uncertain[id] = true
+	}
+	if index.OperationID != "" || index.Manifest != nil && index.Access.GrantID == "" {
+		c.pool.owners[ref] = id
+	}
+	c.contents[ref] = id
 	if index.Event != "" {
 		c.session.attachmentEvents.Store(chatEvent{index.Room, index.Event}, ref)
 		delete(c.awaiting, ref)

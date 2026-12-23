@@ -16,6 +16,8 @@ type S4Source struct {
 }
 
 type S4DownloadOptions struct {
+	shareVerified  func()
+	rate           *transferRate
 	SharingEnabled bool
 	Seeding        *S4Seeding
 	progress       func() error
@@ -27,6 +29,7 @@ type S4FileDownloader struct {
 }
 
 type s4Download struct {
+	expiry      time.Time
 	lifetime    context.Context
 	stopRenewal func()
 	b           *S4Blocks
@@ -84,7 +87,7 @@ func (d S4FileDownloader) download(ctx context.Context, sources []S4Source, opt 
 		return -1
 	})
 	workers := 1
-	if opt.SharingEnabled {
+	if opt.SharingEnabled || opt.shareVerified != nil {
 		workers = 4
 	}
 	work, stop := context.WithCancel(ctx)
@@ -206,14 +209,15 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 	if src.Dial == nil {
 		return errS4Content
 	}
-	p, err := src.Dial(ctx, r.opt.SharingEnabled)
+	sharing := r.opt.SharingEnabled || r.opt.shareVerified != nil
+	p, err := src.Dial(ctx, sharing)
 	if err != nil {
 		return err
 	}
 	defer p.Close()
 	stop := context.AfterFunc(ctx, func() { p.Close() })
 	defer stop()
-	if p.Size != r.b.size || p.Sharing != r.opt.SharingEnabled {
+	if p.Size != r.b.size || p.Sharing != sharing {
 		return errS4Content
 	}
 	var field []byte
@@ -246,8 +250,16 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if r.opt.rate != nil {
+				if err := r.opt.rate.wait(ctx, len(proof.Leaf)); err != nil {
+					return err
+				}
+			}
 			if err := r.b.Put(proof); err != nil {
 				return err
+			}
+			if r.opt.shareVerified != nil {
+				r.first.Do(r.opt.shareVerified)
 			}
 			r.start(uint32(proof.Index))
 			return r.startErr

@@ -28,11 +28,15 @@ func TestS4ChatDownload(t *testing.T) {
 	gate := startGate(t, mustS4Seed(t, data), obj.ContentID, false, nil)
 	priv := gate.control
 	pub := priv.Public().(ed25519.PublicKey)
-	var p2p, bound atomic.Bool
+	var p2p, bound, battery, metered, failStop atomic.Bool
+	saved := make(chan struct{}, 1)
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
+	defer syncer.Close()
+	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
 	var requests, permits atomic.Int32
 	var redacted, second atomic.Bool
 	var mu sync.Mutex
-	var savedKey, task any
+	var savedKey, task, policy, cached any
 	var revision atomic.Uint64
 	started := make(chan struct{})
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +80,23 @@ func TestS4ChatDownload(t *testing.T) {
 			binding := readFileBinding(t, r)
 			bound.Store(true)
 			testWriteProto(t, w, &v1.BindFileEncryptionKeyResponse{Binding: binding})
+		case "/v1/s4/seederChallenges":
+			testWriteProto(t, w, &v1.CreateSeederChallengeResponse{ContentId: a.Content, Nonce: "nonce", ChallengeId: "challenge"})
+		case "/v1/s4/seeders":
+			var req struct{ Proof struct{ Block string } }
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Proof.Block != s2Base64(data[:16384]) {
+				t.Error("wrong possession proof")
+			}
+			testWriteProto(t, w, &v1.RegisterSeederResponse{Seeder: &v1.S4Seeder{SeederId: "lease", LeaseExp: time.Now().Unix() + 600}, Snapshot: &v1.S4ContentRevocationSnapshot{ContentId: a.Content, SnapshotCursor: "1", HeadCursor: "2"}})
+		case "/v1/s4/seeders/lease":
+			if seeds.Has(a.Content) {
+				t.Error("unregister while serving")
+			}
+			if failStop.Load() {
+				w.WriteHeader(503)
+				return
+			}
+			testWriteProto(t, w, &v1.UnregisterSeederResponse{})
 		case "/v1/s4/seeders:discover":
 			if !bound.Load() {
 				t.Error("discovery before binding")
@@ -107,6 +128,13 @@ func TestS4ChatDownload(t *testing.T) {
 				item = map[string]any{"kind": "attachment", "event_id": "$second", "attachment": other}
 			}
 			return s3SessionTestReply(result, revision.Add(1), map[string]any{"items": []any{item}})
+		case "file.get_policy":
+			if policy == nil {
+				return s3TestReply(result, map[string]any{"cache_quota_bytes": 2 << 30})
+			}
+			return s3TestReply(result, policy)
+		case "file.put_policy":
+			policy = params
 		case "file.list_transfers":
 			rows := []any{}
 			if task != nil {
@@ -123,7 +151,16 @@ func TestS4ChatDownload(t *testing.T) {
 			task = params
 		case "file.delete_transfer":
 			task = nil
+		case "file.list_cache":
+			rows := []any{}
+			if cached != nil {
+				rows = append(rows, cached)
+			}
+			return s3TestReply(result, map[string]any{"items": rows})
 		case "file.put_cache":
+			cached = params
+		case "file.delete_cache":
+			cached = nil
 		default:
 			return &HelperRPCError{Code: -32001}
 		}
@@ -140,12 +177,22 @@ func TestS4ChatDownload(t *testing.T) {
 	})
 	core := new(S3Core)
 	gen := startS3TestSession(t, core, client, identity)
-	cfg := S4ChatConfig{CacheDir: t.TempDir(), PermitKey: pub}
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), PermitKey: pub, Sync: syncer, Seeds: seeds,
+		PowerStateProvider:     func() (bool, error) { return battery.Load(), nil },
+		NetworkMeteredProvider: func() (bool, error) { return metered.Load(), nil }}
 	chat, err := core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { chat.Close() }()
+	settings := chat.GetS4TransferSnapshot().Policy
+	if settings.Contribute || settings.CacheQuotaBytes != 2<<30 || settings.RateLimitBytesPerSecond != nil {
+		t.Fatal(settings)
+	}
+	settings.ManualMeteredNetwork = true
+	if err := chat.SetS4TransferPolicy(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
 	if bound.Load() {
 		t.Fatal("offline open attempted binding")
 	}
@@ -190,6 +237,9 @@ func TestS4ChatDownload(t *testing.T) {
 	chat, err = core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !chat.GetS4TransferSnapshot().Policy.ManualMeteredNetwork {
+		t.Fatal("lost policy on restart")
 	}
 	if chat.GetS4TransferSnapshot().Tasks[0].Status != "paused" {
 		t.Fatal("lost pause")
@@ -250,22 +300,111 @@ func TestS4ChatDownload(t *testing.T) {
 	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, plain) {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(cfg.CacheDir, a.Content+".age")); err != nil {
+	chat.Close()
+	chat, err = core.OpenS4Chat(ctx, gen, cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
-	cache := filepath.Join(cfg.CacheDir, a.Content+".age")
-	if err := os.Symlink(cache, cache); err == nil {
-		if _, err := chat.StartFileDownload(ctx, ref); err == nil {
-			t.Fatal("ignored cache stat failure")
-		}
-		if err := os.Remove(cache); err != nil {
+	if err := chat.SetFileTaskAction(ctx, id, "verify"); err != nil {
+		t.Fatal(err)
+	}
+	settings.Contribute = true
+	apply := func() {
+		t.Helper()
+		if err := chat.SetS4TransferPolicy(ctx, settings); err != nil {
 			t.Fatal(err)
 		}
 	}
+	apply()
+	if seeds.Has(a.Content) {
+		t.Fatal("manual metered ignored")
+	}
+	settings.ManualMeteredNetwork = false
+	apply()
+	select {
+	case <-saved:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot missing")
+	}
+	if seeds.Has(a.Content) {
+		t.Fatal("served before catch-up")
+	}
+	ready := func() {
+		t.Helper()
+		if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for !seeds.Has(a.Content) {
+			if time.Now().After(deadline) {
+				t.Fatal("seed unavailable")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	ready()
+	// ApplyBatch also persists the advanced cursor. Consume its notification
+	// before waiting for the next registration snapshot.
+	select {
+	case <-saved:
+	default:
+		t.Fatal("missing cursor persistence")
+	}
+	battery.Store(true)
+	apply()
+	if seeds.Has(a.Content) {
+		t.Fatal("battery ignored")
+	}
+	battery.Store(false)
+	metered.Store(true)
+	apply()
+	if seeds.Has(a.Content) {
+		t.Fatal("metered ignored")
+	}
+	metered.Store(false)
+	apply()
+	select {
+	case <-saved:
+	case <-time.After(time.Second):
+		t.Fatal("no resume")
+	}
+	ready()
+	failStop.Store(true)
+	if result, err := chat.ClearTransferCache(ctx); err == nil || result.Skipped != 1 || seeds.Has(a.Content) {
+		t.Fatal("unsafe unregister", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.CacheDir, a.Content+".age")); err != nil {
+		t.Fatal(err)
+	}
+	failStop.Store(false)
+	result, err := chat.ClearTransferCache(ctx)
+	if err != nil || result.Cleared != 1 || result.Skipped != 0 || len(chat.GetS4TransferSnapshot().Tasks) != 0 {
+		t.Fatal(result, err)
+	}
+	settings.Contribute = false
+	settings.ManualMeteredNetwork = true
+	rate := int64(1)
+	settings.RateLimitBytesPerSecond = &rate
+	apply()
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-gone"); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	chat.Close()
+	chat, err = core.OpenS4Chat(ctx, gen, cfg)
+	if err != nil || len(chat.GetS4TransferSnapshot().Tasks) != 0 || !chat.GetS4TransferSnapshot().Policy.ManualMeteredNetwork {
+		t.Fatal(err)
+	}
+
 	p2p.Store(true)
 	if _, err := chat.StartFileDownload(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(200 * time.Millisecond)
+	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
+		t.Fatal("download ignored cap", snap)
+	}
+	settings.RateLimitBytesPerSecond = nil
+	apply()
 	for {
 		snap, changed := chat.WatchTransfers()
 		if snap.Tasks[0].Status == "completed" {
@@ -280,6 +419,21 @@ func TestS4ChatDownload(t *testing.T) {
 	if err := chat.SaveFileToPath(ctx, ref, dst+"-p2p"); err != nil {
 		t.Fatal(err)
 	}
+	cache := filepath.Join(cfg.CacheDir, a.Content+".age")
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cache, cache); err == nil {
+		if _, err := chat.StartFileDownload(ctx, ref); err == nil {
+			t.Fatal("ignored cache stat failure")
+		}
+		if err := os.Remove(cache); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(cache, data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	redacted.Store(true)
 	if _, err = chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
 		t.Fatal(err)
@@ -287,6 +441,22 @@ func TestS4ChatDownload(t *testing.T) {
 	if err := chat.SaveFileToPath(ctx, ref, dst+"2"); err == nil {
 		t.Fatal("redaction ignored")
 	}
+	// A revoked source cannot read, but the holder can seed verified
+	// ciphertext independently of that source.
+	settings.ManualMeteredNetwork = false
+	settings.Contribute = true
+	apply()
+	select {
+	case <-saved:
+	case <-time.After(time.Second):
+		t.Fatal("neutral registration missing")
+	}
+	ready()
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-revoked"); err == nil {
+		t.Fatal("neutral seed revived access")
+	}
+	settings.Contribute = false
+	apply()
 	second.Store(true)
 	p2p.Store(false)
 	cards, err = chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{})

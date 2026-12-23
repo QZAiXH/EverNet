@@ -45,17 +45,17 @@ func (c *S2Client) PutOfflineCache(ctx context.Context, id, ticket string, data 
 	if len(data) == 0 {
 		return errInvalidS3Input
 	}
-	return c.offlineCache(ctx, id, ticket, data, 0, nil)
+	return c.offlineCache(ctx, id, ticket, data, 0, nil, nil)
 }
 
 func (c *S2Client) GetOfflineCache(ctx context.Context, id, permit string, size int64, dst io.Writer) error {
 	if size <= 0 || dst == nil {
 		return errInvalidS3Input
 	}
-	return c.offlineCache(ctx, id, permit, nil, size, dst)
+	return c.offlineCache(ctx, id, permit, nil, size, dst, nil)
 }
 
-func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data []byte, size int64, dst io.Writer) error {
+func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data []byte, size int64, dst io.Writer, rate *transferRate) error {
 	if !validContentID(id) || credential == "" {
 		return errInvalidS3Input
 	}
@@ -78,6 +78,9 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 	}
 	req.Header.Set(header, credential)
 	if data != nil {
+		if rate != nil {
+			req.Body = pacedBody{req.Body, ctx, rate}
+		}
 		req.Header.Set("Content-Type", "application/octet-stream")
 	} else {
 		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
@@ -100,6 +103,9 @@ func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data
 	ranges := resp.Header.Values("Content-Range")
 	if len(ranges) != 1 || ranges[0] != fmt.Sprintf("bytes 0-%d/%d", size-1, size) || resp.ContentLength != size {
 		return errS4Content
+	}
+	if rate != nil {
+		resp.Body = pacedBody{resp.Body, ctx, rate}
 	}
 	if _, err = io.CopyN(dst, resp.Body, size); err != nil {
 		return err

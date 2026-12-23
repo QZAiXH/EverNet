@@ -208,7 +208,9 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			reply = map[string]any{"mxid": mxid, "device_id": device, "device_ref": ref, "device_pub": pub, "device_age_pub": binding.DeviceAgePub, "bound_at": p["bound_at"], "matrix_signature": signature, "business_signature": signature}
 		case "file.get_revocation_state":
 			return json.Unmarshal([]byte("null"), out)
-		case "file.list_transfers", "rooms.list":
+		case "file.get_policy":
+			reply["cache_quota_bytes"] = 2 << 30
+		case "file.list_transfers", "file.list_cache", "rooms.list":
 			reply["items"] = []any{}
 		case "file.put_key":
 			keys[p["source_id"].(string)] = p

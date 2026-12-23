@@ -43,7 +43,7 @@ func (s *S4Seeding) challenge(ctx context.Context, b *S4Blocks, index *uint64) (
 	return proof, nil
 }
 
-func (s *S4Seeding) renewPartial(ctx context.Context, b *S4Blocks, index uint64, expiry time.Time) error {
+func (s *S4Seeding) renew(ctx context.Context, b *S4Blocks, index *uint64, expiry time.Time) error {
 	for {
 		remaining := time.Until(expiry)
 		if remaining <= 0 {
@@ -55,7 +55,7 @@ func (s *S4Seeding) renewPartial(ctx context.Context, b *S4Blocks, index uint64,
 		case <-time.After(remaining / 2):
 		}
 		lease, cancel := context.WithDeadline(ctx, expiry)
-		proof, err := s.challenge(lease, b, &index)
+		proof, err := s.challenge(lease, b, index)
 		if err != nil {
 			cancel()
 			return err
@@ -88,15 +88,16 @@ func (r *s4Download) register(index *uint64) error {
 		return errS4Content
 	}
 	// The lease is already running while the snapshot and feed catch up.
+	r.expiry = time.Unix(reg.Seeder.LeaseExp, 0)
 	if index != nil {
-		expiry := time.Unix(reg.Seeder.LeaseExp, 0)
+		expiry := r.expiry
 		if !expiry.After(time.Now()) {
 			return context.DeadlineExceeded
 		}
 		partial, stop := context.WithCancel(ctx)
 		var renewal sync.WaitGroup
 		renewal.Go(func() {
-			if err := s.renewPartial(partial, b, *index, expiry); err != nil && partial.Err() == nil {
+			if err := s.renew(partial, b, index, expiry); err != nil && partial.Err() == nil {
 				r.cancel(err)
 			}
 		})

@@ -113,7 +113,9 @@ func (p *S4Preview) Close() error {
 func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Preview, error) {
 	c.mu.Lock()
 	content := c.contents[ref]
+	c.pool.pins[content]++
 	c.mu.Unlock()
+	defer func() { c.mu.Lock(); c.pool.pins[content]--; c.mu.Unlock() }()
 	if c.sourceRevoked(ref, content) {
 		return nil, errS4PermitRevoked
 	}
@@ -127,6 +129,15 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	}
 	// Shared ciphertext alone does not establish this source's verified digest.
 	if index.CipherDigest == "" {
+		return nil, os.ErrNotExist
+	}
+	c.mu.Lock()
+	task := c.tasks[ref.id()]
+	tracked := c.contents[ref] != ""
+	owned := c.pool.owners[ref] == a.Content
+	verified := task != nil && task.row.Status == "completed" && !task.missing && task.row.Content == a.Content
+	c.mu.Unlock()
+	if tracked && !owned && !verified {
 		return nil, os.ErrNotExist
 	}
 	data, err := os.ReadFile(c.path(a.Content + ".age"))
@@ -156,6 +167,13 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 		return nil, errS4PermitRevoked
 	}
 	p := &S4Preview{access: index.Access, ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
+	if row, ok := c.pool.entries[a.Content]; ok {
+		row.Accessed = time.Now().UnixNano()
+		if err := c.file(ctx, "put_cache", row, nil); err != nil {
+			return nil, err
+		}
+		c.pool.entries[a.Content] = row
+	}
 	c.previews[p] = ref
 	return p, nil
 }
@@ -260,6 +278,7 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 	}
 	delete(c.awaiting, ref)
 	delete(c.pending, ref)
+	delete(c.pool.owners, ref)
 	delete(c.contents, ref)
 	return nil
 }

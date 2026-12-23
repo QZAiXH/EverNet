@@ -194,6 +194,7 @@ type S4TransferTask struct {
 	Error       *S4TransferError `json:"error,omitempty"`
 }
 type S4TransferSnapshot struct {
+	Policy S4TransferPolicy `json:"policy"`
 	S3Version
 	Tasks   []S4TransferTask `json:"tasks"`
 	Capsule struct {
@@ -213,10 +214,13 @@ type chatRow struct {
 	Failure   *S4TransferError `json:"error,omitempty"`
 }
 type chatTask struct {
-	row      chatRow
-	filename string
-	stop     context.CancelFunc
-	done     chan struct{}
+	interrupt   context.CancelFunc
+	interrupted bool
+	missing     bool
+	row         chatRow
+	filename    string
+	stop        context.CancelFunc
+	done        chan struct{}
 }
 
 func (c *S4Chat) notifyLocked() {
@@ -228,19 +232,28 @@ func (c *S4Chat) notifyLocked() {
 func (c *S4Chat) WatchTransfers() (S4TransferSnapshot, <-chan struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	snap := S4TransferSnapshot{S3Version: S3Version{c.session.generation, c.revision}, Tasks: []S4TransferTask{}}
+	snap := S4TransferSnapshot{Policy: c.policy.clone(), S3Version: S3Version{c.session.generation, c.revision}, Tasks: []S4TransferTask{}}
 	for _, task := range c.tasks {
+		if task.missing {
+			continue
+		}
 		r := task.row
 		view := S4TransferTask{ID: r.ID, Source: r.S4SourceRef, Filename: task.filename, Direction: "download", Status: r.Status, Completed: r.Completed, Total: r.Total}
 		if r.Failure != nil {
 			failure := *r.Failure
 			view.Error = &failure
 		}
-		switch r.Status {
+		if c.blockedDownloadLocked(r) {
+			view.Status = "paused"
+			view.PauseReason = "metered_network"
+		}
+		switch view.Status {
 		case "active", "queued":
 			snap.Capsule.Active++
 		case "paused":
-			view.PauseReason = "user"
+			if view.PauseReason == "" {
+				view.PauseReason = "user"
+			}
 			snap.Capsule.Paused++
 		case "failed":
 			snap.Capsule.Failed++
@@ -267,6 +280,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 		}
 		for _, r := range page.Items {
 			if !r.S4SourceRef.Valid() || r.ID != r.S4SourceRef.id() {
+				c.pool.uncertain[r.Content] = true
 				continue
 			}
 			t := &chatTask{row: r}
@@ -284,6 +298,10 @@ func (c *S4Chat) restore(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if r.Content != index.Attachment.Content || r.Total != index.Attachment.CipherSize {
+				c.pool.uncertain[r.Content] = true
+				c.pool.uncertain[index.Attachment.Content] = true
+			}
 			t.filename = index.Attachment.Filename
 
 		}
@@ -295,11 +313,20 @@ func (c *S4Chat) restore(ctx context.Context) error {
 		}
 		params["after"] = page.Next
 	}
+	if err := c.restoreCache(ctx); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.notifyLocked()
+	c.refreshPolicyLocked(ctx)
 	for _, t := range c.tasks {
 		if t.row.Status == "active" || t.row.Status == "queued" {
+			if c.revoked[t.row.S4SourceRef] {
+				t.row.Status = "revoked"
+				continue
+			}
+			t.row.Status = "active"
 			c.launchLocked(t)
 		}
 	}
@@ -347,9 +374,9 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 	if old := c.tasks[id]; old != nil {
 		switch old.row.Status {
 		case "completed":
-			if _, err := os.Stat(c.path(a.Content + ".age")); err == nil {
+			if info, err := os.Stat(c.path(a.Content + ".age")); err == nil && info.Mode().IsRegular() && info.Size() == a.CipherSize && !old.missing && old.row.Content == a.Content {
 				return id, nil
-			} else if !os.IsNotExist(err) {
+			} else if err != nil && !os.IsNotExist(err) {
 				return "", err
 			}
 		case "failed":
@@ -374,6 +401,19 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 
 // DownloadForRead joins the transfer until the source is ready or requires user action.
 func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
+	c.mu.Lock()
+	c.foreground[ref]++
+	idContent := c.contents[ref]
+	c.pool.pins[idContent]++
+	c.notifyLocked()
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.foreground[ref]--
+		c.pool.pins[idContent]--
+		c.interruptDownloadsLocked()
+		c.mu.Unlock()
+	}()
 	id, err := c.StartFileDownload(ctx, ref)
 	if err != nil {
 		return err
@@ -420,8 +460,33 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 	go func(row chatRow, done chan struct{}) {
 		defer close(done)
 		defer stop()
-		stage, err := c.download(ctx, row)
+		var stage transferStage
+		var err error
 		c.mu.Lock()
+		for ctx.Err() == nil && t.row.Status == "active" {
+			if c.blockedDownloadLocked(row) {
+				changed := c.changed
+				c.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-changed:
+				}
+				c.mu.Lock()
+				continue
+			}
+			attempt, cancel := context.WithCancel(ctx)
+			t.interrupt = cancel
+			t.interrupted = false
+			c.mu.Unlock()
+			stage, err = c.download(attempt, row)
+			cancel()
+			c.mu.Lock()
+			t.interrupt = nil
+			if !t.interrupted || err == nil {
+				break
+			}
+			row = t.row
+		}
 		defer c.mu.Unlock()
 		if t.row.Status != "active" || ctx.Err() != nil {
 			return
@@ -443,6 +508,7 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		}
 		t.row = next
 		c.notifyLocked()
+		c.refreshPolicyLocked(ctx)
 	}(t.row, t.done)
 }
 
@@ -484,6 +550,18 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		return errS3NotFound
 	}
 	r := t.row
+	if action == "verify" && r.Status == "completed" && !t.missing {
+		c.mu.Unlock()
+		reader, err := c.open(ctx, r.S4SourceRef, false)
+		if err != nil {
+			return err
+		}
+		return reader.Close()
+	}
+	if c.revoked[r.S4SourceRef] || c.cfg.Sync.fileAccessRevoked(r.SourceID, r.Content, c.access[r.S4SourceRef]) {
+		c.mu.Unlock()
+		return errS4PermitRevoked
+	}
 	switch {
 	case action == "pause" && r.Status == "active":
 		r.Status = "paused"
@@ -529,6 +607,9 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 	if action == "cancel" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.revoked[r.S4SourceRef] {
+			return errS4PermitRevoked
+		}
 		if err := os.RemoveAll(c.path(id + ".partial")); err != nil {
 			return err
 		}
@@ -567,4 +648,20 @@ func (c *S4Chat) watchRevocations() {
 		case <-c.wake:
 		}
 	}
+}
+
+// The offline-cache threshold separates small attachments from bulk pulls.
+// An explicit preview/save joins the task in the foreground.
+func (c *S4Chat) blockedDownloadLocked(row chatRow) bool {
+	return row.Status == "active" && row.Total > 10<<20 && c.pauseReason == "metered_network" && c.foreground[row.S4SourceRef] == 0
+}
+
+func (c *S4Chat) interruptDownloadsLocked() {
+	for _, t := range c.tasks {
+		if t.interrupt != nil && c.blockedDownloadLocked(t.row) {
+			t.interrupted = true
+			t.interrupt()
+		}
+	}
+	c.notifyLocked()
 }

@@ -90,6 +90,7 @@ func (c *S4Chat) PublishPrivateFileFromPath(ctx context.Context, path string, ta
 	index := privateIndex(m, publisherRef(resource).SourceID)
 	index.Target = target
 	index.CipherDigest = content.CiphertextSha256
+	defer c.beginPublication(m.ContentId)()
 	if err := c.cache(ctx, index.Attachment, data); err != nil {
 		return empty, err
 	}
