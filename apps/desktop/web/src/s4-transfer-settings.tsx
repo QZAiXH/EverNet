@@ -9,6 +9,12 @@ type DesktopPolicy = S4TransferPolicy & { manual_metered_network?: boolean }
 const KiB = 1024
 const GiB = 1024 ** 3
 
+// Keep incomplete decimals as text so the browser cannot turn them into an empty (unlimited) rate.
+function parseBytes(value: string, unit: number) {
+  if (!/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return NaN
+  return Number(value) * unit
+}
+
 export function TransferSettings({ transfers }: { transfers: Transfers }) {
   const { latest, error, refresh, session, cache } = transfers
   const confirmation = useConfirmation(() => null)
@@ -56,17 +62,17 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
   const { session, refresh, editor } = transfers
   const { pending, setPending, action } = editor
   const [notice, setNotice] = useState('')
-  const [saved, setSaved] = useState(() => pending ?? policyDraft(policy))
-  const draft = pending ?? saved
+  const [baselineDraft, setBaselineDraft] = useState(() => pending ?? policyDraft(policy))
+  const draft = pending ?? baselineDraft
   function update(change: Partial<typeof draft>) {
     setPending({ ...draft, ...change })
     setNotice('')
     action.setError('')
   }
-  const rate = draft.rate === '' ? null : Number(draft.rate) * KiB
-  const quota = Number(draft.quota) * GiB
+  const rate = draft.rate === '' ? null : parseBytes(draft.rate, KiB)
+  const quota = parseBytes(draft.quota, GiB)
   const invalidRate = rate !== null && (!Number.isSafeInteger(rate) || rate <= 0)
-  const invalidQuota = draft.quota === '' || !Number.isSafeInteger(quota) || quota < 0
+  const invalidQuota = !Number.isSafeInteger(quota)
   async function save() {
     setNotice('')
     const policy: DesktopPolicy = {
@@ -76,26 +82,26 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
     const result = await (session.bridge as S4Bridge).setS4TransferPolicy({ session_generation: session.generation, policy })
     if (!session.acceptTransferResult(result)) return
     if (!result.ok) throw new Error()
-    setSaved(draft)
+    setBaselineDraft(draft)
     setPending(undefined)
     setNotice('传输设置已保存')
     refresh()
   }
   return <form noValidate onKeyDown={submitOnEnter} onSubmit={(event) => {
     event.preventDefault()
-    const invalid = event.currentTarget.querySelector<HTMLInputElement>('input[aria-invalid="true"], input:invalid')
+    const invalid = event.currentTarget.querySelector<HTMLInputElement>('input[aria-invalid="true"]')
     if (invalid) invalid.focus()
     else void action.run(save)
   }}>
     <Switch label="自愿贡献做种" description="协助分发已校验的密文块。关闭后，自己发送或发布的文件仍会做种。"
       checked={draft.contribute} aria-disabled={action.busy} onChange={(contribute) => update({ contribute })} />
-    <div className="transfer-limits">
-      <Field label="上下行限速（KiB/s）" type="number" step="any" name="transferRateKiB" autoComplete="off"
-        announceError placeholder="例如 256，留空不限速…" disabled={action.busy}
+    <div className="transfer-limits" aria-live="polite">
+      <Field label="上下行限速（KiB/s）" type="text" inputMode="decimal" name="transferRateKiB" autoComplete="off"
+        placeholder="例如 256，留空不限速…" disabled={action.busy}
         value={draft.rate} onChange={(event) => update({ rate: event.target.value })}
         error={invalidRate ? '请输入正整数个字节对应的速率，或留空。' : undefined} />
-      <Field label="密文缓存配额（GiB）" type="number" step="any" required name="cacheQuotaGiB" autoComplete="off"
-        announceError placeholder="例如 2…" disabled={action.busy}
+      <Field label="密文缓存配额（GiB）" type="text" inputMode="decimal" required name="cacheQuotaGiB" autoComplete="off"
+        placeholder="例如 2…" disabled={action.busy}
         value={draft.quota} onChange={(event) => update({ quota: event.target.value })}
         error={invalidQuota ? '请输入可换算为整数字节的非负配额。' : undefined} />
     </div>
