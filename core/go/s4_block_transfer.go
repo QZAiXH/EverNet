@@ -28,7 +28,7 @@ func batchLimit(sharing bool) uint32 {
 	return 8
 }
 
-// One FIFO per class. Only contested turns consume the four-block quota.
+// One FIFO per class. Only contested turns consume the four-turn quota.
 type S4GateUploadScheduler struct {
 	mu     sync.Mutex
 	busy   bool
