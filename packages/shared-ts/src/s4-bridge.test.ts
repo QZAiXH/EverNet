@@ -86,6 +86,6 @@ describe('S4 desktop contract', () => {
     expect(s4AudioChunkMaxBytes).toBe(65536)
     expect(s4DefaultCacheQuotaBytes).toBe(2147483648)
     expect(s4PreviewBaseURL).toBe('mygo://localhost/__evernet_preview/')
-    expect(s4DesktopCSP).toBe("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'")
+    expect(s4DesktopCSP).toBe("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'")
   })
 })

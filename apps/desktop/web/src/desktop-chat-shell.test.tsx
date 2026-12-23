@@ -9109,6 +9109,28 @@ it.each([s3Group, verifiedDirect, { ...s3Group, kind: 'space_room', space_id: 's
     expect(bridge.listAttachmentCards).toHaveBeenCalledWith(expect.objectContaining({ session_generation: 42, room_id: room.room_id, cursor: 'more' }))
   })
 
+it.each([30 << 20, (30 << 20) + 1])('preview limits at %i bytes preserve save and revoke', async (plaintext_size) => {
+  const bridge = attachmentFixture()
+  bridge.listAttachmentCards.mockResolvedValue({ ok: true, value: { next_cursor: null, items: [
+    { ...picture, plaintext_size },
+    { ...picture, event_id: '$audio', source_id: 'voice', media_kind: 'audio', duration_ms: 60000, mime_type: 'audio/mpeg', plaintext_size },
+    { ...picture, event_id: '$file', source_id: 'file', media_kind: 'file', mime_type: 'audio/wave', plaintext_size },
+  ] } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  for (const name of ['图片', '语音', '文件']) {
+    const card = within(await screen.findByRole('region', { name }))
+    card.getByRole('button', { name: '另存为' })
+    card.getByRole('button', { name: '撤回附件' })
+    const button = card.queryByRole('button', { name: name === '图片' ? '查看原图' : '播放音频' })
+    if (plaintext_size === 30 << 20) expect(button).toBeTruthy()
+    else {
+      expect(button).toBeNull()
+      card.getByText(name === '图片' ? '超过 30 MiB，请另存为查看' : '超过 30 MiB，请另存为播放')
+    }
+  }
+})
+
 const preview = { session_generation: 42, token: 'valid', url: 'mygo://localhost/__evernet_preview/valid',
   mime_type: 'image/png', expires_at: 2000000000 } as const
 
@@ -9164,7 +9186,8 @@ it('paged attachment uses native tokens and source-bound save and revoke', async
   render(<App bridge={bridge} />)
   await openS3Room()
   await screen.findByText(picture.filename)
-  for (const [name, media_kind] of [['发送图片', 'image'], ['发送文件', 'file'], ['发送音频', 'audio']]) {
+  expect(screen.queryByRole('button', { name: /发送音频|发送语音/ })).toBeNull()
+  for (const [name, media_kind] of [['发送图片', 'image'], ['发送文件', 'file']]) {
     await act(async () => click(name))
     expect(bridge.chooseS4File).toHaveBeenLastCalledWith({ session_generation: 42, media_kind })
     expect(bridge.sendChatAttachment).toHaveBeenLastCalledWith({ session_generation: 42, media_kind,
@@ -9345,7 +9368,99 @@ it('paged attachment applies a higher revoked revision from an earlier poll afte
   screen.getByText('附件已撤回')
 })
 
+function memoryAudio(response = Promise.resolve(new Response('mp3', { headers: { 'Content-Type': 'audio/mpeg' } }))) {
+  const fetchAudio = vi.fn<typeof fetch>().mockReturnValue(response)
+  vi.stubGlobal('fetch', fetchAudio)
+  const create = vi.fn(() => 'blob:voice')
+  const revoke = vi.fn()
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = create
+    static revokeObjectURL = revoke
+  })
+  const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+  const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+  return { fetchAudio, create, revoke, pause, load }
+}
+
+async function openVoicePreview() {
+  const bridge = attachmentFixture()
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: { ...preview, mime_type: 'audio/mpeg' } })
+  const view = render(<App bridge={bridge} />)
+  await openS3Room()
+  fireEvent.click(await screen.findByRole('button', { name: '播放音频' }))
+  return { bridge, view }
+}
+
+it.each(['close', 'unmount', 'local revoke'] as const)('memory audio releases the player on %s', async (reason) => {
+  const { fetchAudio, create, revoke, pause, load } = memoryAudio()
+  const poll = observeS3Polling()
+  const { bridge, view } = await openVoicePreview()
+  const player = await screen.findByLabelText('风声.mp3', { selector: 'audio' })
+  expect(player.getAttribute('src')).toBe('blob:voice')
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'audio/mpeg', size: 3 }))
+  expect(fetchAudio).toHaveBeenCalledWith(preview.url, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  if (reason === 'unmount') view.unmount()
+  else if (reason === 'close') fireEvent.click(screen.getByRole('button', { name: '关闭风声.mp3' }))
+  else {
+    bridge.listAttachmentCards.mockResolvedValue({ ok: true, value: { next_cursor: null, items: [
+      { ...picture, event_id: '$audio', source_id: 'audio', access: 'revoked' },
+    ] } })
+    await poll(2000)
+  }
+  await waitFor(() => expect(player.hasAttribute('src')).toBe(false))
+  expect(pause).toHaveBeenCalledOnce()
+  expect(load).toHaveBeenCalledOnce()
+  expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:voice')
+  expect(bridge.closeFilePreview).toHaveBeenCalledOnce()
+})
+
+it.each([
+  { token: 'valid', source_id: 'other', session_generation: 42 },
+  { token: 'other', source_id: 'audio', session_generation: 42 },
+  { token: '', source_id: '', session_generation: 42 },
+  { token: '', source_id: '', session_generation: 43 },
+])('memory audio aborts an in-flight fetch on host revocation %o', async (event) => {
+  const pending = pendingS3<Response>()
+  const { fetchAudio, create } = memoryAudio(pending.promise)
+  const off = vi.fn()
+  const on = vi.fn((_name: string, _listener: (payload: typeof event) => void) => off)
+  vi.stubGlobal('mygo', { on })
+  await openVoicePreview()
+  await waitFor(() => expect(fetchAudio).toHaveBeenCalledOnce())
+  expect(on).toHaveBeenCalledWith('s4:preview-revoked', expect.any(Function))
+  const emit = on.mock.calls[0][1]
+  const signal = fetchAudio.mock.calls[0][1]?.signal
+  act(() => emit({ token: 'other', source_id: 'other', session_generation: 42 }))
+  expect(signal?.aborted).toBe(false)
+  act(() => emit(event))
+  expect(signal?.aborted).toBe(true)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(off).toHaveBeenCalledOnce()
+  await act(async () => pending.finish(new Response('late', { headers: { 'Content-Type': 'audio/mpeg' } })))
+  expect(create).not.toHaveBeenCalled()
+})
+
+it('memory audio accepts exactly 30 MiB without a declared length', async () => {
+  const body = new Uint8Array(30 << 20)
+  const { create } = memoryAudio(Promise.resolve(new Response(body, { headers: { 'Content-Type': 'audio/mpeg' } })))
+  await openVoicePreview()
+  await screen.findByLabelText('风声.mp3', { selector: 'audio' })
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ size: 31457280 }))
+})
+
+it.each(['unsafe', 'too large', 'oversized stream'] as const)('memory audio rejects %s responses', async (failure) => {
+  const headers = new Headers({ 'Content-Type': failure === 'unsafe' ? 'text/html' : 'audio/mpeg' })
+  if (failure === 'too large') headers.set('Content-Length', '31457281')
+  const body = failure === 'oversized stream' ? new Uint8Array(31457281) : 'test'
+  const { create } = memoryAudio(Promise.resolve(new Response(body, { headers })))
+  const { bridge } = await openVoicePreview()
+  await screen.findByText('预览失败，请重试。')
+  expect(create).not.toHaveBeenCalled()
+  expect(bridge.closeFilePreview).toHaveBeenCalledOnce()
+})
+
 it('paged attachment keeps playing visible audio while another attachment resolves', async () => {
+  memoryAudio()
   const poll = observeS3Polling()
   const bridge = attachmentFixture()
   const audio = { ...currentMessage, event_id: '$audio', text: '[附件]' } as const

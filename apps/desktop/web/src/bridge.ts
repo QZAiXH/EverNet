@@ -3,6 +3,15 @@ import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
 
+type PreviewRevocation = { session_generation: number; token: string; source_id: string }
+
+export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {
+  const host = window as Window & {
+    mygo?: { on?(name: string, handler: typeof listener): () => void }
+  }
+  return host.mygo?.on?.('s4:preview-revoked', listener)
+}
+
 type Method = 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
   'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
