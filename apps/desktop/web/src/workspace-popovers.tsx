@@ -6,6 +6,7 @@ import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/sh
 import type { DesktopCacheBridge } from './bridge'
 import type { S4Bridge, S4Result, S4TransferSnapshot, S4TransferTask } from '@evernet/shared-ts'
 import { isPrivateResource, useMessagingQuery, type MessagingSession } from './s3-session'
+import { useTransferEditor } from './s4-transfer-settings'
 import { closeSource } from './s4-attachments'
 import { useMessagingAction } from './s3-controls'
 import { s2Error, useS2Feedback } from './s2'
@@ -226,6 +227,8 @@ function applyRevocation(session: MessagingSession, task: S4TransferTask, reason
   }
 }
 
+const formatCount = new Intl.NumberFormat('zh-CN').format
+
 // Keep the lock for the lifetime of the workspace, including while settings are closed.
 function useCacheClear(session: MessagingSession | undefined, refresh: () => void) {
   const action = useMessagingAction()
@@ -242,7 +245,7 @@ function useCacheClear(session: MessagingSession | undefined, refresh: () => voi
         if (!session.acceptTransferResult(result)) return
         refresh()
         if (!result.ok) throw new Error()
-        setNotice(`已清理 ${result.value.cleared} 项，跳过 ${result.value.skipped} 项`)
+        setNotice(`已清理 ${formatCount(result.value.cleared)} 项，跳过 ${formatCount(result.value.skipped)} 项`)
       } catch (error) {
         // MyGo exposes a generic call function even when the older host lacks this binding.
         if (String(error).includes('method BootstrapBridge.ClearS4TransferCache is not bound')) {
@@ -276,8 +279,9 @@ export function useTransfers(session?: MessagingSession) {
     for (const task of snapshot.tasks) applyRevocation(current, task, task.error?.reason)
   }, { interval: 1000, local: true })
 
+  const editor = useTransferEditor()
   const cache = useCacheClear(session, query.refresh)
-  return session && bridge?.getS4TransferSnapshot ? { session, cache, latest, error: query.error, refresh: query.refresh } : undefined
+  return session && bridge?.getS4TransferSnapshot ? { session, cache, editor, latest, error: query.error, refresh: query.refresh } : undefined
 }
 
 export type Transfers = NonNullable<ReturnType<typeof useTransfers>>
@@ -286,7 +290,7 @@ function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: 
   const dismiss = useRef<HTMLButtonElement>(null)
   const { session, latest, error, refresh } = transfers
   const counts = latest?.capsule
-  const summary = counts && `进行中 ${counts.active} · 已暂停 ${counts.paused} · 失败 ${counts.failed}`
+  const summary = counts && `进行中 ${formatCount(counts.active)} · 已暂停 ${formatCount(counts.paused)} · 失败 ${formatCount(counts.failed)}`
   const state = error || counts?.failed ? 'core-error' : counts?.active ? 'online' : counts?.paused ? 'connecting' : undefined
   const tasks = latest?.tasks
   return <CapsulePopover kind="transfers" title="传输任务" description={summary} blocked={blocked} dismissRef={dismiss}

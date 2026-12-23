@@ -9945,8 +9945,8 @@ it('S4 cache clearing confirms once, preserves unsaved policy and reports counts
   click('清理密文缓存')
   expect(bridge.clearS4TransferCache).toHaveBeenCalledExactlyOnceWith({ session_generation: 42 })
   expect(screen.queryByText('确认清理')).toBeNull()
-  await act(async () => pending.finish({ ok: true, value: { cleared: 3, skipped: 2 } }))
-  panel.getByText('已清理 3 项，跳过 2 项')
+  await act(async () => pending.finish({ ok: true, value: { cleared: 12345, skipped: 2345 } }))
+  panel.getByText('已清理 12,345 项，跳过 2,345 项')
   click('清理密文缓存')
   await act(async () => click('确认清理'))
   panel.getByText('清理失败，请重试。')
@@ -9968,7 +9968,8 @@ it.each(['account', 'device', 'generation'])('S4 cache ignores a late result aft
   const bridge = Object.assign(policyFixture(), { clearS4TransferCache: vi.fn().mockReturnValue(pending.promise) })
   render(<App bridge={bridge} />)
   await openS3Room()
-  await openTransferSettings()
+  const panel = await openTransferSettings()
+  fireEvent.change(panel.getByLabelText('密文缓存配额（GiB）'), { target: { value: '17' } })
   click('清理密文缓存')
   await act(async () => click('确认清理'))
   const sessionGeneration = change === 'generation' ? 43 : 42
@@ -9983,6 +9984,7 @@ it.each(['account', 'device', 'generation'])('S4 cache ignores a late result aft
   const next = await openTransferSettings()
   await act(async () => pending.finish(change === 'generation' ? { ok: false, reason: 'stale_session' } :
     { ok: true, value: { cleared: 73, skipped: 2 } }))
+  expect(next.queryByDisplayValue('17')).toBeNull()
   expect(next.queryByText(/已清理|清理失败|正在清理/)).toBeNull()
   expect(next.getByRole('button', { name: '清理密文缓存' }).getAttribute('aria-disabled')).toBe('false')
 })

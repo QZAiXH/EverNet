@@ -34,20 +34,32 @@ export function TransferSettings({ transfers }: { transfers: Transfers }) {
   </>
 }
 
-function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers: Transfers }) {
-  const { session, refresh } = transfers
-  const action = useMessagingAction()
-  const [notice, setNotice] = useState('')
-  const [draft, setDraft] = useState(() => ({
+function policyDraft(policy: DesktopPolicy) {
+  return {
     contribute: policy.contribute,
     rate: policy.rate_limit_bytes_per_second === null ? '' : String(policy.rate_limit_bytes_per_second / KiB),
     quota: String(policy.cache_quota_bytes / GiB),
     battery: !policy.allow_on_battery,
     metered: !policy.allow_metered_network,
     manual: policy.manual_metered_network ?? false,
-  }))
+  }
+}
+
+// The verified workspace outlives Settings and remounts for each account, device or generation.
+export function useTransferEditor() {
+  const [pending, setPending] = useState<ReturnType<typeof policyDraft>>()
+  const action = useMessagingAction()
+  return { pending, setPending, action }
+}
+
+function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers: Transfers }) {
+  const { session, refresh, editor } = transfers
+  const { pending, setPending, action } = editor
+  const [notice, setNotice] = useState('')
+  const [saved, setSaved] = useState(() => pending ?? policyDraft(policy))
+  const draft = pending ?? saved
   function update(change: Partial<typeof draft>) {
-    setDraft({ ...draft, ...change })
+    setPending({ ...draft, ...change })
     setNotice('')
     action.setError('')
   }
@@ -64,20 +76,26 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
     const result = await (session.bridge as S4Bridge).setS4TransferPolicy({ session_generation: session.generation, policy })
     if (!session.acceptTransferResult(result)) return
     if (!result.ok) throw new Error()
+    setSaved(draft)
+    setPending(undefined)
     setNotice('传输设置已保存')
     refresh()
   }
-  return <form onKeyDown={submitOnEnter} onSubmit={(event) => {
+  return <form noValidate onKeyDown={submitOnEnter} onSubmit={(event) => {
     event.preventDefault()
-    if (!invalidRate && !invalidQuota) void action.run(save)
+    const invalid = event.currentTarget.querySelector<HTMLInputElement>('input[aria-invalid="true"], input:invalid')
+    if (invalid) invalid.focus()
+    else void action.run(save)
   }}>
     <Switch label="自愿贡献做种" description="协助分发已校验的密文块。关闭后，自己发送或发布的文件仍会做种。"
       checked={draft.contribute} aria-disabled={action.busy} onChange={(contribute) => update({ contribute })} />
     <div className="transfer-limits">
-      <Field label="上下行限速（KiB/s）" type="number" step="any" placeholder="不限速" disabled={action.busy}
+      <Field label="上下行限速（KiB/s）" type="number" step="any" name="transferRateKiB" autoComplete="off"
+        announceError placeholder="例如 256，留空不限速…" disabled={action.busy}
         value={draft.rate} onChange={(event) => update({ rate: event.target.value })}
         error={invalidRate ? '请输入正整数个字节对应的速率，或留空。' : undefined} />
-      <Field label="密文缓存配额（GiB）" type="number" step="any" required disabled={action.busy}
+      <Field label="密文缓存配额（GiB）" type="number" step="any" required name="cacheQuotaGiB" autoComplete="off"
+        announceError placeholder="例如 2…" disabled={action.busy}
         value={draft.quota} onChange={(event) => update({ quota: event.target.value })}
         error={invalidQuota ? '请输入可换算为整数字节的非负配额。' : undefined} />
     </div>
@@ -88,7 +106,7 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
     <Switch label="手动标记当前网络为计费网络" checked={draft.manual} aria-disabled={action.busy}
       onChange={(manual) => update({ manual })} />
     <div className="settings-row">
-      <Button type="submit" variant="primary" aria-disabled={action.busy || invalidRate || invalidQuota}>保存传输设置</Button>
+      <Button type="submit" variant="primary" aria-disabled={action.busy}>保存传输设置</Button>
       <span role="status">{action.busy ? '正在保存…' : notice}</span>
     </div>
     {action.error && <p role="alert" className="field-error">保存失败，请重试。</p>}
