@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func helperAt(t *testing.T, profile, binary string) *core.Helper {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	cleanupHelper(t, func() {
 		if !h.Reaped() {
 			if err := h.Close(); err != nil {
 				t.Error(err)
@@ -56,6 +57,7 @@ func helperAt(t *testing.T, profile, binary string) *core.Helper {
 		if !h.Reaped() {
 			t.Error("Helper not reaped")
 		}
+	}, func() {
 		require(t, "session scan after Helper exit", scanPlaintext(root, nil))
 	})
 	caps, err := h.Capabilities(t.Context())
@@ -67,6 +69,66 @@ func helperAt(t *testing.T, profile, binary string) *core.Helper {
 	}
 	t.Logf("Helper SQLCipher=%s secretStore=%s", caps.SQLCipherVersion, caps.SecretStore)
 	return h
+}
+
+var helperAudits sync.Map // *testing.T -> *sync.Once
+
+func cleanupHelper(t *testing.T, stop, scan func()) {
+	// Cancellation starts concurrent Helper shutdowns. Register the shared
+	// root scan before every stop so LIFO cleanup waits for all of them.
+	once, _ := helperAudits.LoadOrStore(t, new(sync.Once))
+	once.(*sync.Once).Do(func() {
+		t.Cleanup(func() {
+			helperAudits.Delete(t)
+			scan()
+		})
+	})
+	t.Cleanup(stop)
+}
+
+func TestHelperCleanupWaitsForAllExits(t *testing.T) {
+	var parentScans, childScans int
+	t.Run("parent", func(t *testing.T) {
+		parentStopped := false
+		cleanupHelper(t, func() { parentStopped = true }, func() {
+			if !parentStopped {
+				t.Error("parent scanned before shutdown")
+			}
+			parentScans++
+		})
+		t.Run("devices", func(t *testing.T) {
+			release, exited := make(chan struct{}), make(chan struct{})
+			go func() {
+				<-t.Context().Done()
+				<-release
+				close(exited)
+			}()
+			stopped := false
+			scan := func() {
+				childScans++
+				if !stopped {
+					t.Error("second Helper still running")
+				}
+				select {
+				case <-exited:
+				default:
+					t.Error("shared root scanned while another Helper was still exiting")
+				}
+			}
+			cleanupHelper(t, func() { <-exited }, scan)
+			// Keep the first Helper alive through the second Helper's cleanup.
+			t.Cleanup(func() { close(release) })
+			stop := sync.OnceFunc(func() { stopped = true })
+			cleanupHelper(t, stop, scan)
+			stop() // Manual shutdown before context cancellation.
+		})
+		if childScans != 1 || parentScans != 0 {
+			t.Errorf("after devices: child scans=%d parent scans=%d", childScans, parentScans)
+		}
+	})
+	if parentScans != 1 {
+		t.Errorf("parent scans=%d, want 1", parentScans)
+	}
 }
 
 type identity struct {
