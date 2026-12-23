@@ -615,28 +615,11 @@ func TestBoundMethods(t *testing.T) {
 	for i := range service.NumMethod() {
 		methods = append(methods, service.Method(i).Name)
 	}
-	want := []string{
-		"AcceptVerification", "ApproveGrant", "CancelVerification", "ClaimOneTimeRecoveryKey", "ClearCustomHomeserver",
-		"CloseService", "ConfirmSasVerification", "ConnectService", "CreateSource", "CreateSpace", "CreateSpaceInvite",
-		"DeleteDevice", "DisconnectService", "DismissFirstDeviceRecoveryPrompt", "GetNetworkStatus", "GetS2Registration",
-		"GetSanitizedDiagnostics", "GetSnapshot", "JoinSpace", "ListDevices", "ListGrants", "ListServices", "ListSpaces",
-		"MismatchSasVerification", "ProbeHomeserver", "ProbeHomeserverFor", "PublishService", "RecoverWithKey",
-		"RegisterS2Device", "RequestGrant", "RequestSelfVerification", "ResetCryptoIdentity", "ResetRecoveryKey", "Retry",
-		"RevokeGrant", "RevokeS2Device", "RevokeSource", "SetCustomHomeserver", "SetRelay", "SetupRecoveryKey", "SignIn",
-		"SignInForHomeserver", "SignOut", "SignUp", "SignUpForHomeserver", "SignUpWithToken", "StartSasVerification",
+	data, err := os.ReadFile("testdata/bridge-methods.txt")
+	if err != nil {
+		t.Fatal(err)
 	}
-	want = append(want,
-		"ListRooms", "ListRoomMembers", "ListTimeline", "MarkReadPrivately",
-		"GetContactCard", "InspectContactCard", "VerifyContact", "StartDirectChat",
-		"CreateTemporaryRoom", "CreateSpaceRoom", "InviteToRoom", "ListRoomInvites",
-		"AcceptRoomInvite", "DeclineRoomInvite", "RevokeRoomInvite", "LeaveRoom", "RemoveRoomMember",
-		"SendChatOperation", "ListChatOperations", "RetryChatOperation", "CancelChatOperation",
-		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
-		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
-		"ListSpaceDepartures", "ConfirmSpaceDeparture",
-		"ChooseS4File", "SaveS4File", "SendChatAttachment", "ListAttachmentCards", "OpenFilePreview",
-		"CloseFilePreview", "RevokeChatAttachment", "StartFileDownload", "SetFileTaskAction", "GetS4TransferSnapshot",
-	)
+	want := strings.Fields(string(data))
 	slices.Sort(want)
 	if !slices.Equal(methods, want) {
 		t.Fatalf("MyGo method set = %v, want %v", methods, want)

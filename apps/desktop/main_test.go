@@ -119,29 +119,18 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	services := regexp.MustCompile(`(?m)^export const (\w+) = \{`).FindAllStringSubmatch(string(source), -1)
-	if len(services) != 1 || services[0][1] != "BootstrapBridge" {
+	if len(services) != 2 || services[0][1] != "BootstrapBridge" || services[1][1] != "events" {
 		t.Fatalf("unexpected application services: %v", services)
 	}
-	expected := strings.Fields(`
-		AcceptRoomInvite AcceptVerification ApproveGrant CancelChatOperation CancelVerification
-		ClaimOneTimeRecoveryKey ClearCustomHomeserver ClearRoomHistory CloseService ConfirmSasVerification
-		ConfirmSpaceDeparture ConnectService CreateS3SpaceInvite CreateSource CreateSpace
-		CreateSpaceInvite CreateSpaceRoom CreateTemporaryRoom DeclineRoomInvite DeleteDevice
-		DisconnectService DismissFirstDeviceRecoveryPrompt GetContactCard GetNetworkStatus GetS2Registration
-		GetSanitizedDiagnostics GetSnapshot InspectContactCard InviteToRoom JoinSpace
-		LeaveRoom LeaveSpace ListChatOperations ListDevices ListGrants
-		ListRoomInvites ListRoomMembers ListRooms ListServices ListSpaceDepartures
-		ListSpaceInvites ListSpaceMembers ListSpaceRooms ListSpaces ListTimeline
-		MarkReadPrivately MismatchSasVerification ProbeHomeserver ProbeHomeserverFor PublishService
-		RecoverWithKey RegisterS2Device RemoveRoomMember RemoveSpaceMember RequestGrant
-		RequestSelfVerification ResetCryptoIdentity ResetRecoveryKey RestoreRoomHistory Retry
-		RetryChatOperation RevokeGrant RevokeRoomInvite RevokeS2Device RevokeSource
-		RevokeSpaceInvite SendChatOperation SetCustomHomeserver SetRelay SetupRecoveryKey
-		SignIn SignInForHomeserver SignOut SignUp SignUpForHomeserver
-		SignUpWithToken StartDirectChat StartSasVerification UnbindSpaceRoom VerifyContact
-		ChooseS4File SaveS4File SendChatAttachment ListAttachmentCards OpenFilePreview
-		CloseFilePreview RevokeChatAttachment StartFileDownload SetFileTaskAction GetS4TransferSnapshot
-    `)
+	events := regexp.MustCompile(`(?m)^  .+: event<.+>\("([^"]+)"\),$`).FindAllStringSubmatch(string(source), -1)
+	if len(events) != 1 || events[0][1] != "s4:preview-revoked" {
+		t.Fatalf("unexpected events: %v", events)
+	}
+	methods, err := os.ReadFile("bootstrap/testdata/bridge-methods.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := strings.Fields(string(methods))
 	bound := map[string]bool{}
 	for _, match := range regexp.MustCompile(`BootstrapBridge\.(\w+)`).FindAllStringSubmatch(string(source), -1) {
 		bound[match[1]] = true

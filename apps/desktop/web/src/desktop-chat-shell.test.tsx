@@ -9419,7 +9419,7 @@ it.each([
   { token: 'other', source_id: 'audio', session_generation: 42 },
   { token: '', source_id: '', session_generation: 42 },
   { token: '', source_id: '', session_generation: 43 },
-])('memory audio aborts an in-flight fetch on host revocation %o', async (event) => {
+])('memory audio aborts an in-flight fetch on host revocation token=$token source=$source_id generation=$session_generation', async (event) => {
   const pending = pendingS3<Response>()
   const { fetchAudio, create } = memoryAudio(pending.promise)
   const off = vi.fn()

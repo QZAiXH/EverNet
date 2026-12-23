@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"encoding/base64"
+	"log/slog"
 	"math"
 	"net"
 	"net/netip"
@@ -120,7 +121,7 @@ func (g *fileGate) publish(ctx context.Context, seed *core.S4Blocks) error {
 	installed := false
 	defer func() {
 		if !installed && leaseID != "" {
-			_ = g.client.UnregisterSeeder(ctx, leaseID)
+			g.unregister(ctx, leaseID)
 		}
 	}()
 	snap := reply.GetSnapshot()
@@ -181,6 +182,12 @@ func (g *fileGate) shutdown(session context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = g.client.UnregisterSeeder(ctx, id)
+		g.unregister(ctx, id)
+	}
+}
+
+func (g *fileGate) unregister(ctx context.Context, id string) {
+	if err := g.client.UnregisterSeeder(ctx, id); err != nil && ctx.Err() == nil {
+		slog.Warn("文件做种租约未确认注销")
 	}
 }

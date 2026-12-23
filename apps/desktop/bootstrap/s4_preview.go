@@ -5,18 +5,29 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
+	"github.com/egoist/mygo"
 )
 
-const DesktopCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'"
+const DesktopCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'"
 
 const previewPath = "/__evernet_preview/"
 
+type previewRevocation struct {
+	Generation uint64 `json:"session_generation"`
+	Token      string `json:"token"`
+	SourceID   string `json:"source_id"`
+}
+
+var previewRevoked = mygo.NewEvent[previewRevocation]("s4:preview-revoked")
+
 type filePreview struct {
+	revoked previewRevocation
 	*core.S4Preview
 	expires time.Time
 	mime    string
@@ -30,8 +41,12 @@ func (b *BootstrapBridge) OpenFilePreview(raw json.RawMessage) S2Result[any] {
 		if err != nil {
 			return nil, err
 		}
+		if stream.PlaintextSize <= 0 || stream.PlaintextSize > 30<<20 {
+			_ = stream.Close()
+			return nil, invalidFileInput
+		}
 		switch stream.MIMEType {
-		case "image/png", "image/jpeg", "image/gif", "audio/wave", "audio/mpeg":
+		case "image/png", "image/jpeg", "image/gif", "audio/wav", "audio/wave", "audio/mpeg":
 		default:
 			_ = stream.Close()
 			return nil, invalidFileInput
@@ -42,7 +57,10 @@ func (b *BootstrapBridge) OpenFilePreview(raw json.RawMessage) S2Result[any] {
 		if mime == "audio/wave" {
 			mime = "audio/wav"
 		}
-		p := filePreview{stream, time.Now().Add(5 * time.Minute), mime}
+		p := filePreview{
+			S4Preview: stream, expires: time.Now().Add(5 * time.Minute), mime: mime,
+			revoked: previewRevocation{Generation: in.Generation, Token: token, SourceID: in.SourceID},
+		}
 		f.mu.Lock()
 		if f.previews == nil {
 			f.previews = make(map[string]filePreview)
@@ -68,6 +86,9 @@ func (f *desktopFiles) closePreview(token string) {
 	f.mu.Unlock()
 	if ok {
 		_ = p.Close()
+		if err := previewRevoked.Broadcast(p.revoked); err != nil {
+			slog.Warn("附件预览吊销通知发送失败")
+		}
 	}
 }
 

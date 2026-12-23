@@ -3,10 +3,13 @@
 package bootstrap
 
 import (
+	"bytes"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,8 @@ import (
 	"github.com/egoist/mygo"
 )
 
+// From apps/desktop/web, build the production card and test driver alongside
+// the test binary: node_modules/.bin/esbuild s4-webview.jsx --bundle --minify --outfile=<binary>.js
 // Build with go test -c -tags s4webview and run -test.run=^TestS4WebView$
 // in a graphical session. App.Run must execute on the main OS thread.
 var runView = make(chan func() error)
@@ -36,7 +41,40 @@ func TestMain(m *testing.M) {
 }
 
 func TestS4WebView(t *testing.T) {
-	b, dest, _ := fileTestSession(t, &feedFixture{})
+	script, err := os.ReadFile(os.Args[0] + ".js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, dest, photo := fileTestSession(t, &feedFixture{})
+	dir := filepath.Dir(dest)
+	wave := func(size int) []byte {
+		data, err := os.ReadFile(filepath.Join(dir, "sound.wav"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(data, bytes.Repeat([]byte{129}, size-len(data))...)
+		binary.LittleEndian.PutUint32(data[4:], uint32(size-8))
+		binary.LittleEndian.PutUint32(data[40:], uint32(size-44))
+		return data
+	}
+	large := wave(30<<20 + 1)
+	for name, data := range map[string][]byte{"sound.wav": wave(80000), "music.wav": wave(30 << 20), "large.wav": large} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	choices := []string{"picture.png", "sample.txt", "sound.wav", "music.wav", "large.wav", "unused.png"}
+	b.s4Open = func() (string, error) {
+		path := filepath.Join(dir, choices[0])
+		choices = choices[1:]
+		return path, nil
+	}
+	saves := []string{dest, dest + ".wav"}
+	b.s4Save = func() (string, error) {
+		path := saves[0]
+		saves = saves[1:]
+		return path, nil
+	}
 	result := make(chan string, 1)
 	finished := make(chan struct{})
 	mux := http.NewServeMux()
@@ -48,7 +86,15 @@ func TestS4WebView(t *testing.T) {
 			fmt.Fprint(w, `<!doctype html><body><script src="/app.js"></script></body>`)
 		case "/app.js":
 			w.Header().Set("Content-Type", "text/javascript")
-			fmt.Fprint(w, fileViewScript)
+			w.Write(script)
+		case "/audit/image", "/audit/file", "/audit/audio":
+			if err := auditWebKitFiles(photo); err != nil {
+				t.Error(r.URL.Path, err)
+				w.WriteHeader(500)
+				return
+			}
+			t.Log(r.URL.Path, "WebKitWebProcess fd scan passed")
+			w.WriteHeader(200)
 		default:
 			if stage, ok := strings.CutPrefix(r.URL.Path, "/result/"); ok {
 				result <- stage
@@ -80,66 +126,80 @@ func TestS4WebView(t *testing.T) {
 	if data, err := os.ReadFile(dest); err != nil || string(data) != "file contents" {
 		t.Error("verified export", err)
 	}
+
+	if data, err := os.ReadFile(dest + ".wav"); err != nil || !bytes.Equal(data, large) {
+		t.Error("oversized export", err)
+	}
 }
 
-const fileViewScript = `
-let stage = 'session'
-const report = status => { new Image().src = '/result/' + status }
-async function exercise() {
-  const call = (method, ...args) => window.mygo.call('BootstrapBridge.' + method, ...args)
-  const {sessionGeneration: session_generation} = await call('GetSnapshot')
-  async function action(name, input = {}) {
-    stage = name
-    const reply = await call(name, {session_generation, ...input})
-    if (!reply.ok) throw Error(reply.reason)
-    return reply.value
-  }
-  const room_id = '!room:test'
-  for (const media_kind of ['image', 'file', 'audio']) {
-    const {selection_token} = await action('ChooseS4File', {media_kind})
-    await action('SendChatAttachment', {media_kind, room_id, selection_token, operation_id:media_kind})
-  }
-  const {items} = await action('ListAttachmentCards', {room_id})
-  const [photo, file, audio] = items
-  const source = ({resource_ref, source_id}) => ({resource_ref, source_id})
-  async function image(url, success) {
-    const img = document.body.appendChild(new Image())
-    img.src = url
-    try { await img.decode() } catch { if (!success) return; throw Error() }
-    if (!success || img.naturalWidth !== 12) throw Error()
-  }
-  stage = 'thumbnail'
-  const bytes = atob(photo.thumbnail_base64.replaceAll('-', '+').replaceAll('_', '/'))
-  await image(URL.createObjectURL(new Blob([Uint8Array.from(bytes,c=>c.charCodeAt(0))])),true)
-  const {url} = await action('OpenFilePreview',source(photo))
-  // A second token avoids the WebKit document's decoded image cache. Both
-  // handles must be invalidated by the same source revocation.
-  const pending = await action('OpenFilePreview',source(photo))
-  stage = 'photo'
-  if (!url.startsWith('mygo://localhost/__evernet_preview/')) throw Error()
-  await image(url,true)
-  const track = await action('OpenFilePreview',source(audio))
-  stage = 'audio'
-  const player = document.body.appendChild(new Audio(track.url))
-  player.controls = true
-  await player.play()
-  await new Promise((resolve,reject)=>{
-    player.ontimeupdate = () => { if (player.currentTime > 0) resolve() }
-    player.onerror = reject
-  })
-  const saved = await action('SaveS4File',source(file))
-  if (saved.status !== 'saved') throw Error()
-  await action('RevokeChatAttachment',{...source(photo),room_id,event_id:photo.event_id})
-  stage = 'revocation'
-  document.querySelectorAll('img').forEach(img=>img.remove())
-  await image(pending.url,false)
-  const {selection_token} = await action('ChooseS4File',{media_kind:'image'})
-  stage = 'logout'
-  await call('SignOut')
-  const stale = await call('SendChatAttachment',{session_generation,selection_token,room_id,media_kind:'image',operation_id:'late'})
-  if (stale.reason !== 'stale_session') throw Error()
-  const replay = new Audio(track.url)
-  await new Promise((resolve,reject)=>{ replay.onerror = resolve; replay.onloadeddata = reject; replay.load() })
+// Inspect open descriptors, including already unlinked temporary files.
+func auditWebKitFiles(photo []byte) error {
+	processes, err := filepath.Glob("/proc/[0-9]*/exe")
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, exe := range processes {
+		target, err := os.Readlink(exe)
+		if err != nil || filepath.Base(target) != "WebKitWebProcess" {
+			continue
+		}
+		proc := filepath.Dir(exe)
+		status, err := os.ReadFile(filepath.Join(proc, "status"))
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(status, fmt.Appendf(nil, "PPid:\t%d\n", os.Getpid())) {
+			continue
+		}
+		dir := filepath.Join(proc, "fd")
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			path := filepath.Join(dir, entry.Name())
+			name, err := os.Readlink(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if strings.Contains(name, "WebKit-Media-") {
+				return fmt.Errorf("media tempfile on fd %s", entry.Name())
+			}
+			if !strings.HasPrefix(name, "/") || strings.HasPrefix(name, "/memfd:") {
+				continue
+			}
+			info, err := os.Stat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			file, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			var header [64]byte
+			n, err := file.Read(header[:])
+			file.Close()
+			if err != nil {
+				return err
+			}
+			if bytes.HasPrefix(header[:n], photo[:32]) || (n >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WAVE") {
+				return fmt.Errorf("plaintext on fd %s", entry.Name())
+			}
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("no child WebKitWebProcess to inspect")
+	}
+	return nil
 }
-exercise().then(()=>report('ok'),()=>report(stage))
-`
