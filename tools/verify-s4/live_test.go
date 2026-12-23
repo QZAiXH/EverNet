@@ -21,12 +21,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
 	"testing"
 	"time"
 )
 
 var (
-	verifyS4Enabled  = flag.Bool("verify-s4", false, "run the real S4-0 cross-repository suite")
+	verifyS4Enabled  = flag.Bool("verify-s4", false, "run the real S4 cross-repository suite")
 	verifyS4Server   = flag.String("verify-s4-server", "", "EverNet-server checkout containing deploy/docker-compose.yml")
 	verifyS4Image    = flag.String("verify-s4-image", "", "immutable EverNet-server image ID or digest")
 	verifyS4Entry    = flag.String("verify-s4-entry", "", "black-box matrix-entry executable for the Synapse container architecture")
@@ -72,10 +73,10 @@ func TestS4Live(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	if err := requireLocalDocker(t, ctx); err != nil {
-		t.Fatal("real S4-0 preflight: " + err.Error())
+		t.Fatal("real S4 preflight: " + err.Error())
 	}
 	if err := validateLiveInputs(*verifyS4Server, *verifyS4Entry, *verifyS4Helper, *verifyS4Image); err != nil {
-		t.Fatal("real S4-0 preflight: " + err.Error())
+		t.Fatal("real S4 preflight: " + err.Error())
 	}
 	serverDir, err := filepath.Abs(*verifyS4Server)
 	if err != nil {
@@ -109,7 +110,7 @@ func TestS4Live(t *testing.T) {
 	config, err := os.ReadFile(filepath.Join(serverDir, "deploy/synapse/homeserver.yaml"))
 	require(t, "read Synapse config", err)
 	path := filepath.Join(dir, "homeserver.yaml")
-	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\n")...)
+	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\nrc_message: {per_second: 100, burst_count: 1000}\nrc_invites: {per_room: {per_second: 100, burst_count: 100}, per_user: {per_second: 100, burst_count: 100}}\n")...)
 	require(t, "write isolated Synapse config", os.WriteFile(path, config, 0644))
 	stack.override = filepath.Join(dir, "compose.json")
 	override, err := json.Marshal(map[string]any{"services": map[string]any{"synapse": map[string]any{"volumes": []string{path + ":/etc/evernet/synapse/homeserver.yaml:ro"}}}})
@@ -144,8 +145,16 @@ func TestS4Live(t *testing.T) {
 	if err := stack.assertControlPlane(ctx); err != nil {
 		t.Fatal(err)
 	}
-	offline := startProxy(t, listener, stack.endpoint(t, ctx, "control-plane", "8080"))
-	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline}
+	var cache sync.Map
+	control := stack.endpoint(t, ctx, "control-plane", "8080")
+	// Pin both dynamically assigned loopback ports for service recreation.
+	for key, address := range map[string]string{"EVERNET_HTTP_PORT": control, "SYNAPSE_HTTP_PORT": matrix} {
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(address, "http://"))
+		require(t, "mapped port", err)
+		stack.env = append(stack.env, key+"="+port)
+	}
+	offline := startProxy(t, listener, control, &cache)
+	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
 	f.samples = append(vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password))
 	t.Run("direct_and_overlay_transfer", f.transfer)
 	t.Run("partial_seeding_swarm", f.swarm)
@@ -154,7 +163,32 @@ func TestS4Live(t *testing.T) {
 	t.Run("content_hijack_and_seeder_proof_rejected", f.invalid)
 	t.Run("helper_sqlcipher_restart_recovery", f.recovery)
 	t.Run("chat_seeder_endpoints", f.chatSeederEndpoints)
+	for _, kind := range []string{"direct", "temporary", "space"} {
+		t.Run("chat_"+kind, func(t *testing.T) { f.chatMedia(t, kind) })
+	}
+	t.Run("chat_sources", f.chatSources)
+	for _, exit := range []string{"leave", "kick", "space_exit"} {
+		t.Run("chat_"+exit, func(t *testing.T) { f.chatDeparture(t, exit) })
+	}
 	t.Run("zero_plaintext_disk_audit", f.audit)
+	t.Run("chat_entry", func(t *testing.T) { f.chatEntry(t, stack) })
+	baseEnv := stack.env
+	for _, mode := range []string{"lru", "disabled"} {
+		t.Run("chat_cache_"+mode, func(t *testing.T) {
+			setting := "MAX_BYTES=100000"
+			if mode == "disabled" {
+				setting = "MAX_FILE_BYTES=0"
+			}
+			stack.env = append(baseEnv, "EVERNET_S4_OFFLINE_CACHE_"+setting)
+			require(t, "configure cache", stack.up(ctx, "--no-deps", "control-plane"))
+			require(t, "check control", stack.assertControlPlane(ctx))
+			if stack.endpoint(t, ctx, "control-plane", "8080") != control {
+				t.Fatal("control port changed")
+			}
+			f.chatFallback(t, mode)
+		})
+	}
+	require(t, "final scan of all stopped profiles", scanPlaintext(f.root, f.samples))
 }
 
 func (s *liveStack) endpoint(t *testing.T, ctx context.Context, service, port string) string {
@@ -201,7 +235,7 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 	return ""
 }
 
-func startProxy(t *testing.T, l net.Listener, upstream string) func(bool) {
+func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map) func(bool) {
 	cert, err := serverCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -211,11 +245,12 @@ func startProxy(t *testing.T, l net.Listener, upstream string) func(bool) {
 	pool.AddCert(cert.Leaf)
 	x509.SetFallbackRoots(pool)
 	target, err := url.Parse(upstream)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, "parse control URL", err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.ModifyResponse = func(r *http.Response) error {
+		if id, ok := strings.CutPrefix(r.Request.URL.Path, "/v1/s4/offlineCache/"); ok {
+			cache.Store(r.Request.Method+id, r.StatusCode)
+		}
 		if strings.HasSuffix(r.Request.URL.Path, "/revocationSnapshot") {
 			data, err := io.ReadAll(r.Body)
 			r.Body.Close()

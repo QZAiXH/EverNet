@@ -265,20 +265,14 @@ func loopbackOnly(t *testing.T, phase, role string, pid int) {
 	t.Logf("%s loopback-only active=%d", label, active)
 }
 
-func (f *fixture) transfer(t *testing.T) {
-	x := f.file(t)
-	a, release := x.pausedSource(t)
-	defer release()
-	b := x.permit(t, f.account(t, 1)[0])
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	direct := a.source(b, x.ContentID)
-	peer := connect(t, direct)
-	if peer.Conn.(*tls.Conn).ConnectionState().Version != tls.VersionTLS13 {
-		t.Fatal("TLS version")
-	}
-	peer.Close()
+type chatNetwork struct {
+	listener      *core.OverlayGateListener
+	node, visitor *core.EasyTier
+	relay         *relayProcess
+	address       string
+}
 
+func overlayNetwork(t *testing.T, ctx context.Context) chatNetwork {
 	l, err := core.ListenOverlayGate()
 	require(t, "overlay listener", err)
 	t.Cleanup(func() { l.Close() })
@@ -291,9 +285,6 @@ func (f *fixture) transfer(t *testing.T) {
 	visitor := startTier(t, t.Context(), core.EasyTierConfig{CorePath: cfg.CorePath, CLIPath: cfg.CLIPath, NetworkName: network, NetworkSecret: secret, Relay: r.address, VirtualIPv4: "198.18.77.3/24"})
 	cfg.Gates = []*core.OverlayGateListener{l}
 	node := startTier(t, t.Context(), cfg)
-	done := make(chan error, 1)
-	go func() { done <- a.gate.ServeOverlay(t.Context(), l, node) }()
-	t.Cleanup(func() { require(t, "stop overlay", <-done) })
 	eventually(t, ctx, 20*time.Second, "private relay route", func() error {
 		for _, tier := range []*core.EasyTier{node, visitor} {
 			st := tier.Status(ctx)
@@ -326,6 +317,28 @@ func (f *fixture) transfer(t *testing.T) {
 		return errors.New("missing overlay route")
 	})
 	dst := net.JoinHostPort("198.18.77.2", strconv.Itoa(int(l.Port())))
+	return chatNetwork{l, node, visitor, r, dst}
+}
+
+func (f *fixture) transfer(t *testing.T) {
+	x := f.file(t)
+	a, release := x.pausedSource(t)
+	defer release()
+	b := x.permit(t, f.account(t, 1)[0])
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	direct := a.source(b, x.ContentID)
+	peer := connect(t, direct)
+	if peer.Conn.(*tls.Conn).ConnectionState().Version != tls.VersionTLS13 {
+		t.Fatal("TLS version")
+	}
+	peer.Close()
+
+	network := overlayNetwork(t, ctx)
+	l, node, visitor, r, dst := network.listener, network.node, network.visitor, network.relay, network.address
+	done := make(chan error, 1)
+	go func() { done <- a.gate.ServeOverlay(t.Context(), l, node) }()
+	t.Cleanup(func() { require(t, "stop overlay", <-done) })
 	raw, err := decodeContentID(x.ContentID)
 	require(t, "overlay content ID", err)
 	src := core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {

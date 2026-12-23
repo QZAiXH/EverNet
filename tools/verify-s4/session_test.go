@@ -36,10 +36,14 @@ func vaultRoot(t *testing.T) string {
 }
 func startHelper(t *testing.T, profile string) *core.Helper {
 	t.Helper()
+	return helperAt(t, profile, *verifyS4Helper)
+}
+func helperAt(t *testing.T, profile, binary string) *core.Helper {
+	t.Helper()
 	root := os.Getenv("EVERNET_VERIFY_ROOT")
 	t.Setenv("EVERNET_DATA_DIR", filepath.Join(root, profile))
 	t.Setenv("EVERNET_PROFILE_ID", profile)
-	h, err := core.StartHelper(t.Context(), *verifyS4Helper, core.HelperOptions{RequestTimeout: 25 * time.Second, ShutdownTimeout: 10 * time.Second})
+	h, err := core.StartHelper(t.Context(), binary, core.HelperOptions{RequestTimeout: 25 * time.Second, ShutdownTimeout: 10 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +70,9 @@ func startHelper(t *testing.T, profile string) *core.Helper {
 }
 
 type identity struct {
-	MXID   string `json:"mxid"`
-	Device string `json:"deviceId"`
+	Generation uint64 `json:"sessionGeneration"`
+	MXID       string `json:"mxid"`
+	Device     string `json:"deviceId"`
 }
 
 func (f *fixture) registerHelper(t *testing.T, profile string) *core.Helper {

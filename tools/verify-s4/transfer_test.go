@@ -9,6 +9,7 @@ import (
 	"errors"
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+	"net"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -16,11 +17,12 @@ import (
 )
 
 type fixture struct {
-	offline      func(bool)
-	matrix       *matrixServer
-	root, origin string
-	key          ed25519.PrivateKey
-	samples      [][]byte
+	cacheResponses *sync.Map
+	offline        func(bool)
+	matrix         *matrixServer
+	root, origin   string
+	key            ed25519.PrivateKey
+	samples        [][]byte
 }
 type fileCase struct {
 	*fixture
@@ -86,19 +88,25 @@ type endpoint struct {
 func (f *fileCase) serve(t *testing.T, d *participant, b core.S4BlockStore, s *core.S4RevocationSynchronizer) *endpoint {
 	g := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, PermitAudience: "file:priv:s4", SeederRef: d.ref, Synchronizer: s, ContentIDs: map[string]struct{}{f.ContentID: {}}, BlockStore: b})
 	addr, pin := serveDirect(t, g)
-	return &endpoint{d, &v1.S4SeederEndpoints{DirectAddress: "https://" + addr, DirectSpkiSha256: pin}, g, s, addr}
+	return &endpoint{d, &v1.S4SeederEndpoints{DirectAddress: addr, DirectSpkiSha256: pin}, g, s, addr}
 }
 func serveDirect(t *testing.T, g *core.S4FileGate) (addr, pin string) {
 	t.Helper()
+	addr, pin, _ = startDirect(t, g)
+	return addr, pin
+}
+func startDirect(t *testing.T, g *core.S4FileGate) (addr, pin string, stop func()) {
 	l := mustListen(t)
 	cert, err := core.NewGateCertificate()
 	require(t, "certificate", err)
 	pin, err = core.GateTLSFingerprint(cert)
 	require(t, "pin", err)
 	done := make(chan error, 1)
-	go func() { done <- g.ServeDirect(t.Context(), l, cert) }()
-	t.Cleanup(func() { require(t, "stop gate", <-done) })
-	return l.Addr().String(), pin
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { done <- g.ServeDirect(ctx, l, cert) }()
+	stop = sync.OnceFunc(func() { cancel(); require(t, "stop gate", <-done) })
+	t.Cleanup(stop)
+	return l.Addr().String(), pin, stop
 }
 
 func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) func() {
@@ -130,9 +138,12 @@ func (f *fileCase) listen(t *testing.T, d *participant, b core.S4BlockStore, ind
 	return e
 }
 func (f *fileCase) proof(t *testing.T, d *participant, index *uint64) *v1.S4SeederProof {
-	ch, err := d.CreateSeederChallenge(t.Context(), f.ContentID, index)
+	return seedProof(t, t.Context(), d.S2Client, f.seed, index)
+}
+func seedProof(t *testing.T, ctx context.Context, client *core.S2Client, seed *core.S4Blocks, index *uint64) *v1.S4SeederProof {
+	ch, err := client.CreateSeederChallenge(ctx, seed.ContentID(), index)
 	require(t, "challenge", err)
-	p, ok := f.seed.ReadBlock(f.ContentID, uint32(ch.BlockIndex))
+	p, ok := seed.ReadBlock(seed.ContentID(), uint32(ch.BlockIndex))
 	if !ok {
 		t.Fatal("challenge out of bounds")
 	}
@@ -165,7 +176,11 @@ func connect(t *testing.T, src core.S4Source) *core.S4Peer {
 	for {
 		p, err := src.Dial(ctx, false)
 		if err == nil {
-			t.Cleanup(func() { p.Close() })
+			t.Cleanup(func() {
+				if err := p.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+			})
 			return p
 		}
 		if ctx.Err() != nil || err.Error() != "ENF1 status "+enfUnavailable {
@@ -184,7 +199,7 @@ func reject(t *testing.T, src core.S4Source, status string) {
 	t.Helper()
 	p, err := src.Dial(t.Context(), false)
 	if p != nil {
-		p.Close()
+		require(t, "close unexpected peer", p.Close())
 	}
 	if err == nil || err.Error() != "ENF1 status "+status {
 		t.Fatalf("expected ENF1 status %s, got %v", status, err)
@@ -220,47 +235,28 @@ func (f *fileCase) download(ctx context.Context, b *core.S4Blocks, src core.S4So
 	return nil
 }
 
-// Exercise the two public boundaries used by chat fallback independently.
-// The existing transfer fixture retains its listener address across discovery.
 func (f *fixture) chatSeederEndpoints(t *testing.T) {
-	t.Run("desktop_registration", func(t *testing.T) {
-		x := f.file(t)
-		e := x.serve(t, x.owner, x.seed, core.NewS4RevocationSynchronizer(core.S4RevocationConfig{
-			Feed: core.NewS4RevocationFeed(x.owner.S2Client, x.owner.ref),
-		}))
-		t.Cleanup(func() { require(t, "close synchronizer", e.syncer.Close()) })
-		// bootstrap.fileGate publishes the bound listener's host:port.
-		_, err := x.owner.RegisterSeeder(t.Context(), &v1.RegisterSeederRequest{
-			ContentId: x.ContentID, Proof: x.proof(t, x.owner, nil),
-			Endpoints: &v1.S4SeederEndpoints{DirectAddress: e.addr, DirectSpkiSha256: e.DirectSpkiSha256},
-		})
-		require(t, "register desktop endpoint", err)
-	})
-	t.Run("discovered_address", func(t *testing.T) {
-		x := f.file(t)
-		e := x.listen(t, x.owner, x.seed, nil)
-		a := x.permit(t, f.account(t, 1)[0])
-		result, err := a.discover(t.Context())
-		require(t, "discover", err)
-		if len(result.Seeders) != 1 || result.Seeders[0].SeederDeviceRef != e.ref {
-			t.Fatal("expected the registered file gate")
-		}
-		ep := result.Seeders[0].GetEndpoints()
-		raw, err := decodeContentID(x.ContentID)
-		require(t, "decode content", err)
-		// Control for gate readiness, TLS pin and permit before testing discovery.
-		connect(t, e.source(a, x.ContentID)).Close()
-		peer, err := core.DialS4FileGateDirect(t.Context(), ep.GetDirectAddress(), ep.GetDirectSpkiSha256(), a.token, a.sign(e.ref), raw, false)
-		require(t, "dial discovered endpoint", err)
-		peer.Close()
-	})
+	x := f.file(t)
+	e := x.listen(t, x.owner, x.seed, nil)
+	a := x.permit(t, f.account(t, 1)[0])
+	result, err := a.discover(t.Context())
+	require(t, "discover", err)
+	if len(result.Seeders) != 1 || result.Seeders[0].SeederDeviceRef != e.ref {
+		t.Fatal("expected the registered file gate")
+	}
+	ep := result.Seeders[0].GetEndpoints()
+	if ep.GetDirectAddress() != e.addr || ep.GetDirectSpkiSha256() != e.DirectSpkiSha256 {
+		t.Fatal("discovery changed the listener address or pin")
+	}
+	discovered := endpoint{participant: e.participant, addr: ep.DirectAddress, S4SeederEndpoints: ep}
+	connect(t, discovered.source(a, x.ContentID))
 }
 
 func (f *fixture) invalid(t *testing.T) {
 	x := f.file(t)
 	e := x.listen(t, x.owner, x.seed, nil)
 	a := x.permit(t, f.account(t, 1)[0])
-	connect(t, e.source(a, x.ContentID)).Close()
+	require(t, "close control peer", connect(t, e.source(a, x.ContentID)).Close())
 	other := f.file(t)
 	reject(t, e.source(a, other.ContentID), enfContentMismatch)
 	for _, index := range []*uint64{nil, new(uint64)} {

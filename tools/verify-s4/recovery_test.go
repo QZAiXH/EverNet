@@ -49,7 +49,7 @@ func (f *fixture) recovery(t *testing.T) {
 		send, recv := json.NewEncoder(in), json.NewDecoder(out)
 		require(t, "initialize seeder", send.Encode(input))
 		require(t, "read seeder endpoint", recv.Decode(&before))
-		e := &endpoint{participant: x.owner, addr: before.Address, S4SeederEndpoints: &v1.S4SeederEndpoints{DirectAddress: "https://" + before.Address, DirectSpkiSha256: before.Pin}}
+		e := &endpoint{participant: x.owner, addr: before.Address, S4SeederEndpoints: &v1.S4SeederEndpoints{DirectAddress: before.Address, DirectSpkiSha256: before.Pin}}
 		_, err = x.owner.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: x.ContentID, Proof: x.proof(t, x.owner, nil), Endpoints: e.S4SeederEndpoints})
 		require(t, "register restart seeder", err)
 		snap, err := feed.Snapshot(ctx, x.ContentID)
@@ -104,7 +104,7 @@ func (f *fixture) recovery(t *testing.T) {
 	valid := e.source(good, x.ContentID)
 	reject(t, valid, enfUnavailable)
 	runFeed(t, s)
-	connect(t, valid).Close()
+	require(t, "close recovery peer", connect(t, valid).Close())
 	reject(t, e.source(bad, x.ContentID), enfUnavailable)
 }
 
