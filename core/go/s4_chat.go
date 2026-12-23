@@ -49,17 +49,18 @@ type S4ChatConfig struct {
 type chatSend struct{ room, operation string }
 
 type S4Chat struct {
-	cfg      S4ChatConfig
-	session  *s3Session
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	previews map[*S4Preview]S4SourceRef
-	revoked  map[S4SourceRef]bool
-	contents map[S4SourceRef]string
-	pending  map[S4SourceRef]string
-	awaiting map[S4SourceRef]chatSend
-	wake     chan struct{}
+	cfg       S4ChatConfig
+	session   *s3Session
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	recording *audioRecording
+	previews  map[*S4Preview]S4SourceRef
+	revoked   map[S4SourceRef]bool
+	contents  map[S4SourceRef]string
+	pending   map[S4SourceRef]string
+	awaiting  map[S4SourceRef]chatSend
+	wake      chan struct{}
 
 	tasks    map[string]*chatTask
 	actions  sync.Mutex
@@ -104,6 +105,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 func (c *S4Chat) Close() {
 	c.cancel()
 	c.mu.Lock()
+	c.clearRecordingLocked()
 	var waits []chan struct{}
 	for _, task := range c.tasks {
 		if task.done != nil {
@@ -306,12 +308,19 @@ func (c *S4Chat) SendChatAttachmentFromPath(ctx context.Context, room, op, kind,
 	if err != nil {
 		return empty, err
 	}
-	defer clear(plain)
-	a, err := describeAttachment(kind, filepath.Base(path), plain)
+	return c.sendAttachment(ctx, room, op, kind, filepath.Base(path), plain)
+}
+
+// sendAttachment takes ownership of plain and wipes it before any network I/O.
+func (c *S4Chat) sendAttachment(ctx context.Context, room, op, kind, name string, plain []byte) (S3Operation, error) {
+	var empty S3Operation
+	a, err := describeAttachment(kind, name, plain)
 	if err != nil {
+		clear(plain)
 		return empty, err
 	}
 	data, key, err := EncryptS4Content(plain)
+	clear(plain)
 	if err != nil {
 		return empty, err
 	}

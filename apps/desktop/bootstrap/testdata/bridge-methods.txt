@@ -1,6 +1,9 @@
 AcceptRoomInvite
 AcceptVerification
+AppendAudioRecordingChunk
 ApproveGrant
+BeginAudioRecording
+CancelAudioRecording
 CancelChatOperation
 CancelVerification
 ChooseS4File
@@ -22,6 +25,7 @@ DeclineRoomInvite
 DeleteDevice
 DisconnectService
 DismissFirstDeviceRecoveryPrompt
+FinishAudioRecordingAndSend
 GetContactCard
 GetNetworkStatus
 GetS2Registration

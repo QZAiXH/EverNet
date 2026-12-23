@@ -20,6 +20,8 @@ import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    tracks: MediaStreamTrack[]
+    encodedFrames: number
     desktopSeed: { data?: WorkspaceData; bootstrapOnly?: boolean }
     messagingFixture: {
       calls: { method: string; input: Record<string, unknown> }[]
@@ -1614,6 +1616,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           }))
           case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
             [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
+          case 'BeginAudioRecording': return response({ recording_id: 'mic' })
+          case 'AppendAudioRecordingChunk':
+          case 'CancelAudioRecording': return response(null)
+          case 'FinishAudioRecordingAndSend': return response({ state: 'sent' })
           case 'ListAttachmentCards': return { ok: true, value: { next_cursor: null, items: [{
             event_id: '$photo', resource_ref: 'chat:photo', source_id: 'mountain', access: 'available', media_kind: 'image',
             filename: '山脊.png', mime_type: 'image/png', plaintext_size: 40000,
@@ -3384,3 +3390,65 @@ it('S4 file audio plays from memory and returns focus on host revocation', async
     await expectClosed(dialog, trigger)
   }, { ...s3Browser, s4: true })
 })
+
+
+it('S4 records microphone PCM in order and releases the stream on cancel and send', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).click()
+    await page.getByRole('button', { name: '临时路线' }).click()
+    await page.evaluate(() => {
+      const context = new AudioContext()
+      const tone = context.createOscillator()
+      tone.start()
+      const tracks: MediaStreamTrack[] = []
+      let denied = true
+      Object.defineProperty(navigator, 'mediaDevices', { value: {
+        async getUserMedia() {
+          if (denied) {
+            denied = false
+            throw new DOMException('permission denied', 'NotAllowedError')
+          }
+          const output = context.createMediaStreamDestination()
+          tone.connect(output)
+          tracks.push(...output.stream.getTracks())
+          return output.stream
+        },
+      } })
+      const encode = window.btoa
+      window.encodedFrames = 0
+      window.btoa = value => {
+        window.encodedFrames++
+        return encode(value)
+      }
+      Object.assign(window, { tracks })
+    })
+    const voice = page.getByRole('button', { name: '语音', exact: true })
+    await voice.click()
+    await page.getByText('麦克风不可用，请检查设备和录音权限。').waitFor()
+    await holdS2(page, 'AppendAudioRecordingChunk')
+    for (const name of ['取消录音', '停止并发送']) {
+      await voice.click()
+      await page.getByText('0:01 / 1:00').waitFor()
+      if (name === '取消录音') expect(await page.evaluate(() => window.encodedFrames)).toBe(1)
+      await page.getByRole('button', { name }).click()
+      await voice.waitFor()
+      if (name === '取消录音') await page.evaluate(() => window.browserFixture.finishS2.AppendAudioRecordingChunk())
+    }
+    expect(await page.evaluate(() => window.tracks.map(t => t.readyState)))
+      .toEqual(['ended', 'ended'])
+    const calls = await page.evaluate(() => window.messagingFixture.calls.filter(c => c.method.includes('AudioRecording')))
+    const cancel = calls.findIndex(c => c.method === 'CancelAudioRecording')
+    expect(cancel).toBeGreaterThan(1)
+    expect(calls.filter(c => c.method === 'FinishAudioRecordingAndSend')).toHaveLength(1)
+    const chunks = calls.slice(cancel + 2, -1)
+    let bytes = 0
+    for (const [sequence, { input }] of chunks.entries()) {
+      expect(input).toMatchObject({ recording_id: 'mic', sequence, session_generation: 41 })
+      const data = Buffer.from(String(input.chunk_base64), 'base64')
+      expect(data.length).toBeLessThanOrEqual(65536)
+      bytes += data.length
+    }
+    expect(bytes).toBeGreaterThanOrEqual(32000)
+    expect(calls.at(-1)?.input.duration_ms).toBe(Math.floor(bytes / 32))
+  }, { ...s3Browser, s4: true })
+}, 15000)

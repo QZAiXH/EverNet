@@ -9187,6 +9187,8 @@ it('paged attachment uses native tokens and source-bound save and revoke', async
   await openS3Room()
   await screen.findByText(picture.filename)
   expect(screen.queryByRole('button', { name: /发送音频|发送语音/ })).toBeNull()
+  await act(async () => click('语音'))
+  await screen.findByText('麦克风不可用，请检查设备和录音权限。')
   for (const [name, media_kind] of [['发送图片', 'image'], ['发送文件', 'file']]) {
     await act(async () => click(name))
     expect(bridge.chooseS4File).toHaveBeenLastCalledWith({ session_generation: 42, media_kind })

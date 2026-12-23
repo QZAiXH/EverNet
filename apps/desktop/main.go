@@ -22,6 +22,10 @@ const frontendCSP = bootstrap.DesktopCSP
 
 var launchDesktop = run
 
+// A standalone darwin executable needs an embedded usage description before
+// granting capture. Cross builds without the native linker fail closed.
+var microphoneDeclared = runtime.GOOS != "darwin"
+
 func main() {
 	if err := launchDesktop(); err != nil {
 		log.Fatal(err)
@@ -71,6 +75,9 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	mygo.App.WhenReady(func() {
 		window := mygo.NewWindow(options)
 		page := window.Page()
+		page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+			return microphoneDeclared && bootstrap.DesktopPermission(req)
+		})
 		page.OnWillNavigate(func(event *mygo.NavigateEvent) {
 			if event.URL != frontendURL {
 				event.PreventDefault()

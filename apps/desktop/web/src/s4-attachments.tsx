@@ -1,3 +1,4 @@
+import { VoiceRecorder, type ComposerProps } from './s4-voice'
 import { useConfirmation, useMessagingAction } from './s3-controls'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { s4PreviewBaseURL } from '@evernet/shared-ts'
@@ -216,9 +217,8 @@ function Preview({ card, session, close }: CardProps & { close(): void }) {
   </Dialog>
 }
 
-export function AttachmentComposer({ session, roomId, operationId, canSend, disabled }: {
-  session: MessagingSession; roomId: string; operationId(): string; canSend(): boolean; disabled: boolean
-}) {
+export function AttachmentComposer(props: ComposerProps) {
+  const { session, roomId, operationId, canSend, disabled } = props
   const action = useMessagingAction()
   const enabled = useRef(false)
   useLayoutEffect(() => {
@@ -243,6 +243,7 @@ export function AttachmentComposer({ session, roomId, operationId, canSend, disa
     {(['image', 'file'] as const).map((kind) =>
       <Button key={kind} variant="ghost" disabled={disabled || action.busy}
         onClick={() => void action.run(() => send(kind))}>发送{labels[kind]}</Button>)}
+    <VoiceRecorder {...props} />
     {action.error && <p role="alert" className="field-error">附件发送失败，请重试。</p>}
   </div>
 }

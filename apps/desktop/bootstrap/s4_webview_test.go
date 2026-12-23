@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,6 +46,10 @@ func TestS4WebView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	storage := t.TempDir()
+	t.Setenv("TMPDIR", storage)
+	t.Setenv("XDG_CACHE_HOME", storage)
+	t.Setenv("XDG_DATA_HOME", storage)
 	b, dest, photo := fileTestSession(t, &feedFixture{})
 	dir := filepath.Dir(dest)
 	wave := func(size int) []byte {
@@ -63,7 +68,7 @@ func TestS4WebView(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	choices := []string{"picture.png", "sample.txt", "sound.wav", "music.wav", "large.wav", "unused.png"}
+	choices := []string{"picture.png", "sample.txt", "music.wav", "large.wav", "unused.png"}
 	b.s4Open = func() (string, error) {
 		path := filepath.Join(dir, choices[0])
 		choices = choices[1:]
@@ -87,13 +92,13 @@ func TestS4WebView(t *testing.T) {
 		case "/app.js":
 			w.Header().Set("Content-Type", "text/javascript")
 			w.Write(script)
-		case "/audit/image", "/audit/file", "/audit/audio":
-			if err := auditWebKitFiles(photo); err != nil {
+		case "/audit/recording", "/audit/cancel", "/audit/manual", "/audit/automatic", "/audit/logout", "/audit/image", "/audit/file", "/audit/audio":
+			if err := auditWebKitFiles(photo, storage); err != nil {
 				t.Error(r.URL.Path, err)
 				w.WriteHeader(500)
 				return
 			}
-			t.Log(r.URL.Path, "WebKitWebProcess fd scan passed")
+			t.Log(r.URL.Path, "host and WebKit fd + storage scan passed")
 			w.WriteHeader(200)
 		default:
 			if stage, ok := strings.CutPrefix(r.URL.Path, "/result/"); ok {
@@ -109,7 +114,8 @@ func TestS4WebView(t *testing.T) {
 		}
 		mygo.Bind(b)
 		mygo.App.WhenReady(func() {
-			mygo.NewWindow(mygo.WindowOptions{Title: "S4a", URL: "mygo://localhost/", Width: 640, Height: 480, Page: mygo.PageOptions{Autoplay: mygo.AutoplayAllow}})
+			window := mygo.NewWindow(mygo.WindowOptions{Title: "S4a", URL: "mygo://localhost/", Width: 640, Height: 480, Page: mygo.PageOptions{Autoplay: mygo.AutoplayAllow}})
+			window.Page().SetPermissionHandler(DesktopPermission)
 		})
 		return mygo.App.Run()
 	}
@@ -118,7 +124,7 @@ func TestS4WebView(t *testing.T) {
 		if stage != "ok" {
 			t.Error("WebView failed at", stage)
 		}
-	case <-time.After(25 * time.Second):
+	case <-time.After(100 * time.Second):
 		t.Error("WebView timeout")
 	}
 	mygo.App.Quit()
@@ -133,7 +139,7 @@ func TestS4WebView(t *testing.T) {
 }
 
 // Inspect open descriptors, including already unlinked temporary files.
-func auditWebKitFiles(photo []byte) error {
+func auditWebKitFiles(photo []byte, storage string) error {
 	processes, err := filepath.Glob("/proc/[0-9]*/exe")
 	if err != nil {
 		return err
@@ -141,16 +147,19 @@ func auditWebKitFiles(photo []byte) error {
 	found := false
 	for _, exe := range processes {
 		target, err := os.Readlink(exe)
-		if err != nil || filepath.Base(target) != "WebKitWebProcess" {
-			continue
-		}
 		proc := filepath.Dir(exe)
-		status, err := os.ReadFile(filepath.Join(proc, "status"))
-		if err != nil {
-			return err
-		}
-		if !bytes.Contains(status, fmt.Appendf(nil, "PPid:\t%d\n", os.Getpid())) {
-			continue
+		if proc != fmt.Sprintf("/proc/%d", os.Getpid()) {
+			if err != nil || !strings.HasPrefix(filepath.Base(target), "WebKit") {
+				continue
+			}
+			status, err := os.ReadFile(filepath.Join(proc, "status"))
+			if err != nil {
+				return err
+			}
+			if !bytes.Contains(status, fmt.Appendf(nil, "PPid:\t%d\n", os.Getpid())) {
+				continue
+			}
+			found = found || filepath.Base(target) == "WebKitWebProcess"
 		}
 		dir := filepath.Join(proc, "fd")
 		entries, err := os.ReadDir(dir)
@@ -182,24 +191,55 @@ func auditWebKitFiles(photo []byte) error {
 			if !info.Mode().IsRegular() || info.Size() == 0 {
 				continue
 			}
-			file, err := os.Open(path)
-			if err != nil {
+			if err := auditVoiceFile(path, photo); err != nil && !os.IsNotExist(err) {
 				return err
-			}
-			var header [64]byte
-			n, err := file.Read(header[:])
-			file.Close()
-			if err != nil {
-				return err
-			}
-			if bytes.HasPrefix(header[:n], photo[:32]) || (n >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WAVE") {
-				return fmt.Errorf("plaintext on fd %s", entry.Name())
 			}
 		}
-		found = true
 	}
 	if !found {
 		return fmt.Errorf("no child WebKitWebProcess to inspect")
 	}
-	return nil
+	return filepath.WalkDir(storage, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		// Known inputs and explicit exports are the only allowed plaintext files.
+		switch filepath.Base(path) {
+		case "picture.png", "unused.png", "sound.wav", "music.wav", "large.wav", "saved.wav":
+			return nil
+		}
+		return auditVoiceFile(path, photo)
+	})
+}
+
+// The synthetic stream has amplitude 0.375 (PCM16 LE 00 30).
+func auditVoiceFile(path string, photo []byte) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	pcm := bytes.Repeat([]byte{0, 0x30}, 16)
+	var buf [65536]byte
+	offset := 0
+	for {
+		n, err := file.Read(buf[offset:])
+		data := buf[:offset+n]
+		if offset == 0 && (bytes.HasPrefix(data, photo[:32]) || (len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE")) {
+			return fmt.Errorf("plaintext media in %s", path)
+		}
+		if bytes.Contains(data, pcm) || bytes.Contains(data, []byte("ADAAMAAwADAAMAAwADAAMAAw")) {
+			return fmt.Errorf("plaintext recording in %s", path)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		offset = copy(buf[:], data[max(0, len(data)-32):])
+	}
 }

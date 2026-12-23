@@ -34,6 +34,7 @@ const messagingMethods = [
   'clearRoomHistory', 'restoreRoomHistory', 'createS3SpaceInvite', 'listSpaceInvites', 'revokeSpaceInvite',
   'listSpaceMembers', 'listSpaceRooms', 'unbindSpaceRoom', 'leaveSpace', 'removeSpaceMember',
   'listSpaceDepartures', 'confirmSpaceDeparture',
+  'beginAudioRecording', 'appendAudioRecordingChunk', 'finishAudioRecordingAndSend', 'cancelAudioRecording',
   'chooseS4File', 'sendChatAttachment', 'listAttachmentCards', 'saveS4File', 'revokeChatAttachment',
   'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction',
 ] as const satisfies readonly (keyof S4Bridge)[]
