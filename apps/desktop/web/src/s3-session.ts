@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
+import type { S4Result, S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
 import type { S3DepartureResult, S3RecoveryResult, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom, S3TimelineItem } from '@evernet/shared-ts'
 import { s2Error } from './s2'
 
@@ -1311,6 +1311,15 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   return {
+    acceptTransferResult(result: S4Result<unknown>) {
+      if (!active || !isVerifiedSession()) return false
+      if (!result.ok && result.reason === 'stale_session') {
+        active = false
+        invalidate()
+        return false
+      }
+      return true
+    },
     closedFileVersions,
     closeFileVersion(resourceRef: S4PrivateResourceRef) {
       if (active && !closedFileVersions.has(resourceRef)) {

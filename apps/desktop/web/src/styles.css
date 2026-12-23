@@ -641,3 +641,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .welcome-foot { flex-wrap: wrap; }
   .settings-row { flex-wrap: wrap; gap: 4px 8px; padding-block: 5px; }
 }
+
+.pause-reason { padding: 1px 7px; border-radius: 9px; background: var(--subtle); color: var(--ink); font-size: 12px; }
+.transfer-limits { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); margin-block: 12px; }
+.transfer-limits input { min-inline-size: 0; width: 100%; }

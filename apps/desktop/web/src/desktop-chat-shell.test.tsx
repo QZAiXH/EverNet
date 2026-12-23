@@ -7666,6 +7666,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class {
     constructor(callback: () => void) { resize = callback }
     observe() {}
+    unobserve() {}
     disconnect() {}
   })
   vi.stubGlobal('CSS', { supports: () => false })
@@ -9858,4 +9859,163 @@ it('S4 private revoked request receipt cannot be revived by a subsequent stale a
   expect(panel.queryByText('另存为')).toBeNull()
   panel.getByText(/已撤销.*不可恢复/)
   expect(panel.queryByText(/申请/)).toBeNull()
+})
+
+it('S4 center distinguishes pause reasons and verifies and saves only the selected completed source', async () => {
+  const { task, snapshot } = transferFixture()
+  const reasons = ['user', 'power', 'metered_network', 'cache_quota'] as const
+  const completed = { ...task, status: 'completed' as const, source: { ...task.source, source_id: 'other' } }
+  const bridge = Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: {
+      ...snapshot, tasks: [...reasons.map((pause_reason) => ({ ...task, task_id: pause_reason, status: 'paused' as const, pause_reason })),
+        completed, { ...task, task_id: 'waiting', status: 'queued' }],
+    } }),
+    saveS4File: vi.fn<S4Bridge['saveS4File']>().mockResolvedValueOnce({ ok: true, value: { status: 'saved' } })
+      .mockResolvedValue({ ok: false, reason: 'REASON_GRANT_REVOKED' }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
+  for (const label of ['手动暂停', '使用电池', '计费网络', '缓存已满', '排队中']) panel.getByText(label)
+  await act(async () => click('校验并另存为'))
+  expect(bridge.saveS4File).toHaveBeenCalledWith({ session_generation: 42, ...completed.source })
+  panel.getByText('已校验并保存')
+  await act(async () => click('校验并另存为'))
+  panel.getByText('已撤权')
+  expect(panel.queryByText('校验并另存为')).toBeNull()
+  expect(panel.getAllByText('继续')).toHaveLength(4)
+})
+
+async function openTransferSettings() {
+  click('设置')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '联机与传输' }), { button: 0 })
+  return within(screen.getByRole('dialog', { name: '设置' }))
+}
+
+function policyFixture() {
+  const { snapshot } = transferFixture()
+  return Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: {
+      ...snapshot, policy: { ...snapshot.policy, cache_quota_bytes: 2147483648 },
+    } }),
+    setS4TransferPolicy: vi.fn<S4Bridge['setS4TransferPolicy']>().mockResolvedValue({ ok: true, value: null }),
+  })
+}
+
+it('S4 policy applies the bidirectional cap, quota and independent manual network override', async () => {
+  const bridge = policyFixture()
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const panel = await openTransferSettings()
+  const toggle = (name: string) => panel.getByRole('switch', { name })
+  expect(toggle('自愿贡献做种').getAttribute('aria-checked')).toBe('false')
+  for (const label of ['自愿贡献做种', '使用电池时暂停贡献', '计费网络下暂停贡献和后台大文件下载', '手动标记当前网络为计费网络']) {
+    fireEvent.click(toggle(label))
+  }
+  const quota = panel.getByLabelText('密文缓存配额（GiB）') as HTMLInputElement
+  expect(quota.value).toBe('2')
+  fireEvent.change(quota, { target: { value: '1.5' } })
+  fireEvent.change(panel.getByLabelText('上下行限速（KiB/s）'), { target: { value: '256' } })
+  await act(async () => click('保存传输设置'))
+  expect(bridge.setS4TransferPolicy).toHaveBeenCalledWith({ session_generation: 42, policy: {
+    contribute: true, rate_limit_bytes_per_second: 262144, cache_quota_bytes: 1610612736,
+    allow_on_battery: true, allow_metered_network: true, manual_metered_network: true,
+  } })
+  panel.getByText('传输设置已保存')
+})
+
+it('S4 cache clearing confirms once, preserves unsaved policy and reports counts and retryable failures', async () => {
+  const pending = pendingS3<{ ok: true; value: { cleared: number; skipped: number } }>()
+  const bridge = Object.assign(policyFixture(), {
+    clearS4TransferCache: vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: false, reason: 'REASON_INTERNAL' }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const panel = await openTransferSettings()
+  const quota = panel.getByLabelText('密文缓存配额（GiB）') as HTMLInputElement
+  fireEvent.change(quota, { target: { value: '3' } })
+  click('清理密文缓存')
+  expect(bridge.clearS4TransferCache).not.toHaveBeenCalled()
+  const confirm = screen.getByRole('button', { name: '确认清理' })
+  await act(async () => {
+    fireEvent.click(confirm)
+    fireEvent.click(confirm)
+  })
+  click('清理密文缓存')
+  expect(bridge.clearS4TransferCache).toHaveBeenCalledExactlyOnceWith({ session_generation: 42 })
+  expect(screen.queryByText('确认清理')).toBeNull()
+  await act(async () => pending.finish({ ok: true, value: { cleared: 3, skipped: 2 } }))
+  panel.getByText('已清理 3 项，跳过 2 项')
+  click('清理密文缓存')
+  await act(async () => click('确认清理'))
+  panel.getByText('清理失败，请重试。')
+  expect(quota.value).toBe('3')
+  expect(bridge.setS4TransferPolicy).not.toHaveBeenCalled()
+})
+
+it('S4 cache is unavailable on a host missing the optional method', async () => {
+  render(<App bridge={policyFixture()} />)
+  await openS3Room()
+  const panel = await openTransferSettings()
+  panel.getByText('当前版本不支持清理密文缓存。')
+  expect(panel.queryByRole('button', { name: '清理密文缓存' })).toBeNull()
+})
+
+it.each(['account', 'device', 'generation'])('S4 cache ignores a late result after changing %s', async (change) => {
+  const poll = observeS3Polling()
+  const pending = pendingS3<unknown>()
+  const bridge = Object.assign(policyFixture(), { clearS4TransferCache: vi.fn().mockReturnValue(pending.promise) })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await openTransferSettings()
+  click('清理密文缓存')
+  await act(async () => click('确认清理'))
+  const sessionGeneration = change === 'generation' ? 43 : 42
+  const nextAccount = { ...account, mxid: change === 'account' ? '@next:example.org' : account.mxid,
+    deviceId: change === 'device' ? 'another' : account.deviceId }
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account: nextAccount, sessionGeneration })
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: {
+    ...transferFixture().snapshot, session_generation: sessionGeneration,
+  } })
+  await poll(1000)
+  expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
+  const next = await openTransferSettings()
+  await act(async () => pending.finish(change === 'generation' ? { ok: false, reason: 'stale_session' } :
+    { ok: true, value: { cleared: 73, skipped: 2 } }))
+  expect(next.queryByText(/已清理|清理失败|正在清理/)).toBeNull()
+  expect(next.getByRole('button', { name: '清理密文缓存' }).getAttribute('aria-disabled')).toBe('false')
+})
+
+it('S4 cache stale_session invalidates transfer settings immediately', async () => {
+  const bridge = Object.assign(policyFixture(), {
+    clearS4TransferCache: vi.fn().mockResolvedValue({ ok: false, reason: 'stale_session' }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await openTransferSettings()
+  click('清理密文缓存')
+  await act(async () => click('确认清理'))
+  expect(screen.queryByText(/已清理|清理失败|正在清理|清理密文缓存|保存传输设置/)).toBeNull()
+})
+
+it('S4 center isolates failure stages and stops retry after a source denial', async () => {
+  const { task, snapshot } = transferFixture()
+  const stages = ['authorization', 'transport', 'verification', 'save'] as const
+  const bridge = Object.assign(attachmentFixture(), {
+    getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: {
+      ...snapshot, tasks: stages.map((stage) => ({ ...task, filename: stage, task_id: stage,
+        source: { ...task.source, source_id: stage }, status: 'failed', error: { stage, reason: 'REASON_INTERNAL' },
+      })),
+    } }),
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>().mockResolvedValue({ ok: false, reason: 'REASON_SOURCE_REVOKED' }),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
+  expect(panel.getAllByRole('alert').map((node) => node.textContent)).toEqual(['授权失败', '传输失败', '校验失败', '保存失败'])
+  await act(async () => fireEvent.click(panel.getAllByRole('button', { name: '重试' })[0]))
+  panel.getByText('已撤权')
+  expect(panel.getAllByRole('button', { name: '重试' })).toHaveLength(3)
 })
