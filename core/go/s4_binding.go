@@ -10,6 +10,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func (client *S2Client) resetFileBindingForLogin() {
+	client.mu.Lock()
+	client.loginGeneration++
+	client.boundDeviceRef = ""
+	client.mu.Unlock()
+}
+
 // EnsureFileEncryptionKeyBound shares a successful binding across concurrent
 // downloads and publications for this login and registered device.
 func (client *S2Client) EnsureFileEncryptionKeyBound(ctx context.Context) error {
