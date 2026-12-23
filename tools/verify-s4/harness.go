@@ -46,6 +46,8 @@ var requiredStages = []string{
 	"helper_sqlcipher_global_content_restart_recovery",
 	"restart_initial_fail_closed",
 	"raw_database_wal_cache_zero_plaintext",
+	"neutral_seeding",
+	"transfer_policy_and_cache",
 }
 
 type stageResult struct {

@@ -4,43 +4,41 @@
 
 ## 准备 Linux 测试 Helper
 
-仅在需要重建缓存时运行。单独的构建目录和文件名可避免覆盖生产 Helper。
+从最终客户端提交构建 Helper。以下命令在外层工作区的客户端工单工作树运行，使用同一 Cargo 缓存槽完成构建和复制。
 
 ```sh
-(
-  set -e
+export artifacts="$HOME/.cache/evernet-afw/s4c20"
+mkdir -p "$artifacts"
+evernet-cache bash -ec '
   cd core/rust
-  export CARGO_TARGET_DIR="$HOME/.cache/evernet/s4-04/helper-target"
-  cargo build --release --locked -p evernet-matrix-helper --features verify-linux-vault
-  install -m 700 "$CARGO_TARGET_DIR/release/evernet-matrix-helper" \
-    "$HOME/.cache/evernet/s4-04/evernet-matrix-helper-verify-linux-vault"
-)
+  cargo build --locked -p evernet-matrix-helper --features verify-linux-vault
+  install -m 700 "$CARGO_TARGET_DIR/debug/evernet-matrix-helper" "$artifacts/evernet-matrix-helper-verify-linux-vault"
+'
 ```
 
 `verify-linux-vault` 仅供隔离验真，禁止打包到生产版本。每次运行生成 `evernet-s4-<32hex>` 运行标识、以该标识开头的私有 0700 临时根目录和一次性 64 hex 保险库密钥。各 profile 拥有独立数据目录，重启时复用同一 profile。共享栈启动前及每次 Helper 登录前均检查 SQLCipher 版本与 `secretStore`，只接受 `linux-fixture-vault` 或 `macos-keychain`。Linux 返回 `unsupported` 时按上方命令重建并检查产物路径。无需手工设置或打印密钥。隔离控制面与测试签发器使用同一随机许可种子。
 
-## 运行七个场景
+## 运行 S4-0、S4a、S4b 和 S4c
 
-以下路径对应外层工作区的 `.worktree/EverNet-s4-04`，镜像为 04j 的本地不可变 ID。
+先从同一服务端提交构建镜像和 matrix-entry，将镜像的不可变 ID 导出为 `VERIFY_S4_IMAGE`。以下示例使用工单 20 的工作树和已复核的 Linux amd64 包。
 
 ```sh
-export VERIFY_S4_SERVER="$(realpath ../../repo/EverNet-server)"
-export VERIFY_S4_IMAGE=sha256:894b0ba9f12cdd4847233c5ddd280118676a5a1a6d82440a2fe031ddf0f702bd
-export VERIFY_S4_ENTRY="$HOME/.cache/evernet/s4-04/matrix-entry"
-export VERIFY_S4_HELPER="$HOME/.cache/evernet/s4-04/evernet-matrix-helper-verify-linux-vault"
-export VERIFY_S4_EASYTIER="$HOME/.cache/evernet/easytier-v2.7.1-s4-04l-r2"
+export VERIFY_S4_SERVER="$(realpath ../EverNet-server-s4-20)"
+export VERIFY_S4_ENTRY="$artifacts/matrix-entry"
+export VERIFY_S4_HELPER="$artifacts/evernet-matrix-helper-verify-linux-vault"
+export VERIFY_S4_EASYTIER="$HOME/.cache/evernet-afw/s4a/easytier-v2.7.1-s4-04l"
 export EVERNET_TEST_EASYTIER_BUNDLE="$VERIFY_S4_EASYTIER"
 unset EVERNET_TEST_EASYTIER_RELAY_CORE
 set -eu
-echo "8b413729c4f910d00ca0c79f78371b62256df935241701fdbb87942434f9a99f  $VERIFY_S4_EASYTIER/evernet-easytier.json" | sha256sum -c -
-GOWORK=off go test -count=1 -v ./core/go -run '^TestEasyTierInstalledBinaryAcceptsS2Flags$'
+echo "82324c8f9715743e82a63cac9947191d4bdd7936c0c3dd2485e9767f62d7c44f  $VERIFY_S4_EASYTIER/evernet-easytier.json" | sha256sum -c -
+GOWORK=off evernet-cache go test -count=1 -v ./core/go -run '^TestEasyTierInstalledBinaryAcceptsS2Flags$'
 ```
 
 同版旧包的访客 TCP 端口预留会监听通配地址。先确认上述 04l 清单和生产宿主测试通过且未跳过，再在同一 shell 定向复跑。更换 scenario 可单跑其他场景。
 
 ```sh
 scenario=direct_and_overlay_transfer
-GOWORK=off go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
+GOWORK=off evernet-cache go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
   -run "^TestS4Live\$/^${scenario}\$" -args -verify-s4 \
   -verify-s4-server "$VERIFY_S4_SERVER" -verify-s4-image "$VERIFY_S4_IMAGE" \
   -verify-s4-entry "$VERIFY_S4_ENTRY" -verify-s4-helper "$VERIFY_S4_HELPER" \
@@ -50,7 +48,7 @@ GOWORK=off go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
 确认 first-block-paused 和 complete 各有 relay、seeder、visitor 三条记录。每个进程逐一核查 tcp、tcp6、udp、udp6，拒绝 0.0.0.0 和 :: 绑定，至少一条已建立的回环连接才算通过。保持同一套产物和默认网络运行全套。
 
 ```sh
-GOFLAGS=-v make verify-s4
+GOFLAGS=-v evernet-cache make verify-s4
 ```
 
 | 子场景 | 实测行为 |
@@ -61,6 +59,10 @@ GOFLAGS=-v make verify-s4
 | `revoke_device_and_silent_root_rotation` | 设备撤权和 Synapse 静默换根分别切断全量与部分连接，验证旧许可在闸门与发现接口均被拒绝。 |
 | `fail_closed_30s` | HTTPS 反代断开存量连接并阻断重连，使用生产 30 秒阈值，限 35 秒内断流并拒新。 |
 | `helper_sqlcipher_restart_recovery` | 首个做种子进程和 Helper 退出后重开同一会话，核对 global 与 content 流的游标和撤权集合。首次追平前拒放，追平后仅放行有效许可。 |
+| `chat_*` | 验证直连、覆层、三类会话、离线命中与淘汰、成员退出、入口及多来源共享密文。撤回一条来源时，另一条来源的预览保护同一对象，关闭预览后按对象清一次。 |
+| `private_files` | 验证申请审批、同账号设备隔离、绑定校验、硬截止、撤权墓碑、重启与退空间。 |
+| `neutral_seeding` | 阻塞撤权批次投递，检查运行时加种和冷启动的快照落盘及追平前拒绝读块。发布者与两个贡献节点并发读块，撤权后共用断流期限。撤权贡献者重启后仍为有效访问者供块。 |
+| `transfer_policy_and_cache` | 在生产种子池上验证上下行限速、电池、计费网络及手动兜底、LRU 淘汰与注销。检查空池、重复清理、在用与断点、发送和发布责任、注销失败重试、恢复期间旧会话隔离、未知归属、重启索引与配额。 |
 | `zero_plaintext_disk_audit` | 独立生成真实下载和 SQLCipher 写入，检查数据库、WAL、SHM、密文缓存和 Linux .vault，在 Helper 运行时及关闭后扫描整棵客户端数据目录，匹配明文标记、文件密钥、保险库密钥与会话凭据。 |
 
 撤权和失联场景先在待测连接上请求第 0 块，将完整 ENF1 响应与已通过 Merkle 验证的密文块及证明逐字节比对。三块中只取一块，再触发事件。只接受无数据的远端 EOF 或连接重置，本地取消、主动关闭和读超时均失败。重启场景的子进程也会等待断流确认后再退出。

@@ -28,6 +28,8 @@ func TestS4StageManifestIsComplete(t *testing.T) {
 		"helper_sqlcipher_global_content_restart_recovery",
 		"restart_initial_fail_closed",
 		"raw_database_wal_cache_zero_plaintext",
+		"neutral_seeding",
+		"transfer_policy_and_cache",
 	}
 	if strings.Join(stageNames(), "\n") != strings.Join(want, "\n") {
 		t.Fatalf("stage manifest = %v, want %v", stageNames(), want)

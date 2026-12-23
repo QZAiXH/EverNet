@@ -251,6 +251,7 @@ type chatDevice struct {
 	stopGates []func()
 	seeds     sync.Map // content ID to publisher blocks for live gate checks
 	seedDelay time.Duration
+	probes    *poolProbes
 	overlay   *chatNetwork
 	served    atomic.Int64
 	session   uint64
@@ -266,12 +267,16 @@ func (f *fixture) chatDevice(t *testing.T) *chatDevice {
 	return f.deviceOnTier(t, nil, *verifyS4Helper)
 }
 func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string) *chatDevice {
+	return f.newDevice(t, tier, binary, nil)
+}
+
+func (f *fixture) newDevice(t *testing.T, tier *core.EasyTier, binary string, probes *poolProbes) *chatDevice {
 	profile := "chat" + randomHex(6)
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+profile)
 	h := helperAt(t, profile, binary)
 	password := randomHex(24)
 	f.samples = append(f.samples, []byte(password))
-	d := &chatDevice{password: password, fixture: f,
+	d := &chatDevice{password: password, fixture: f, probes: probes,
 		identity: registerSession(t, h, f.matrix.base, password), helper: h, cache: filepath.Join(f.root, profile, "files")}
 	return f.openDevice(t, d, tier)
 }
@@ -279,7 +284,11 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *chatDevice {
 	ctx, h := t.Context(), d.helper
 	var err error
-	d.client, err = core.NewS2Client(f.origin, h, 22*time.Second)
+	var rpc core.BusinessRPC = h
+	if d.probes != nil && d.probes.recovery != nil {
+		rpc = &recoveryRPC{Helper: h, check: d.probes.recovery}
+	}
+	d.client, err = core.NewS2Client(f.origin, rpc, 22*time.Second)
 	require(t, "start control client", err)
 	var stopFeed func()
 	d.stop = sync.OnceFunc(func() {
@@ -306,7 +315,11 @@ func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *
 	reg, err := d.client.EnsureRegistered(ctx)
 	require(t, "register device", err)
 	require(t, "bind device", d.client.EnsureFileEncryptionKeyBound(ctx))
-	feed := core.NewS4RevocationFeed(d.client, reg.GetDevice().DeviceRef)
+	var feed core.S4RevocationFeed = core.NewS4RevocationFeed(d.client, reg.GetDevice().DeviceRef)
+	if d.probes != nil {
+		d.probes.S4RevocationFeed = feed
+		feed = d.probes
+	}
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed, Store: core.NewHelperS4RevocationStore(h)})
 	require(t, "restore chat feed", s.Restore(ctx, nil))
 	publish := func(ctx context.Context, seed *core.S4Blocks) error {
@@ -338,8 +351,19 @@ func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *
 		require(t, "install chat snapshot", s.RegisterContentSnapshot(ctx, snapshot))
 		return nil
 	}
-	d.files, err = d.chat.OpenS4Chat(ctx, d.session, core.S4ChatConfig{CacheDir: d.cache, PermitKey: f.key.Public().(ed25519.PublicKey),
-		Sync: s, Tier: tier, Publish: publish})
+	cfg := core.S4ChatConfig{CacheDir: d.cache, PermitKey: f.key.Public().(ed25519.PublicKey), Sync: s, Tier: tier, Publish: publish}
+	if p := d.probes; p != nil {
+		p.pool = &core.S4SeedPool{Endpoints: &v1.S4SeederEndpoints{}}
+		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: f.origin, SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: p.pool})
+		addr, pin, stop := startDirect(t, gate)
+		d.stopGates = append(d.stopGates, stop)
+		p.pool.Endpoints.DirectAddress = addr
+		p.pool.Endpoints.DirectSpkiSha256 = pin
+		cfg.Seeds = p.pool
+		cfg.PowerStateProvider = func() (bool, error) { return p.battery.Load(), nil }
+		cfg.NetworkMeteredProvider = p.network
+	}
+	d.files, err = d.chat.OpenS4Chat(ctx, d.session, cfg)
 	require(t, "open files", err)
 	stopFeed = runFeed(t, s)
 	return d

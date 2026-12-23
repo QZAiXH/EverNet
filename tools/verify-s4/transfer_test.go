@@ -17,6 +17,7 @@ import (
 )
 
 type fixture struct {
+	unregister     *unregisterProbe
 	binding        *bindingFixture
 	cacheResponses *sync.Map
 	offline        func(bool)

@@ -136,15 +136,23 @@ func (d *chatDevice) activePrivate(t *testing.T, owner *chatDevice, g core.S4Fil
 	if len(page.Seeders) != 1 || page.Seeders[0].SeederDeviceRef != owner.deviceRef(t) {
 		t.Fatal("expected publisher seeder")
 	}
-	remote := page.Seeders[0]
+	file := privateFileCase(t, page, id, seed)
+	return file.active(t, d.privateSource(t, page.Seeders[0], token, id, g), false), file
+}
+
+func privateFileCase(t *testing.T, page *v1.DiscoverFileSeedersResponse, id string, seed *core.S4Blocks) *fileCase {
 	root, err := base64.RawURLEncoding.DecodeString(page.Content.PiecesRoot)
 	require(t, "decode root", err)
 	if len(root) != 32 {
 		t.Fatal("invalid pieces root length")
 	}
+	return &fileCase{seed: seed, S4CanonicalObject: core.S4CanonicalObject{ContentID: id, PiecesRoot: [32]byte(root)}}
+}
+
+func (d *chatDevice) privateSource(t *testing.T, remote *v1.S4Seeder, token, id string, g core.S4FileGrant) core.S4Source {
 	raw, err := decodeContentID(id)
 	require(t, "decode content id", err)
-	src := core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {
+	return core.S4Source{Dial: func(ctx context.Context, sharing bool) (*core.S4Peer, error) {
 		sign := func(nonce [32]byte) ([]byte, error) {
 			proof := map[string]string{
 				"purpose": "file_pop", "seeder_device_ref": remote.SeederDeviceRef, "content_id": id,
@@ -161,6 +169,4 @@ func (d *chatDevice) activePrivate(t *testing.T, owner *chatDevice, g core.S4Fil
 		ep := remote.Endpoints
 		return core.DialS4FileGateDirect(ctx, ep.DirectAddress, ep.DirectSpkiSha256, token, sign, raw, sharing)
 	}}
-	file := fileCase{seed: seed, S4CanonicalObject: core.S4CanonicalObject{ContentID: id, PiecesRoot: [32]byte(root)}}
-	return file.active(t, src, false), &file
 }

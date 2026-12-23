@@ -115,7 +115,9 @@ func (f *fixture) chatSources(t *testing.T) {
 	ctx := t.Context()
 	owner, guest := f.chatDevice(t), f.chatDevice(t)
 	room, _ := f.chatRoom(t, "temporary", owner, guest)
-	file := owner.sendFile(t, room, guest)
+	data := f.markedWave(40000)
+	event := owner.send(t, room, "file", ".wav", data)
+	file := chatFile{data, guest.card(t, room, event), guest.attachment(t, room, event)}
 	a := file.meta
 	ciphertext, err := os.ReadFile(filepath.Join(owner.cache, a.Content+".age"))
 	require(t, "read published ciphertext", err)
@@ -144,12 +146,22 @@ func (f *fixture) chatSources(t *testing.T) {
 			t.Fatal("cache ciphertext differs")
 		}
 	}
+	guest.download(t, file.card.S4SourceRef, file.data)
+	guest.download(t, other.S4SourceRef, file.data)
+	preview, err := guest.files.OpenPreview(ctx, other.S4SourceRef)
+	require(t, "pin second source", err)
+	defer preview.Close()
 	deniedChat(t, guest.client.RevokeChatAttachmentSource(ctx, a.Source), 403, "REASON_FORBIDDEN")
 	old := guest.permit(t, a)
 	require(t, "withdraw attachment", owner.files.RevokeChatAttachment(ctx, file.card.S4SourceRef, room, file.card.EventID))
 	_, err = guest.client.IssueChatAttachmentPermit(ctx, a.Source, a.Secret)
 	deniedChat(t, err, 410, "REASON_SOURCE_REVOKED")
 	deniedChat(t, guest.client.GetOfflineCache(ctx, a.Content, old, a.Size, io.Discard), 403, "")
+	guest.clearCache(t, 0, 1)
+	guest.checkDisk(t, a.Content, true)
+	require(t, "release shared ciphertext", preview.Close())
+	guest.clearCache(t, 1, 0)
+	guest.checkDisk(t, a.Content, false)
 	owner.stop()
 	f.cacheResponses.Delete("GET" + a.Content)
 	guest.download(t, other.S4SourceRef, file.data)

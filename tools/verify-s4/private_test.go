@@ -91,6 +91,10 @@ func publishPrivate(t *testing.T, d *chatDevice, target core.S4PrivateFileTarget
 }
 
 func approvePrivate(t *testing.T, owner, a *chatDevice, card core.S4PrivateFileCard, deadline int64) core.S4FileGrant {
+	return approveVisitor(t, owner, a, card, deadline, 1)
+}
+
+func approveVisitor(t *testing.T, owner, a *chatDevice, card core.S4PrivateFileCard, deadline int64, expectedGrants int) core.S4FileGrant {
 	ctx := t.Context()
 	var page core.S3Page[core.S4PrivateFileCard]
 	var err error
@@ -107,7 +111,7 @@ func approvePrivate(t *testing.T, owner, a *chatDevice, card core.S4PrivateFileC
 	require(t, "request", err)
 	pending, err := owner.files.ListFileGrants(ctx, card.ResourceRef, core.S3PageRequest{})
 	require(t, "pending", err)
-	if g.Status != "pending" || g.VisitorDeviceRef != a.deviceRef(t) || len(pending.Items) != 1 || pending.Items[0] != g {
+	if g.Status != "pending" || g.VisitorDeviceRef != a.deviceRef(t) || len(pending.Items) != expectedGrants || !slices.Contains(pending.Items, g) {
 		t.Fatal("publisher did not receive the pending device grant")
 	}
 	owner.fixture.invalidBinding(t, a, true, func() error {

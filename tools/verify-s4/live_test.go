@@ -154,8 +154,9 @@ func TestS4Live(t *testing.T) {
 		stack.env = append(stack.env, key+"="+port)
 	}
 	var binding bindingFixture
-	offline := startProxy(t, listener, control, &cache, &binding)
-	f := &fixture{binding: &binding, matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
+	var unregister unregisterProbe
+	offline := startProxy(t, listener, control, &cache, &binding, &unregister)
+	f := &fixture{unregister: &unregister, binding: &binding, matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
 	f.samples = append(vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password))
 	t.Run("direct_and_overlay_transfer", f.transfer)
 	t.Run("partial_seeding_swarm", f.swarm)
@@ -172,6 +173,8 @@ func TestS4Live(t *testing.T) {
 		t.Run("chat_"+exit, func(t *testing.T) { f.chatDeparture(t, exit) })
 	}
 	t.Run("private_files", f.privateFiles)
+	t.Run("neutral_seeding", f.neutralSeeding)
+	t.Run("transfer_policy_and_cache", f.transferPolicyAndCache)
 	t.Run("zero_plaintext_disk_audit", f.audit)
 	t.Run("chat_entry", func(t *testing.T) { f.chatEntry(t, stack) })
 	baseEnv := stack.env
@@ -237,7 +240,7 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 	return ""
 }
 
-func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, binding *bindingFixture) func(bool) {
+func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, binding *bindingFixture, unregister *unregisterProbe) func(bool) {
 	cert, err := serverCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -281,6 +284,10 @@ func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, 
 		down := offline
 		mu.Unlock()
 		if down {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodDelete && unregister.intercept(r.URL.Path) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

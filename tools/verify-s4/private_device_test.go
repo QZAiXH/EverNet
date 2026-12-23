@@ -130,10 +130,14 @@ func verifySibling(t *testing.T, first, second *chatDevice) {
 }
 
 func (d *chatDevice) restartPrivate(t *testing.T) *chatDevice {
+	return d.restartWithProbes(t, nil)
+}
+
+func (d *chatDevice) restartWithProbes(t *testing.T, probes *poolProbes) *chatDevice {
 	d.stop()
 	profile := filepath.Base(filepath.Dir(d.cache))
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+profile)
-	next := &chatDevice{fixture: d.fixture, helper: startHelper(t, profile), cache: d.cache}
+	next := &chatDevice{fixture: d.fixture, probes: probes, helper: startHelper(t, profile), cache: d.cache}
 	require(t, "restore private session", next.helper.Call(t.Context(), "auth.restore_session", nil, &next.identity))
 	if next.MXID != d.MXID || next.Device != d.Device {
 		t.Fatal("restored a different device")
