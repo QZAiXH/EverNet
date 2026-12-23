@@ -375,15 +375,25 @@ func (d *chatDevice) accept(t *testing.T, room, anchor string) string {
 	return chatValue(t, "accept", d.chat.AcceptRoomInvite(ctx, d.session, room, anchor)).JoinEventID
 }
 
+// Card and metadata reads each revalidate room admission. An earlier
+// successful read does not guarantee that the next lookup is ready.
+func timelineReady(t *testing.T, err error) bool {
+	t.Helper()
+	var admission *core.HelperRPCError
+	if errors.As(err, &admission) && admission.Code == -32016 {
+		return false
+	}
+	require(t, "read attachment timeline", err)
+	return true
+}
+
 func (d *chatDevice) card(t *testing.T, room, event string) core.S4AttachmentCard {
 	var found core.S4AttachmentCard
 	awaitChat(t, "recipient attachment", func() bool {
 		page, err := d.files.ListAttachmentCards(t.Context(), room, core.S3PageRequest{})
-		var admission *core.HelperRPCError
-		if errors.As(err, &admission) && admission.Code == -32016 {
+		if !timelineReady(t, err) {
 			return false
 		}
-		require(t, "list cards", err)
 		for _, card := range page.Items {
 			if card.EventID == event && card.Access == "available" {
 				found = card

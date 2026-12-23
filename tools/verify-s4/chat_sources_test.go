@@ -34,7 +34,9 @@ func (d *chatDevice) attachment(t *testing.T, room, event string) attachment {
 		}
 	}
 	params := map[string]any{"session_generation": d.Generation, "room_id": room, "include_attachments": true}
-	require(t, "read attachment", d.helper.Call(t.Context(), "room.timeline", params, &page))
+	awaitChat(t, "attachment metadata admission", func() bool {
+		return timelineReady(t, d.helper.Call(t.Context(), "room.timeline", params, &page))
+	})
 	for _, item := range page.Items {
 		if item.Event != event {
 			continue
