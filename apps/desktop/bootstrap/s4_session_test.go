@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,13 +32,14 @@ import (
 // Exercise the desktop session and real S4Chat with local substitutes for
 // the external control plane, Matrix helper and user dialog choices.
 type feedFixture struct {
-	binding   *v1.S4FileEncryptionKeyBinding
-	permitPub string
-	handle    func(http.ResponseWriter, *http.Request) bool
-	helper    func(string, map[string]any, map[string]any) error
-	fail      chan struct{}
-	failed    atomic.Bool
-	withdrawn atomic.Bool
+	binding       *v1.S4FileEncryptionKeyBinding
+	permitPub     string
+	handle        func(http.ResponseWriter, *http.Request) bool
+	helper        func(string, map[string]any, map[string]any) error
+	fail          chan struct{}
+	failed        atomic.Bool
+	withdrawn     atomic.Bool
+	registrations atomic.Int32
 }
 
 func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string, []byte) {
@@ -126,7 +129,11 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			feed.withdrawn.Store(true)
 			fmt.Fprint(w, "{}")
 		case "/v1/s4/seederChallenges":
-			fmt.Fprintf(w, `{"challengeId":"id","nonce":"%s","blockIndex":"0"}`, pub)
+			var challenge struct{ ContentID string }
+			if err := json.NewDecoder(r.Body).Decode(&challenge); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprintf(w, `{"challengeId":"id","contentId":"%s","nonce":"%s","blockIndex":"0"}`, challenge.ContentID, pub)
 		case "/v1/s4/seeders":
 			var req struct {
 				Content   string `json:"contentId"`
@@ -138,6 +145,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
 			}
+			feed.registrations.Add(1)
 			published.Store(req.Endpoints.DirectAddress != "" && req.Proof.Block != "")
 			fmt.Fprintf(w, `{"seeder":{"seederId":"seed","leaseExp":"%d"},"snapshot":{"contentId":"%s","snapshotCursor":"0","headCursor":"0"}}`, time.Now().Unix()+300, req.Content)
 		default:
@@ -173,6 +181,9 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 	dest := filepath.Join(dir, "saved")
 	b.s4Save = func() (string, error) { return dest, nil }
 	keys := map[string]any{}
+	policy := map[string]any{"cache_quota_bytes": 2 << 30}
+	cache := map[string]map[string]any{}
+	transfers := map[string]map[string]any{}
 	items := []any{}
 	var mu sync.Mutex
 	var revision int
@@ -209,8 +220,26 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "file.get_revocation_state":
 			return json.Unmarshal([]byte("null"), out)
 		case "file.get_policy":
-			reply["cache_quota_bytes"] = 2 << 30
-		case "file.list_transfers", "file.list_cache", "rooms.list":
+			reply = policy
+		case "file.put_policy":
+			policy = p
+		case "file.list_transfers", "file.list_cache":
+			rows := cache
+			if method == "file.list_transfers" {
+				rows = transfers
+			}
+			page := []map[string]any{}
+			for _, row := range rows {
+				page = append(page, row)
+			}
+			if method == "file.list_cache" {
+				slices.SortFunc(page, func(a, b map[string]any) int {
+					return cmp.Or(cmp.Compare(a["accessed_at"].(float64), b["accessed_at"].(float64)),
+						strings.Compare(a["content_id"].(string), b["content_id"].(string)))
+				})
+			}
+			reply["items"] = page
+		case "rooms.list":
 			reply["items"] = []any{}
 		case "file.put_key":
 			keys[p["source_id"].(string)] = p
@@ -218,7 +247,14 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			reply, _ = keys[p["source_id"].(string)].(map[string]any)
 		case "file.revoke_key":
 			keys[p["source_id"].(string)] = map[string]any{"revoked": true, "content_id": p["content_id"]}
-		case "file.put_cache", "file.put_transfer":
+		case "file.put_cache":
+			cache[p["content_id"].(string)] = p
+		case "file.delete_cache":
+			delete(cache, p["content_id"].(string))
+		case "file.put_transfer":
+			transfers[p["transfer_id"].(string)] = p
+		case "file.delete_transfer":
+			delete(transfers, p["transfer_id"].(string))
 		case "file.put_revocation_state":
 			if p["stream"] == "global" && p["cursor"] == "1" {
 				feed.failed.Store(true)
@@ -291,6 +327,49 @@ func TestS4SessionTransfer(t *testing.T) {
 	if !snapshot.OK || !bytes.Contains(wire, []byte(`"tasks":[]`)) || !bytes.Contains(wire, []byte(`"cache_quota_bytes":2147483648`)) {
 		t.Fatal(string(wire))
 	}
+	scope := []byte(`{"session_generation":1}`)
+	for _, field := range []string{"path", "content_id", "mxid", "device_id"} {
+		raw := fmt.Appendf(nil, `{"session_generation":1,"%s":"other"}`, field)
+		if reply := b.ClearS4TransferCache(raw); reply.Reason != "REASON_INVALID_REQUEST" || reply.Value != nil {
+			t.Errorf("accepted cache selector %s: %+v", field, reply)
+		}
+	}
+	for _, raw := range []string{
+		`{"SESSION_GENERATION":1}`,
+		`{"session_generation":2,"session_generation":1}`,
+	} {
+		if reply := b.ClearS4TransferCache([]byte(raw)); reply.Reason != "REASON_INVALID_REQUEST" || reply.Value != nil {
+			t.Errorf("accepted ambiguous cache scope %s", raw)
+		}
+	}
+	for _, call := range []func(json.RawMessage) S2Result[any]{
+		b.ClearS4TransferCache, b.SetS4TransferPolicy, b.GetS4TransferSnapshot, b.SetFileTaskAction,
+	} {
+		if reply := call([]byte(`{"session_generation":2}`)); reply.Reason != "stale_session" || reply.Value != nil {
+			t.Errorf("stale transfer request: %+v", reply)
+		}
+	}
+	b.mu.Lock()
+	device := b.account.DeviceID
+	b.account.DeviceID = "other"
+	b.mu.Unlock()
+	if reply := b.ClearS4TransferCache(scope); reply.Reason != "stale_session" || reply.Value != nil {
+		t.Errorf("clear on another device: %+v", reply)
+	}
+	b.mu.Lock()
+	b.account.DeviceID = device
+	b.mu.Unlock()
+	if reply := b.SetS4TransferPolicy([]byte(`{"session_generation":1,"policy":{}}`)); reply.Reason != "REASON_INVALID_REQUEST" {
+		t.Errorf("incomplete policy: %+v", reply)
+	}
+	unlimited := []byte(`{"session_generation":1,"policy":{"contribute":false,"rate_limit_bytes_per_second":null,"cache_quota_bytes":1073741824,"allow_on_battery":false,"allow_metered_network":true}}`)
+	if reply := b.SetS4TransferPolicy(unlimited); !reply.OK {
+		t.Fatal("shared policy without desktop extension", reply.Reason)
+	}
+	current := b.GetS4TransferSnapshot(scope)
+	if !current.OK || (*current.Value).(core.S4TransferSnapshot).Policy != (core.S4TransferPolicy{CacheQuotaBytes: 1 << 30, AllowMeteredNetwork: true}) {
+		t.Fatal("unlimited policy snapshot", current)
+	}
 	choose := b.ChooseS4File([]byte(`{"session_generation":1,"media_kind":"image"}`))
 	if !choose.OK {
 		t.Fatal(choose.Reason)
@@ -327,6 +406,9 @@ func TestS4SessionTransfer(t *testing.T) {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
+	}
+	if reply := b.ClearS4TransferCache(scope); !reply.OK || *reply.Value != (core.S4CacheResult{Skipped: 1}) {
+		t.Fatal("sender cache", reply)
 	}
 	url := open()
 	for _, start := range []int{0, 5} {
@@ -366,6 +448,13 @@ func TestS4SessionTransfer(t *testing.T) {
 	url = open()
 	if read(url, "bytes=0-2").Code != 206 {
 		t.Fatal("recovered service did not open the image")
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for feed.registrations.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if feed.registrations.Load() < 2 {
+		t.Fatal("recovered service did not re-register the sender's seed")
 	}
 	event := (*result.Value).(core.S3Operation).EventID
 	revoke := fmt.Appendf(nil, `{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1","room_id":"!room:test","event_id":"%s"}`, event)

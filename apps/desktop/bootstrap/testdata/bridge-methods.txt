@@ -11,6 +11,7 @@ ChooseS4File
 ClaimOneTimeRecoveryKey
 ClearCustomHomeserver
 ClearRoomHistory
+ClearS4TransferCache
 CloseFilePreview
 ClosePrivateFile
 CloseService
@@ -90,6 +91,7 @@ SendChatOperation
 SetCustomHomeserver
 SetFileTaskAction
 SetRelay
+SetS4TransferPolicy
 SetupRecoveryKey
 SignIn
 SignInForHomeserver

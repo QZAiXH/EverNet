@@ -39,7 +39,7 @@ func TestS4PrivateWebView(t *testing.T) {
 	sibling, other, _ := fileTestSession(t, plane.device(t, "B", visitor))
 	a, dest, _ := fileTestSession(t, plane.device(t, "A", visitor))
 
-	runFileView(t, a, script, photo, storage, &Publisher{owner}, &Sibling{sibling})
+	runFileView(t, a, script, photo, storage, &Publisher{owner}, &Sibling{sibling}, &SessionFixture{a})
 	if data, err := os.ReadFile(dest); err != nil || !bytes.Equal(data, photo) {
 		t.Error("device A export", err)
 	}
@@ -51,6 +51,25 @@ func TestS4PrivateWebView(t *testing.T) {
 // Test-only names let the same WebView drive three independent desktop sessions.
 type Publisher struct{ *BootstrapBridge }
 type Sibling struct{ *BootstrapBridge }
+
+// Restart the host sessions with the same profile and simulated helper storage.
+type SessionFixture struct{ bridge *BootstrapBridge }
+
+func (f *SessionFixture) Restart() uint64 {
+	b := f.bridge
+	b.stopS2()
+	b.mu.Lock()
+	b.startS3Locked()
+	b.mu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if generation := b.GetSnapshot().SessionGeneration; generation != 0 {
+			return generation
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return 0
+}
 
 type privatePlane struct {
 	mu       sync.Mutex
@@ -182,6 +201,10 @@ func (p *privatePlane) serve(t *testing.T, ref string, w http.ResponseWriter, r 
 		p.manifest = req.Manifest
 		reply = &v1.PublishPrivateFileResponse{Manifest: p.manifest}
 	case "seeders":
+		if ref != "publisher" {
+			// The visitor can contribute too. Discovery here targets the publisher.
+			return false
+		}
 		var req v1.RegisterSeederRequest
 		if err := read(&req); err != nil {
 			return reject(err)

@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -85,15 +86,15 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + config.origin + "\x00" + identity.MXID + "\x00" + identity.DeviceID))
 	cfg := core.S4ChatConfig{CacheDir: filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id)), PermitKey: key, Sync: syncer}
 	lifetime, stop := context.WithCancel(ctx)
-	gate := fileGate{stop: stop, ctx: lifetime, client: session.client, syncer: syncer}
+	gate := fileGate{stop: stop, ctx: lifetime}
 	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
-		gate.shutdown(ctx)
+		gate.shutdown()
 		_ = syncer.Close()
 		return nil, err
 	}
 	chat, err := b.s3Core.OpenS4Chat(lifetime, generation, cfg)
 	if err != nil {
-		gate.shutdown(ctx)
+		gate.shutdown()
 		_ = syncer.Close()
 		return nil, err
 	}
@@ -102,7 +103,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	defer b.mu.Unlock()
 	if ctx.Err() != nil || b.activeS3Locked() != generation {
 		chat.Close()
-		gate.shutdown(ctx)
+		gate.shutdown()
 		_ = syncer.Close()
 		return nil, context.Canceled
 	}
@@ -113,7 +114,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 		stop()
 		chat.Close()
 		_ = syncer.Close()
-		gate.shutdown(ctx)
+		gate.shutdown()
 	})
 	return service, nil
 }
@@ -142,10 +143,59 @@ func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(con
 }
 
 func (b *BootstrapBridge) GetS4TransferSnapshot(raw json.RawMessage) S2Result[any] {
-	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in s3Scope) (any, error) {
-		return struct {
-			core.S4TransferSnapshot
-			Policy map[string]any `json:"policy"`
-		}{chat.GetS4TransferSnapshot(), map[string]any{"contribute": false, "rate_limit_bytes_per_second": nil, "cache_quota_bytes": 2 << 30, "allow_on_battery": false, "allow_metered_network": false}}, nil
+	return chatCall(b, raw, func(_ context.Context, _ *desktopFiles, chat *core.S4Chat, _ s3Scope) (any, error) {
+		return chat.GetS4TransferSnapshot(), nil
+	})
+}
+
+type transferPolicyInput struct {
+	s3Scope
+	Policy struct {
+		Contribute *bool           `json:"contribute"`
+		Rate       json.RawMessage `json:"rate_limit_bytes_per_second"`
+		Quota      *int64          `json:"cache_quota_bytes"`
+		Battery    *bool           `json:"allow_on_battery"`
+		Metered    *bool           `json:"allow_metered_network"`
+		Manual     bool            `json:"manual_metered_network"`
+	} `json:"policy"`
+}
+
+func (b *BootstrapBridge) SetS4TransferPolicy(raw json.RawMessage) S2Result[any] {
+	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in transferPolicyInput) (any, error) {
+		p := in.Policy
+		// Missing quota must never become a request to evict the entire cache.
+		var rate *int64
+		if p.Contribute == nil || p.Quota == nil || *p.Quota < 0 || p.Battery == nil || p.Metered == nil ||
+			json.Unmarshal(p.Rate, &rate) != nil || rate != nil && *rate <= 0 {
+			return nil, invalidFileInput
+		}
+		return nil, chat.SetS4TransferPolicy(ctx, core.S4TransferPolicy{
+			Contribute: *p.Contribute, RateLimitBytesPerSecond: rate, CacheQuotaBytes: *p.Quota,
+			AllowOnBattery: *p.Battery, AllowMeteredNetwork: *p.Metered, ManualMeteredNetwork: p.Manual,
+		})
+	})
+}
+
+// A destructive request must name exactly one generation. The default
+// struct decoder folds case and lets a duplicate field override a stale one.
+type clearCacheInput struct{ s3Scope }
+
+func (in *clearCacheInput) UnmarshalJSON(raw []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return invalidFileInput
+	}
+	if key, err := decoder.Token(); err != nil || key != "session_generation" {
+		return invalidFileInput
+	}
+	if err := decoder.Decode(&in.Generation); err != nil || decoder.More() {
+		return invalidFileInput
+	}
+	return nil
+}
+
+func (b *BootstrapBridge) ClearS4TransferCache(raw json.RawMessage) S2Result[any] {
+	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, _ clearCacheInput) (any, error) {
+		return chat.ClearTransferCache(ctx)
 	})
 }

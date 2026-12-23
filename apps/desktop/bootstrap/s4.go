@@ -46,7 +46,9 @@ func fileCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(con
 	result := desktopS3Call(b, raw, func(ctx context.Context, generation uint64, in I) core.S3Result[any] {
 		b.mu.Lock()
 		session := b.s3
-		if session == nil || session.generation != generation || ctx.Err() != nil {
+		if session == nil || session.generation != generation || ctx.Err() != nil ||
+			b.s2 == nil || b.account == nil || b.account.VerificationState != "verified" ||
+			b.account.DeviceID == "" || b.account.DeviceID != b.s2.matrixID {
 			b.mu.Unlock()
 			return core.S3Result[any]{Reason: "stale_session"}
 		}
