@@ -63,7 +63,15 @@ type pacedBody struct {
 }
 
 func (b pacedBody) Read(buf []byte) (int, error) {
-	n, err := b.ReadCloser.Read(buf[:min(len(buf), s4MerkleBlockSize)])
+	// Keep a read affordable within a permit even at one byte per second.
+	b.rate.mu.Lock()
+	rate := b.rate.rate
+	b.rate.mu.Unlock()
+	limit := min(len(buf), s4MerkleBlockSize)
+	if rate > 0 {
+		limit = int(min(int64(limit), rate))
+	}
+	n, err := b.ReadCloser.Read(buf[:limit])
 	if n > 0 {
 		if stop := b.rate.wait(b.ctx, n); stop != nil {
 			return 0, stop

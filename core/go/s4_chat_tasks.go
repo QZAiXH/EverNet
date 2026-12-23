@@ -319,7 +319,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.notifyLocked()
-	c.refreshPolicyLocked(ctx)
+	reportTransferError(c.refreshPolicyLocked(ctx))
 	for _, t := range c.tasks {
 		if t.row.Status == "active" || t.row.Status == "queued" {
 			if c.revoked[t.row.S4SourceRef] {
@@ -374,7 +374,7 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 	if old := c.tasks[id]; old != nil {
 		switch old.row.Status {
 		case "completed":
-			if info, err := os.Stat(c.path(a.Content + ".age")); err == nil && info.Mode().IsRegular() && info.Size() == a.CipherSize && !old.missing && old.row.Content == a.Content {
+			if info, err := os.Stat(c.path(a.Content + ".age")); err == nil && info.Mode().IsRegular() && info.Size() == a.CipherSize && !old.missing && !c.pool.uncertain[a.Content] && old.row.Content == a.Content {
 				return id, nil
 			} else if err != nil && !os.IsNotExist(err) {
 				return "", err
@@ -508,7 +508,7 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		}
 		t.row = next
 		c.notifyLocked()
-		c.refreshPolicyLocked(ctx)
+		reportTransferError(c.refreshPolicyLocked(ctx))
 	}(t.row, t.done)
 }
 

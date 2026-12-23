@@ -65,10 +65,8 @@ func TestS4PrivateVerifiedListing(t *testing.T) {
 				}
 			}, func(ctx context.Context, method string, input, out any) error {
 				switch method {
-				case "file.get_policy":
-					return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-				case "file.list_cache", "file.list_transfers":
-					return s3TestReply(out, S4FileState{})
+				case "file.get_policy", "file.list_cache", "file.list_transfers":
+					return emptyTransferReply(method, out)
 				case "file.verify_peer_device_binding":
 					return s3TestReply(out, S4FileState{"verified": tc.name != "forged proof", "master_key_fingerprint": fingerprint})
 				}
@@ -228,10 +226,8 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch method {
-		case "file.get_policy":
-			return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-		case "file.list_cache":
-			return s3TestReply(out, S4FileState{"items": []any{}})
+		case "file.get_policy", "file.list_cache":
+			return emptyTransferReply(method, out)
 		case "file.list_transfers":
 			if savedTask != nil {
 				return s3TestReply(out, S4FileState{"items": []any{savedTask}})
@@ -527,10 +523,8 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 				}
 				return s3TestReply(out, S4FileState{"business_signature": s2Base64(ed25519.Sign(rpc.key, v1.S4FileManifestSigningText(&m)))})
 			}
-		case "file.get_policy":
-			return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-		case "file.list_cache", "file.list_transfers":
-			return s3TestReply(out, S4FileState{})
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, out)
 		case "file.sign_encryption_key_binding":
 			return testFileBinding(t, identity, input, out)
 		case "file.verify_peer_device_binding":

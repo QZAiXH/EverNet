@@ -11,6 +11,17 @@ import (
 	"testing"
 )
 
+func emptyTransferReply(method string, out any) error {
+	switch method {
+	case "file.get_policy":
+		return s3TestReply(out, S4FileState{"cache_quota_bytes": 2 << 30})
+	case "file.list_cache", "file.list_transfers":
+		return s3TestReply(out, S4FileState{"items": []any{}})
+	default:
+		return &HelperRPCError{Code: -32001}
+	}
+}
+
 // Reopen a device with encrypted source metadata, independently paged task
 // rows, and two different sources referencing the same sent ciphertext.
 func TestS4CacheRecovery(t *testing.T) {
@@ -118,8 +129,10 @@ func TestS4CacheRecovery(t *testing.T) {
 	}
 	policy := snap.Policy
 	policy.CacheQuotaBytes = entries[0].Size * 4
-	if err := chat.SetS4TransferPolicy(ctx, policy); err != nil {
-		t.Fatal(err)
+	retried.Store(false)
+	failDelete.Store(true)
+	if err := chat.SetS4TransferPolicy(ctx, policy); err == nil {
+		t.Fatal("lost LRU index failure")
 	}
 	check := func(i int, exists bool) {
 		t.Helper()
@@ -129,6 +142,19 @@ func TestS4CacheRecovery(t *testing.T) {
 		}
 	}
 	check(1, false)
+	if err := preview.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The old file is gone. Retrying its index must leave the now idle
+	// preview in place because the remaining four files fit exactly.
+	if err := chat.SetS4TransferPolicy(ctx, policy); err != nil || !retried.Load() {
+		t.Fatal("index retry", err)
+	}
+	check(0, true)
+	preview, err = chat.OpenPreview(ctx, chatRef("recent"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var group sync.WaitGroup
 	for range 5 {
 		group.Go(func() {

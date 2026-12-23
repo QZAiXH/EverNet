@@ -30,10 +30,8 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		switch method {
 		case "room.timeline":
 			return s3SessionTestReply(out, 1, map[string]any{"items": items})
-		case "file.get_policy":
-			return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-		case "file.list_cache", "file.list_transfers":
-			return s3TestReply(out, map[string]any{"items": []any{}})
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, out)
 		case "file.put_key":
 			row := input.(S4FileState)
 			keys[row["source_id"].(string)] = row
@@ -141,10 +139,8 @@ func testChatMP3(t *testing.T, async bool) {
 		}
 	}, func(ctx context.Context, method string, input, out any) error {
 		switch method {
-		case "file.get_policy":
-			return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-		case "file.list_cache", "file.list_transfers":
-			return s3TestReply(out, map[string]any{"items": []any{}})
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, out)
 		case "file.put_key":
 			key = input
 		case "file.get_key":

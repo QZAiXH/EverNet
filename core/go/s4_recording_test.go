@@ -9,13 +9,7 @@ import (
 
 func TestS4RecordingLimits(t *testing.T) {
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
-		if method == "file.get_policy" {
-			return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-		}
-		if method == "file.list_transfers" || method == "file.list_cache" {
-			return s3TestReply(out, map[string]any{"items": []any{}})
-		}
-		return &HelperRPCError{Code: -32001}
+		return emptyTransferReply(method, out)
 	})
 	core := new(S3Core)
 	gen := startS3TestSession(t, core, client, identity)

@@ -79,10 +79,8 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 				}
 			}, func(ctx context.Context, method string, input, out any) error {
 				switch method {
-				case "file.get_policy":
-					return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-				case "file.list_cache", "file.list_transfers":
-					return s3TestReply(out, map[string]any{"items": []any{}})
+				case "file.get_policy", "file.list_cache", "file.list_transfers":
+					return emptyTransferReply(method, out)
 				case "file.put_key":
 					key = input
 				case "file.get_key":
@@ -183,10 +181,8 @@ func TestS4SendPreviewSaveAndRevoke(t *testing.T) {
 			return err
 		}
 		switch method {
-		case "file.get_policy":
-			return s3TestReply(result, map[string]any{"cache_quota_bytes": 2 << 30})
-		case "file.list_cache", "file.list_transfers":
-			return s3TestReply(result, map[string]any{"items": []any{}})
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, result)
 		case "file.put_key":
 			key = p
 		case "file.get_key":
@@ -345,10 +341,8 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 			data, key, obj := encryptedChatObject(t, plain)
 			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
 				switch method {
-				case "file.get_policy":
-					return s3TestReply(out, map[string]any{"cache_quota_bytes": 2 << 30})
-				case "file.list_cache", "file.list_transfers":
-					return s3TestReply(out, map[string]any{"items": []any{}})
+				case "file.get_policy", "file.list_cache", "file.list_transfers":
+					return emptyTransferReply(method, out)
 				case "file.get_key":
 					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID})
 				}

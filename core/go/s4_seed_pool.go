@@ -22,10 +22,11 @@ type seedLease struct {
 	upload  *transferRate
 	seeding S4Seeding
 	blocks  *S4Blocks
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 	ready   chan struct{}
 	done    chan struct{}
 	err     error
+	stopErr error
 	partial bool
 }
 
@@ -55,7 +56,7 @@ func (c *S4Chat) startSeedLocked(id string, blocks *S4Blocks, partial bool) *see
 	if existing := c.leases[id]; existing != nil {
 		return existing
 	}
-	ctx, cancel := context.WithCancel(c.ctx)
+	ctx, cancel := context.WithCancelCause(c.ctx)
 	pool := c.cfg.Seeds
 	lease := &seedLease{
 		ctx: ctx, upload: &c.upload,
@@ -63,14 +64,25 @@ func (c *S4Chat) startSeedLocked(id string, blocks *S4Blocks, partial bool) *see
 		blocks:  blocks, partial: partial, cancel: cancel,
 		ready: make(chan struct{}), done: make(chan struct{}),
 	}
+	// Registration upserts the same device/content pair. If it fails
+	// before returning an ID, the old registration still needs cleanup.
+	pending := c.pendingStops[id]
+	delete(c.pendingStops, id)
 	c.leases[id] = lease
 	go func() {
 		defer close(lease.done)
-		defer cancel()
+		defer cancel(nil)
 		lease.err = lease.run(ctx, pool, id, c.path(id+".age"))
+		if cause := context.Cause(ctx); cause != nil && errors.Is(lease.err, context.Canceled) {
+			lease.err = cause
+		}
+		reportTransferError(lease.err)
 		pool.active.Delete(id)
-		if lease.blocks != nil && lease.seeding.SeederID != "" {
-			lease.err = errors.Join(lease.err, lease.seeding.stop(lease.blocks))
+		if lease.seeding.SeederID != "" {
+			lease.stopErr = lease.seeding.stop(lease.blocks)
+			lease.err = errors.Join(lease.err, lease.stopErr)
+		} else {
+			lease.seeding.SeederID = pending
 		}
 	}()
 	return lease
@@ -112,7 +124,7 @@ func (l *seedLease) run(ctx context.Context, pool *S4SeedPool, id, path string) 
 		i := uint64(first)
 		index = &i
 	}
-	run := s4Download{lifetime: ctx, b: l.blocks, opt: S4DownloadOptions{Seeding: s}, cancel: func(error) { l.cancel() }}
+	run := s4Download{lifetime: ctx, b: l.blocks, opt: S4DownloadOptions{Seeding: s}, cancel: l.cancel}
 	if err := run.register(index); err != nil {
 		if run.stopRenewal != nil {
 			run.stopRenewal()
@@ -130,7 +142,7 @@ func (l *seedLease) run(ctx context.Context, pool *S4SeedPool, id, path string) 
 	}
 	pool.active.Store(id, l)
 	close(l.ready)
-	go s.monitor(ctx, l.blocks, func(error) { l.cancel() })
+	go s.monitor(ctx, l.blocks, l.cancel)
 	if l.partial {
 		<-ctx.Done()
 		return ctx.Err()
@@ -139,18 +151,23 @@ func (l *seedLease) run(ctx context.Context, pool *S4SeedPool, id, path string) 
 }
 
 func (c *S4Chat) stopSeedLocked(id string) error {
-	l := c.leases[id]
-	if l == nil {
-		return nil
-	}
-	l.cancel()
-	<-l.done
-	if l.seeding.SeederID != "" {
-		if err := l.seeding.stop(l.blocks); err != nil {
-			return err
+	if l := c.leases[id]; l != nil {
+		l.cancel(nil)
+		<-l.done
+		delete(c.leases, id)
+		if l.seeding.SeederID != "" {
+			c.pendingStops[id] = l.seeding.SeederID
+		}
+		if l.stopErr != nil {
+			return l.stopErr
 		}
 	}
-	delete(c.leases, id)
+	if pending := c.pendingStops[id]; pending != "" {
+		if err := c.session.client.unregisterLease(pending); err != nil {
+			return err
+		}
+		delete(c.pendingStops, id)
+	}
 	return nil
 }
 
@@ -180,29 +197,37 @@ func (c *S4Chat) reconcileSeedsLocked() error {
 	for _, id := range c.pool.owners {
 		wanted[id] = true
 	}
-	if c.policy.Contribute && c.pauseReason == "" {
-		for id, row := range c.pool.entries {
-			if row.Size > 0 && !c.pool.uncertain[id] && !c.pool.removed[id] {
-				wanted[id] = true
-			}
+	if c.sharingLocked() {
+		for id := range c.pool.entries {
+			wanted[id] = true
+		}
+	}
+	for id := range wanted {
+		if c.pool.entries[id].Size <= 0 || c.pool.uncertain[id] || c.pool.removed[id] {
+			delete(wanted, id)
 		}
 	}
 	var failure error
+	for id := range c.pendingStops {
+		if !wanted[id] && !c.publishing[id] {
+			failure = errors.Join(failure, c.stopSeedLocked(id))
+		}
+	}
 	for id, l := range c.leases {
-		if c.publishing[id] || l.partial && c.sharingLocked() {
+		if c.publishing[id] {
 			continue
 		}
 		select {
 		case <-l.done:
 		default:
-			if wanted[id] {
+			if wanted[id] || l.partial && c.sharingLocked() {
 				continue
 			}
 		}
 		failure = errors.Join(failure, c.stopSeedLocked(id))
 	}
 	for id := range wanted {
-		if c.pool.entries[id].Size > 0 && !c.pool.uncertain[id] && !c.publishing[id] {
+		if !c.publishing[id] {
 			c.startSeedLocked(id, nil, false)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +20,16 @@ import (
 )
 
 func TestS4ChatDownload(t *testing.T) {
+	runChatDownload(t, "")
+}
+
+func TestS4ChatPermitRenewal(t *testing.T) {
+	for _, scenario := range []string{"resume", "evicted"} {
+		t.Run(scenario, func(t *testing.T) { runChatDownload(t, scenario) })
+	}
+}
+
+func runChatDownload(t *testing.T, scenario string) {
 	ctx := t.Context()
 	plain := bytes.Repeat([]byte("never-cache-this"), 24000)
 	data, key, obj := encryptedChatObject(t, plain)
@@ -30,10 +41,14 @@ func TestS4ChatDownload(t *testing.T) {
 	pub := priv.Public().(ed25519.PublicKey)
 	var p2p, bound, battery, metered, failStop atomic.Bool
 	saved := make(chan struct{}, 1)
+	if scenario == "evicted" {
+		saved = make(chan struct{}, 2)
+	}
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
-	var requests, permits atomic.Int32
+	var requests, permits, stopFailures, stopped atomic.Int32
+	var partial atomic.Bool
 	var redacted, second atomic.Bool
 	var mu sync.Mutex
 	var savedKey, task, policy, cached any
@@ -42,7 +57,10 @@ func TestS4ChatDownload(t *testing.T) {
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/s4/chatAttachmentPermits":
-			permits.Add(1)
+			expiry := time.Now().Unix() + 120
+			if permits.Add(1) == 1 && scenario != "" {
+				expiry = time.Now().Unix() + 2
+			}
 			var req struct {
 				SourceID string `json:"sourceId"`
 			}
@@ -51,7 +69,7 @@ func TestS4ChatDownload(t *testing.T) {
 				return
 			}
 			id := makeTestBusinessRPC("DEV-S3", 3).identity()
-			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: time.Now().Unix() + 120, HardExp: time.Now().Unix() + 3600})
+			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: expiry, HardExp: time.Now().Unix() + 3600})
 			if err != nil {
 				t.Error(err)
 				return
@@ -59,6 +77,32 @@ func TestS4ChatDownload(t *testing.T) {
 			body := s2Base64([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519"}`)) + "." + s2Base64(claims)
 			testWriteProto(t, w, &v1.IssueChatAttachmentPermitResponse{FilePermit: body + "." + s2Base64(ed25519.Sign(priv, []byte(body)))})
 		case "/v1/s4/offlineCache/" + a.Content:
+			if scenario != "" {
+				const prefix = 16384
+				attempt := requests.Add(1)
+				if attempt == 1 && scenario == "evicted" {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", size-1, size))
+					w.Header().Set("Content-Length", fmt.Sprint(size))
+					w.WriteHeader(http.StatusPartialContent)
+					if _, err := w.Write(data[:prefix]); err != nil {
+						t.Error(err)
+					}
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				if attempt == 2 {
+					got := r.Header.Get("Range")
+					var start, end uint64
+					if n, err := fmt.Sscanf(got, "bytes=%d-%d", &start, &end); err != nil || n != 2 || start == 0 || end != size-1 || start > end || scenario == "evicted" && start != prefix {
+						t.Errorf("renewal sent %q", got)
+					}
+				}
+				if scenario == "resume" {
+					http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+					return
+				}
+			}
 			if p2p.Load() {
 				w.WriteHeader(404)
 				return
@@ -81,21 +125,28 @@ func TestS4ChatDownload(t *testing.T) {
 			bound.Store(true)
 			testWriteProto(t, w, &v1.BindFileEncryptionKeyResponse{Binding: binding})
 		case "/v1/s4/seederChallenges":
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			partial.Store(req["claimedBlockIndex"] != nil)
 			testWriteProto(t, w, &v1.CreateSeederChallengeResponse{ContentId: a.Content, Nonce: "nonce", ChallengeId: "challenge"})
 		case "/v1/s4/seeders":
 			var req struct{ Proof struct{ Block string } }
 			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Proof.Block != s2Base64(data[:16384]) {
 				t.Error("wrong possession proof")
 			}
-			testWriteProto(t, w, &v1.RegisterSeederResponse{Seeder: &v1.S4Seeder{SeederId: "lease", LeaseExp: time.Now().Unix() + 600}, Snapshot: &v1.S4ContentRevocationSnapshot{ContentId: a.Content, SnapshotCursor: "1", HeadCursor: "2"}})
+			testWriteProto(t, w, &v1.RegisterSeederResponse{Seeder: &v1.S4Seeder{SeederId: "lease", Partial: partial.Load(), LeaseExp: time.Now().Unix() + 600}, Snapshot: &v1.S4ContentRevocationSnapshot{ContentId: a.Content, SnapshotCursor: "1", HeadCursor: "2"}})
 		case "/v1/s4/seeders/lease":
 			if seeds.Has(a.Content) {
 				t.Error("unregister while serving")
 			}
 			if failStop.Load() {
+				stopFailures.Add(1)
 				w.WriteHeader(503)
 				return
 			}
+			stopped.Add(1)
 			testWriteProto(t, w, &v1.UnregisterSeederResponse{})
 		case "/v1/s4/seeders:discover":
 			if !bound.Load() {
@@ -180,14 +231,118 @@ func TestS4ChatDownload(t *testing.T) {
 	cfg := S4ChatConfig{CacheDir: t.TempDir(), PermitKey: pub, Sync: syncer, Seeds: seeds,
 		PowerStateProvider:     func() (bool, error) { return battery.Load(), nil },
 		NetworkMeteredProvider: func() (bool, error) { return metered.Load(), nil }}
+	if scenario == "resume" {
+		// Simulate a crash after the disk write but before put_cache.
+		if err := os.WriteFile(filepath.Join(cfg.CacheDir, a.Content+".age"), make([]byte, len(data)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	chat, err := core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { chat.Close() }()
+	defer func() {
+		if chat != nil {
+			chat.Close()
+		}
+	}()
 	settings := chat.GetS4TransferSnapshot().Policy
 	if settings.Contribute || settings.CacheQuotaBytes != 2<<30 || settings.RateLimitBytesPerSecond != nil {
 		t.Fatal(settings)
+	}
+	if scenario != "" {
+		if scenario == "resume" {
+			if got, err := chat.ClearTransferCache(ctx); err != nil || got.Skipped != 1 || got.Cleared != 0 {
+				t.Fatal(got, err)
+			}
+		}
+		p2p.Store(scenario == "evicted")
+		settings.Contribute = p2p.Load()
+		failStop.Store(settings.Contribute)
+		// A full response at this rate outlasts the first two-second permit.
+		rate := int64(128 << 10)
+		settings.RateLimitBytesPerSecond = &rate
+		if err := chat.SetS4TransferPolicy(ctx, settings); err != nil {
+			t.Fatal(err)
+		}
+		cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{})
+		if err != nil || len(cards.Items) != 1 {
+			t.Fatal(cards, err)
+		}
+		ref := cards.Items[0].S4SourceRef
+		timeout, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := chat.DownloadForRead(timeout, ref); err != nil {
+			t.Fatal(err)
+		}
+		if permits.Load() != 2 || requests.Load() != 2 {
+			t.Fatal(permits.Load(), requests.Load())
+		}
+		if settings.Contribute {
+			if stopFailures.Load() == 0 {
+				t.Fatal("no partial unregister failure")
+			}
+			// Each registration closes the gate until its own snapshot catches up.
+			for range 2 {
+				select {
+				case <-saved:
+				case <-time.After(2 * time.Second):
+					t.Fatal("missing partial or full snapshot")
+				}
+			}
+			if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for !seeds.Has(a.Content) || seeds.IsPartial(a.Content) {
+				if time.Now().After(deadline) {
+					t.Fatal("stopped partial prevented full registration")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			settings.Contribute = false
+			if err := chat.SetS4TransferPolicy(ctx, settings); err == nil || seeds.Has(a.Content) {
+				t.Fatal("expected failed unregister after gate closed", err)
+			}
+			failStop.Store(false)
+			deadline = time.Now().Add(3 * time.Second)
+			for stopped.Load() == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("no background unregister retry")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		dst := filepath.Join(t.TempDir(), "result")
+		if err := chat.SaveFileToPath(ctx, ref, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, plain) {
+			t.Fatal("bad renewal", err)
+		}
+		if scenario == "resume" {
+			chat.Close()
+			mu.Lock()
+			cached = nil
+			mu.Unlock()
+			chat, err = core.OpenS4Chat(ctx, gen, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := chat.ClearTransferCache(ctx); err != nil || got.Skipped != 1 {
+				t.Fatal(got, err)
+			}
+			if err := chat.DownloadForRead(timeout, ref); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 3 {
+				t.Fatal("unindexed completed task bypassed revalidation")
+			}
+		}
+		if got, err := chat.ClearTransferCache(ctx); err != nil || got.Cleared != 1 {
+			t.Fatal("verified cache not reclaimed", got, err)
+		}
+		return
 	}
 	settings.ManualMeteredNetwork = true
 	if err := chat.SetS4TransferPolicy(ctx, settings); err != nil {

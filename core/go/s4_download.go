@@ -23,6 +23,10 @@ type S4DownloadOptions struct {
 	progress       func() error
 }
 
+func (opt S4DownloadOptions) sharing() bool {
+	return opt.SharingEnabled || opt.shareVerified != nil
+}
+
 type S4FileDownloader struct {
 	Blocks *S4Blocks
 	SHA256 [32]byte
@@ -87,7 +91,7 @@ func (d S4FileDownloader) download(ctx context.Context, sources []S4Source, opt 
 		return -1
 	})
 	workers := 1
-	if opt.SharingEnabled || opt.shareVerified != nil {
+	if opt.sharing() {
 		workers = 4
 	}
 	work, stop := context.WithCancel(ctx)
@@ -209,7 +213,7 @@ func (r *s4Download) fetch(ctx context.Context, src S4Source) error {
 	if src.Dial == nil {
 		return errS4Content
 	}
-	sharing := r.opt.SharingEnabled || r.opt.shareVerified != nil
+	sharing := r.opt.sharing()
 	p, err := src.Dial(ctx, sharing)
 	if err != nil {
 		return err

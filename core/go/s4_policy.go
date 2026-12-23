@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"time"
 )
@@ -127,6 +128,14 @@ func (c *S4Chat) refreshPolicyLocked(ctx context.Context) error {
 	return errors.Join(err, c.reconcileSeedsLocked())
 }
 
+// Background workers have no synchronous caller. Only emit normalized
+// reasons, never source identifiers, local paths or HTTP payloads.
+func reportTransferError(err error) {
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errS3StaleSession) {
+		log.Printf("S4 transfer maintenance: %s", s3Reason(err))
+	}
+}
+
 func (c *S4Chat) watchPolicy() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -136,7 +145,7 @@ func (c *S4Chat) watchPolicy() {
 			return
 		case <-ticker.C:
 			c.mu.Lock()
-			c.refreshPolicyLocked(c.ctx)
+			reportTransferError(c.refreshPolicyLocked(c.ctx))
 			c.mu.Unlock()
 		}
 	}

@@ -74,6 +74,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 		return stageVerification, errS4Content
 	}
 	client := c.session.client
+	var offline bytes.Buffer
 	for {
 		if ctx.Err() != nil {
 			return stageTransport, ctx.Err()
@@ -115,7 +116,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 		}
 		expiry := time.Unix(min(index.HardExp, claims.Exp), 0)
 		attempt, cancel := context.WithDeadline(ctx, expiry)
-		data, digest, stage, err := c.fetch(attempt, row, token)
+		data, digest, stage, err := c.fetch(attempt, row, token, &offline)
 		expired := attempt.Err() == context.DeadlineExceeded
 		cancel()
 		if expired {
@@ -153,16 +154,22 @@ func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	return c.storeIndex(index, key)
 }
 
-func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, string, transferStage, error) {
+func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string, cache *bytes.Buffer) ([]byte, string, transferStage, error) {
 	client := c.session.client
-	var cache bytes.Buffer
-	hit := false
-	if row.S4SourceRef.isChat() {
-		err := client.offlineCache(ctx, row.Content, token, nil, row.Total, &cache, &c.downloadRate)
-		hit = err == nil
-		var status *HTTPError
-		if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
-			return nil, "", stageAuthorization, err
+	// Keep only the bytes accepted under a validated range. Discovery can
+	// also outlive a permit after the last byte has already arrived.
+	offset := int64(cache.Len())
+	if row.S4SourceRef.isChat() && offset < row.Total {
+		err := client.offlineCache(ctx, row.Content, token, nil, offset, row.Total, cache, &c.downloadRate)
+		if err != nil {
+			var status *HTTPError
+			if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
+				return nil, "", stageAuthorization, err
+			}
+			if ctx.Err() != nil && (status == nil || status.StatusCode == 0) && !errors.Is(err, errS4Content) && int64(cache.Len()) < row.Total {
+				return nil, "", stageTransport, ctx.Err()
+			}
+			*cache = bytes.Buffer{}
 		}
 	}
 	if err := client.EnsureFileEncryptionKeyBound(ctx); err != nil {
@@ -179,7 +186,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 	if content.GetContentId() != row.Content || content.CiphertextSize != uint64(row.Total) || content.ValidateCanonicalInfo() != nil {
 		return nil, "", stageVerification, errS4Content
 	}
-	if hit {
+	if row.S4SourceRef.isChat() && int64(cache.Len()) == row.Total {
 		return cache.Bytes(), content.CiphertextSha256, "", nil
 	}
 	root, _ := decodeS2Bytes(content.PiecesRoot, 32)
@@ -209,7 +216,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if partial != nil && c.leases[row.Content] == partial {
-				c.stopSeedLocked(row.Content)
+				reportTransferError(c.stopSeedLocked(row.Content))
 			}
 		}()
 	}

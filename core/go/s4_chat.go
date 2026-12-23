@@ -72,6 +72,7 @@ type S4Chat struct {
 	foreground           map[S4SourceRef]int
 	upload, downloadRate transferRate
 	leases               map[string]*seedLease
+	pendingStops         map[string]string
 	pauseReason          string
 	cfg                  S4ChatConfig
 	session              *s3Session
@@ -121,6 +122,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		c.cfg.Publish = c.publishSeed
 	}
 	c.leases = make(map[string]*seedLease)
+	c.pendingStops = make(map[string]string)
 	c.foreground = make(map[S4SourceRef]int)
 	c.publishing = make(map[string]bool)
 	c.pool = newTransferCache()
@@ -156,7 +158,10 @@ func (c *S4Chat) Close() {
 	c.mu.Lock()
 	c.clearRecordingLocked()
 	for id := range c.leases {
-		c.stopSeedLocked(id)
+		reportTransferError(c.stopSeedLocked(id))
+	}
+	for id := range c.pendingStops {
+		reportTransferError(c.stopSeedLocked(id))
 	}
 	var waits []chan struct{}
 	for _, task := range c.tasks {
@@ -449,7 +454,7 @@ func (c *S4Chat) publishAttachment(ctx context.Context, id, ticket string, data 
 	if ticket == "" {
 		return seedErr
 	}
-	uploadErr := c.session.client.offlineCache(ctx, id, ticket, data, 0, nil, &c.upload)
+	uploadErr := c.session.client.offlineCache(ctx, id, ticket, data, 0, 0, nil, &c.upload)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

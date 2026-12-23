@@ -154,11 +154,15 @@ func (s *S4Seeding) stop(b *S4Blocks) error {
 	if s.SeederID == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := s.Client.UnregisterSeeder(ctx, s.SeederID)
+	err := s.Client.unregisterLease(s.SeederID)
 	if err == nil {
 		s.SeederID = ""
 	}
 	return err
+}
+
+func (client *S2Client) unregisterLease(id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return client.UnregisterSeeder(ctx, id)
 }

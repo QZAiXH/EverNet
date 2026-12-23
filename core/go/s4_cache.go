@@ -119,6 +119,7 @@ func (c *S4Chat) cache(ctx context.Context, a chatAttachment, data []byte) error
 		c.pool.uncertain[row.ID] = true
 		return err
 	}
+	delete(c.pool.uncertain, row.ID)
 	return nil
 }
 
@@ -168,14 +169,21 @@ func (c *S4Chat) trimLocked(ctx context.Context, all bool) (S4CacheResult, error
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
+	var failure error
+	for id := range c.pool.removed {
+		failure = errors.Join(failure, c.forgetCacheLocked(ctx, id))
+	}
 	var total int64
 	rows := make([]cacheEntry, 0, len(c.pool.entries))
 	for _, row := range c.pool.entries {
+		if c.pool.removed[row.ID] {
+			continue
+		}
 		rows = append(rows, row)
 		total += row.Size
 	}
 	if !all && total <= c.policy.CacheQuotaBytes {
-		return result, nil
+		return result, failure
 	}
 	blocked := make(map[string]bool)
 	known := make(map[string]bool)
@@ -214,16 +222,11 @@ func (c *S4Chat) trimLocked(ctx context.Context, all bool) (S4CacheResult, error
 		}
 		return rows[i].Accessed < rows[j].Accessed
 	})
-	var failure error
 	for _, row := range rows {
 		if !all && total <= c.policy.CacheQuotaBytes {
 			break
 		}
 		id := row.ID
-		if c.pool.removed[id] {
-			failure = errors.Join(failure, c.forgetCacheLocked(ctx, id))
-			continue
-		}
 		if !c.pool.ready || c.publishing[id] || blocked[id] || !known[id] || c.pool.uncertain[id] || c.pool.pins[id] > 0 {
 			result.Skipped++
 			continue
@@ -234,6 +237,7 @@ func (c *S4Chat) trimLocked(ctx context.Context, all bool) (S4CacheResult, error
 		path := c.path(id + ".age")
 		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {
+			total -= row.Size
 			failure = errors.Join(failure, c.forgetCacheLocked(ctx, id))
 			continue
 		}
