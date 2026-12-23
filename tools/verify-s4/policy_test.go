@@ -196,12 +196,20 @@ func (f *fixture) transferPolicyAndCache(t *testing.T) {
 	owner.checkDisk(t, second.meta.Content, true)
 	secondToken := d.permit(t, second.meta)
 	d.checkLease(t, second.meta.Content, secondToken, true)
-	p.CacheQuotaBytes = second.meta.Size
+	// The larger file arrived first. Touching it after the smaller file
+	// forces LRU to make a different choice from FIFO or largest-first.
+	preview, err = d.files.OpenPreview(ctx, card.S4SourceRef)
+	require(t, "touch older large file", err)
+	require(t, "release recently used object", preview.Close())
+	p.CacheQuotaBytes = int64(len(ciphertext))
+	if second.meta.Size >= p.CacheQuotaBytes {
+		t.Fatal("expected smaller second object")
+	}
 	d.setPolicy(t, p)
-	d.checkLease(t, id, token, false)
-	d.checkDisk(t, id, false)
-	d.checkDisk(t, second.meta.Content, true)
-	d.checkRetry(t, second.meta.Content, secondToken)
+	d.checkLease(t, second.meta.Content, secondToken, false)
+	d.checkDisk(t, second.meta.Content, false)
+	d.checkDisk(t, id, true)
+	d.checkRetry(t, id, token)
 	d.clearCache(t, 0, 0)
 	f.scanLiveHelper(t, d.helper, "after cache eviction")
 

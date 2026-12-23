@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func seeder(page *v1.DiscoverFileSeedersResponse, ref string) *v1.S4Seeder {
 	return nil
 }
 
-func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S4FileGrant, token, id string) {
+func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S4FileGrant, token, id string, backlog string) *v1.S4Seeder {
 	ref := d.deviceRef(t)
 	var remote *v1.S4Seeder
 	store := core.NewHelperS4RevocationStore(d.helper)
@@ -101,7 +102,30 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 		remote = seeder(reader.discover(t, id, token), ref)
 		row, found, err := store.Load(t.Context(), core.S4FileState{"stream": "content:" + id})
 		require(t, "read content snapshot", err)
-		return remote != nil && !remote.Partial && found && row["snapshot_cursor"] == row["head_cursor"]
+		if remote == nil || remote.Partial || !found || row["snapshot_cursor"] != row["head_cursor"] {
+			return false
+		}
+		if backlog == "" {
+			return true
+		}
+		var snapshot map[string]any
+		require(t, "decode atomic snapshot", transcode(row["snapshot"], &snapshot))
+		if !containsRef(snapshot["active_revoked_grant_ids"], backlog) {
+			return false
+		}
+		head, err := strconv.ParseUint(row["head_cursor"].(string), 10, 64)
+		require(t, "parse snapshot head", err)
+		global, exists, err := store.Load(t.Context(), core.S4FileState{"stream": "global"})
+		require(t, "read held global cursor", err)
+		var cursor uint64
+		if exists {
+			cursor, err = strconv.ParseUint(global["cursor"].(string), 10, 64)
+			require(t, "parse global cursor", err)
+		}
+		if cursor >= head {
+			t.Fatalf("expected backlog, cursor=%d snapshot=%d", cursor, head)
+		}
+		return true
 	})
 	if d.probes.pool.Has(id) {
 		t.Fatal("served before feed catch-up")
@@ -109,6 +133,7 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 	reject(t, reader.privateSource(t, remote, token, id, grant), enfContentMismatch)
 	d.probes.hold.Store(false)
 	awaitChat(t, "open caught-up seed", func() bool { return d.probes.pool.Has(id) })
+	return remote
 }
 
 func (d *chatDevice) awaitTombstone(t *testing.T, card core.S4PrivateFileCard) {
@@ -144,12 +169,21 @@ func (f *fixture) neutralSeeding(t *testing.T) {
 	gr := approveVisitor(t, owner, reader, card, deadline, 3)
 	token, id := reader.checkPermit(t, gr, 200, "")
 	reader.download(t, card.S4SourceRef, data)
+	oldToken, _ := a.checkPermit(t, ga, 200, "")
 	for _, d := range []*chatDevice{a, b} {
 		d.download(t, card.S4SourceRef, data)
 		d.probes.hold.Store(true)
-		d.setPolicy(t, core.S4TransferPolicy{CacheQuotaBytes: 64 << 20, Contribute: true})
-		d.checkCatchup(t, reader, gr, token, id)
 	}
+	// Both devices were already running when the publisher revoked A.
+	// Their global feeds lag the newly registered content snapshot.
+	require(t, "revoke contributor while feeds held", owner.files.RevokeFileGrant(ctx, ga.GrantID))
+	a.checkPermit(t, ga, 410, "REASON_GRANT_REVOKED")
+	for _, d := range []*chatDevice{a, b} {
+		d.setPolicy(t, core.S4TransferPolicy{CacheQuotaBytes: 64 << 20, Contribute: true})
+		remote := d.checkCatchup(t, reader, gr, token, id, ga.GrantID)
+		reject(t, a.privateSource(t, remote, oldToken, id, ga), enfUnavailable)
+	}
+	a.awaitTombstone(t, card)
 	page := reader.discover(t, id, token)
 	stored, ok := owner.seeds.Load(id)
 	if !ok || len(page.Seeders) != 3 {
@@ -176,26 +210,18 @@ func (f *fixture) neutralSeeding(t *testing.T) {
 	reader.checkPermit(t, gr, 410, "REASON_GRANT_REVOKED")
 	reader.awaitTombstone(t, card)
 
-	// A loses read access too. Its persisted contribution preference and
-	// ciphertext survive restart, and B can still read the same object.
-	require(t, "revoke contributor", owner.files.RevokeFileGrant(ctx, ga.GrantID))
-	a.checkPermit(t, ga, 410, "REASON_GRANT_REVOKED")
-	a.awaitTombstone(t, card)
+	// A retains its contribution preference and ciphertext across restart.
 	cold := &poolProbes{}
 	cold.hold.Store(true)
 	a = a.restartWithProbes(t, cold)
 	valid, _ := b.checkPermit(t, gb, 200, "")
-	a.checkCatchup(t, b, gb, valid, id)
+	remote := a.checkCatchup(t, b, gb, valid, id, "")
 	rows := readRows(t, core.NewHelperS4RevocationStore(a.helper), id)
 	snapshot := rows[1]["snapshot"].(map[string]any)
 	for _, grant := range []string{ga.GrantID, gr.GrantID} {
 		if !containsRef(snapshot["active_revoked_grant_ids"], grant) {
 			t.Fatal("missing revocation in cold snapshot")
 		}
-	}
-	remote := seeder(b.discover(t, id, valid), a.deviceRef(t))
-	if remote == nil {
-		t.Fatal("restarted contributor missing")
 	}
 	reject(t, reader.privateSource(t, remote, token, id, gr), enfUnavailable)
 	peer := file.active(t, b.privateSource(t, remote, valid, id, gb), false)

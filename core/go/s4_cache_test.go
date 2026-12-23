@@ -228,3 +228,55 @@ func TestS4MaintenanceJoinedFailure(t *testing.T) {
 		t.Fatalf("lost maintenance failure: %q", output.String())
 	}
 }
+
+// OpenS4Chat only returns after restoration. Exercise the public clear
+// operation between pages, while a completed download already looks idle.
+func TestS4ClearDuringCacheRecovery(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	data, _, obj := encryptedChatObject(t, []byte("recover this ciphertext"))
+	entry := cacheEntry{ID: obj.ContentID, Size: int64(len(data)), Accessed: 1}
+	path := filepath.Join(dir, entry.ID+".age")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ref := chatRef("recovering")
+	row := chatRow{S4SourceRef: ref, ID: ref.id(), Content: entry.ID, Status: "completed", Completed: entry.Size, Total: entry.Size}
+	chat := &S4Chat{ctx: ctx, cfg: S4ChatConfig{CacheDir: dir}, pool: newTransferCache(), changed: make(chan struct{}),
+		contents: map[S4SourceRef]string{ref: entry.ID}, tasks: map[string]*chatTask{row.ID: {row: row}}}
+	checked := false
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, in, out any) error {
+		switch method {
+		case "file.list_cache":
+			if in.(S4FileState)["after"] == nil {
+				return s3TestReply(out, S4FileState{"items": []cacheEntry{entry}, "next": entry})
+			}
+			checked = true
+			if got, err := chat.ClearTransferCache(ctx); err != nil || got != (S4CacheResult{Skipped: 1}) {
+				t.Fatalf("between pages: %+v %v", got, err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+			return emptyTransferReply(method, out)
+		case "file.delete_transfer", "file.delete_cache":
+			return s3TestReply(out, S4FileState{"ok": true})
+		default:
+			return &HelperRPCError{Code: -32001}
+		}
+	})
+	core := new(S3Core)
+	startS3TestSession(t, core, client, identity)
+	core.mu.Lock()
+	chat.session = core.session
+	core.mu.Unlock()
+	if err := chat.restoreCache(ctx); err != nil || !checked {
+		t.Fatalf("paged recovery: checked=%v err=%v", checked, err)
+	}
+	if got, err := chat.ClearTransferCache(ctx); err != nil || got != (S4CacheResult{Cleared: 1}) {
+		t.Fatalf("after recovery: %+v %v", got, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected deletion after recovery, stat: %v", err)
+	}
+}
