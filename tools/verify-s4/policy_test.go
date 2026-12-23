@@ -107,7 +107,7 @@ func (d *chatDevice) checkRetry(t *testing.T, id, token string) {
 
 func (d *chatDevice) checkDownloadRate(t *testing.T, card core.S4PrivateFileCard, data []byte, p core.S4TransferPolicy) {
 	ctx := t.Context()
-	rate := int64(32 << 10)
+	rate := int64(128 << 10)
 	p.RateLimitBytesPerSecond = &rate
 	d.setPolicy(t, p)
 	start := time.Now()
@@ -116,8 +116,9 @@ func (d *chatDevice) checkDownloadRate(t *testing.T, card core.S4PrivateFileCard
 	awaitChat(t, "partial download", func() bool {
 		for _, task := range d.files.GetS4TransferSnapshot().Tasks {
 			if task.ID == id && task.Completed >= rate {
-				if task.Status != "active" || task.Completed >= task.Total || time.Since(start) < time.Second {
-					t.Fatal("download exceeded configured rate")
+				elapsed := time.Since(start)
+				if task.Status != "active" || task.Completed >= task.Total || elapsed < time.Second*time.Duration(task.Completed)/time.Duration(rate) {
+					t.Fatalf("paced download status=%s progress=%d/%d elapsed=%v", task.Status, task.Completed, task.Total, elapsed)
 				}
 				return true
 			}
@@ -146,7 +147,8 @@ func (f *fixture) transferPolicyAndCache(t *testing.T) {
 	d.clearCache(t, 0, 0)
 	d.clearCache(t, 0, 0)
 	room, _ := f.chatRoom(t, "direct", owner, d)
-	data := f.markedWave(1 << 20)
+	// A sharing connection checkpoints after up to 64 blocks (1 MiB).
+	data := f.markedWave(2 << 20)
 	card := publishPrivate(t, owner, core.S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: d.deviceRef(t)}, data)
 	grant := approvePrivate(t, owner, d, card, time.Now().Add(5*time.Minute).Unix())
 	token, id := d.checkPermit(t, grant, 200, "")
