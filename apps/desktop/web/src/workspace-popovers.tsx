@@ -6,7 +6,7 @@ import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/sh
 import type { DesktopCacheBridge } from './bridge'
 import type { S4Bridge, S4Result, S4TransferSnapshot, S4TransferTask } from '@evernet/shared-ts'
 import { isPrivateResource, useMessagingQuery, type MessagingSession } from './s3-session'
-import { useTransferEditor } from './s4-transfer-settings'
+import { type DesktopPolicy, useTransferEditor } from './s4-transfer-settings'
 import { closeSource } from './s4-attachments'
 import { useMessagingAction } from './s3-controls'
 import { s2Error, useS2Feedback } from './s2'
@@ -305,6 +305,7 @@ function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: 
   const summary = counts && `进行中 ${formatCount(counts.active)} · 已暂停 ${formatCount(counts.paused)} · 失败 ${formatCount(counts.failed)}`
   const state = error || counts?.failed ? 'core-error' : counts?.active ? 'online' : counts?.paused ? 'connecting' : undefined
   const tasks = latest?.tasks
+  const policy: DesktopPolicy | undefined = latest?.policy
   return <CapsulePopover kind="transfers" title="传输任务" description={summary} blocked={blocked} dismissRef={dismiss}
     icon={<><Download aria-hidden />{state && <span className="capsule-mark" data-state={state} aria-hidden />}</>}>
     {error && <p role="alert" className="field-error">传输状态更新失败 <Button ref={trackRetry} onClick={refresh}>重新读取</Button></p>}
@@ -313,7 +314,8 @@ function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: 
       {!tasks?.length && !error && <p>{tasks ? '暂无传输任务' : '正在读取传输任务…'}</p>}
     </div>
     {tasks?.length ? <ul className="transfer-list">{tasks.map((task) =>
-      <LiveTransferRow key={JSON.stringify([task.task_id, task.source.resource_ref, task.source.source_id])} session={session} task={task} refresh={refresh} dismiss={dismiss} />)}</ul> : null}
+      <LiveTransferRow key={JSON.stringify([task.task_id, task.source.resource_ref, task.source.source_id])}
+        session={session} task={task} manualMetered={policy?.manual_metered_network} refresh={refresh} dismiss={dismiss} />)}</ul> : null}
   </CapsulePopover>
 }
 
@@ -323,12 +325,13 @@ const directions = { upload: '上传中', download: '下载中', seed: '做种�
 const states = { queued: '排队中', paused: '已暂停', failed: '失败', revoked: '已撤权', completed: '已完成' }
 const commands = { pause: '暂停', resume: '继续', retry: '重试', cancel: '确认取消' }
 
-function LiveTransferRow({ session, task, refresh, dismiss }: {
+function LiveTransferRow({ session, task, manualMetered, refresh, dismiss }: {
+  manualMetered?: boolean
   session: MessagingSession; task: S4TransferTask; refresh(): void; dismiss: RefObject<HTMLButtonElement | null>
 }) {
   const id = useId()
   const action = useMessagingAction()
-  const [saved, setSaved] = useState(false)
+  const [saveState, setSaveState] = useState<'saving' | 'saved' | 'failed'>()
   const [confirm, setConfirm] = useState(false)
   const cancel = useRef<HTMLButtonElement>(null)
   const keep = useRef<HTMLButtonElement>(null)
@@ -350,7 +353,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
   const completed = task.status === 'completed'
   const percent = completed ? 100 : task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
   const metered = task.direction === 'download' && task.status === 'paused' && task.pause_reason === 'metered_network'
-  const command = task.status === 'paused' ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
+  const command = task.status === 'paused' && !metered ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
   const bridge = session.bridge as S4Bridge
   function accept(result: S4Result<unknown>) {
     if (!session.acceptTransferResult(result)) return false
@@ -360,12 +363,18 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
     throw new Error()
   }
   async function save() {
-    setSaved(false)
-    const result = await bridge.saveS4File({ session_generation: session.generation, resource_ref, source_id: task.source.source_id })
-    if (accept(result) && result.ok) setSaved(result.value.status === 'saved')
+    setSaveState('saving')
+    try {
+      const result = await bridge.saveS4File({ session_generation: session.generation, resource_ref, source_id: task.source.source_id })
+      setSaveState(accept(result) && result.ok && result.value.status === 'saved' ? 'saved' : undefined)
+    } catch (error) {
+      setSaveState('failed')
+      throw error
+    }
   }
   function submit(name: keyof typeof commands) {
     void action.run(async () => {
+      setSaveState(undefined)
       const result = await bridge.setFileTaskAction({
         session_generation: session.generation, task_id: task.task_id, action: name,
       })
@@ -387,12 +396,12 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
       </span>
       <span>{percent}%</span>
     </div>
-    {metered && <p>切换到非计费网络或关闭计费限制后自动恢复</p>}
+    {metered && <p>{manualMetered ? '取消手动计费标记或关闭计费限制后自动恢复' : '切换到非计费网络或关闭计费限制后自动恢复'}</p>}
     {task.error && <p role="alert" className="field-error">{stages[task.error.stage]}失败</p>}
-    {action.error && <p role="alert" className="field-error">{completed ? '校验或另存失败，请重试。' : '任务操作失败，请重试。'}</p>}
+    {action.error && <p role="alert" className="field-error">{saveState === 'failed' ? '校验或另存失败，请重试。' : '任务操作失败，请重试。'}</p>}
     {completed && task.direction !== 'seed' && <div key="save" ref={trackControls} className="transfer-actions">
       <Button aria-disabled={action.busy} onClick={() => void action.run(save)}>校验并另存为</Button>
-      <span role="status">{action.busy ? '正在校验并另存…' : saved && '已校验并保存'}</span>
+      <span role="status">{saveState === 'saving' ? '正在校验并另存…' : saveState === 'saved' && '已校验并保存'}</span>
     </div>}
     {!completed && <div ref={trackControls} className="transfer-actions">
       {confirm ? <>
@@ -402,7 +411,9 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
         }}>保留</Button>
         <Button variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
       </> : <>
-        {!metered && task.status !== 'queued' && <Button ref={trackControls} aria-disabled={action.busy} onClick={() => submit(command)}>{commands[command]}</Button>}
+        {task.status !== 'queued' && <Button ref={trackControls} aria-disabled={action.busy} onClick={() => submit(command)}>
+          {metered ? '手动暂停' : commands[command]}
+        </Button>}
         <Button ref={cancel} disabled={action.busy} onClick={() => setConfirm(true)}>取消</Button>
       </>}
     </div>}

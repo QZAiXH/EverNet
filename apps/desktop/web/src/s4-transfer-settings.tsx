@@ -5,7 +5,7 @@ import { useConfirmation, useMessagingAction } from './s3-controls'
 import { Button, Field, Switch, submitOnEnter } from './ui'
 import type { Transfers } from './workspace-popovers'
 
-type DesktopPolicy = S4TransferPolicy & { manual_metered_network?: boolean }
+export type DesktopPolicy = S4TransferPolicy & { manual_metered_network?: boolean }
 
 const KiB = 1024
 const GiB = 1024 ** 3

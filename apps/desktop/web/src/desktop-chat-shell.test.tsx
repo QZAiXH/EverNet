@@ -9878,7 +9878,8 @@ it('S4 center distinguishes pause reasons and verifies and saves only the select
   await openS3Room()
   click('传输任务')
   const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
-  for (const label of ['手动暂停', '使用电池', '计费网络', '缓存已满', '排队中']) panel.getByText(label)
+  for (const label of ['使用电池', '计费网络', '缓存已满', '排队中']) panel.getByText(label)
+  within(panel.getAllByRole('listitem')[0]).getByText('手动暂停')
   await act(async () => click('校验并另存为'))
   panel.getByText('正在校验并另存…')
   await act(async () => saving.finish({ ok: true, value: { status: 'saved' } }))
@@ -9891,6 +9892,7 @@ it('S4 center distinguishes pause reasons and verifies and saves only the select
   const metered = within(panel.getByText('计费网络').closest('li')!)
   expect(metered.queryByText('继续')).toBeNull()
   metered.getByText('切换到非计费网络或关闭计费限制后自动恢复')
+  metered.getByRole('button', { name: '手动暂停' })
   expect(metered.getByText('计费网络').closest('[aria-live="polite"]')).toBeTruthy()
   fireEvent.click(metered.getByRole('button', { name: '取消' }))
   metered.getByRole('button', { name: '确认取消' })
@@ -9911,6 +9913,55 @@ function policyFixture() {
     setS4TransferPolicy: vi.fn<S4Bridge['setS4TransferPolicy']>().mockResolvedValue({ ok: true, value: null }),
   })
 }
+
+it('S4 center does not announce saving when a poll completes a task during a pause request', async () => {
+  const poll = observeS3Polling()
+  const { task, snapshot } = transferFixture()
+  const pending = pendingS3<Awaited<ReturnType<S4Bridge['setFileTaskAction']>>>()
+  const bridge = Object.assign(policyFixture(), {
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>().mockReturnValue(pending.promise),
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
+  click('暂停')
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, revision: 8,
+    tasks: [{ ...task, status: 'completed' }],
+  } })
+  await poll(1000)
+  panel.getByText('校验并另存为')
+  expect(panel.queryByText('正在校验并另存…')).toBeNull()
+  await act(async () => pending.finish({ ok: true, value: null }))
+})
+
+it('S4 center lets a user prevent automatic recovery of a manually metered download', async () => {
+  const { snapshot, task } = transferFixture()
+  const bridge = Object.assign(policyFixture(), {
+    setFileTaskAction: vi.fn<S4Bridge['setFileTaskAction']>().mockResolvedValue({ ok: true, value: null }),
+  })
+  const policy = { ...snapshot.policy, manual_metered_network: true }
+  const paused = { ...task, total_bytes: 11 * 1024 ** 2, status: 'paused' as const }
+  const capsule = { active: 0, paused: 1, failed: 0 }
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, capsule, policy,
+    tasks: [{ ...paused, pause_reason: 'metered_network' }],
+  } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
+  panel.getByText('取消手动计费标记或关闭计费限制后自动恢复')
+  expect(panel.queryByText(/切换到非计费网络/)).toBeNull()
+  expect(panel.queryByText('继续')).toBeNull()
+  panel.getByRole('button', { name: '取消' })
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, capsule, revision: 8,
+    tasks: [{ ...paused, pause_reason: 'user' }],
+  } })
+  await act(async () => click('手动暂停'))
+  expect(bridge.setFileTaskAction).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, task_id: 'download', action: 'pause' })
+  panel.getByRole('button', { name: '继续' })
+  expect(panel.queryByText(/自动恢复/)).toBeNull()
+})
 
 it('S4 center announces loading and empty states and resumes metered downloads without a command', async () => {
   const poll = observeS3Polling()
