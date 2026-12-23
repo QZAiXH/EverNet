@@ -362,6 +362,25 @@ func TestS4SessionTransfer(t *testing.T) {
 	if reply := b.SetS4TransferPolicy([]byte(`{"session_generation":1,"policy":{}}`)); reply.Reason != "REASON_INVALID_REQUEST" {
 		t.Errorf("incomplete policy: %+v", reply)
 	}
+	counts := core.S4CacheResult{Cleared: 1, Skipped: 1}
+	partial := func(context.Context, *desktopFiles, clearCacheInput) (any, error) {
+		return counts, io.ErrUnexpectedEOF
+	}
+	if reply := fileCall(b, scope, partial); reply.OK || reply.Reason != "REASON_UNAVAILABLE" || reply.Value == nil || *reply.Value != counts {
+		t.Fatal("partial cache failure lost counts", reply)
+	}
+	changed := fileCall(b, scope, func(context.Context, *desktopFiles, clearCacheInput) (any, error) {
+		b.mu.Lock()
+		b.account.DeviceID = "other"
+		b.mu.Unlock()
+		return counts, io.ErrUnexpectedEOF
+	})
+	b.mu.Lock()
+	b.account.DeviceID = device
+	b.mu.Unlock()
+	if changed.Reason != "stale_session" || changed.Value != nil {
+		t.Fatal("partial counts crossed devices", changed)
+	}
 	unlimited := []byte(`{"session_generation":1,"policy":{"contribute":false,"rate_limit_bytes_per_second":null,"cache_quota_bytes":1073741824,"allow_on_battery":false,"allow_metered_network":true}}`)
 	if reply := b.SetS4TransferPolicy(unlimited); !reply.OK {
 		t.Fatal("shared policy without desktop extension", reply.Reason)

@@ -44,6 +44,14 @@ func runChatDownload(t *testing.T, scenario string) {
 	if scenario == "evicted" {
 		saved = make(chan struct{}, 2)
 	}
+	waitSaved := func(timeout time.Duration, message string) {
+		t.Helper()
+		select {
+		case <-saved:
+		case <-time.After(timeout):
+			t.Fatal(message)
+		}
+	}
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
@@ -284,11 +292,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			}
 			// Each registration closes the gate until its own snapshot catches up.
 			for range 2 {
-				select {
-				case <-saved:
-				case <-time.After(2 * time.Second):
-					t.Fatal("missing partial or full snapshot")
-				}
+				waitSaved(2*time.Second, "missing partial or full snapshot")
 			}
 			if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
 				t.Fatal(err)
@@ -486,11 +490,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	}
 	settings.ManualMeteredNetwork = false
 	apply()
-	select {
-	case <-saved:
-	case <-time.After(time.Second):
-		t.Fatal("snapshot missing")
-	}
+	waitSaved(time.Second, "snapshot missing")
 	if seeds.Has(a.Content) {
 		t.Fatal("served before catch-up")
 	}
@@ -528,11 +528,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	}
 	metered.Store(false)
 	apply()
-	select {
-	case <-saved:
-	case <-time.After(time.Second):
-		t.Fatal("no resume")
-	}
+	waitSaved(time.Second, "no resume")
 	ready()
 	failStop.Store(true)
 	if result, err := chat.ClearTransferCache(ctx); err == nil || result.Skipped != 1 || seeds.Has(a.Content) {
@@ -611,11 +607,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	settings.ManualMeteredNetwork = false
 	settings.Contribute = true
 	apply()
-	select {
-	case <-saved:
-	case <-time.After(time.Second):
-		t.Fatal("neutral registration missing")
-	}
+	waitSaved(time.Second, "neutral registration missing")
 	ready()
 	if err := chat.SaveFileToPath(ctx, ref, dst+"-revoked"); err == nil {
 		t.Fatal("neutral seed revived access")

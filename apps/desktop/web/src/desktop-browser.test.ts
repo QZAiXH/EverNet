@@ -3613,8 +3613,10 @@ it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts 
     expect(await clear.getAttribute('aria-disabled')).toBe(String(!s4))
     expect(await quota.inputValue()).toBe('3')
     expect(await manual.getAttribute('aria-checked')).toBe('true')
-    await settings.getByRole('button', { name: '保存传输设置' }).press('Enter')
+    const submit = s4 ? quota : settings.getByRole('button', { name: '保存传输设置' })
+    await submit.press('Enter')
     await settings.getByText('传输设置已保存').waitFor()
+    await expectFocus(submit)
     const calls = await page.evaluate(() => window.messagingFixture.calls)
     expect(calls.filter(({ method }) => method === 'ClearS4TransferCache')).toEqual([
       { method: 'ClearS4TransferCache', input: { session_generation: 41 } },

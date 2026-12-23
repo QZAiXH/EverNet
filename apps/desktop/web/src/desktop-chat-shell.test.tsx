@@ -9864,13 +9864,14 @@ it('S4 private revoked request receipt cannot be revived by a subsequent stale a
 it('S4 center distinguishes pause reasons and verifies and saves only the selected completed source', async () => {
   const { task, snapshot } = transferFixture()
   const reasons = ['user', 'power', 'metered_network', 'cache_quota'] as const
+  const saving = pendingS3<Awaited<ReturnType<S4Bridge['saveS4File']>>>()
   const completed = { ...task, status: 'completed' as const, source: { ...task.source, source_id: 'other' } }
   const bridge = Object.assign(attachmentFixture(), {
     getS4TransferSnapshot: vi.fn<S4Bridge['getS4TransferSnapshot']>().mockResolvedValue({ ok: true, value: {
       ...snapshot, tasks: [...reasons.map((pause_reason) => ({ ...task, task_id: pause_reason, status: 'paused' as const, pause_reason })),
         completed, { ...task, task_id: 'waiting', status: 'queued' }],
     } }),
-    saveS4File: vi.fn<S4Bridge['saveS4File']>().mockResolvedValueOnce({ ok: true, value: { status: 'saved' } })
+    saveS4File: vi.fn<S4Bridge['saveS4File']>().mockReturnValueOnce(saving.promise)
       .mockResolvedValue({ ok: false, reason: 'REASON_GRANT_REVOKED' }),
   })
   render(<App bridge={bridge} />)
@@ -9879,12 +9880,20 @@ it('S4 center distinguishes pause reasons and verifies and saves only the select
   const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
   for (const label of ['手动暂停', '使用电池', '计费网络', '缓存已满', '排队中']) panel.getByText(label)
   await act(async () => click('校验并另存为'))
+  panel.getByText('正在校验并另存…')
+  await act(async () => saving.finish({ ok: true, value: { status: 'saved' } }))
   expect(bridge.saveS4File).toHaveBeenCalledWith({ session_generation: 42, ...completed.source })
   panel.getByText('已校验并保存')
   await act(async () => click('校验并另存为'))
   panel.getByText('已撤权')
   expect(panel.queryByText('校验并另存为')).toBeNull()
-  expect(panel.getAllByText('继续')).toHaveLength(4)
+  expect(panel.getAllByText('继续')).toHaveLength(3)
+  const metered = within(panel.getByText('计费网络').closest('li')!)
+  expect(metered.queryByText('继续')).toBeNull()
+  metered.getByText('切换到非计费网络或关闭计费限制后自动恢复')
+  expect(metered.getByText('计费网络').closest('[aria-live="polite"]')).toBeTruthy()
+  fireEvent.click(metered.getByRole('button', { name: '取消' }))
+  metered.getByRole('button', { name: '确认取消' })
 })
 
 async function openTransferSettings() {
@@ -9902,6 +9911,86 @@ function policyFixture() {
     setS4TransferPolicy: vi.fn<S4Bridge['setS4TransferPolicy']>().mockResolvedValue({ ok: true, value: null }),
   })
 }
+
+it('S4 center announces loading and empty states and resumes metered downloads without a command', async () => {
+  const poll = observeS3Polling()
+  const { snapshot, task } = transferFixture()
+  const bridge = policyFixture()
+  const loading = pendingS3<Awaited<ReturnType<S4Bridge['getS4TransferSnapshot']>>>()
+  bridge.getS4TransferSnapshot.mockReturnValue(loading.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: '传输任务' }))
+  const live = panel.getByText('正在读取传输任务…').closest('[aria-live="polite"]')!
+  await act(async () => loading.finish({ ok: true, value: { ...snapshot, capsule: { active: 0, paused: 0, failed: 0 }, tasks: [] } }))
+  expect(live.textContent).toContain('暂无传输任务')
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, revision: 8,
+    capsule: { active: 0, paused: 1, failed: 0 },
+    tasks: [{ ...task, total_bytes: 11 * 1024 ** 2, status: 'paused', pause_reason: 'metered_network' }],
+  } })
+  await poll(1000)
+  expect(live.textContent).toContain('已暂停 1')
+  expect(panel.queryByText('继续')).toBeNull()
+  const cancel = panel.getByText('取消')
+  cancel.focus()
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, revision: 9,
+    tasks: [{ ...task, total_bytes: 11 * 1024 ** 2 }],
+  } })
+  await poll(1000)
+  panel.getByText('暂停')
+  expect(panel.queryByText(/自动恢复/)).toBeNull()
+  expect(document.activeElement).toBe(cancel)
+})
+
+it.each(['settings', 'center'])('S4 %s restores focus only when the focused retry disappears', async (surface) => {
+  const poll = observeS3Polling()
+  const bridge = policyFixture()
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: false, reason: 'REASON_UNAVAILABLE' })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  if (surface === 'settings') await openTransferSettings()
+  else click('传输任务')
+  const panel = within(screen.getByRole('dialog', { name: surface === 'settings' ? '设置' : '传输任务' }))
+  const retry = await panel.findByRole('button', { name: '重新读取' })
+  retry.focus()
+  const { snapshot } = transferFixture()
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: snapshot })
+  await act(async () => fireEvent.click(retry))
+  expect(document.activeElement).toBe(surface === 'settings' ? panel.getByRole('tab', { name: '联机与传输' }) :
+    panel.getByRole('button', { name: '关闭传输任务' }))
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: false, reason: 'REASON_UNAVAILABLE' })
+  await poll(1000)
+  panel.getByText('重新读取')
+  const other = surface === 'settings' ? panel.getByLabelText('密文缓存配额（GiB）') : panel.getByText('取消')
+  other.focus()
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, revision: 8 } })
+  await poll(1000)
+  expect(panel.queryByText('重新读取')).toBeNull()
+  expect(document.activeElement).toBe(other)
+})
+
+it('S4 policy keeps the Enter field focused and read-only throughout a single save', async () => {
+  const bridge = policyFixture()
+  const saving = pendingS3<Awaited<ReturnType<S4Bridge['setS4TransferPolicy']>>>()
+  bridge.setS4TransferPolicy.mockReturnValue(saving.promise)
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const panel = await openTransferSettings()
+  const quota = panel.getByLabelText('密文缓存配额（GiB）')
+  quota.focus()
+  fireEvent.keyDown(quota, { key: 'Enter' })
+  fireEvent.keyDown(quota, { key: 'Enter' })
+  expect(bridge.setS4TransferPolicy).toHaveBeenCalledTimes(1)
+  expect(panel.getByText('保存传输设置').getAttribute('aria-busy')).toBe('true')
+  for (const field of [quota, panel.getByLabelText('上下行限速（KiB/s）')]) {
+    expect(field.hasAttribute('readonly')).toBe(true)
+    expect(field.hasAttribute('disabled')).toBe(false)
+  }
+  await act(async () => saving.finish({ ok: true, value: null }))
+  expect(document.activeElement).toBe(quota)
+  expect(quota.hasAttribute('readonly')).toBe(false)
+})
 
 it('S4 policy applies the bidirectional cap, quota and independent manual network override', async () => {
   const bridge = policyFixture()
@@ -9928,7 +10017,9 @@ it('S4 policy applies the bidirectional cap, quota and independent manual networ
 it('S4 cache clearing confirms once, preserves unsaved policy and reports counts and retryable failures', async () => {
   const pending = pendingS3<{ ok: true; value: { cleared: number; skipped: number } }>()
   const bridge = Object.assign(policyFixture(), {
-    clearS4TransferCache: vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: false, reason: 'REASON_INTERNAL' }),
+    clearS4TransferCache: vi.fn().mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ ok: false, reason: 'REASON_UNAVAILABLE', value: { cleared: 1, skipped: 1 } })
+      .mockResolvedValue({ ok: false, reason: 'REASON_INTERNAL' }),
   })
   render(<App bridge={bridge} />)
   await openS3Room()
@@ -9949,6 +10040,11 @@ it('S4 cache clearing confirms once, preserves unsaved policy and reports counts
   panel.getByText('已清理 12,345 项，跳过 2,345 项')
   click('清理密文缓存')
   await act(async () => click('确认清理'))
+  panel.getByText('已清理 1 项，跳过 1 项')
+  panel.getByText('清理失败，请重试。')
+  click('清理密文缓存')
+  await act(async () => click('确认清理'))
+  expect(panel.queryByText(/已清理/)).toBeNull()
   panel.getByText('清理失败，请重试。')
   expect(quota.value).toBe('3')
   expect(bridge.setS4TransferPolicy).not.toHaveBeenCalled()
@@ -9983,7 +10079,8 @@ it.each(['account', 'device', 'generation'])('S4 cache ignores a late result aft
   expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
   const next = await openTransferSettings()
   await act(async () => pending.finish(change === 'generation' ? { ok: false, reason: 'stale_session' } :
-    { ok: true, value: { cleared: 73, skipped: 2 } }))
+    change === 'device' ? { ok: false, reason: 'REASON_UNAVAILABLE', value: { cleared: 73, skipped: 2 } } :
+      { ok: true, value: { cleared: 73, skipped: 2 } }))
   expect(next.queryByDisplayValue('17')).toBeNull()
   expect(next.queryByText(/已清理|清理失败|正在清理/)).toBeNull()
   expect(next.getByRole('button', { name: '清理密文缓存' }).getAttribute('aria-disabled')).toBe('false')

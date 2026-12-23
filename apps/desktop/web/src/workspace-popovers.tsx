@@ -244,8 +244,10 @@ function useCacheClear(session: MessagingSession | undefined, refresh: () => voi
         const result = await bridge.clearS4TransferCache!({ session_generation: session.generation })
         if (!session.acceptTransferResult(result)) return
         refresh()
+        if (result.value) {
+          setNotice(`已清理 ${formatCount(result.value.cleared)} 项，跳过 ${formatCount(result.value.skipped)} 项`)
+        }
         if (!result.ok) throw new Error()
-        setNotice(`已清理 ${formatCount(result.value.cleared)} 项，跳过 ${formatCount(result.value.skipped)} 项`)
       } catch (error) {
         // MyGo exposes a generic call function even when the older host lacks this binding.
         if (String(error).includes('method BootstrapBridge.ClearS4TransferCache is not bound')) {
@@ -286,8 +288,18 @@ export function useTransfers(session?: MessagingSession) {
 
 export type Transfers = NonNullable<ReturnType<typeof useTransfers>>
 
+function useDismissOnRemoval(dismiss: RefObject<HTMLButtonElement | null>) {
+  return useCallback((controls: HTMLElement | null) => {
+    if (!controls) return
+    return () => {
+      if (controls.contains(document.activeElement)) dismiss.current?.focus()
+    }
+  }, [dismiss])
+}
+
 function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: boolean }) {
   const dismiss = useRef<HTMLButtonElement>(null)
+  const trackRetry = useDismissOnRemoval(dismiss)
   const { session, latest, error, refresh } = transfers
   const counts = latest?.capsule
   const summary = counts && `进行中 ${formatCount(counts.active)} · 已暂停 ${formatCount(counts.paused)} · 失败 ${formatCount(counts.failed)}`
@@ -295,11 +307,13 @@ function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: 
   const tasks = latest?.tasks
   return <CapsulePopover kind="transfers" title="传输任务" description={summary} blocked={blocked} dismissRef={dismiss}
     icon={<><Download aria-hidden />{state && <span className="capsule-mark" data-state={state} aria-hidden />}</>}>
-    {error && <p role="alert" className="field-error">传输状态更新失败 <Button onClick={refresh}>重新读取</Button></p>}
-    {summary && <p>{summary}</p>}
+    {error && <p role="alert" className="field-error">传输状态更新失败 <Button ref={trackRetry} onClick={refresh}>重新读取</Button></p>}
+    <div aria-live="polite" aria-atomic="true">
+      {summary && <p>{summary}</p>}
+      {!tasks?.length && !error && <p>{tasks ? '暂无传输任务' : '正在读取传输任务…'}</p>}
+    </div>
     {tasks?.length ? <ul className="transfer-list">{tasks.map((task) =>
-      <LiveTransferRow key={JSON.stringify([task.task_id, task.source.resource_ref, task.source.source_id])} session={session} task={task} refresh={refresh} dismiss={dismiss} />)}</ul> :
-      !error && <p>{tasks ? '暂无传输任务' : '正在读取传输任务…'}</p>}
+      <LiveTransferRow key={JSON.stringify([task.task_id, task.source.resource_ref, task.source.source_id])} session={session} task={task} refresh={refresh} dismiss={dismiss} />)}</ul> : null}
   </CapsulePopover>
 }
 
@@ -319,12 +333,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
   const cancel = useRef<HTMLButtonElement>(null)
   const keep = useRef<HTMLButtonElement>(null)
   const restoreCancel = useRef(false)
-  const trackControls = useCallback((controls: HTMLDivElement | null) => {
-    if (!controls) return
-    return () => {
-      if (controls.contains(document.activeElement)) dismiss.current?.focus()
-    }
-  }, [dismiss])
+  const trackControls = useDismissOnRemoval(dismiss)
   useLayoutEffect(() => {
     if (confirm) keep.current?.focus()
     else if (restoreCancel.current) {
@@ -340,6 +349,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
   if (revoked) return <li className="transfer-row">{versionStatus}已撤权</li>
   const completed = task.status === 'completed'
   const percent = completed ? 100 : task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
+  const metered = task.direction === 'download' && task.status === 'paused' && task.pause_reason === 'metered_network'
   const command = task.status === 'paused' ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
   const bridge = session.bridge as S4Bridge
   function accept(result: S4Result<unknown>) {
@@ -372,14 +382,17 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
     <progress aria-labelledby={id} max={100} value={percent} data-paused={task.status === 'paused'} />
     <div className="popover-row">
       <span>{task.status === 'active' ? directions[task.direction] : states[task.status]}</span>
-      {task.status === 'paused' && task.pause_reason && <span className="pause-reason">{pauseReasons[task.pause_reason]}</span>}
+      <span aria-live="polite" aria-atomic="true" className={task.status === 'paused' && task.pause_reason ? 'pause-reason' : 'sr-only'}>
+        {task.status === 'paused' && task.pause_reason && pauseReasons[task.pause_reason]}
+      </span>
       <span>{percent}%</span>
     </div>
+    {metered && <p>切换到非计费网络或关闭计费限制后自动恢复</p>}
     {task.error && <p role="alert" className="field-error">{stages[task.error.stage]}失败</p>}
     {action.error && <p role="alert" className="field-error">{completed ? '校验或另存失败，请重试。' : '任务操作失败，请重试。'}</p>}
     {completed && task.direction !== 'seed' && <div key="save" ref={trackControls} className="transfer-actions">
       <Button aria-disabled={action.busy} onClick={() => void action.run(save)}>校验并另存为</Button>
-      <span role="status">{saved && '已校验并保存'}</span>
+      <span role="status">{action.busy ? '正在校验并另存…' : saved && '已校验并保存'}</span>
     </div>}
     {!completed && <div ref={trackControls} className="transfer-actions">
       {confirm ? <>
@@ -389,7 +402,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
         }}>保留</Button>
         <Button variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
       </> : <>
-        {task.status !== 'queued' && <Button aria-disabled={action.busy} onClick={() => submit(command)}>{commands[command]}</Button>}
+        {!metered && task.status !== 'queued' && <Button ref={trackControls} aria-disabled={action.busy} onClick={() => submit(command)}>{commands[command]}</Button>}
         <Button ref={cancel} disabled={action.busy} onClick={() => setConfirm(true)}>取消</Button>
       </>}
     </div>}

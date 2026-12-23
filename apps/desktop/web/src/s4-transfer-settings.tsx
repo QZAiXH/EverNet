@@ -1,3 +1,4 @@
+import { LoaderCircle } from 'lucide-react'
 import { useState } from 'react'
 import type { S4Bridge, S4TransferPolicy } from '@evernet/shared-ts'
 import { useConfirmation, useMessagingAction } from './s3-controls'
@@ -15,12 +16,21 @@ function parseBytes(value: string, unit: number) {
   return Number(value) * unit
 }
 
+function restoreSettingsFocus(button: HTMLButtonElement | null) {
+  if (!button) return
+  return () => {
+    if (button === document.activeElement) {
+      button.closest('dialog')?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+    }
+  }
+}
+
 export function TransferSettings({ transfers }: { transfers: Transfers }) {
   const { latest, error, refresh, session, cache } = transfers
   const confirmation = useConfirmation(() => null)
   const bridge: Partial<S4Bridge> = session.bridge
   return <>
-    {error && <p role="alert" className="field-error">传输设置读取失败 <Button onClick={refresh}>重新读取</Button></p>}
+    {error && <p role="alert" className="field-error">传输设置读取失败 <Button ref={restoreSettingsFocus} onClick={refresh}>重新读取</Button></p>}
     {!bridge.setS4TransferPolicy ? <p className="settings-note">当前版本不支持传输设置。</p> :
       latest ? <PolicyEditor policy={latest.policy} transfers={transfers} /> :
         !error && <p role="status">正在读取传输设置…</p>}
@@ -97,11 +107,11 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
       checked={draft.contribute} aria-disabled={action.busy} onChange={(contribute) => update({ contribute })} />
     <div className="transfer-limits" aria-live="polite">
       <Field label="上下行限速（KiB/s）" type="text" inputMode="decimal" name="transferRateKiB" autoComplete="off"
-        placeholder="例如 256，留空不限速…" disabled={action.busy}
+        placeholder="例如 256，留空不限速…" readOnly={action.busy}
         value={draft.rate} onChange={(event) => update({ rate: event.target.value })}
         error={invalidRate ? '请输入正整数个字节对应的速率，或留空。' : undefined} />
       <Field label="密文缓存配额（GiB）" type="text" inputMode="decimal" required name="cacheQuotaGiB" autoComplete="off"
-        placeholder="例如 2…" disabled={action.busy}
+        placeholder="例如 2…" readOnly={action.busy}
         value={draft.quota} onChange={(event) => update({ quota: event.target.value })}
         error={invalidQuota ? '请输入可换算为整数字节的非负配额。' : undefined} />
     </div>
@@ -112,7 +122,10 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
     <Switch label="手动标记当前网络为计费网络" checked={draft.manual} aria-disabled={action.busy}
       onChange={(manual) => update({ manual })} />
     <div className="settings-row">
-      <Button type="submit" variant="primary" aria-disabled={action.busy}>保存传输设置</Button>
+      <Button type="submit" variant="primary" aria-disabled={action.busy} aria-busy={action.busy}>
+        {action.busy && <LoaderCircle aria-hidden size={16} className="motion-safe:animate-spin" />}
+        保存传输设置
+      </Button>
       <span role="status">{action.busy ? '正在保存…' : notice}</span>
     </div>
     {action.error && <p role="alert" className="field-error">保存失败，请重试。</p>}

@@ -42,23 +42,40 @@ func saveNativeFile() (string, error) {
 
 const invalidFileInput = s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 
+func (b *BootstrapBridge) fileDeviceLocked() string {
+	if b.s2 == nil || b.account == nil || b.account.VerificationState != "verified" || b.account.DeviceID != b.s2.matrixID {
+		return ""
+	}
+	return b.account.DeviceID
+}
+
 func fileCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(context.Context, *desktopFiles, I) (any, error)) S2Result[any] {
 	result := desktopS3Call(b, raw, func(ctx context.Context, generation uint64, in I) core.S3Result[any] {
 		b.mu.Lock()
 		session := b.s3
-		if session == nil || session.generation != generation || ctx.Err() != nil ||
-			b.s2 == nil || b.account == nil || b.account.VerificationState != "verified" ||
-			b.account.DeviceID == "" || b.account.DeviceID != b.s2.matrixID {
+		device := b.fileDeviceLocked()
+		if session == nil || session.generation != generation || ctx.Err() != nil || device == "" {
 			b.mu.Unlock()
 			return core.S3Result[any]{Reason: "stale_session"}
 		}
 		b.mu.Unlock()
 		value, err := call(ctx, &session.files, in)
-		if core.IsS4PermitRevoked(err) {
-			return core.S3Result[any]{Reason: v1.Reason_REASON_FILE_CLOSED.String()}
+		b.mu.Lock()
+		current := b.s3 == session && b.fileDeviceLocked() == device
+		b.mu.Unlock()
+		if !current || ctx.Err() != nil {
+			return core.S3Result[any]{Reason: "stale_session"}
 		}
 		if err != nil {
-			return core.S3Result[any]{Reason: s2Reason(err).String()}
+			failure := core.S3Result[any]{Reason: s2Reason(err).String()}
+			if core.IsS4PermitRevoked(err) {
+				failure.Reason = v1.Reason_REASON_FILE_CLOSED.String()
+			}
+			// Only cache clearing returns publishable progress on failure.
+			if _, ok := value.(core.S4CacheResult); ok {
+				failure.Value = &value
+			}
+			return failure
 		}
 		return core.S3Result[any]{OK: true, Value: &value}
 	})

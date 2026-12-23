@@ -115,7 +115,11 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	content := c.contents[ref]
 	c.pool.pins[content]++
 	c.mu.Unlock()
-	defer func() { c.mu.Lock(); c.pool.pins[content]--; c.mu.Unlock() }()
+	defer func() {
+		c.mu.Lock()
+		releasePinLocked(c.pool.pins, content)
+		c.mu.Unlock()
+	}()
 	if c.sourceRevoked(ref, content) {
 		return nil, errS4PermitRevoked
 	}

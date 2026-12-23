@@ -12,8 +12,10 @@ export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {
   return host.mygo?.on?.('s4:preview-revoked', listener)
 }
 
+type CacheCounts = { cleared: number; skipped: number }
+
 export interface DesktopCacheBridge {
-  clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<{ cleared: number; skipped: number }>>
+  clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<CacheCounts> & { value?: CacheCounts }>
 }
 
 type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |

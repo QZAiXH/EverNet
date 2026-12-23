@@ -42,64 +42,82 @@ func (c *S2Client) RevokeChatAttachmentSource(ctx context.Context, source string
 }
 
 func (c *S2Client) PutOfflineCache(ctx context.Context, id, ticket string, data []byte) error {
-	if len(data) == 0 {
-		return errInvalidS3Input
-	}
-	return c.offlineCache(ctx, id, ticket, data, 0, 0, nil, nil)
+	return c.putOfflineCache(ctx, id, ticket, data, nil)
 }
 
 func (c *S2Client) GetOfflineCache(ctx context.Context, id, permit string, size int64, dst io.Writer) error {
-	if size <= 0 || dst == nil {
-		return errInvalidS3Input
-	}
-	return c.offlineCache(ctx, id, permit, nil, 0, size, dst, nil)
+	return c.getOfflineCache(ctx, id, permit, 0, size, dst, nil)
 }
 
-func (c *S2Client) offlineCache(ctx context.Context, id, credential string, data []byte, offset, size int64, dst io.Writer, rate *transferRate) error {
+func (c *S2Client) offlineRequest(ctx context.Context, method, id, credential string, data []byte) (*http.Request, error) {
 	if !validContentID(id) || credential == "" {
-		return errInvalidS3Input
+		return nil, errInvalidS3Input
 	}
 	device, err := c.registeredDevice(ctx, "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if session, ok := ctx.Value(s3SessionKey{}).(*s3Session); ok && (device.Mxid != session.mxid || device.DeviceId != session.deviceID) {
-		return errS3StaleSession
+		return nil, errS3StaleSession
 	}
-	method, header, wantStatus := http.MethodGet, v1.S4FilePermitHeader, http.StatusPartialContent
-	if data != nil {
-		method, header, wantStatus = http.MethodPut, v1.S4UploadTicketHeader, http.StatusNoContent
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	req, err := c.newRequest(ctx, method, "/v1/s4/offlineCache/"+id, data, "application/octet-stream", device)
-	if err != nil {
-		return err
-	}
-	req.Header.Set(header, credential)
-	if data != nil {
-		if rate != nil {
-			req.Body = pacedBody{req.Body, ctx, rate}
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-	} else {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, size-1))
-	}
+	return c.newRequest(ctx, method, "/v1/s4/offlineCache/"+id, data, "application/octet-stream", device)
+}
+
+func (c *S2Client) sendOfflineRequest(req *http.Request, wantStatus int) (*http.Response, error) {
 	transport := c.plane.transport.Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return httpIOError(ctx, err, 0, HTTPNetwork)
+		return nil, httpIOError(req.Context(), err, 0, HTTPNetwork)
+	}
+	if resp.StatusCode != wantStatus {
+		resp.Body.Close()
+		return nil, &HTTPError{Kind: HTTPStatus, StatusCode: resp.StatusCode}
+	}
+	return resp, nil
+}
+
+func (c *S2Client) putOfflineCache(ctx context.Context, id, ticket string, data []byte, rate *transferRate) error {
+	if len(data) == 0 {
+		return errInvalidS3Input
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	req, err := c.offlineRequest(ctx, http.MethodPut, id, ticket, data)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(v1.S4UploadTicketHeader, ticket)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if rate != nil {
+		req.Body = pacedBody{req.Body, ctx, rate}
+	}
+	resp, err := c.sendOfflineRequest(req, http.StatusNoContent)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func (c *S2Client) getOfflineCache(ctx context.Context, id, permit string, offset, size int64, dst io.Writer, rate *transferRate) error {
+	if offset < 0 || offset >= size || dst == nil {
+		return errInvalidS3Input
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	req, err := c.offlineRequest(ctx, http.MethodGet, id, permit, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(v1.S4FilePermitHeader, permit)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, size-1))
+	resp, err := c.sendOfflineRequest(req, http.StatusPartialContent)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != wantStatus {
-		return &HTTPError{Kind: HTTPStatus, StatusCode: resp.StatusCode}
-	}
-	if data != nil {
-		return nil
-	}
 	ranges := resp.Header.Values("Content-Range")
 	if len(ranges) != 1 || ranges[0] != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) || resp.ContentLength != size-offset {
 		return errS4Content

@@ -454,7 +454,7 @@ func (c *S4Chat) publishAttachment(ctx context.Context, id, ticket string, data 
 	if ticket == "" {
 		return seedErr
 	}
-	uploadErr := c.session.client.offlineCache(ctx, id, ticket, data, 0, 0, nil, &c.upload)
+	uploadErr := c.session.client.putOfflineCache(ctx, id, ticket, data, &c.upload)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

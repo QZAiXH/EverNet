@@ -160,7 +160,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string, cache *by
 	// also outlive a permit after the last byte has already arrived.
 	offset := int64(cache.Len())
 	if row.S4SourceRef.isChat() && offset < row.Total {
-		err := client.offlineCache(ctx, row.Content, token, nil, offset, row.Total, cache, &c.downloadRate)
+		err := client.getOfflineCache(ctx, row.Content, token, offset, row.Total, cache, &c.downloadRate)
 		if err != nil {
 			var status *HTTPError
 			if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {

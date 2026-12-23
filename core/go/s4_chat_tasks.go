@@ -404,6 +404,14 @@ func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
 	return c.WithDownloadedFile(ctx, ref, func() error { return nil })
 }
 
+func releasePinLocked[K comparable](pins map[K]int, key K) {
+	if pins[key] <= 1 {
+		delete(pins, key)
+	} else {
+		pins[key]--
+	}
+}
+
 // WithDownloadedFile keeps the ciphertext pinned until read returns.
 // The callback can open a preview or save the file without holding c.mu.
 func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read func() error) error {
@@ -415,8 +423,8 @@ func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read f
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		c.foreground[ref]--
-		c.pool.pins[idContent]--
+		releasePinLocked(c.foreground, ref)
+		releasePinLocked(c.pool.pins, idContent)
 		c.interruptDownloadsLocked(false)
 		c.mu.Unlock()
 	}()
