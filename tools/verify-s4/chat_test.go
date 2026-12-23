@@ -87,7 +87,7 @@ func (f *fixture) chatMedia(t *testing.T, kind string) {
 			t.Fatal("local audio must remain a file")
 		}
 		guest.download(t, card.S4SourceRef, data)
-		f.checkCache(t, a.Content, 0, 0)
+		f.checkCache(t, a.Content, 0, 404)
 		if owner.served.Load() == 0 {
 			t.Fatal("no direct blocks served")
 		}
