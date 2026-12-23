@@ -55,7 +55,11 @@ func (d *chatDevice) privateRequest(t *testing.T, path string, input, output pro
 	client := http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	require(t, "send private request", err)
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close private response: %v", err)
+		}
+	}()
 	raw, err := io.ReadAll(resp.Body)
 	require(t, "read private response", err)
 	if resp.StatusCode != want {
@@ -119,7 +123,7 @@ func (b *chatDevice) checkIsolation(t *testing.T, a *chatDevice, g core.S4FileGr
 	}
 }
 
-func (d *chatDevice) activePrivate(t *testing.T, owner *chatDevice, g core.S4FileGrant) *core.S4Peer {
+func (d *chatDevice) activePrivate(t *testing.T, owner *chatDevice, g core.S4FileGrant) (*core.S4Peer, *fileCase) {
 	t.Helper()
 	token, id := d.checkPermit(t, g, 200, "")
 	stored, ok := owner.seeds.Load(id)
@@ -158,5 +162,5 @@ func (d *chatDevice) activePrivate(t *testing.T, owner *chatDevice, g core.S4Fil
 		return core.DialS4FileGateDirect(ctx, ep.DirectAddress, ep.DirectSpkiSha256, token, sign, raw, sharing)
 	}}
 	file := fileCase{seed: seed, S4CanonicalObject: core.S4CanonicalObject{ContentID: id, PiecesRoot: [32]byte(root)}}
-	return file.active(t, src, false)
+	return file.active(t, src, false), &file
 }

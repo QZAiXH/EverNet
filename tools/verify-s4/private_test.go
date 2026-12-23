@@ -11,14 +11,19 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
+func (f *fixture) markedWave(size int) []byte {
+	data := chatWave(size)
+	copy(data[64:], randomHex(24))
+	f.samples = append(f.samples, data[64:112])
+	return data
+}
+
 func (f *fixture) privateFiles(t *testing.T) {
 	owner, a := f.chatDevice(t), f.chatDevice(t)
 	owner.verify(t, a)
 	a.verify(t, owner)
 	b := f.sibling(t, a)
-	data := chatWave(256 * 1024)
-	copy(data[64:], randomHex(24))
-	f.samples = append(f.samples, data[64:112])
+	data := f.markedWave(256 * 1024)
 	direct := publishPrivate(t, owner, core.S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: a.deviceRef(t)}, data)
 	page, err := b.files.ListDirectFiles(t.Context(), core.S3PageRequest{})
 	require(t, "sibling direct listing", err)
@@ -39,7 +44,7 @@ func (f *fixture) privateFiles(t *testing.T) {
 	b.checkPermit(t, grant, 403, "REASON_FORBIDDEN")
 	a.download(t, grant.S4SourceRef, data)
 	f.scanLiveHelper(t, a.helper, "private download")
-	peer := a.activePrivate(t, owner, grant)
+	peer, _ := a.activePrivate(t, owner, grant)
 	preview, err := a.files.OpenPreview(t.Context(), grant.S4SourceRef)
 	require(t, "open before revocation", err)
 	defer preview.Close()
@@ -155,18 +160,16 @@ func (d *chatDevice) checkTombstone(t *testing.T, card core.S4PrivateFileCard) {
 
 func privateExpiry(t *testing.T, owner, a *chatDevice, space string) {
 	ctx := t.Context()
-	data := chatWave(2 << 20)
-	copy(data[64:], randomHex(24))
-	owner.fixture.samples = append(owner.fixture.samples, data[64:112])
+	data := owner.fixture.markedWave(2 << 20)
 	// Pace this seeder so even a local download spans the hard deadline.
 	owner.seedDelay = 100 * time.Millisecond
 	card := publishPrivate(t, owner, core.S4PrivateFileTarget{Kind: "space_file", SpaceID: space}, data)
 	owner.seedDelay = 0
 	deadline := time.Now().Add(7 * time.Second).Truncate(time.Second)
 	grant := approvePrivate(t, owner, a, card, deadline.Unix())
-	first := a.activePrivate(t, owner, grant)
+	first, _ := a.activePrivate(t, owner, grant)
 	require(t, "disconnect first peer", first.Close())
-	peer := a.activePrivate(t, owner, grant)
+	peer, _ := a.activePrivate(t, owner, grant)
 	id, err := a.files.StartFileDownload(ctx, grant.S4SourceRef)
 	require(t, "start expiring download", err)
 	task := func() core.S4TransferTask {
@@ -228,8 +231,10 @@ func privateDepartures(t *testing.T, owner, a *chatDevice, direct core.S4FileGra
 		if membership == "" {
 			t.Fatal("missing visitor membership")
 		}
-		in := a.activePrivate(t, owner, inbound)
-		out := owner.activePrivate(t, a, outbound)
+		in, _ := a.activePrivate(t, owner, inbound)
+		out, _ := owner.activePrivate(t, a, outbound)
+		otherPeer, otherFile := a.activePrivate(t, owner, other)
+		directPeer, directFile := a.activePrivate(t, owner, direct)
 		if exit == "leave" {
 			chatValue(t, "leave space", a.chat.LeaveSpace(ctx, a.session, space, membership))
 		} else {
@@ -240,9 +245,13 @@ func privateDepartures(t *testing.T, owner, a *chatDevice, direct core.S4FileGra
 		owner.checkPermit(t, outbound, 410, "REASON_GRANT_REVOKED")
 		disconnected(t, in, deadline)
 		disconnected(t, out, deadline)
+		otherFile.checkBlock(t, otherPeer, 1)
+		directFile.checkBlock(t, directPeer, 1)
+		require(t, "close unrelated space peer", otherPeer.Close())
+		require(t, "close direct peer", directPeer.Close())
 		for _, g := range []core.S4FileGrant{other, direct} {
-			peer := a.activePrivate(t, owner, g)
-			require(t, "close unaffected peer", peer.Close())
+			peer, _ := a.activePrivate(t, owner, g)
+			require(t, "close reconnected peer", peer.Close())
 			a.download(t, g.S4SourceRef, data)
 		}
 	}

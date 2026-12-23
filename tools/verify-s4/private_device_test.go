@@ -36,6 +36,14 @@ type verification struct {
 func verifySibling(t *testing.T, first, second *chatDevice) {
 	t.Helper()
 	ctx := t.Context()
+	decodeErrors := make(chan error, 1)
+	defer func() {
+		select {
+		case err := <-decodeErrors:
+			t.Errorf("decode verification event: %v", err)
+		default:
+		}
+	}()
 	watch := func(dev *chatDevice) <-chan verification {
 		events := make(chan verification, 64)
 		generation := dev.session
@@ -43,12 +51,20 @@ func verifySibling(t *testing.T, first, second *chatDevice) {
 			if generation != 0 {
 				dev.chat.ObserveHelperNotification(generation, note)
 			}
+			if note.Method != "event.verification_updated" {
+				return
+			}
 			var event verification
-			if note.Method == "event.verification_updated" && json.Unmarshal(note.Params, &event) == nil {
+			if err := json.Unmarshal(note.Params, &event); err != nil {
 				select {
-				case events <- event:
+				case decodeErrors <- err:
 				default:
 				}
+				return
+			}
+			select {
+			case events <- event:
+			default:
 			}
 		})
 		return events
@@ -71,6 +87,8 @@ func verifySibling(t *testing.T, first, second *chatDevice) {
 		defer timer.Stop()
 		for {
 			select {
+			case err := <-decodeErrors:
+				t.Fatalf("decode verification event awaiting %s: %v", stage, err)
 			case event := <-stream:
 				if event.Flow != request.Flow {
 					continue

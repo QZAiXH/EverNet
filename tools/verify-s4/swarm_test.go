@@ -133,16 +133,25 @@ func (x *fileCase) active(t *testing.T, src core.S4Source, partial bool) *core.S
 	if p.Partial != partial || len(bits) == 0 || bits[0]&0x80 == 0 {
 		t.Fatal("unexpected seeder role or missing first block")
 	}
-	// Request only block zero. Compare the entire ENF1 BlockData frame
-	// against the known seed proof, leaving the same connection open.
-	proof, ok := x.seed.ReadBlock(x.ContentID, 0)
+	x.checkBlock(t, p, 0)
+	require(t, "clear deadline", p.SetDeadline(time.Time{}))
+	return p
+}
+
+// Compare the entire ENF1 BlockData frame against the known seed proof.
+func (x *fileCase) checkBlock(t *testing.T, p *core.S4Peer, index uint32) {
+	t.Helper()
+	proof, ok := x.seed.ReadBlock(x.ContentID, index)
 	if !ok || !core.VerifyS4MerkleProof(x.PiecesRoot, proof) || uint64(len(proof.Leaf)) >= p.Size {
-		t.Fatal("expected a verified first block of a larger file")
+		t.Fatal("expected a verified block of a larger file")
 	}
 	const getBlocks, blockData = 0x01, 0x10
-	_, err = p.Write([]byte{getBlocks, 0, 0, 0, 0, 0, 0, 0, 1})
-	require(t, "request block zero", err)
-	want := binary.BigEndian.AppendUint32([]byte{blockData, 0, 0, 0, 0}, uint32(len(proof.Leaf)))
+	require(t, "set block deadline", p.SetDeadline(time.Now().Add(10*time.Second)))
+	request := binary.BigEndian.AppendUint32([]byte{getBlocks}, index)
+	_, err := p.Write(binary.BigEndian.AppendUint32(request, 1))
+	require(t, "request block", err)
+	want := binary.BigEndian.AppendUint32([]byte{blockData}, index)
+	want = binary.BigEndian.AppendUint32(want, uint32(len(proof.Leaf)))
 	want = append(want, proof.Leaf...)
 	want = append(want, byte(len(proof.Siblings)))
 	for _, sibling := range proof.Siblings {
@@ -150,14 +159,13 @@ func (x *fileCase) active(t *testing.T, src core.S4Source, partial bool) *core.S
 	}
 	got := make([]byte, len(want))
 	_, err = io.ReadFull(p, got)
-	require(t, "read block zero", err)
+	require(t, "read block", err)
 	if !bytes.Equal(got, want) {
-		t.Fatal("first ciphertext block or Merkle proof mismatch")
+		t.Fatal("ciphertext block or Merkle proof mismatch")
 	}
-	t.Logf("ENF1 partial=%t verified=1/3", partial)
-	require(t, "clear deadline", p.SetDeadline(time.Time{}))
-	return p
+	t.Logf("ENF1 partial=%t verified block %d", p.Partial, index)
 }
+
 func disconnected(t *testing.T, p *core.S4Peer, deadline time.Time) {
 	t.Helper()
 	require(t, "observe close", p.SetReadDeadline(deadline))
