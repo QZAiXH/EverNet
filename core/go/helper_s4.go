@@ -16,6 +16,7 @@ type S4EncryptionKeyBindingRequest struct {
 	BoundAt   uint64 `json:"bound_at"`
 }
 type S4EncryptionKeyBinding struct {
+	Aud               string `json:"aud,omitempty"`
 	MXID              string `json:"mxid"`
 	DeviceID          string `json:"device_id"`
 	DeviceRef         string `json:"device_ref"`

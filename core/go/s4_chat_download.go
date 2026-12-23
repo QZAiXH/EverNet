@@ -5,16 +5,69 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
+func (c *S4Chat) issueDownloadPermit(ctx context.Context, index chatIndex) (string, error) {
+	client := c.session.client
+	if index.Manifest != nil {
+		var reply v1.IssueFilePermitResponse
+		err := client.signed(ctx, "POST", "/v1/s4/filePermits", &v1.IssueFilePermitRequest{GrantId: index.Access.GrantID}, &reply)
+		return reply.FilePermit, err
+	}
+	issued, err := client.IssueChatAttachmentPermit(ctx, index.Attachment.Source, index.Attachment.Secret)
+	return issued.GetFilePermit(), err
+}
+
+// Only transient failures can restart a private transfer. The parent context
+// carries the original grant deadline through every retry and backoff.
+func waitPrivateReconnect(ctx context.Context, err error, delay *time.Duration) bool {
+	var failure *HTTPError
+	var network net.Error
+	if errors.As(err, &failure) {
+		if failure.Kind != HTTPNetwork && failure.Kind != HTTPTimeout && failure.StatusCode != 503 && failure.StatusCode != 502 && failure.StatusCode != 504 {
+			return false
+		}
+	} else if !errors.As(err, &network) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(*delay):
+		*delay = min((*delay)*2, 15*time.Second)
+		return true
+	}
+}
+
 func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, error) {
 	index, key, err := c.load(ctx, row.S4SourceRef)
 	if err != nil {
 		return stageAuthorization, err
+	}
+	defer clear(key)
+	reconnect := time.Second
+	if index.Manifest != nil {
+		if index.Access.GrantID == "" || index.expired() || index.HardExp == 0 {
+			return stageAuthorization, errS4PermitRevoked
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(index.HardExp, 0))
+		defer cancel()
+		for {
+			err := c.verifyManifest(ctx, index.Manifest)
+			if err == nil {
+				break
+			}
+			if !waitPrivateReconnect(ctx, err, &reconnect) {
+				return stageAuthorization, err
+			}
+		}
 	}
 	a := index.Attachment
 	if row.Content != a.Content || row.Total != a.CipherSize {
@@ -28,15 +81,18 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 		if c.sourceRevoked(row.S4SourceRef, a.Content) || index.expired() {
 			return stageAuthorization, errS4PermitRevoked
 		}
-		issued, err := client.IssueChatAttachmentPermit(ctx, a.Source, a.Secret)
+		token, err := c.issueDownloadPermit(ctx, index)
 		if err != nil {
+			if index.Manifest != nil && waitPrivateReconnect(ctx, err, &reconnect) {
+				continue
+			}
 			var failure *HTTPError
-			if errors.As(err, &failure) && failure.Reason == "REASON_SOURCE_REVOKED" {
-				err = errors.Join(err, c.tombstone(ctx, row.S4SourceRef, a.Content))
+			if errors.As(err, &failure) && (failure.Reason == "REASON_SOURCE_REVOKED" || failure.Reason == "REASON_GRANT_REVOKED" || failure.Reason == "REASON_FILE_CLOSED") {
+				err = errors.Join(err, c.tombstone(c.ctx, row.S4SourceRef, a.Content))
 			}
 			return stageAuthorization, err
 		}
-		token := issued.FilePermit
+
 		claims, err := VerifyS4Permit(c.cfg.PermitKey, token)
 		if err != nil {
 			return stageAuthorization, err
@@ -46,6 +102,9 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 			return stageAuthorization, err
 		}
 		if claims.PermitID == "" || claims.Aud != "file:"+row.ResourceRef || claims.Issuer == "" || claims.ContentID != a.Content || claims.ResourceRef != row.ResourceRef || claims.SourceID != a.Source || claims.MXID != device.Mxid || claims.DeviceID != device.DeviceId || claims.DevicePub != device.DevicePub || claims.Exp <= time.Now().Unix() {
+			return stageAuthorization, errS4PermitRevoked
+		}
+		if index.Manifest != nil && (claims.GrantID != index.Access.GrantID || claims.VisitorDeviceRef != index.Access.Visitor || claims.HardExp != index.HardExp) {
 			return stageAuthorization, errS4PermitRevoked
 		}
 		if index.HardExp == 0 || claims.HardExp < index.HardExp {
@@ -63,12 +122,15 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 			continue
 		}
 		if err != nil {
+			if index.Manifest != nil && (stage == stageTransport || stage == stageAuthorization) && waitPrivateReconnect(ctx, err, &reconnect) {
+				continue
+			}
 			return stage, err
 		}
 		if _, err := verifyChatData(a, data, key, digest); err != nil {
 			return stageVerification, err
 		}
-		if ctx.Err() != nil || time.Now().Unix() >= index.HardExp {
+		if ctx.Err() != nil || time.Now().Unix() >= index.HardExp || c.sourceRevoked(row.S4SourceRef, a.Content) {
 			return stageAuthorization, errS4PermitRevoked
 		}
 		if err := c.cache(ctx, a, data); err != nil {
@@ -85,7 +147,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[chatRef(index.Attachment.Source)] {
+	if c.revoked[index.ref()] {
 		return errS4PermitRevoked
 	}
 	return c.storeIndex(index, key)
@@ -94,11 +156,14 @@ func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, string, transferStage, error) {
 	client := c.session.client
 	var cache bytes.Buffer
-	err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
-	hit := err == nil
-	var status *HTTPError
-	if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
-		return nil, "", stageAuthorization, err
+	hit := false
+	if row.S4SourceRef.isChat() {
+		err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
+		hit = err == nil
+		var status *HTTPError
+		if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
+			return nil, "", stageAuthorization, err
+		}
 	}
 	if err := client.EnsureFileEncryptionKeyBound(ctx); err != nil {
 		return nil, "", stageAuthorization, err

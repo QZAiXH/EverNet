@@ -7,6 +7,7 @@ require (
 	github.com/QZAiXH/EverNet/protocol v0.5.1
 	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v0.11.1
+	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.48.0
@@ -20,7 +21,6 @@ require (
 	github.com/go-playground/form/v4 v4.3.0 // indirect
 	github.com/google/gnostic v0.7.1 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/mux v1.8.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
 	golang.org/x/crypto v0.57.0 // indirect

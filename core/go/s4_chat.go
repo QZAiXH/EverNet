@@ -28,11 +28,28 @@ type S4SourceRef struct {
 
 func chatRef(source string) S4SourceRef { return S4SourceRef{"chat:" + source, source} }
 func (r S4SourceRef) valid() bool {
+	return r.isChat() || r.private()
+}
+
+func (r S4SourceRef) isChat() bool {
 	return validS2Ref(r.SourceID) && len(r.SourceID) <= 128 && r == chatRef(r.SourceID)
 }
-func (r S4SourceRef) metadataName() string { return "chat-" + r.SourceID + ".meta" }
+func (r S4SourceRef) private() bool {
+	return privateResource(r.ResourceRef) && validS2Ref(r.SourceID) && len(r.SourceID) <= 128
+}
+func (r S4SourceRef) metadataName() string {
+	if r.private() {
+		return "priv-" + r.ResourceRef[5:] + "." + r.SourceID + ".meta"
+	}
+	return "chat-" + r.SourceID + ".meta"
+}
 
-func (r S4SourceRef) id() string { return s2Digest([]byte(r.ResourceRef)) }
+func (r S4SourceRef) id() string {
+	if r.private() {
+		return s2Digest([]byte(r.ResourceRef + "/" + r.SourceID))
+	}
+	return s2Digest([]byte(r.ResourceRef))
+}
 
 type S4ChatConfig struct {
 	// CacheDir belongs to one local account and device.
@@ -60,6 +77,10 @@ type S4Chat struct {
 	awaiting  map[S4SourceRef]chatSend
 	wake      chan struct{}
 
+	listings map[S4SourceRef]*v1.S4FileListing
+	grants   map[string]*v1.S4FileGrant
+	access   map[S4SourceRef]privateAccess
+
 	tasks    map[string]*chatTask
 	actions  sync.Mutex
 	revision uint64
@@ -81,6 +102,9 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	}
 	lifetime, cancel := context.WithCancel(context.WithValue(s.ctx, s3SessionKey{}, s))
 	c := &S4Chat{cfg: cfg, session: s, ctx: lifetime, cancel: cancel, previews: make(map[*S4Preview]S4SourceRef), revoked: make(map[S4SourceRef]bool)}
+	c.listings = make(map[S4SourceRef]*v1.S4FileListing)
+	c.grants = make(map[string]*v1.S4FileGrant)
+	c.access = make(map[S4SourceRef]privateAccess)
 	c.awaiting = make(map[S4SourceRef]chatSend)
 	c.contents = make(map[S4SourceRef]string)
 	c.pending = make(map[S4SourceRef]string)
@@ -161,9 +185,19 @@ type chatAttachment struct {
 	Duration   int64  `json:"duration_ms,omitempty"`
 }
 
-// Only the helper holds the key. The encrypted index lets a restarted task
-// recover its Matrix metadata and original deadline without a room scan.
+func (index chatIndex) ref() S4SourceRef {
+	if index.Manifest != nil {
+		return S4SourceRef{index.Manifest.ResourceRef, index.Attachment.Source}
+	}
+	return chatRef(index.Attachment.Source)
+}
+
+// Only the helper persists the key. The encrypted index lets a restarted
+// transfer recover its Matrix metadata or signed manifest and grant deadline.
 type chatIndex struct {
+	Manifest                               *v1.S4PrivateFileManifest
+	Access                                 privateAccess
+	Target                                 S4PrivateFileTarget
 	Attachment                             chatAttachment
 	Room, Event, OperationID, CipherDigest string
 	HardExp                                int64
@@ -210,7 +244,13 @@ func (c *S4Chat) storeIndex(index chatIndex, key []byte) error {
 	if err = w.Close(); err != nil {
 		return err
 	}
-	return c.write(chatRef(index.Attachment.Source).metadataName(), data.Bytes())
+	return c.write(index.ref().metadataName(), data.Bytes())
+}
+
+type s4FileKeyRow struct {
+	Key     string `json:"age_key"`
+	Content string `json:"content_id"`
+	Revoked bool
 }
 
 func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, error) {
@@ -218,11 +258,7 @@ func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, 
 	if !ref.valid() {
 		return index, nil, errInvalidS3Input
 	}
-	var row struct {
-		Key     string `json:"age_key"`
-		Content string `json:"content_id"`
-		Revoked bool
-	}
+	var row s4FileKeyRow
 	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return index, nil, err
 	}
@@ -235,8 +271,16 @@ func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, 
 		return index, nil, err
 	}
 	data, err := DecryptS4Content(encrypted, key)
-	if err != nil || json.Unmarshal(data, &index) != nil || index.Attachment.Content != row.Content || index.Attachment.Source != ref.SourceID {
+	defer clear(data)
+	if err != nil || json.Unmarshal(data, &index) != nil || index.Attachment.Content != row.Content || index.ref() != ref {
 		return index, nil, errS4Content
+	}
+	if index.Manifest != nil {
+		expected := privateIndex(index.Manifest, ref.SourceID)
+		if expected.Attachment != index.Attachment || !validManifestSignature(index.Manifest) {
+			clear(key)
+			return chatIndex{}, nil, fileDenial(v1.Reason_REASON_FILE_MANIFEST_INVALID)
+		}
 	}
 	return index, key, nil
 }
@@ -245,7 +289,7 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	a := index.Attachment
 	ref := chatRef(a.Source)
 	key, ok := decodeS2Bytes(a.Key, 32)
-	if !ok || !ref.valid() || !validContentID(a.Content) {
+	if !ok || !ref.isChat() || !validContentID(a.Content) {
 		return errS4Content
 	}
 	c.mu.Lock()
@@ -329,26 +373,18 @@ func (c *S4Chat) sendAttachment(ctx context.Context, room, op, kind, name string
 		return empty, err
 	}
 	defer clear(key)
-	object, err := BuildS4CanonicalObject(data)
+	content, err := c.registerCiphertext(ctx, data)
 	if err != nil {
 		return empty, err
 	}
-	size := uint64(len(data))
-	content := &v1.S4FileContent{ContentId: object.ContentID, CiphertextSize: size, PieceLength: v1.S4PieceLength(size), PiecesRoot: s2Base64(object.PiecesRoot[:]), CiphertextSha256: s2Digest(data)}
+	size := content.CiphertextSize
 	client := c.session.client
-	reg, err := client.RegisterFileContent(ctx, content)
-	if err != nil {
-		return empty, err
-	}
-	if reg.GetContent().ValidateCanonicalInfo() != nil || reg.GetContent().GetContentId() != content.ContentId || reg.Content.CiphertextSha256 != content.CiphertextSha256 {
-		return empty, errS4Content
-	}
 	source, err := client.CreateChatAttachmentSource(ctx, room, content.ContentId, true)
 	if err != nil {
 		return empty, err
 	}
 	a.Content, a.CipherSize, a.Source, a.Secret, a.Key = content.ContentId, int64(size), source.SourceId, source.SourceSecret, s2Base64(key)
-	if _, ok := decodeS2Bytes(a.Secret, 32); !ok || !chatRef(a.Source).valid() {
+	if _, ok := decodeS2Bytes(a.Secret, 32); !ok || !chatRef(a.Source).isChat() {
 		return empty, ErrHelperProtocol
 	}
 	// Establish a delivery route before tracking a pending Matrix operation.
@@ -435,11 +471,18 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "chat-") || !strings.HasSuffix(name, ".meta") {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".meta") {
 			continue
 		}
-		ref := chatRef(strings.TrimSuffix(strings.TrimPrefix(name, "chat-"), ".meta"))
-		if !ref.valid() {
+		base := strings.TrimSuffix(name, ".meta")
+		var ref S4SourceRef
+		if source, ok := strings.CutPrefix(base, "chat-"); ok {
+			ref = chatRef(source)
+		} else if raw, ok := strings.CutPrefix(base, "priv-"); ok {
+			id, source, _ := strings.Cut(raw, ".")
+			ref = S4SourceRef{"priv:" + id, source}
+		}
+		if !ref.valid() || ref.metadataName() != name {
 			continue
 		}
 		index, _, err := c.load(ctx, ref)
@@ -455,7 +498,10 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 }
 
 func (c *S4Chat) track(index chatIndex) {
-	ref := chatRef(index.Attachment.Source)
+	ref := index.ref()
+	if index.Manifest != nil {
+		c.access[ref] = index.Access
+	}
 	c.contents[ref] = index.Attachment.Content
 	if index.Event != "" {
 		c.session.attachmentEvents.Store(chatEvent{index.Room, index.Event}, ref)
@@ -471,4 +517,22 @@ func (c *S4Chat) signalWatcher() {
 	case c.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (c *S4Chat) registerCiphertext(ctx context.Context, data []byte) (*v1.S4FileContent, error) {
+	object, err := BuildS4CanonicalObject(data)
+	if err != nil {
+		return nil, err
+	}
+	size := uint64(len(data))
+	content := &v1.S4FileContent{ContentId: object.ContentID, CiphertextSize: size, PieceLength: v1.S4PieceLength(size), PiecesRoot: s2Base64(object.PiecesRoot[:]), CiphertextSha256: s2Digest(data)}
+	client := c.session.client
+	reg, err := client.RegisterFileContent(ctx, content)
+	if err != nil {
+		return nil, err
+	}
+	if reg.GetContent().ValidateCanonicalInfo() != nil || reg.GetContent().GetContentId() != content.ContentId || reg.Content.CiphertextSha256 != content.CiphertextSha256 {
+		return nil, errS4Content
+	}
+	return content, nil
 }

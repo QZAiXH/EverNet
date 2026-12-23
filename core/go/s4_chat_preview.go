@@ -74,6 +74,7 @@ func describeAttachment(kind, name string, data []byte) (chatAttachment, error) 
 }
 
 type S4Preview struct {
+	access        privateAccess
 	PlaintextSize int64
 	MIMEType      string
 	chat          *S4Chat
@@ -88,7 +89,7 @@ func (p *S4Preview) Revoked() <-chan struct{} { return p.revoked }
 func (p *S4Preview) ReadAt(dst []byte, offset int64) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.cfg.Sync.chatSourceRevoked(p.ref.SourceID, p.content) {
+	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.cfg.Sync.fileAccessRevoked(p.ref.SourceID, p.content, p.access) {
 		return 0, errS4PermitRevoked
 	}
 	return p.reader.ReadAt(dst, offset)
@@ -151,10 +152,10 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.chatSourceRevoked(ref.SourceID, a.Content) || ctx.Err() != nil || c.ctx.Err() != nil {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, a.Content, index.Access) || ctx.Err() != nil || c.ctx.Err() != nil {
 		return nil, errS4PermitRevoked
 	}
-	p := &S4Preview{ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
+	p := &S4Preview{access: index.Access, ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
 	c.previews[p] = ref
 	return p, nil
 }
@@ -197,7 +198,7 @@ func (c *S4Chat) SaveFileToPath(ctx context.Context, ref S4SourceRef, path strin
 func (c *S4Chat) RevokeChatAttachment(ctx context.Context, ref S4SourceRef, room, event string) error {
 	ctx, done := c.request(ctx)
 	defer done()
-	if !ref.valid() || !validS3MatrixID(room, '!') || !validS3MatrixID(event, '$') {
+	if !ref.isChat() || !validS3MatrixID(room, '!') || !validS3MatrixID(event, '$') {
 		return errInvalidS3Input
 	}
 	if err := c.session.client.RevokeChatAttachmentSource(ctx, ref.SourceID); err != nil {
