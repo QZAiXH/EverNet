@@ -5,7 +5,7 @@ import { s4PreviewBaseURL } from '@evernet/shared-ts'
 import { onPreviewRevoked } from './bridge'
 import { Button, Dialog } from './ui'
 import type { S3MatrixEventId, S3TimelineItem, S4AttachmentCard, S4Bridge, S4MediaKind, S4Result, S4SourceRef } from '@evernet/shared-ts'
-import { s3PageSize, useMessagingQuery, type MessagingSession } from './s3-session'
+import { isPrivateResource, s3PageSize, useMessagingQuery, type MessagingSession } from './s3-session'
 
 export function useAttachments(session: MessagingSession, room_id: string, version: number,
   items: readonly S3TimelineItem[], disabled: boolean) {
@@ -38,9 +38,14 @@ export function useAttachments(session: MessagingSession, room_id: string, versi
     cards: new Map(query.value && [...query.value.cards].filter(([id]) => visible.has(id))) }
 }
 
-export function sourceResult<T>(session: MessagingSession, sourceId: string, result: S4Result<T>): T {
+export function closeSource(session: MessagingSession, source: S4SourceRef) {
+  if (isPrivateResource(source.resource_ref)) session.closeFileVersion(source.resource_ref)
+  else session.revokeSource(source.source_id)
+}
+
+export function sourceResult<T>(session: MessagingSession, source: S4SourceRef, result: S4Result<T>): T {
   if (result.ok) return result.value
-  if (result.reason === 'REASON_FILE_CLOSED') session.revokeSource(sourceId)
+  if (result.reason === 'REASON_FILE_CLOSED') closeSource(session, source)
   throw new Error()
 }
 
@@ -62,7 +67,7 @@ export function AttachmentCard({ card, session, roomId, own, blocked }: CardProp
   const confirmation = useConfirmation(() => status.current)
   async function saveAs() {
     setSaved(false)
-    const result = sourceResult(session, card.source_id, await bridge.saveS4File(source))
+    const result = sourceResult(session, card, await bridge.saveS4File(source))
     setSaved(result.status === 'saved')
   }
   function revoke(control: HTMLElement) {
@@ -157,7 +162,7 @@ export function Preview({ card, session, close, onError }: {
     async function release(value: string) {
       try {
         const result = await bridge.closeFilePreview({ session_generation: session.generation, token: value })
-        sourceResult(session, source_id, result)
+        sourceResult(session, card, result)
       } catch {
         // Native errors may contain the preview URL.
         console.warn('附件预览关闭未确认。')
@@ -181,7 +186,7 @@ export function Preview({ card, session, close, onError }: {
         setFailed(onError(result))
         return
       }
-      const preview = sourceResult(session, source_id, result)
+      const preview = sourceResult(session, card, result)
       if (signal.aborted) {
         void release(preview.token)
         return

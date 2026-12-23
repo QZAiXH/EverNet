@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
+import type { S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
 import type { S3DepartureResult, S3RecoveryResult, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom, S3TimelineItem } from '@evernet/shared-ts'
 import { s2Error } from './s2'
+
+export function isPrivateResource(ref: S4SourceRef['resource_ref']): ref is S4PrivateResourceRef {
+  return ref.startsWith('priv:')
+}
 
 export function randomUUID() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -1105,7 +1109,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   const revisions = new Map<string, number>()
   const subscribers = new Set<(reconnected: boolean) => void>()
   const revokedSources = new Set<string>()
-  const closedFileVersions = new Set<string>()
+  const closedFileVersions = new Set<S4PrivateResourceRef>()
   const input = { session_generation: generation }
   const drafts = new Map<string, string>()
   const clearing = new Set<string>()
@@ -1308,7 +1312,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
 
   return {
     closedFileVersions,
-    closeFileVersion(resourceRef: string) {
+    closeFileVersion(resourceRef: S4PrivateResourceRef) {
       if (active && !closedFileVersions.has(resourceRef)) {
         closedFileVersions.add(resourceRef)
         changed()

@@ -9721,6 +9721,7 @@ it('S4 private download denial suspends stale approved actions until a fresh gra
   const panel = await openPrivateFiles()
   fireEvent.click(await panel.findByText('下载'))
   await panel.findByText(/授权已到固定截止时间/)
+  panel.getByText('重新申请')
   expect(panel.queryByText('另存为')).toBeNull()
   expect(panel.queryByText('预览')).toBeNull()
   bridge.listFileGrants.mockResolvedValue({ ok: false, reason: 'REASON_FORBIDDEN' })
@@ -9728,4 +9729,101 @@ it('S4 private download denial suspends stale approved actions until a fresh gra
   await panel.findByText(/这台设备没有执行此操作的权限/)
   expect(panel.queryByText('另存为')).toBeNull()
   expect(panel.queryByText('申请访问')).toBeNull()
+})
+
+it('S4 private FILE_CLOSED invalidates all sources and closes a sibling preview across stale refreshes', async () => {
+  const bridge = Object.assign(privateFixture(), {
+    startFileDownload: vi.fn<S4Bridge['startFileDownload']>().mockResolvedValue({ ok: false, reason: 'REASON_FILE_CLOSED' }),
+    openFilePreview: vi.fn<S4Bridge['openFilePreview']>().mockResolvedValue({ ok: true, value: {
+      token: 'snow', session_generation: 42, url: 'mygo://localhost/__evernet_preview/snow', mime_type: 'image/png', expires_at: 4102444800 } }),
+    closeFilePreview: vi.fn<S4Bridge['closeFilePreview']>().mockResolvedValue({ ok: true, value: null }),
+  })
+  bridge.listSpaceFiles.mockResolvedValue({ ok: true, value: { items: [privateCard,
+    { ...privateCard, source_id: 'valley' }], next_cursor: null } })
+  bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [approvedGrant,
+    { ...approvedGrant, grant_id: 'b', source_id: 'valley' }], next_cursor: null } })
+  render(<App bridge={bridge} />)
+  const panel = await openPrivateFiles()
+  await waitFor(() => expect(panel.getAllByText('预览')).toHaveLength(2))
+  fireEvent.click(panel.getAllByText('预览')[1])
+  await screen.findByAltText(privateCard.filename)
+  await act(async () => fireEvent.click(panel.getAllByText('下载')[0]))
+  expect(panel.queryByText('另存为')).toBeNull()
+  expect(bridge.closeFilePreview).toHaveBeenCalledWith({ session_generation: 42, token: 'snow' })
+  await act(async () => fireEvent.click(panel.getByText('刷新')))
+  expect(panel.getAllByText('版本已关闭')).toHaveLength(2)
+  expect(panel.queryByText('预览')).toBeNull()
+  expect(panel.queryByText('申请访问')).toBeNull()
+})
+
+it.each(['下载', '预览'])('S4 private %s manifest failure supersedes the verified badge until a new list verifies it', async (operation) => {
+  const invalid = { ok: false, reason: 'REASON_FILE_MANIFEST_INVALID' } as const
+  const bridge = Object.assign(privateFixture(), {
+    startFileDownload: vi.fn<S4Bridge['startFileDownload']>().mockResolvedValue(invalid),
+    openFilePreview: vi.fn<S4Bridge['openFilePreview']>().mockResolvedValue(invalid),
+  })
+  bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [approvedGrant], next_cursor: null } })
+  render(<App bridge={bridge} />)
+  const panel = await openPrivateFiles()
+  const control = await panel.findByText(operation)
+  panel.getByText(/发布者已核验/)
+  const earlier = pendingS3<Awaited<ReturnType<S4Bridge['listSpaceFiles']>>>()
+  bridge.listSpaceFiles.mockReturnValueOnce(earlier.promise)
+  fireEvent.click(panel.getByText('刷新'))
+  fireEvent.click(control)
+  await panel.findByText(/清单验签失败/)
+  await act(async () => earlier.finish({ ok: true, value: { items: [privateCard], next_cursor: null } }))
+  expect(panel.queryByText(/发布者已核验/)).toBeNull()
+  expect(panel.queryByText('另存为')).toBeNull()
+  fireEvent.click(panel.getByText('刷新'))
+  await panel.findByText(/发布者已核验/)
+  await panel.findByText('另存为')
+  expect(panel.queryByText(/清单验签失败/)).toBeNull()
+})
+
+it('S4 private natural expiry immediately returns focus to the card and allows a new grant, revocation is permanent', async () => {
+  const old = { ...approvedGrant, hard_exp: Math.floor(Date.now() / 1000) + 60 }
+  const next = { ...pendingGrant, grant_id: 'replacement' }
+  const bridge = Object.assign(privateFixture(), {
+    requestFileGrant: vi.fn<S4Bridge['requestFileGrant']>(async () => {
+      bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [{ ...old, status: 'expired' }, next], next_cursor: null } })
+      return { ok: true, value: next }
+    }),
+  })
+  render(<App bridge={bridge} />)
+  const panel = await openPrivateFiles()
+  await panel.findByText('申请访问')
+  bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [old], next_cursor: null } })
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    await act(async () => fireEvent.click(panel.getByText('刷新')))
+    panel.getByText('另存为').focus()
+    act(() => vi.advanceTimersByTime(61_000))
+    panel.getByText('已过期')
+    expect(document.activeElement === panel.getByRole('article')).toBe(true)
+    expect(panel.queryByText('预览')).toBeNull()
+    await act(async () => fireEvent.click(panel.getByText('重新申请')))
+    panel.getByText('待审批')
+    expect(bridge.requestFileGrant).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, ...privateSource })
+    bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [old, { ...next, status: 'revoked' }], next_cursor: null } })
+    await act(async () => fireEvent.click(panel.getByText('刷新')))
+    panel.getByText(/已撤销.*不可恢复/)
+    expect(panel.queryByText(/申请/)).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('S4 private revoked request receipt cannot be revived by a subsequent stale approved list', async () => {
+  const bridge = Object.assign(privateFixture(), {
+    requestFileGrant: vi.fn<S4Bridge['requestFileGrant']>().mockResolvedValue({ ok: true, value: { ...pendingGrant, status: 'revoked' } }),
+  })
+  render(<App bridge={bridge} />)
+  const panel = await openPrivateFiles()
+  const request = await panel.findByText('申请访问')
+  bridge.listFileGrants.mockResolvedValue({ ok: true, value: { items: [approvedGrant], next_cursor: null } })
+  await act(async () => fireEvent.click(request))
+  expect(panel.queryByText('另存为')).toBeNull()
+  panel.getByText(/已撤销.*不可恢复/)
+  expect(panel.queryByText(/申请/)).toBeNull()
 })

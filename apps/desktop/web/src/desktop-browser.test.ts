@@ -1625,17 +1625,24 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           case 'ListDirectFiles': return page(directFiles)
           case 'ListFileGrants': return page(input.resource_ref === source.resource_ref ? [privateGrant] : [])
           case 'ApproveFileGrant':
+            if (Number(input.hard_exp) < Date.parse('2090-01-01') / 1000) {
+              return { ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }
+            }
             privateGrant = { ...privateGrant, status: 'approved', hard_exp: Number(input.hard_exp) }
             return response(privateGrant)
           case 'ChooseS4File': return response({ filename: '冰湖.png', size: 512, selection_token: 'native' })
           case 'PublishPrivateFile':
           case 'CreateFileSource': {
+            if ((input.target as { visitor_device_ref?: string }).visitor_device_ref === 'unverified') {
+              return { ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }
+            }
             const card = { resource_ref: input.resource_ref, target: input.target, origin_mxid: account.mxid,
               filename: '冰湖.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100,
               source_id: 'lake-' + directFiles.length }
             directFiles.push(card)
             return response(card)
           }
+          case 'RevokeFileSource': return response(null)
           case 'ClosePrivateFile':
             directFiles.length = 0
             return response(null)
@@ -3492,19 +3499,29 @@ it('S4 private direct files support keyboard publishing, single-device sources a
     const target = drawer.getByLabel('目标设备标识')
     await expectFocus(target)
     expect(await target.getAttribute('aria-invalid')).toBe('true')
+    await target.fill('unverified')
+    await publish.press('Enter')
+    await expectFocus(target)
+    expect(await target.evaluate((field) => document.getElementById(field.getAttribute('aria-describedby')!)?.textContent))
+      .toMatch(/身份核验失败/)
     await target.fill('device-a')
     await publish.press('Enter')
     const card = drawer.getByRole('article', { name: '冰湖.png' }).first()
     await card.getByText('目标设备 device-a').waitFor()
-    await card.getByLabel('目标设备标识').fill('device-b')
+    expect(await card.getByLabel('目标设备标识').count()).toBe(0)
+    await card.getByRole('button', { name: '撤销来源' }).press('Enter')
+    await page.getByRole('button', { name: '确认撤销' }).press('Enter')
+    await card.getByText(/已撤销.*不可恢复/).waitFor()
+    expect(await card.getByLabel('目标设备标识').count()).toBe(0)
     await card.getByRole('button', { name: '添加定向来源' }).press('Enter')
-    await drawer.getByText('目标设备 device-b').waitFor()
+    await drawer.getByText('目标设备 device-a').nth(1).waitFor()
     const calls = await page.evaluate(() => window.messagingFixture.calls
       .filter(({ method }) => ['PublishPrivateFile', 'CreateFileSource'].includes(method)).map(({ input }) => input))
-    expect(calls).toEqual([
+    expect(calls[0].resource_ref).not.toBe(calls[1].resource_ref)
+    expect(calls.slice(1)).toEqual([
       { session_generation: 41, resource_ref: expect.stringMatching(/^priv:/), selection_token: 'native',
         target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
-      { session_generation: 41, resource_ref: calls[0].resource_ref, target: { kind: 'direct_file', visitor_device_ref: 'device-b' } },
+      { session_generation: 41, resource_ref: calls[1].resource_ref, target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
     ])
     const close = card.getByRole('button', { name: '关闭版本' })
     await close.press('Enter')
@@ -3533,10 +3550,16 @@ it('S4 private space approval in a docked drawer focuses invalid deadlines and r
     await approve.press('Enter')
     await expectFocus(deadline)
     expect(await grant.getByRole('alert').textContent()).toBe('请选择将来的截止时间。')
+    await deadline.fill('2088-01-01T12:00')
+    await approve.press('Enter')
+    await expectFocus(deadline)
+    expect(await deadline.evaluate((field) => document.getElementById(field.getAttribute('aria-describedby')!)?.textContent))
+      .toMatch(/身份核验失败/)
     await deadline.fill('2099-01-01T12:00')
     await approve.press('Enter')
     await grant.getByText('已批准').waitFor()
     expect(await deadline.count()).toBe(0)
+    await expectFocus(grant)
     expect(await drawer.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
     await grant.getByRole('button', { name: '撤销授权' }).press('Escape')
     await expectClosed(drawer, toggle)

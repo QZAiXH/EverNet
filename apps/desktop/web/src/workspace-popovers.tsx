@@ -4,8 +4,8 @@ import type { FormEvent, ReactNode, RefObject } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
 import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/shared-ts'
 import type { S4Bridge, S4TransferSnapshot, S4TransferTask } from '@evernet/shared-ts'
-import { useMessagingQuery, type MessagingSession } from './s3-session'
-import { sourceResult } from './s4-attachments'
+import { isPrivateResource, useMessagingQuery, type MessagingSession } from './s3-session'
+import { closeSource, sourceResult } from './s4-attachments'
 import { useMessagingAction } from './s3-controls'
 import { s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
@@ -233,9 +233,8 @@ function LiveTransfers({ session, blocked }: { session: MessagingSession; blocke
     revision.current = snapshot.revision
     setLatest(snapshot)
     for (const task of snapshot.tasks) {
-      if (task.status === 'revoked' || task.error?.reason === 'REASON_FILE_CLOSED') {
-        current.revokeSource(task.source.source_id)
-      }
+      if (task.error?.reason === 'REASON_FILE_CLOSED') closeSource(current, task.source)
+      else if (task.status === 'revoked') current.revokeSource(task.source.source_id)
     }
   }, { interval: 1000, local: true })
 
@@ -280,6 +279,10 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
       cancel.current?.focus()
     }
   }, [confirm])
+  const { resource_ref } = task.source
+  if (isPrivateResource(resource_ref) && session.closedFileVersions.has(resource_ref)) {
+    return <li className="transfer-row">版本已关闭</li>
+  }
   const revoked = task.status === 'revoked' || session.revokedSources.has(task.source.source_id)
   if (revoked) return <li className="transfer-row">已撤权</li>
   const percent = task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
@@ -290,7 +293,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
         session_generation: session.generation, task_id: task.task_id, action: name,
       })
       refresh()
-      sourceResult(session, task.source.source_id, result)
+      sourceResult(session, task.source, result)
       if (name === 'cancel') {
         dismiss.current?.focus()
         setConfirm(false)
