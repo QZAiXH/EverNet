@@ -54,7 +54,7 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
   const rate = draft.rate === '' ? null : Number(draft.rate) * KiB
   const quota = Number(draft.quota) * GiB
   const invalidRate = rate !== null && (!Number.isSafeInteger(rate) || rate <= 0)
-  const invalidQuota = !Number.isSafeInteger(quota) || quota <= 0
+  const invalidQuota = draft.quota === '' || !Number.isSafeInteger(quota) || quota < 0
   async function save() {
     setNotice('')
     const policy: DesktopPolicy = {
@@ -79,7 +79,7 @@ function PolicyEditor({ policy, transfers }: { policy: DesktopPolicy; transfers:
         error={invalidRate ? '请输入正整数个字节对应的速率，或留空。' : undefined} />
       <Field label="密文缓存配额（GiB）" type="number" step="any" required disabled={action.busy}
         value={draft.quota} onChange={(event) => update({ quota: event.target.value })}
-        error={invalidQuota ? '请输入大于零且可换算为整数字节的配额。' : undefined} />
+        error={invalidQuota ? '请输入可换算为整数字节的非负配额。' : undefined} />
     </div>
     <Switch label="使用电池时暂停贡献" checked={draft.battery} aria-disabled={action.busy}
       onChange={(battery) => update({ battery })} />

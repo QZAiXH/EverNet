@@ -10019,3 +10019,20 @@ it('S4 center isolates failure stages and stops retry after a source denial', as
   panel.getByText('已撤权')
   expect(panel.getAllByRole('button', { name: '重试' })).toHaveLength(3)
 })
+
+it('S4 policy keeps a manual override and accepts zero quota while rejecting negative limits', async () => {
+  const bridge = policyFixture()
+  const { snapshot } = transferFixture()
+  const policy = { ...snapshot.policy, manual_metered_network: true, cache_quota_bytes: 0 }
+  bridge.getS4TransferSnapshot.mockResolvedValue({ ok: true, value: { ...snapshot, policy } })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  const panel = await openTransferSettings()
+  const rate = panel.getByLabelText('上下行限速（KiB/s）')
+  fireEvent.change(rate, { target: { value: '-1' } })
+  click('保存传输设置')
+  expect(bridge.setS4TransferPolicy).not.toHaveBeenCalled()
+  fireEvent.change(rate, { target: { value: '' } })
+  await act(async () => click('保存传输设置'))
+  expect(bridge.setS4TransferPolicy).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, policy })
+})

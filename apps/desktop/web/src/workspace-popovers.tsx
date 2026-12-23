@@ -219,7 +219,7 @@ function TransferRow({ task }: { task: TransferTask }) {
   </li>
 }
 
-function applyRevocation(session: MessagingSession, task: S4TransferTask, reason?: string) {
+function applyRevocation(session: MessagingSession, task: S4TransferTask, reason?: Extract<S4Result<never>, { ok: false }>['reason']) {
   if (reason === 'REASON_FILE_CLOSED') closeSource(session, task.source)
   else if (task.status === 'revoked' || reason === 'REASON_SOURCE_REVOKED' || reason === 'REASON_GRANT_REVOKED') {
     session.revokeSource(task.source.source_id)

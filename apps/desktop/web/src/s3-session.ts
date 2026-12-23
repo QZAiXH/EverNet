@@ -1126,6 +1126,12 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     publish(index)
   }, () => ++authorizationReads, recheckGroupHistories)
   const exits = trackDepartures(memberships.accepts, bindings.accepts, memberships.revoke, changed)
+  function rejectStaleSession(result: S4Result<unknown>) {
+    if (result.ok || result.reason !== 'stale_session') return false
+    active = false
+    invalidate()
+    return true
+  }
   async function receive<Value, Result>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
     apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void,
     isCurrent?: () => boolean) {
@@ -1135,11 +1141,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
       const response = await request(input)
       if (!active || !isVerifiedSession()) throw new Superseded()
       if (response.session_generation !== generation) throw new ForeignSession()
-      if (!response.ok && response.reason === 'stale_session') {
-        active = false
-        invalidate()
-        throw new Superseded()
-      }
+      if (rejectStaleSession(response)) throw new Superseded()
       if (isCurrent && !isCurrent()) throw new Superseded()
       if (!Number.isSafeInteger(response.revision) || response.revision < 0) throw new Superseded()
       const late = response.revision < revision
@@ -1312,13 +1314,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
 
   return {
     acceptTransferResult(result: S4Result<unknown>) {
-      if (!active || !isVerifiedSession()) return false
-      if (!result.ok && result.reason === 'stale_session') {
-        active = false
-        invalidate()
-        return false
-      }
-      return true
+      return active && isVerifiedSession() && !rejectStaleSession(result)
     },
     closedFileVersions,
     closeFileVersion(resourceRef: S4PrivateResourceRef) {
