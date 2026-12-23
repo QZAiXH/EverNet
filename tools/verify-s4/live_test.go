@@ -153,6 +153,7 @@ func TestS4Live(t *testing.T) {
 	t.Run("fail_closed_30s", f.failClosed)
 	t.Run("content_hijack_and_seeder_proof_rejected", f.invalid)
 	t.Run("helper_sqlcipher_restart_recovery", f.recovery)
+	t.Run("chat_seeder_endpoints", f.chatSeederEndpoints)
 	t.Run("zero_plaintext_disk_audit", f.audit)
 }
 

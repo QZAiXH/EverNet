@@ -219,6 +219,43 @@ func (f *fileCase) download(ctx context.Context, b *core.S4Blocks, src core.S4So
 	}
 	return nil
 }
+
+// Exercise the two public boundaries used by chat fallback independently.
+// The existing transfer fixture retains its listener address across discovery.
+func (f *fixture) chatSeederEndpoints(t *testing.T) {
+	t.Run("desktop_registration", func(t *testing.T) {
+		x := f.file(t)
+		e := x.serve(t, x.owner, x.seed, core.NewS4RevocationSynchronizer(core.S4RevocationConfig{
+			Feed: core.NewS4RevocationFeed(x.owner.S2Client, x.owner.ref),
+		}))
+		t.Cleanup(func() { require(t, "close synchronizer", e.syncer.Close()) })
+		// bootstrap.fileGate publishes the bound listener's host:port.
+		_, err := x.owner.RegisterSeeder(t.Context(), &v1.RegisterSeederRequest{
+			ContentId: x.ContentID, Proof: x.proof(t, x.owner, nil),
+			Endpoints: &v1.S4SeederEndpoints{DirectAddress: e.addr, DirectSpkiSha256: e.DirectSpkiSha256},
+		})
+		require(t, "register desktop endpoint", err)
+	})
+	t.Run("discovered_address", func(t *testing.T) {
+		x := f.file(t)
+		e := x.listen(t, x.owner, x.seed, nil)
+		a := x.permit(t, f.account(t, 1)[0])
+		result, err := a.discover(t.Context())
+		require(t, "discover", err)
+		if len(result.Seeders) != 1 || result.Seeders[0].SeederDeviceRef != e.ref {
+			t.Fatal("expected the registered file gate")
+		}
+		ep := result.Seeders[0].GetEndpoints()
+		raw, err := decodeContentID(x.ContentID)
+		require(t, "decode content", err)
+		// Control for gate readiness, TLS pin and permit before testing discovery.
+		connect(t, e.source(a, x.ContentID)).Close()
+		peer, err := core.DialS4FileGateDirect(t.Context(), ep.GetDirectAddress(), ep.GetDirectSpkiSha256(), a.token, a.sign(e.ref), raw, false)
+		require(t, "dial discovered endpoint", err)
+		peer.Close()
+	})
+}
+
 func (f *fixture) invalid(t *testing.T) {
 	x := f.file(t)
 	e := x.listen(t, x.owner, x.seed, nil)
