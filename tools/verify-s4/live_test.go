@@ -170,6 +170,7 @@ func TestS4Live(t *testing.T) {
 	for _, exit := range []string{"leave", "kick", "space_exit"} {
 		t.Run("chat_"+exit, func(t *testing.T) { f.chatDeparture(t, exit) })
 	}
+	t.Run("private_files", f.privateFiles)
 	t.Run("zero_plaintext_disk_audit", f.audit)
 	t.Run("chat_entry", func(t *testing.T) { f.chatEntry(t, stack) })
 	baseEnv := stack.env
