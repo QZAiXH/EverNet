@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -69,7 +70,7 @@ type chooseFileInput struct {
 
 func (b *BootstrapBridge) ChooseS4File(raw json.RawMessage) S2Result[any] {
 	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in chooseFileInput) (any, error) {
-		if in.MediaKind != "file" && in.MediaKind != "audio" && in.MediaKind != "image" {
+		if in.MediaKind != "file" && in.MediaKind != "image" {
 			return nil, invalidFileInput
 		}
 		path, err := b.s4Open()
@@ -167,46 +168,14 @@ func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4So
 	if !os.IsNotExist(err) {
 		return value, err
 	}
-	if err = downloadForRead(ctx, chat, ref); err != nil {
+	if err = chat.DownloadForRead(ctx, ref); err != nil {
+		var failure *core.S4TransferError
+		if errors.As(err, &failure) && v1.Reason_value[failure.Reason] > 0 {
+			return value, s2Failure(v1.Reason_value[failure.Reason])
+		}
 		return value, err
 	}
 	return read()
-}
-
-func downloadForRead(ctx context.Context, chat *core.S4Chat, ref core.S4SourceRef) error {
-	id, err := chat.StartFileDownload(ctx, ref)
-	if err != nil {
-		return err
-	}
-	for {
-		snapshot, changed := chat.WatchTransfers()
-		waiting := false
-		for _, task := range snapshot.Tasks {
-			if task.ID != id {
-				continue
-			}
-			switch task.Status {
-			case "completed":
-				return nil
-			case "revoked":
-				return s2Failure(v1.Reason_REASON_FILE_CLOSED)
-			case "active", "queued":
-				waiting = true
-			case "failed":
-				if task.Error != nil && v1.Reason_value[task.Error.Reason] > 0 {
-					return s2Failure(v1.Reason_value[task.Error.Reason])
-				}
-			}
-		}
-		if !waiting {
-			return s2Failure(v1.Reason_REASON_UNAVAILABLE)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
-		}
-	}
 }
 
 func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {

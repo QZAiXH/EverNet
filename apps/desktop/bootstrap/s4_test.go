@@ -26,13 +26,20 @@ func TestS4NativeSelection(t *testing.T) {
 	if b.ChooseS4File([]byte(`{"session_generation":42,"media_kind":"file"}`)).Reason != "stale_session" || calls != 0 {
 		t.Fatal("stale dialog")
 	}
+	audio := fmt.Appendf(nil, `{"session_generation":%d,"media_kind":"audio"}`, generation)
+	if b.ChooseS4File(audio).OK || calls != 0 {
+		t.Fatal("voice selection opened local dialog")
+	}
 	selected := b.ChooseS4File(input)
 	wire, err := json.Marshal(selected)
 	if err != nil || !selected.OK || calls != 1 || strings.Contains(string(wire), filepath.Dir(path)) || !strings.Contains(string(wire), `"size":7`) || !strings.Contains(string(wire), `"selection_token":"`) {
 		t.Fatal("invalid selection", selected.Reason)
 	}
 	b.s4Open = func() (string, error) { return "", nil }
-	wire, _ = json.Marshal(b.ChooseS4File(input))
+	wire, err = json.Marshal(b.ChooseS4File(input))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(wire) != `{"ok":true,"value":null}` {
 		t.Fatal("cancel", string(wire))
 	}

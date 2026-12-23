@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS file_transfers (
     mxid TEXT NOT NULL, device TEXT NOT NULL, transfer_id TEXT NOT NULL,
     resource_ref TEXT NOT NULL, source_id TEXT NOT NULL, content_id TEXT NOT NULL,
     completed_bytes INTEGER NOT NULL, ciphertext_size INTEGER NOT NULL, bitfield BLOB NOT NULL,
-    status TEXT,
+    status TEXT, error_stage TEXT, error_reason TEXT,
     PRIMARY KEY (mxid, device, transfer_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_cache (
@@ -52,7 +52,7 @@ const LIST_LIMIT: usize = 16;
 const MAX_BITFIELD: usize = 4096;
 const MAX_SNAPSHOT: usize = 192 * 1024;
 const LIST_TRANSFERS: &str =
-    "SELECT transfer_id, resource_ref, source_id, content_id, completed_bytes, ciphertext_size, bitfield, status
+    "SELECT transfer_id, resource_ref, source_id, content_id, completed_bytes, ciphertext_size, bitfield, status, error_stage, error_reason
      FROM file_transfers WHERE mxid=?1 AND device=?2 AND transfer_id>?3
      ORDER BY transfer_id LIMIT ?4";
 const LIST_CACHE: &str = "SELECT content_id, ciphertext_size, accessed_at FROM file_cache
@@ -68,6 +68,19 @@ const SCRUB_ATTACHMENTS: &str =
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
+    for column in ["error_stage", "error_reason"] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_transfers') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            db.execute(
+                &format!("ALTER TABLE file_transfers ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
     let has_status: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_transfers') WHERE name='status')",
         [],
@@ -113,6 +126,15 @@ struct Transfer<'a> {
     ciphertext_size: i64,
     bitfield: &'a str,
     status: Option<&'a str>,
+    #[serde(borrow)]
+    error: Option<TransferError<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferError<'a> {
+    stage: &'a str,
+    reason: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -323,6 +345,14 @@ fn transfers(
                             "queued" | "active" | "paused" | "completed" | "failed" | "revoked"
                         )
                     })
+                    && row.error.as_ref().is_none_or(|error| {
+                        row.status == Some("failed")
+                            && matches!(
+                                error.stage,
+                                "authorization" | "transport" | "verification" | "save"
+                            )
+                            && token(error.reason)
+                    })
                     && token(row.source_id)
                     && hex_digest(row.content_id)
                     && row.ciphertext_size > 0
@@ -335,10 +365,14 @@ fn transfers(
                 bitfield.as_bytes().len() <= MAX_BITFIELD && bitfield.encode() == row.bitfield,
             )?;
             changed(db.execute(
-                "INSERT INTO file_transfers VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                "INSERT INTO file_transfers (mxid,device,transfer_id,resource_ref,source_id,content_id,
+                    completed_bytes,ciphertext_size,bitfield,status,error_stage,error_reason)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(mxid,device,transfer_id) DO UPDATE SET
                     completed_bytes=excluded.completed_bytes, bitfield=excluded.bitfield,
-                    status=COALESCE(excluded.status,status)
+                    status=COALESCE(excluded.status,status),
+                    error_stage=CASE WHEN excluded.status IS NULL THEN error_stage ELSE excluded.error_stage END,
+                    error_reason=CASE WHEN excluded.status IS NULL THEN error_reason ELSE excluded.error_reason END
                  WHERE resource_ref=excluded.resource_ref AND source_id=excluded.source_id
                    AND content_id=excluded.content_id AND ciphertext_size=excluded.ciphertext_size",
                 params![
@@ -351,7 +385,9 @@ fn transfers(
                     row.completed_bytes,
                     row.ciphertext_size,
                     bitfield.as_bytes(),
-                    row.status
+                    row.status,
+                    row.error.as_ref().map(|e| e.stage),
+                    row.error.as_ref().map(|e| e.reason)
                 ],
             )?)
         }
@@ -387,7 +423,7 @@ fn transfers(
                 return Ok(json!({"ok": true}));
             }
             Ok(db.query_row(
-                "SELECT transfer_id,resource_ref,source_id,content_id,completed_bytes,ciphertext_size,bitfield,status
+                "SELECT transfer_id,resource_ref,source_id,content_id,completed_bytes,ciphertext_size,bitfield,status,error_stage,error_reason
                  FROM file_transfers WHERE mxid=?1 AND device=?2 AND transfer_id=?3", args, transfer_row,
             ).optional()?.unwrap_or(Value::Null))
         }
@@ -403,6 +439,9 @@ fn transfer_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     });
     if let Some(status) = row.get::<_, Option<String>>(7)? {
         item["status"] = json!(status);
+    }
+    if let Some(stage) = row.get::<_, Option<String>>(8)? {
+        item["error"] = json!({"stage":stage,"reason":row.get::<_, String>(9)?});
     }
     Ok(item)
 }
@@ -658,6 +697,11 @@ mod tests {
             "revoked",
         ] {
             transfer["status"] = json!(status);
+            if status == "failed" {
+                transfer["error"] = json!({"stage":"transport","reason":"REASON_UNAVAILABLE"});
+            } else {
+                transfer.as_object_mut().unwrap().remove("error");
+            }
             LocalStore::open(&path)
                 .unwrap()
                 .file_state("file.put_transfer", &scope(), &transfer)

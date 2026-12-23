@@ -11,22 +11,22 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
-func (c *S4Chat) download(ctx context.Context, row chatRow) (string, error) {
+func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, error) {
 	index, key, err := c.load(ctx, row.S4SourceRef)
 	if err != nil {
-		return "authorization", err
+		return stageAuthorization, err
 	}
 	a := index.Attachment
 	if row.Content != a.Content || row.Total != a.CipherSize {
-		return "verification", errS4Content
+		return stageVerification, errS4Content
 	}
 	client := c.session.client
 	for {
 		if ctx.Err() != nil {
-			return "transport", ctx.Err()
+			return stageTransport, ctx.Err()
 		}
-		if c.sourceRevoked(row.S4SourceRef, a.Content) || index.HardExp != 0 && time.Now().Unix() >= index.HardExp {
-			return "authorization", errS4PermitRevoked
+		if c.sourceRevoked(row.S4SourceRef, a.Content) || index.expired() {
+			return stageAuthorization, errS4PermitRevoked
 		}
 		issued, err := client.IssueChatAttachmentPermit(ctx, a.Source, a.Secret)
 		if err != nil {
@@ -34,24 +34,24 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (string, error) {
 			if errors.As(err, &failure) && failure.Reason == "REASON_SOURCE_REVOKED" {
 				err = errors.Join(err, c.tombstone(ctx, row.S4SourceRef, a.Content))
 			}
-			return "authorization", err
+			return stageAuthorization, err
 		}
 		token := issued.FilePermit
 		claims, err := VerifyS4Permit(c.cfg.PermitKey, token)
 		if err != nil {
-			return "authorization", err
+			return stageAuthorization, err
 		}
 		device, err := client.registeredDevice(ctx, claims.VisitorDeviceRef)
 		if err != nil {
-			return "authorization", err
+			return stageAuthorization, err
 		}
 		if claims.PermitID == "" || claims.Aud != "file:"+row.ResourceRef || claims.Issuer == "" || claims.ContentID != a.Content || claims.ResourceRef != row.ResourceRef || claims.SourceID != a.Source || claims.MXID != device.Mxid || claims.DeviceID != device.DeviceId || claims.DevicePub != device.DevicePub || claims.Exp <= time.Now().Unix() {
-			return "authorization", errS4PermitRevoked
+			return stageAuthorization, errS4PermitRevoked
 		}
 		if index.HardExp == 0 || claims.HardExp < index.HardExp {
 			index.HardExp = claims.HardExp
 			if err := c.updateIndex(index, key); err != nil {
-				return "save", err
+				return stageSave, err
 			}
 		}
 		expiry := time.Unix(min(index.HardExp, claims.Exp), 0)
@@ -66,19 +66,19 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (string, error) {
 			return stage, err
 		}
 		if _, err := verifyChatData(a, data, key, digest); err != nil {
-			return "verification", err
+			return stageVerification, err
 		}
 		if ctx.Err() != nil || time.Now().Unix() >= index.HardExp {
-			return "authorization", errS4PermitRevoked
+			return stageAuthorization, errS4PermitRevoked
 		}
 		if err := c.cache(ctx, a, data); err != nil {
-			return "save", err
+			return stageSave, err
 		}
 		index.CipherDigest = digest
 		if err := c.updateIndex(index, key); err != nil {
-			return "save", err
+			return stageSave, err
 		}
-		return "save", os.RemoveAll(c.path(row.ID + ".partial"))
+		return stageSave, os.RemoveAll(c.path(row.ID + ".partial"))
 	}
 }
 
@@ -91,31 +91,28 @@ func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	return c.storeIndex(index, key)
 }
 
-func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, string, string, error) {
+func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, string, transferStage, error) {
 	client := c.session.client
 	var cache bytes.Buffer
-	hit := false
-	if row.Total <= chatCacheLimit {
-		err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
-		hit = err == nil
-		var status *HTTPError
-		if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
-			return nil, "", "authorization", err
-		}
+	err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
+	hit := err == nil
+	var status *HTTPError
+	if errors.As(err, &status) && (status.StatusCode == 401 || status.StatusCode == 403) {
+		return nil, "", stageAuthorization, err
 	}
 	if err := client.EnsureFileEncryptionKeyBound(ctx); err != nil {
-		return nil, "", "authorization", err
+		return nil, "", stageAuthorization, err
 	}
 	// The frozen Matrix event carries the info hash, while discovery supplies
 	// the independently registered ciphertext SHA-256 even with zero seeders.
 	req := &v1.DiscoverFileSeedersRequest{ContentId: row.Content, FilePermit: token}
 	page, err := client.DiscoverFileSeeders(ctx, req)
 	if err != nil {
-		return nil, "", "transport", err
+		return nil, "", stageTransport, err
 	}
 	content := page.Content
 	if content.GetContentId() != row.Content || content.CiphertextSize != uint64(row.Total) || content.ValidateCanonicalInfo() != nil {
-		return nil, "", "verification", errS4Content
+		return nil, "", stageVerification, errS4Content
 	}
 	if hit {
 		return cache.Bytes(), content.CiphertextSha256, "", nil
@@ -124,7 +121,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 	digest, _ := decodeS2Bytes(content.CiphertextSha256, 32)
 	blocks, err := OpenS4Blocks(c.path(row.ID+".partial"), content.CiphertextSize, [32]byte(root))
 	if err != nil {
-		return nil, "", "save", err
+		return nil, "", stageSave, err
 	}
 	d := S4FileDownloader{Blocks: blocks, SHA256: [32]byte(digest)}
 	opt := S4DownloadOptions{progress: func() error { return c.checkpoint(ctx, row, blocks) }}
@@ -138,21 +135,21 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 		}
 		data, err := d.Download(ctx, sources, opt)
 		if saveErr := c.checkpoint(ctx, row, blocks); saveErr != nil {
-			return nil, "", "save", saveErr
+			return nil, "", stageSave, saveErr
 		}
 		if err == nil {
 			return data, content.CiphertextSha256, "", nil
 		}
 		if blocks.complete() {
-			return nil, "", "verification", err
+			return nil, "", stageVerification, err
 		}
 		if page.NextCursor == "" || page.NextCursor == req.Cursor {
-			return nil, "", "transport", err
+			return nil, "", stageTransport, err
 		}
 		req.Cursor = page.NextCursor
 		page, err = client.DiscoverFileSeeders(ctx, req)
 		if err != nil {
-			return nil, "", "transport", err
+			return nil, "", stageTransport, err
 		}
 	}
 }

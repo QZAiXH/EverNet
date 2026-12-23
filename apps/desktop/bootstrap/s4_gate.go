@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net"
@@ -45,6 +47,14 @@ func (g *fileGate) ReadBlock(id string, i uint32) (core.S4MerkleProof, bool) {
 }
 func (g *fileGate) SubscribeHave(string) (<-chan uint32, func()) { return nil, func() {} }
 
+func reportFileWorkerError(ctx context.Context, operation string, err error) {
+	if err == nil || ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, net.ErrClosed)) {
+		return
+	}
+	// Raw errors may contain local paths, endpoints or request details.
+	slog.Warn("文件服务异常", "operation", operation, "type", fmt.Sprintf("%T", err), "reason", s2Reason(err).String())
+}
+
 func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatConfig, issuer, device string) error {
 	g.leases = make(map[string]bool)
 	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: issuer, SeederRef: device, Synchronizer: g.syncer, BlockStore: g})
@@ -57,7 +67,7 @@ func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatCo
 		g.endpoints.DirectSpkiSha256 = ep.TlsSpkiSha256
 		g.workers.Go(func() {
 			defer g.stop()
-			_ = gate.ServeDirect(g.ctx, listener, cert)
+			reportFileWorkerError(g.ctx, "serve_direct", gate.ServeDirect(g.ctx, listener, cert))
 		})
 	}
 	if config.Relay != "" {
@@ -68,16 +78,15 @@ func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatCo
 		ip := overlayIP()
 		tier, err := session.startTier(g.ctx, config.Relay, ip, listener)
 		if err != nil {
-			_ = listener.Close()
-			return err
+			return errors.Join(err, listener.Close())
 		}
 		cfg.Tier = tier
 		g.endpoints.OverlayAddress = net.JoinHostPort(ip.String(), strconv.Itoa(int(listener.Port())))
 		g.workers.Go(func() {
-			defer listener.Close()
-			defer tier.Close()
-			defer g.stop()
-			_ = gate.ServeOverlay(g.ctx, listener, tier)
+			reportFileWorkerError(g.ctx, "serve_overlay", gate.ServeOverlay(g.ctx, listener, tier))
+			g.stop()
+			reportFileWorkerError(g.ctx, "close_tier", tier.Close())
+			reportFileWorkerError(g.ctx, "close_listener", listener.Close())
 		})
 	}
 	if config.DirectListenIP != "" || config.Relay != "" {

@@ -19,8 +19,6 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
-const chatCacheLimit = 10 << 20
-
 type chatEvent struct{ room, event string }
 
 type S4SourceRef struct {
@@ -172,12 +170,18 @@ type chatIndex struct {
 }
 
 func (c *S4Chat) path(name string) string { return filepath.Join(c.cfg.CacheDir, name) }
-func (c *S4Chat) write(name string, data []byte) error {
+func (c *S4Chat) write(name string, data []byte) (err error) {
 	f, err := os.CreateTemp(c.cfg.CacheDir, ".age-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() {
+		if err != nil {
+			if removeErr := os.Remove(f.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
 	_, err = f.Write(data)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
@@ -339,8 +343,7 @@ func (c *S4Chat) sendAttachment(ctx context.Context, room, op, kind, name string
 	if reg.GetContent().ValidateCanonicalInfo() != nil || reg.GetContent().GetContentId() != content.ContentId || reg.Content.CiphertextSha256 != content.CiphertextSha256 {
 		return empty, errS4Content
 	}
-	small := size <= chatCacheLimit
-	source, err := client.CreateChatAttachmentSource(ctx, room, content.ContentId, small)
+	source, err := client.CreateChatAttachmentSource(ctx, room, content.ContentId, true)
 	if err != nil {
 		return empty, err
 	}
@@ -383,7 +386,7 @@ func (c *S4Chat) publishAttachment(ctx context.Context, id, ticket string, data 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(data) > chatCacheLimit || ticket == "" {
+	if ticket == "" {
 		return seedErr
 	}
 	uploadErr := c.session.client.PutOfflineCache(ctx, id, ticket, data)

@@ -83,7 +83,9 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			}
 			fmt.Fprintf(w, `{"issuer":"https://%s","keys":[{"alg":"Ed25519","kid":"key","publicKey":"%s"}]}`, r.Host, pub)
 		case "/v1/s4/fileContents":
-			_, _ = io.Copy(w, r.Body)
+			if _, err := io.Copy(w, r.Body); err != nil {
+				t.Error(err)
+			}
 		case "/v1/s4/chatAttachmentSources":
 			fmt.Fprintf(w, `{"sourceId":"src%d","sourceSecret":"%s","uploadTicket":"ticket"}`, sources.Add(1), pub)
 		case "/v1/s4/fileRevocations/sse":
@@ -126,9 +128,16 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			fmt.Fprintf(w, `{"seeder":{"seederId":"seed","leaseExp":"%d"},"snapshot":{"contentId":"%s","snapshotCursor":"0","headCursor":"0"}}`, time.Now().Unix()+300, req.Content)
 		default:
 			if strings.HasPrefix(r.URL.Path, "/v1/s4/offlineCache/") {
-				data, _ := io.ReadAll(r.Body)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
 				if !bytes.HasPrefix(data, []byte("age-encryption.org/v1")) {
 					t.Error("unencrypted upload")
+					w.WriteHeader(400)
+					return
 				}
 				w.WriteHeader(204)
 				return
@@ -157,7 +166,10 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		mu.Lock()
 		defer mu.Unlock()
 		revision++
-		raw, _ := json.Marshal(params)
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
 		var p map[string]any
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return err
@@ -246,7 +258,10 @@ func TestS4SessionTransfer(t *testing.T) {
 	feed := &feedFixture{fail: make(chan struct{})}
 	b, dest, photo := fileTestSession(t, feed)
 	snapshot := b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`))
-	wire, _ := json.Marshal(snapshot)
+	wire, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !snapshot.OK || !bytes.Contains(wire, []byte(`"tasks":[]`)) || !bytes.Contains(wire, []byte(`"cache_quota_bytes":2147483648`)) {
 		t.Fatal(string(wire))
 	}
@@ -270,7 +285,10 @@ func TestS4SessionTransfer(t *testing.T) {
 		if !result.OK {
 			t.Fatal("open", result.Reason)
 		}
-		wire, _ := json.Marshal(result)
+		wire, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var reply struct{ Value struct{ URL string } }
 		if err := json.Unmarshal(wire, &reply); err != nil {
 			t.Fatal(err)
@@ -336,7 +354,10 @@ func TestS4SessionTransfer(t *testing.T) {
 		}
 	}
 	b.s4Save = func() (string, error) { return "", nil }
-	canceled, _ := json.Marshal(b.SaveS4File(source))
+	canceled, err := json.Marshal(b.SaveS4File(source))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Contains(canceled, []byte(`"status":"canceled"`)) {
 		t.Fatal("save cancellation")
 	}

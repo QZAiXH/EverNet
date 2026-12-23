@@ -29,7 +29,7 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 		wantSend     bool
 	}{
 		{name: "no ticket", size: 1},
-		{name: "above cache limit", size: chatCacheLimit + 1, ticket: "ticket"},
+		{name: "raised cache limit", size: 11 << 20, ticket: "ticket", uploadStatus: http.StatusNoContent, wantSend: true},
 		{name: "upload failed", size: 1, ticket: "ticket", uploadStatus: http.StatusServiceUnavailable},
 		{name: "cache only", size: 1, ticket: "ticket", uploadStatus: http.StatusNoContent, wantSend: true},
 		{name: "seed with failed upload", size: 1, ticket: "ticket", uploadStatus: http.StatusServiceUnavailable, publish: true, wantSend: true},
@@ -51,11 +51,22 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 						t.Error(err)
 					}
 				case r.URL.Path == chatSourcesPath:
+					var request struct {
+						Cache bool `json:"requestOfflineCache"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Cache {
+						t.Errorf("missing cache request: %v", err)
+					}
 					source := map[string]string{"sourceId": "src", "sourceSecret": s2Base64(make([]byte, 32)), "uploadTicket": tc.ticket}
 					if err := json.NewEncoder(w).Encode(source); err != nil {
 						t.Error(err)
 					}
 				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/s4/offlineCache/"):
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						t.Error(err)
+						w.WriteHeader(400)
+						return
+					}
 					uploaded.Store(true)
 					if tc.uploadStatus == 0 {
 						t.Error("unexpected upload")
@@ -327,14 +338,7 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 		t.Run(tc.kind+"-"+tc.mime, func(t *testing.T) {
 			plain := make([]byte, tc.size)
 			copy(plain, tc.header)
-			data, key, err := EncryptS4Content(plain)
-			if err != nil {
-				t.Fatal(err)
-			}
-			obj, err := BuildS4CanonicalObject(data)
-			if err != nil {
-				t.Fatal(err)
-			}
+			data, key, obj := encryptedChatObject(t, plain)
 			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
 				switch method {
 				case "file.list_transfers":

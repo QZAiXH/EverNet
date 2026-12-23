@@ -124,6 +124,10 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	if preview && a.Size > 30<<20 {
 		return nil, errS4Content
 	}
+	// Shared ciphertext alone does not establish this source's verified digest.
+	if index.CipherDigest == "" {
+		return nil, os.ErrNotExist
+	}
 	data, err := os.ReadFile(c.path(a.Content + ".age"))
 	if err != nil {
 		return nil, err
@@ -244,7 +248,7 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 			t.stop()
 		}
 		t.row.Status = "revoked"
-		t.failure = nil
+		t.row.Failure = nil
 		c.notifyLocked()
 		if err := c.file(ctx, "put_transfer", t.row, nil); err != nil {
 			return err

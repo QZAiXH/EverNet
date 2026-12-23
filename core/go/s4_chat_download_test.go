@@ -21,14 +21,7 @@ import (
 func TestS4ChatDownload(t *testing.T) {
 	ctx := t.Context()
 	plain := bytes.Repeat([]byte("never-cache-this"), 24000)
-	data, key, err := EncryptS4Content(plain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	obj, err := BuildS4CanonicalObject(data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data, key, obj := encryptedChatObject(t, plain)
 	size := uint64(len(data))
 	content := &v1.S4FileContent{ContentId: obj.ContentID, CiphertextSize: size, CiphertextSha256: s2Digest(data), PiecesRoot: s2Base64(obj.PiecesRoot[:]), PieceLength: v1.S4PieceLength(size)}
 	a := chatAttachment{Kind: "file", Filename: "classified.txt", Size: int64(len(plain)), MIME: "text/plain", Digest: s2Digest(plain), Key: s2Base64(key), Source: "src", Secret: s2Base64(make([]byte, 32)), Content: obj.ContentID, CipherSize: int64(size)}
@@ -36,8 +29,8 @@ func TestS4ChatDownload(t *testing.T) {
 	priv := gate.control
 	pub := priv.Public().(ed25519.PublicKey)
 	var p2p, bound atomic.Bool
-	var requests atomic.Int32
-	var redacted atomic.Bool
+	var requests, permits atomic.Int32
+	var redacted, second atomic.Bool
 	var mu sync.Mutex
 	var savedKey, task any
 	var revision atomic.Uint64
@@ -45,8 +38,16 @@ func TestS4ChatDownload(t *testing.T) {
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/s4/chatAttachmentPermits":
+			permits.Add(1)
+			var req struct {
+				SourceID string `json:"sourceId"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
 			id := makeTestBusinessRPC("DEV-S3", 3).identity()
-			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:src", StateVersion: "1", SourceID: "src", ContentID: a.Content, ResourceRef: "chat:src", VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: time.Now().Unix() + 120, HardExp: time.Now().Unix() + 3600})
+			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: time.Now().Unix() + 120, HardExp: time.Now().Unix() + 3600})
 			if err != nil {
 				t.Error(err)
 				return
@@ -99,6 +100,11 @@ func TestS4ChatDownload(t *testing.T) {
 			item := map[string]any{"kind": "attachment", "event_id": "$msg", "attachment": a}
 			if redacted.Load() {
 				item = map[string]any{"kind": "redacted", "event_id": "$msg"}
+			}
+			if second.Load() {
+				other := a
+				other.Source = "second"
+				item = map[string]any{"kind": "attachment", "event_id": "$second", "attachment": other}
 			}
 			return s3SessionTestReply(result, revision.Add(1), map[string]any{"items": []any{item}})
 		case "file.list_transfers":
@@ -167,6 +173,19 @@ func TestS4ChatDownload(t *testing.T) {
 	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a pause spanning the original hard deadline.
+	setDeadline := func(deadline int64) {
+		t.Helper()
+		index, key, err := chat.load(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		index.HardExp = deadline
+		if err := chat.storeIndex(index, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDeadline(time.Now().Unix() - 1)
 	chat.Close()
 	chat, err = core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
@@ -175,8 +194,20 @@ func TestS4ChatDownload(t *testing.T) {
 	if chat.GetS4TransferSnapshot().Tasks[0].Status != "paused" {
 		t.Fatal("lost pause")
 	}
-	for _, step := range []struct{ action, status, stage string }{{"resume", "failed", "transport"}, {"retry", "failed", "verification"}, {"retry", "completed", ""}} {
-		if err := chat.SetFileTaskAction(ctx, id, step.action); err != nil {
+	shortDeadline := time.Now().Unix() + 300
+	for _, step := range []struct {
+		action, status string
+		stage          transferStage
+	}{{"resume", "failed", "authorization"}, {"retry", "failed", "transport"}, {"start", "failed", "verification"}, {"retry", "completed", ""}} {
+		if step.status == "completed" {
+			setDeadline(shortDeadline)
+		}
+		if step.action == "start" {
+			setDeadline(time.Now().Unix() - 1)
+			if _, err := chat.StartFileDownload(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := chat.SetFileTaskAction(ctx, id, step.action); err != nil {
 			t.Fatal(err)
 		}
 		for {
@@ -184,6 +215,20 @@ func TestS4ChatDownload(t *testing.T) {
 			if snap.Tasks[0].Status == step.status {
 				if step.stage != "" && (snap.Tasks[0].Error == nil || snap.Tasks[0].Error.Stage != step.stage) {
 					t.Fatal(snap.Tasks[0].Error)
+				}
+				if step.action == "resume" && permits.Load() != 1 {
+					t.Fatal("resume renewed an expired transfer")
+				}
+				if step.status == "failed" {
+					chat.Close()
+					chat, err = core.OpenS4Chat(ctx, gen, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					restored := chat.GetS4TransferSnapshot().Tasks[0].Error
+					if restored == nil || *restored != *snap.Tasks[0].Error {
+						t.Fatalf("lost transfer failure on restart: %v", restored)
+					}
 				}
 				break
 			}
@@ -193,6 +238,10 @@ func TestS4ChatDownload(t *testing.T) {
 				t.Fatal(step, snap)
 			}
 		}
+	}
+	index, _, err := chat.load(ctx, ref)
+	if err != nil || index.HardExp != shortDeadline {
+		t.Fatal("retry extended active deadline", err)
 	}
 	dst := filepath.Join(t.TempDir(), "save")
 	if err := chat.SaveFileToPath(ctx, ref, dst); err != nil {
@@ -237,6 +286,25 @@ func TestS4ChatDownload(t *testing.T) {
 	}
 	if err := chat.SaveFileToPath(ctx, ref, dst+"2"); err == nil {
 		t.Fatal("redaction ignored")
+	}
+	second.Store(true)
+	p2p.Store(false)
+	cards, err = chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{})
+	if err != nil || len(cards.Items) != 1 {
+		t.Fatal(cards, err)
+	}
+	other := cards.Items[0].S4SourceRef
+	if err := chat.SaveFileToPath(ctx, other, dst+"-second"); !os.IsNotExist(err) {
+		t.Fatalf("second source must request its own download: %v", err)
+	}
+	if err := chat.DownloadForRead(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-second"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst + "-second"); err != nil || !bytes.Equal(got, plain) {
+		t.Fatal("second source", err)
 	}
 }
 

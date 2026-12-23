@@ -165,10 +165,22 @@ func (c *S4Chat) sourceRevoked(ref S4SourceRef, content string) bool {
 	return revoked || c.cfg.Sync.chatSourceRevoked(ref.SourceID, content)
 }
 
+type transferStage string
+
+const (
+	stageAuthorization transferStage = "authorization"
+	stageTransport     transferStage = "transport"
+	stageVerification  transferStage = "verification"
+	stageSave          transferStage = "save"
+)
+
 type S4TransferError struct {
-	Stage  string `json:"stage"`
-	Reason string `json:"reason"`
+	Stage  transferStage `json:"stage"`
+	Reason string        `json:"reason"`
 }
+
+func (e *S4TransferError) Error() string { return string(e.Stage) + ": " + e.Reason }
+
 type S4TransferTask struct {
 	ID          string           `json:"task_id"`
 	Source      S4SourceRef      `json:"source"`
@@ -191,17 +203,17 @@ type S4TransferSnapshot struct {
 }
 type chatRow struct {
 	S4SourceRef
-	ID        string `json:"transfer_id"`
-	Content   string `json:"content_id"`
-	Completed int64  `json:"completed_bytes"`
-	Total     int64  `json:"ciphertext_size"`
-	Field     string `json:"bitfield"`
-	Status    string `json:"status"`
+	ID        string           `json:"transfer_id"`
+	Content   string           `json:"content_id"`
+	Completed int64            `json:"completed_bytes"`
+	Total     int64            `json:"ciphertext_size"`
+	Field     string           `json:"bitfield"`
+	Status    string           `json:"status"`
+	Failure   *S4TransferError `json:"error,omitempty"`
 }
 type chatTask struct {
 	row      chatRow
 	filename string
-	failure  *S4TransferError
 	stop     context.CancelFunc
 	done     chan struct{}
 }
@@ -219,8 +231,8 @@ func (c *S4Chat) WatchTransfers() (S4TransferSnapshot, <-chan struct{}) {
 	for _, task := range c.tasks {
 		r := task.row
 		view := S4TransferTask{ID: r.ID, Source: r.S4SourceRef, Filename: task.filename, Direction: "download", Status: r.Status, Completed: r.Completed, Total: r.Total}
-		if task.failure != nil {
-			failure := *task.failure
+		if r.Failure != nil {
+			failure := *r.Failure
 			view.Error = &failure
 		}
 		switch r.Status {
@@ -265,6 +277,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 			index, _, err := c.load(ctx, r.S4SourceRef)
 			if errors.Is(err, errS4PermitRevoked) {
 				t.row.Status = "revoked"
+				t.row.Failure = nil
 				continue
 			}
 			if err != nil {
@@ -292,7 +305,23 @@ func (c *S4Chat) restore(ctx context.Context) error {
 	return nil
 }
 
+func (index chatIndex) expired() bool {
+	return index.HardExp != 0 && time.Now().Unix() >= index.HardExp
+}
+
+// Only an explicit new transfer may discard a previous deadline. The worker
+// must obtain and verify a fresh permit before reading any bytes.
+func (c *S4Chat) resetDeadline(index chatIndex, key []byte) error {
+	if index.HardExp == 0 {
+		return nil
+	}
+	index.HardExp = 0
+	return c.storeIndex(index, key)
+}
+
 func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string, error) {
+	c.actions.Lock()
+	defer c.actions.Unlock()
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
 		return "", err
@@ -305,20 +334,23 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 		return "", errS4PermitRevoked
 	}
 	if old := c.tasks[id]; old != nil {
-		if old.row.Status != "completed" {
+		switch old.row.Status {
+		case "completed":
+			if _, err := os.Stat(c.path(a.Content + ".age")); err == nil {
+				return id, nil
+			} else if !os.IsNotExist(err) {
+				return "", err
+			}
+		case "failed":
+			if !index.expired() {
+				return id, nil
+			}
+		default:
 			return id, nil
-		}
-		if _, err := os.Stat(c.path(a.Content + ".age")); err == nil {
-			return id, nil
-		} else if !os.IsNotExist(err) {
-			return "", err
 		}
 	}
-	if index.HardExp != 0 {
-		index.HardExp = 0
-		if err := c.storeIndex(index, key); err != nil {
-			return "", err
-		}
+	if err := c.resetDeadline(index, key); err != nil {
+		return "", err
 	}
 	t := &chatTask{filename: a.Filename, row: chatRow{S4SourceRef: ref, ID: id, Content: a.Content, Total: a.CipherSize, Status: "active"}}
 	if err := c.file(ctx, "put_transfer", t.row, nil); err != nil {
@@ -329,11 +361,50 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 	return id, nil
 }
 
+// DownloadForRead joins the transfer until the source is ready or requires user action.
+func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
+	id, err := c.StartFileDownload(ctx, ref)
+	if err != nil {
+		return err
+	}
+	for {
+		c.mu.Lock()
+		task, changed := c.tasks[id], c.changed
+		if task == nil {
+			c.mu.Unlock()
+			return errS3NotFound
+		}
+		row := task.row
+		c.mu.Unlock()
+		switch row.Status {
+		case "completed":
+			return nil
+		case "revoked":
+			return errS4PermitRevoked
+		case "active", "queued":
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			case <-changed:
+			}
+		case "failed":
+			if row.Failure != nil {
+				failure := *row.Failure
+				return &failure
+			}
+			return errS4Content
+		default:
+			return errS4Content
+		}
+	}
+}
+
 func (c *S4Chat) launchLocked(t *chatTask) {
 	ctx, stop := context.WithCancel(c.ctx)
 	t.stop = stop
 	t.done = make(chan struct{})
-	t.failure = nil
 	c.notifyLocked()
 	go func(row chatRow, done chan struct{}) {
 		defer close(done)
@@ -347,9 +418,9 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		next := t.row
 		if err != nil {
 			next.Status = "failed"
-			t.failure = &S4TransferError{stage, s3Reason(err)}
-			if stage == "verification" {
-				t.failure.Reason = v1.Reason_REASON_FILE_CONTENT_INVALID.String()
+			next.Failure = &S4TransferError{stage, s3Reason(err)}
+			if stage == stageVerification {
+				next.Failure.Reason = v1.Reason_REASON_FILE_CONTENT_INVALID.String()
 			}
 		} else {
 			next.Status = "completed"
@@ -357,7 +428,7 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		}
 		if err := c.file(ctx, "put_transfer", next, nil); err != nil {
 			next.Status = "failed"
-			t.failure = &S4TransferError{"save", s3Reason(err)}
+			next.Failure = &S4TransferError{stageSave, s3Reason(err)}
 		}
 		t.row = next
 		c.notifyLocked()
@@ -407,12 +478,23 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		r.Status = "paused"
 	case action == "cancel" && r.Status != "completed" && r.Status != "revoked":
 		r.Status = "paused"
-	case action == "resume" && r.Status == "paused", action == "retry" && r.Status == "failed":
+	case action == "resume" && r.Status == "paused":
+		r.Status = "active"
+	case action == "retry" && r.Status == "failed":
+		index, key, err := c.load(ctx, r.S4SourceRef)
+		if err == nil && index.expired() {
+			err = c.resetDeadline(index, key)
+		}
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
 		r.Status = "active"
 	default:
 		c.mu.Unlock()
 		return errInvalidS3Input
 	}
+	r.Failure = nil
 	if err := c.file(ctx, "put_transfer", r, nil); err != nil {
 		c.mu.Unlock()
 		return err

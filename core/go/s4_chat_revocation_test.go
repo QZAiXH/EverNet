@@ -52,14 +52,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 	cfg := S4ChatConfig{CacheDir: t.TempDir()}
 	var contents []string
 	for _, source := range []string{"one", "two", "three"} {
-		data, key, err := EncryptS4Content(audio)
-		if err != nil {
-			t.Fatal(err)
-		}
-		obj, err := BuildS4CanonicalObject(data)
-		if err != nil {
-			t.Fatal(err)
-		}
+		data, key, obj := encryptedChatObject(t, audio)
 		contents = append(contents, obj.ContentID)
 		a := chatAttachment{Kind: "audio", Filename: "clip.mp3", MIME: "audio/mpeg", Duration: 26, Size: int64(len(audio)), Digest: s2Digest(audio), Key: s2Base64(key), Source: source, Secret: s2Base64(make([]byte, 32)), Content: obj.ContentID, CipherSize: int64(len(data))}
 		items = append(items, map[string]any{"kind": "attachment", "event_id": "$" + source, "attachment": a})

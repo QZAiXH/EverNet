@@ -109,7 +109,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	b.s2Sessions.Go(func() {
 		defer close(service.done)
 		// A terminal sync error must close every reader and force a fresh restore.
-		_ = syncer.Run(lifetime)
+		reportFileWorkerError(lifetime, "sync_revocations", syncer.Run(lifetime))
 		stop()
 		chat.Close()
 		_ = syncer.Close()

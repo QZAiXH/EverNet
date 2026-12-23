@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+func encryptedChatObject(t *testing.T, plain []byte) ([]byte, []byte, S4CanonicalObject) {
+	t.Helper()
+	data, key, err := EncryptS4Content(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := BuildS4CanonicalObject(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data, key, obj
+}
+
 func TestS4ChatSourceAndCache(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	const data = "streamed ciphertext"
