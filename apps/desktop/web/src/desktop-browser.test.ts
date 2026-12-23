@@ -1591,6 +1591,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         },
       }
       if (s3) spaces.push({ spaceId: 's3-space', name: '雪线空间' })
+      const directFiles: unknown[] = []
+      const source = { resource_ref: 'priv:cb86a8a4-67fe-4182-8a33-0faa44ad00a4', source_id: 'pass' }
+      let privateGrant = { ...source, grant_id: 'pass-a', visitor_device_ref: 'device-a',
+        status: 'pending', hard_exp: null as number | null }
       function s3Call(method: string, input: Record<string, unknown>) {
         if (typeof input.max_bytes === 'number' && input.max_bytes > 96 * 1024) throw new Error('RPC page byte limit exceeded')
         const roomId = String(input.room_id)
@@ -1616,6 +1620,25 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           }))
           case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
             [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
+          case 'ListSpaceFiles': return page([{ ...source, target: { kind: 'space_file', space_id: 's3-space' },
+            origin_mxid: account.mxid, filename: '山口.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100 }])
+          case 'ListDirectFiles': return page(directFiles)
+          case 'ListFileGrants': return page(input.resource_ref === source.resource_ref ? [privateGrant] : [])
+          case 'ApproveFileGrant':
+            privateGrant = { ...privateGrant, status: 'approved', hard_exp: Number(input.hard_exp) }
+            return response(privateGrant)
+          case 'ChooseS4File': return response({ filename: '冰湖.png', size: 512, selection_token: 'native' })
+          case 'PublishPrivateFile':
+          case 'CreateFileSource': {
+            const card = { resource_ref: input.resource_ref, target: input.target, origin_mxid: account.mxid,
+              filename: '冰湖.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100,
+              source_id: 'lake-' + directFiles.length }
+            directFiles.push(card)
+            return response(card)
+          }
+          case 'ClosePrivateFile':
+            directFiles.length = 0
+            return response(null)
           case 'BeginAudioRecording': return response({ recording_id: 'mic' })
           case 'AppendAudioRecordingChunk':
           case 'CancelAudioRecording': return response(null)
@@ -3452,3 +3475,70 @@ it('S4 records microphone PCM in order and releases the stream on cancel and sen
     expect(calls.at(-1)?.input.duration_ms).toBe(Math.floor(bytes / 32))
   }, { ...s3Browser, s4: true })
 }, 15000)
+
+it('S4 private direct files support keyboard publishing, single-device sources and confirmation focus', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: /向导私聊/ }).press('Enter')
+    const toggle = page.getByRole('button', { name: '联机与文件' })
+    await toggle.press('Enter')
+    const drawer = page.getByRole('dialog', { name: '联机与文件' })
+    await expectFocus(drawer.getByRole('tab', { name: '联机服务' }))
+    await page.keyboard.press('ArrowRight')
+    await expectFocus(drawer.getByRole('tab', { name: '文件', selected: true }))
+    await drawer.getByRole('button', { name: '选择文件' }).press('Enter')
+    const publish = drawer.getByRole('button', { name: '发布固定版本' })
+    await publish.press('Enter')
+    const target = drawer.getByLabel('目标设备标识')
+    await expectFocus(target)
+    expect(await target.getAttribute('aria-invalid')).toBe('true')
+    await target.fill('device-a')
+    await publish.press('Enter')
+    const card = drawer.getByRole('article', { name: '冰湖.png' }).first()
+    await card.getByText('目标设备 device-a').waitFor()
+    await card.getByLabel('目标设备标识').fill('device-b')
+    await card.getByRole('button', { name: '添加定向来源' }).press('Enter')
+    await drawer.getByText('目标设备 device-b').waitFor()
+    const calls = await page.evaluate(() => window.messagingFixture.calls
+      .filter(({ method }) => ['PublishPrivateFile', 'CreateFileSource'].includes(method)).map(({ input }) => input))
+    expect(calls).toEqual([
+      { session_generation: 41, resource_ref: expect.stringMatching(/^priv:/), selection_token: 'native',
+        target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
+      { session_generation: 41, resource_ref: calls[0].resource_ref, target: { kind: 'direct_file', visitor_device_ref: 'device-b' } },
+    ])
+    const close = card.getByRole('button', { name: '关闭版本' })
+    await close.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '关闭版本' })
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, close)
+    await close.press('Enter')
+    await dialog.getByRole('button', { name: '确认关闭' }).press('Enter')
+    await drawer.getByText('暂无私有文件').waitFor()
+    await page.keyboard.press('Escape')
+    await expectClosed(drawer, toggle)
+  }, s3Browser)
+}, 20_000)
+
+it('S4 private space approval in a docked drawer focuses invalid deadlines and removes editing after approval', async () => {
+  await withDesktop({ width: 1280, height: 820 }, async (page) => {
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    const toggle = page.getByRole('button', { name: '空间信息' })
+    await toggle.press('Enter')
+    const drawer = page.getByRole('complementary', { name: '空间信息' })
+    await drawer.getByRole('tab', { name: '文件' }).press('Enter')
+    const grant = drawer.getByRole('group', { name: '申请设备 device-a' })
+    const deadline = grant.getByLabel('固定截止时间')
+    const approve = grant.getByRole('button', { name: '批准申请' })
+    await approve.press('Enter')
+    await expectFocus(deadline)
+    expect(await grant.getByRole('alert').textContent()).toBe('请选择将来的截止时间。')
+    await deadline.fill('2099-01-01T12:00')
+    await approve.press('Enter')
+    await grant.getByText('已批准').waitFor()
+    expect(await deadline.count()).toBe(0)
+    expect(await drawer.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    await grant.getByRole('button', { name: '撤销授权' }).press('Escape')
+    await expectClosed(drawer, toggle)
+  }, s3Browser)
+}, 15_000)

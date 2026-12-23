@@ -5,7 +5,7 @@ import type { S3ChatAction, S3MatrixEventId, S3Page, S3PrivateUnread, S3Recovery
 import { AttachmentCard, AttachmentComposer, useAttachments } from './s4-attachments'
 import { Button, submitOnEnter } from './ui'
 import { useConfirmation, useMessagingAction } from './s3-controls'
-import { actionIdentity, hasMembershipEvent, MessagingError, messagingError, readMessagingPages, readRooms, roomScope, s3PageSize, sendBlock, useMessagingQuery } from './s3-session'
+import { randomUUID as operationId, actionIdentity, hasMembershipEvent, MessagingError, messagingError, readMessagingPages, readRooms, roomScope, s3PageSize, sendBlock, useMessagingQuery } from './s3-session'
 import type { MessagingSession, PendingOperation, UnconfirmedOperation } from './s3-session'
 
 const keyRecoveryCopy = {
@@ -25,14 +25,6 @@ const actionLabel = { text: '消息', reply: '回复', edit: '编辑', redact: '
 const pendingReason = { unverified: '尚未核验', key_changed: '主公钥已变更', no_trusted_device: '没有可信设备' }
 const staleSelection = (label: string) => new MessagingError('REASON_NOT_FOUND', `所选${label}已变更，请重新选择。`)
 export type PrivateReadReceipt = { scope: string; revision: number; value: S3PrivateUnread }
-
-function operationId() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 15) | 64
-  bytes[8] = (bytes[8] & 63) | 128
-  const token = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
-  return `${token.slice(0, 8)}-${token.slice(8, 12)}-${token.slice(12, 16)}-${token.slice(16, 20)}-${token.slice(20)}`
-}
 
 function originalOperation(bridge: MessagingSession['bridge'], scope: string, room_id: string, action: S3ChatAction): UnconfirmedOperation {
   const operation_id = operationId()

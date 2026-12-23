@@ -3,6 +3,14 @@ import type { S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3Pa
 import type { S3DepartureResult, S3RecoveryResult, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom, S3TimelineItem } from '@evernet/shared-ts'
 import { s2Error } from './s2'
 
+export function randomUUID() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const token = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
+  return `${token.slice(0, 8)}-${token.slice(8, 12)}-${token.slice(12, 16)}-${token.slice(16, 20)}-${token.slice(20)}`
+}
+
 export const s3PageSize = { limit: 12, max_bytes: 96 * 1024 }
 
 class Superseded extends Error {}
@@ -1097,6 +1105,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   const revisions = new Map<string, number>()
   const subscribers = new Set<(reconnected: boolean) => void>()
   const revokedSources = new Set<string>()
+  const closedFileVersions = new Set<string>()
   const input = { session_generation: generation }
   const drafts = new Map<string, string>()
   const clearing = new Set<string>()
@@ -1298,6 +1307,13 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   return {
+    closedFileVersions,
+    closeFileVersion(resourceRef: string) {
+      if (active && !closedFileVersions.has(resourceRef)) {
+        closedFileVersions.add(resourceRef)
+        changed()
+      }
+    },
     revokedSources,
     revokeSource(sourceId: string) {
       if (active && !revokedSources.has(sourceId)) {

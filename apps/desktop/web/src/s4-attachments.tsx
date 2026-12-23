@@ -4,7 +4,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { s4PreviewBaseURL } from '@evernet/shared-ts'
 import { onPreviewRevoked } from './bridge'
 import { Button, Dialog } from './ui'
-import type { S3MatrixEventId, S3TimelineItem, S4AttachmentCard, S4Bridge, S4MediaKind, S4Result } from '@evernet/shared-ts'
+import type { S3MatrixEventId, S3TimelineItem, S4AttachmentCard, S4Bridge, S4MediaKind, S4Result, S4SourceRef } from '@evernet/shared-ts'
 import { s3PageSize, useMessagingQuery, type MessagingSession } from './s3-session'
 
 export function useAttachments(session: MessagingSession, room_id: string, version: number,
@@ -46,8 +46,8 @@ export function sourceResult<T>(session: MessagingSession, sourceId: string, res
 
 const labels = { image: '图片', audio: '语音', file: '文件' }
 
-const previewLimit = 30 << 20
-const audioTypes = new Set(['audio/wav', 'audio/wave', 'audio/mpeg'])
+export const previewLimit = 30 << 20
+export const audioTypes = new Set(['audio/wav', 'audio/wave', 'audio/mpeg'])
 
 type CardProps = { card: S4AttachmentCard; session: MessagingSession }
 
@@ -140,9 +140,12 @@ async function fetchAudio(url: string, signal: AbortSignal) {
   return new Blob(chunks, { type })
 }
 
-function Preview({ card, session, close }: CardProps & { close(): void }) {
+export function Preview({ card, session, close, onError }: {
+  card: Pick<S4AttachmentCard, 'filename' | 'source_id' | 'media_kind'> & { resource_ref: S4SourceRef['resource_ref'] }
+  session: MessagingSession; close(): void; onError?(result: Extract<S4Result<never>, { ok: false }>): string
+}) {
   const [url, setURL] = useState<string>()
-  const [failed, setFailed] = useState(false)
+  const [failed, setFailed] = useState('')
   const audio = useRef<HTMLAudioElement>(null)
   const { resource_ref, source_id, media_kind } = card
   useLayoutEffect(() => {
@@ -174,6 +177,10 @@ function Preview({ card, session, close }: CardProps & { close(): void }) {
     }
     async function open() {
       const result = await bridge.openFilePreview({ session_generation: session.generation, resource_ref, source_id })
+      if (!result.ok && onError && !signal.aborted) {
+        setFailed(onError(result))
+        return
+      }
       const preview = sourceResult(session, source_id, result)
       if (signal.aborted) {
         void release(preview.token)
@@ -202,7 +209,7 @@ function Preview({ card, session, close }: CardProps & { close(): void }) {
     void open().catch(() => {
       if (signal.aborted) return
       stop()
-      setFailed(true)
+      setFailed('预览失败，请重试。')
     })
     return () => {
       unsubscribe?.()
@@ -210,7 +217,7 @@ function Preview({ card, session, close }: CardProps & { close(): void }) {
     }
   }, [session, source_id, resource_ref, media_kind])
   return <Dialog title={card.filename} className="attachment-preview" onClose={close}>
-    {failed ? <p className="field-error" role="alert">预览失败，请重试。</p> :
+    {failed ? <p className="field-error" role="alert">{failed}</p> :
       !url ? <p role="status">正在打开附件…</p> :
       media_kind === 'image' ? <img src={url} alt={card.filename} /> :
         <audio ref={audio} src={url} controls autoPlay aria-label={card.filename} />}

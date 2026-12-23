@@ -36,6 +36,9 @@ const messagingMethods = [
   'listSpaceDepartures', 'confirmSpaceDeparture',
   'beginAudioRecording', 'appendAudioRecordingChunk', 'finishAudioRecordingAndSend', 'cancelAudioRecording',
   'chooseS4File', 'sendChatAttachment', 'listAttachmentCards', 'saveS4File', 'revokeChatAttachment',
+  'listSpaceFiles', 'listDirectFiles', 'listFileGrants', 'requestFileGrant', 'startFileDownload',
+  'publishPrivateFile', 'closePrivateFile', 'createFileSource', 'revokeFileSource',
+  'approveFileGrant', 'revokeFileGrant',
   'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction',
 ] as const satisfies readonly (keyof S4Bridge)[]
 
