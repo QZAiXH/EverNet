@@ -1673,6 +1673,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
             tasks: s4 ? [{ task_id: 'peak', source: { resource_ref: 'chat:photo', source_id: 'mountain' },
               filename: '山脊.png', direction: 'download', status: 'active', bytes_transferred: 20000, total_bytes: 40000 }] : [],
           } }
+          case 'SetS4TransferPolicy': return { ok: true, value: null }
+          case 'ClearS4TransferCache':
+            if (!s4) throw new Error('method BootstrapBridge.ClearS4TransferCache is not bound')
+            return { ok: true, value: { cleared: 4, skipped: 1 } }
           case 'SetFileTaskAction': return { ok: true, value: null }
           case 'ListTimeline': return page(s3Timeline[roomId] ?? [])
           case 'ListChatOperations': return page([...operations.values()].filter((operation) => operation.room_id === roomId))
@@ -3567,3 +3571,59 @@ it('S4 private space approval in a docked drawer focuses invalid deadlines and r
     await expectClosed(drawer, toggle)
   }, s3Browser)
 }, 15_000)
+
+it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts with cache support %s', async (s4) => {
+  await withDesktop({ width: 780, height: 660 }, async (page) => {
+    const opener = page.getByRole('button', { name: '设置', exact: true })
+    await opener.press('Enter')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    const manual = settings.getByRole('switch', { name: '手动标记当前网络为计费网络' })
+    await manual.press('Space')
+    const quota = settings.getByLabel('密文缓存配额（GiB）')
+    const rate = settings.getByLabel('上下行限速（KiB/s）')
+    await rate.pressSequentially('1e')
+    await quota.fill('-2')
+    await quota.press('Enter')
+    await expectFocus(rate)
+    expect(await rate.getAttribute('aria-invalid')).toBe('true')
+    await quota.fill('3')
+    await page.keyboard.press('Escape')
+    await expectClosed(settings, opener)
+    await opener.press('Enter')
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    expect(await quota.inputValue()).toBe('3')
+    expect(await manual.getAttribute('aria-checked')).toBe('true')
+    expect(await rate.inputValue()).toBe('1e')
+    await rate.fill('')
+    await quota.fill('-2')
+    await rate.press('Enter')
+    await expectFocus(quota)
+    await quota.fill('3')
+    const clear = settings.getByRole('button', { name: '清理密文缓存', exact: true })
+    await clear.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '清理密文缓存' })
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, clear)
+    await clear.press('Enter')
+    await dialog.getByRole('button', { name: '确认清理' }).press('Enter')
+    await settings.getByText(s4 ? '已清理 4 项，跳过 1 项' : '当前版本不支持清理密文缓存。').waitFor()
+    await expectFocus(clear)
+    expect(await clear.getAttribute('aria-disabled')).toBe(String(!s4))
+    expect(await quota.inputValue()).toBe('3')
+    expect(await manual.getAttribute('aria-checked')).toBe('true')
+    await settings.getByRole('button', { name: '保存传输设置' }).press('Enter')
+    await settings.getByText('传输设置已保存').waitFor()
+    const calls = await page.evaluate(() => window.messagingFixture.calls)
+    expect(calls.filter(({ method }) => method === 'ClearS4TransferCache')).toEqual([
+      { method: 'ClearS4TransferCache', input: { session_generation: 41 } },
+    ])
+    expect(calls).toContainEqual({ method: 'SetS4TransferPolicy', input: { session_generation: 41, policy: {
+      manual_metered_network: true, cache_quota_bytes: 3221225472, rate_limit_bytes_per_second: null,
+      allow_on_battery: false, allow_metered_network: false, contribute: false,
+    } } })
+    await page.keyboard.press('Escape')
+    await expectClosed(settings, opener)
+  }, { ...s3Browser, s4 })
+})

@@ -14,7 +14,7 @@ import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, sub
 import { useS2 } from './s2'
 import type { S2Workspace } from './s2'
 import { FrozenAccountDialog, QuickJump, RegistrationNotice, SpaceDialog, SpaceInviteDialog } from './workspace-dialogs'
-import { ConnectionPopover, TransfersPopover } from './workspace-popovers'
+import { ConnectionPopover, TransfersPopover, useTransfers } from './workspace-popovers'
 import { PrivateFiles } from './s4-files'
 import { S2Services } from './workspace-services'
 import { S3RoomStage } from './s3-chat'
@@ -81,6 +81,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const offline = connection === 'offline' && localCoreHealthy && !invalidConfig && !serverConfigInvalid
   const { session: messaging, stale, roomIndex } = useMessagingSession(s3Bridge, sessionGeneration, connected,
     isVerifiedSession, (online) => chatAvailable(online) && s2.canQueueChat())
+  const transfers = useTransfers(messaging)
   const invitationIndex = useMessagingQuery(messaging, s3Bridge?.listRoomInvites ? 'room-invites' : undefined,
     (session) => readMessagingPages(session, (input) => session.bridge.listRoomInvites(input), { resource: 'room-invites' }))
   const spaceMembers = useAccessList(messaging, s2SpaceId, messaging?.members)
@@ -353,7 +354,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           <div className="rail-capsules">
             <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
-            <TransfersPopover session={messaging} tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
+            <TransfersPopover transfers={transfers} tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
               aria-haspopup="dialog" onClick={(event) => openModal('settings', event.currentTarget)}><SettingsIcon aria-hidden /></Button>
           </div>
@@ -482,7 +483,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           privateFiles={privateFiles} messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
       </aside>)}
     </div>
-    {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
+    {modal === 'settings' && <Settings transfers={transfers} account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}

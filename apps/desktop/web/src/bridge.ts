@@ -1,4 +1,4 @@
-import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, S4Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
+import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, S3SessionInput, S4Bridge, S4Result, Snapshot, VerificationState } from '@evernet/shared-ts'
 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
@@ -12,7 +12,11 @@ export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {
   return host.mygo?.on?.('s4:preview-revoked', listener)
 }
 
-type Method = 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
+export interface DesktopCacheBridge {
+  clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<{ cleared: number; skipped: number }>>
+}
+
+type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
   'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
@@ -39,7 +43,7 @@ const messagingMethods = [
   'listSpaceFiles', 'listDirectFiles', 'listFileGrants', 'requestFileGrant', 'startFileDownload',
   'publishPrivateFile', 'closePrivateFile', 'createFileSource', 'revokeFileSource',
   'approveFileGrant', 'revokeFileGrant',
-  'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction',
+  'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction', 'setS4TransferPolicy',
 ] as const satisfies readonly (keyof S4Bridge)[]
 
 type MessagingMethod = typeof messagingMethods[number]
@@ -53,7 +57,8 @@ const messaging = Object.fromEntries(messagingMethods.map((name) => [
   name, (input: unknown) => call(`${name[0].toUpperCase()}${name.slice(1)}` as Capitalize<MessagingMethod>, input),
 ])) as Pick<S4Bridge, MessagingMethod>
 
-export const desktopBridge: S3Bridge & typeof messaging = {
+export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
+  clearS4TransferCache: runtime && ((input) => call('ClearS4TransferCache', input)),
   ...messaging,
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
+import type { S4Result, S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
 import type { S3DepartureResult, S3RecoveryResult, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom, S3TimelineItem } from '@evernet/shared-ts'
 import { s2Error } from './s2'
 
@@ -1126,6 +1126,12 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     publish(index)
   }, () => ++authorizationReads, recheckGroupHistories)
   const exits = trackDepartures(memberships.accepts, bindings.accepts, memberships.revoke, changed)
+  function rejectStaleSession(result: S4Result<unknown>) {
+    if (result.ok || result.reason !== 'stale_session') return false
+    active = false
+    invalidate()
+    return true
+  }
   async function receive<Value, Result>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
     apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void,
     isCurrent?: () => boolean) {
@@ -1135,11 +1141,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
       const response = await request(input)
       if (!active || !isVerifiedSession()) throw new Superseded()
       if (response.session_generation !== generation) throw new ForeignSession()
-      if (!response.ok && response.reason === 'stale_session') {
-        active = false
-        invalidate()
-        throw new Superseded()
-      }
+      if (rejectStaleSession(response)) throw new Superseded()
       if (isCurrent && !isCurrent()) throw new Superseded()
       if (!Number.isSafeInteger(response.revision) || response.revision < 0) throw new Superseded()
       const late = response.revision < revision
@@ -1311,6 +1313,9 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   return {
+    acceptTransferResult(result: S4Result<unknown>) {
+      return active && isVerifiedSession() && !rejectStaleSession(result)
+    },
     closedFileVersions,
     closeFileVersion(resourceRef: S4PrivateResourceRef) {
       if (active && !closedFileVersions.has(resourceRef)) {
