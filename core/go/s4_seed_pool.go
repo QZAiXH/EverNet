@@ -73,7 +73,7 @@ func (c *S4Chat) startSeedLocked(id string, blocks *S4Blocks, partial bool) *see
 		defer close(lease.done)
 		defer cancel(nil)
 		lease.err = lease.run(ctx, pool, id, c.path(id+".age"))
-		if cause := context.Cause(ctx); cause != nil && errors.Is(lease.err, context.Canceled) {
+		if cause := context.Cause(ctx); cause != nil && lease.err == context.Canceled {
 			lease.err = cause
 		}
 		reportTransferError(lease.err)
@@ -232,19 +232,6 @@ func (c *S4Chat) reconcileSeedsLocked() error {
 		}
 	}
 	return failure
-}
-
-func (p *S4SeedPool) waitUpload(ctx context.Context, id string, n int) error {
-	value, ok := p.active.Load(id)
-	if !ok {
-		return errS4Content
-	}
-	l := value.(*seedLease)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(l.ctx, cancel)
-	defer stop()
-	return l.upload.wait(ctx, n)
 }
 
 func (c *S4Chat) beginPublication(id string) func() {

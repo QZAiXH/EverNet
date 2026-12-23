@@ -167,7 +167,7 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 		return nil, errS4PermitRevoked
 	}
 	p := &S4Preview{access: index.Access, ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
-	if row, ok := c.pool.entries[a.Content]; ok {
+	if row, ok := c.pool.entries[a.Content]; ok && !c.pool.uncertain[a.Content] {
 		row.Accessed = time.Now().UnixNano()
 		if err := c.file(ctx, "put_cache", row, nil); err != nil {
 			return nil, err

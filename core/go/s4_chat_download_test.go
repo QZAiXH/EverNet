@@ -332,6 +332,16 @@ func runChatDownload(t *testing.T, scenario string) {
 			if got, err := chat.ClearTransferCache(ctx); err != nil || got.Skipped != 1 {
 				t.Fatal(got, err)
 			}
+			// A read must not turn a missing index into trusted provenance
+			// on the next restart before a verified download.
+			if err := chat.SaveFileToPath(ctx, ref, dst+"-reopened"); err != nil {
+				t.Fatal(err)
+			}
+			chat.Close()
+			chat, err = core.OpenS4Chat(ctx, gen, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := chat.DownloadForRead(timeout, ref); err != nil {
 				t.Fatal(err)
 			}
@@ -622,11 +632,16 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.SaveFileToPath(ctx, other, dst+"-second"); !os.IsNotExist(err) {
 		t.Fatalf("second source must request its own download: %v", err)
 	}
-	if err := chat.DownloadForRead(ctx, other); err != nil {
+	if err := chat.WithDownloadedFile(ctx, other, func() error {
+		if got, err := chat.ClearTransferCache(ctx); err != nil || got.Cleared != 0 || got.Skipped == 0 {
+			t.Fatal("lost cache before save", got, err)
+		}
+		return chat.SaveFileToPath(ctx, other, dst+"-second")
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := chat.SaveFileToPath(ctx, other, dst+"-second"); err != nil {
-		t.Fatal(err)
+	if got, err := chat.ClearTransferCache(ctx); err != nil || got.Cleared != 1 {
+		t.Fatal("cache still pinned after save", got, err)
 	}
 	if got, err := os.ReadFile(dst + "-second"); err != nil || !bytes.Equal(got, plain) {
 		t.Fatal("second source", err)

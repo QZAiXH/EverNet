@@ -95,8 +95,15 @@ func (c *S4Chat) restoreCache(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Size() != row.Size {
+		// Charge actual bytes even when the index is absent or stale.
+		// Only a verified rewrite may make this entry eligible again.
+		if row.Size == 0 || !info.Mode().IsRegular() || info.Size() != row.Size {
 			c.pool.uncertain[id] = true
+			row.Size = 0
+			if info.Mode().IsRegular() {
+				row.Size = info.Size()
+			}
+			c.pool.entries[id] = row
 		}
 	}
 	c.pool.ready = true

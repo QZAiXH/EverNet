@@ -98,18 +98,78 @@ func (s *S4GateUploadScheduler) nextLocked() {
 
 func indexedFrame(kind byte, i uint32) []byte { return enf.AppendUint32([]byte{kind}, i) }
 
+// Charge only the leaf. Send the header with its first slice and the
+// proof with its last, keeping the entire frame under the gate write lock.
+func (p *S4SeedPool) writeBlock(ctx context.Context, id string, frame []byte, write func([]byte) error, acquire func(context.Context) bool) error {
+	value, ok := p.active.Load(id)
+	if !ok {
+		return errS4Content
+	}
+	l := value.(*seedLease)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(l.ctx, cancel)
+	defer stop()
+
+	remaining := int(enf.Uint32(frame[5:9]))
+	header := 9
+	for remaining > 0 {
+		n, err := l.upload.next(ctx, remaining)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil || l.ctx.Err() != nil || !p.Has(id) {
+			return errS4PermitRevoked
+		}
+		remaining -= n
+		if remaining == 0 {
+			return write(frame)
+		}
+		if err := write(frame[:header+n]); err != nil {
+			return err
+		}
+		frame = frame[header+n:]
+		header = 0
+		// A slow block must not monopolize the gate past other peers' idle deadlines.
+		if !acquire(ctx) {
+			return ctx.Err()
+		}
+	}
+	return errS4Content
+}
+
 func (g *S4FileGate) serveBlocks(ctx context.Context, c net.Conn, id string, sharing bool) {
 	store := g.cfg.BlockStore
 	count := blockCount(store.Size(id))
+	// Only the request loop takes upload turns. A continuing acquire
+	// hands off the current turn even if the wait is canceled.
+	held := false
+	acquire := func(ctx context.Context) bool {
+		held = g.cfg.Scheduler.acquire(ctx, sharing, held)
+		return held
+	}
+	release := func() {
+		if held {
+			g.cfg.Scheduler.release()
+			held = false
+		}
+	}
+	defer release()
 	var mu sync.Mutex
-	write := func(frame []byte) error {
-		mu.Lock()
-		defer mu.Unlock()
+	writeChunk := func(frame []byte) error {
 		if err := c.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			return err
 		}
 		_, err := c.Write(frame)
 		return err
+	}
+	write := func(frame []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if pool, managed := store.(*S4SeedPool); managed && frame[0] == blockData {
+			return pool.writeBlock(ctx, id, frame, writeChunk, acquire)
+		}
+		return writeChunk(frame)
 	}
 	var unsubscribe func()
 	done := make(chan struct{})
@@ -161,22 +221,15 @@ func (g *S4FileGate) serveBlocks(ctx context.Context, c net.Conn, id string, sha
 				return
 			}
 			for i := start; i < start+n; i++ {
-				if !g.cfg.Scheduler.acquire(ctx, sharing, i != start) {
+				if !acquire(ctx) {
 					return
 				}
 				if ctx.Err() != nil || !store.Has(id) {
-					g.cfg.Scheduler.release()
 					return
 				}
 				p, ok := store.ReadBlock(id, i)
 				frame := indexedFrame(blockUnavailable, i)
 				if ok {
-					if pool, managed := store.(*S4SeedPool); managed {
-						if err := pool.waitUpload(ctx, id, len(p.Leaf)); err != nil || !pool.Has(id) {
-							g.cfg.Scheduler.release()
-							return
-						}
-					}
 					frame[0] = blockData
 					frame = enf.AppendUint32(frame, uint32(len(p.Leaf)))
 					frame = append(frame, p.Leaf...)
@@ -185,14 +238,11 @@ func (g *S4FileGate) serveBlocks(ctx context.Context, c net.Conn, id string, sha
 						frame = append(frame, s[:]...)
 					}
 				}
-				err := write(frame)
-				if err != nil || i+1 == start+n {
-					g.cfg.Scheduler.release()
-				}
-				if err != nil {
+				if err := write(frame); err != nil {
 					return
 				}
 			}
+			release()
 		default:
 			return
 		}

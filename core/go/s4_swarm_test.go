@@ -578,3 +578,81 @@ func TestS4EmptyDownloadRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestS4SlowSeed(t *testing.T) {
+	for _, scenario := range []string{"single", "revoke", "competing", "mixed"} {
+		synctest.Test(t, func(t *testing.T) {
+			seed := mustS4Seed(t, make([]byte, s4MerkleBlockSize))
+			syncer := s4ReadySynchronizer(t, seed.id)
+			defer syncer.Close()
+			lease := &seedLease{ctx: t.Context(), blocks: seed, upload: new(transferRate)}
+			lease.upload.set(512)
+			lease.seeding.Sync = syncer
+			lease.seeding.Self.VisitorDeviceRef = "self"
+			pool := new(S4SeedPool)
+			pool.active.Store(seed.id, lease)
+			gate := NewS4FileGate(S4FileGateConfig{BlockStore: pool})
+			pull := func(sharing bool) error {
+				server, client := net.Pipe()
+				defer client.Close()
+				go gate.serveBlocks(t.Context(), server, seed.id, sharing)
+				peer := S4Peer{Conn: client, Size: seed.size}
+				return peer.pull(0, 1, nil, func(p S4MerkleProof) error {
+					if !VerifyS4MerkleProof(seed.root, p) {
+						return errS4InvalidProof
+					}
+					return nil
+				})
+			}
+			if scenario == "revoke" {
+				time.AfterFunc(5*time.Second, func() {
+					if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, VisitorDeviceRef: "self"}}}); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			start := time.Now()
+			if scenario == "competing" || scenario == "mixed" {
+				peers := 2
+				if scenario == "mixed" {
+					// With 4:1 scheduling the seventh non-contributor
+					// may wait 35 turns for its first byte.
+					peers = 8
+				}
+				results := make(chan error, peers)
+				for i := range peers {
+					go func() { results <- pull(i == 0 && scenario == "mixed") }()
+					synctest.Wait()
+				}
+				heartbeat := time.NewTicker(40 * time.Second)
+				defer heartbeat.Stop()
+				for completed := 0; completed < peers; {
+					select {
+					case err := <-results:
+						if err != nil {
+							t.Error(err)
+						}
+						completed++
+					case <-heartbeat.C:
+						if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if elapsed := time.Since(start); elapsed != time.Duration(peers)*32*time.Second {
+					t.Fatal(elapsed)
+				}
+				return
+			}
+			err := pull(false)
+			elapsed := time.Since(start)
+			if scenario == "revoke" {
+				if err == nil || elapsed < 5*time.Second || elapsed > 6*time.Second {
+					t.Fatalf("revoked after %v: %v", elapsed, err)
+				}
+			} else if err != nil || elapsed != 32*time.Second {
+				t.Fatalf("slow block after %v: %v", elapsed, err)
+			}
+		})
+	}
+}

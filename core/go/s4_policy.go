@@ -88,7 +88,7 @@ func (c *S4Chat) SetS4TransferPolicy(ctx context.Context, p S4TransferPolicy) er
 		return err
 	}
 	if c.policy.Contribute != p.Contribute {
-		c.restartSharingLocked()
+		c.interruptDownloadsLocked(c.cfg.Seeds != nil)
 	}
 	c.policy = p.clone()
 	c.notifyLocked()
@@ -120,9 +120,8 @@ func (c *S4Chat) refreshPolicyLocked(ctx context.Context) error {
 		}
 	}
 	if reason != c.pauseReason {
-		c.restartSharingLocked()
 		c.pauseReason = reason
-		c.interruptDownloadsLocked()
+		c.interruptDownloadsLocked(c.cfg.Seeds != nil)
 	}
 	_, err := c.trimLocked(ctx, false)
 	return errors.Join(err, c.reconcileSeedsLocked())
@@ -131,7 +130,18 @@ func (c *S4Chat) refreshPolicyLocked(ctx context.Context) error {
 // Background workers have no synchronous caller. Only emit normalized
 // reasons, never source identifiers, local paths or HTTP payloads.
 func reportTransferError(err error) {
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errS3StaleSession) {
+	if err == nil {
+		return
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			reportTransferError(cause)
+		}
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, errS3StaleSession) {
+		reportTransferError(errors.Unwrap(err))
+	} else {
 		log.Printf("S4 transfer maintenance: %s", s3Reason(err))
 	}
 }
@@ -153,18 +163,4 @@ func (c *S4Chat) watchPolicy() {
 
 func (c *S4Chat) sharingLocked() bool {
 	return c.cfg.Seeds != nil && c.policy.Contribute && c.pauseReason == ""
-}
-
-// The sharing bit is negotiated at dial time. Reconnect with the existing
-// deadline and verified blocks when policy changes on an active transfer.
-func (c *S4Chat) restartSharingLocked() {
-	if c.cfg.Seeds == nil {
-		return
-	}
-	for _, t := range c.tasks {
-		if t.interrupt != nil {
-			t.interrupted = true
-			t.interrupt()
-		}
-	}
 }

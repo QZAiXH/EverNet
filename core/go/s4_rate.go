@@ -32,28 +32,50 @@ func (r *transferRate) set(rate int64) {
 	r.changed = make(chan struct{})
 }
 
-func (r *transferRate) wait(ctx context.Context, size int) error {
+// Target 125 ms per turn so a 4:1 upload queue can rotate through
+// multiple peers within their idle timeout. One byte is the minimum.
+func (r *transferRate) slice(size int) (int, int64, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	size = min(size, s4MerkleBlockSize)
+	if r.rate > 0 {
+		size = int(min(int64(size), max(1, r.rate/8)))
+	}
+	return size, r.rate, r.changed
+}
+
+// Recompute the reservation if the limit changes while waiting.
+func (r *transferRate) next(ctx context.Context, size int) (int, error) {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	case r.queue <- struct{}{}:
 	}
 	defer func() { <-r.queue }()
 	for {
-		r.mu.Lock()
-		rate, changed := r.rate, r.changed
-		r.mu.Unlock()
+		n, rate, changed := r.slice(size)
 		if rate == 0 {
-			return ctx.Err()
+			return n, ctx.Err()
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(size) * time.Second / time.Duration(rate)):
-			return nil
+			return 0, ctx.Err()
+		case <-time.After(time.Duration(n) * time.Second / time.Duration(rate)):
+			return n, nil
 		case <-changed:
 		}
 	}
+}
+
+func (r *transferRate) wait(ctx context.Context, size int) error {
+	for size > 0 {
+		n, err := r.next(ctx, size)
+		if err != nil {
+			return err
+		}
+		size -= n
+	}
+	return nil
 }
 
 type pacedBody struct {
@@ -63,14 +85,7 @@ type pacedBody struct {
 }
 
 func (b pacedBody) Read(buf []byte) (int, error) {
-	// Keep a read affordable within a permit even at one byte per second.
-	b.rate.mu.Lock()
-	rate := b.rate.rate
-	b.rate.mu.Unlock()
-	limit := min(len(buf), s4MerkleBlockSize)
-	if rate > 0 {
-		limit = int(min(int64(limit), rate))
-	}
+	limit, _, _ := b.rate.slice(len(buf))
 	n, err := b.ReadCloser.Read(buf[:limit])
 	if n > 0 {
 		if stop := b.rate.wait(b.ctx, n); stop != nil {

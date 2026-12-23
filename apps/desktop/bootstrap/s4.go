@@ -176,14 +176,18 @@ func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4So
 	if !os.IsNotExist(err) {
 		return value, err
 	}
-	if err = chat.DownloadForRead(ctx, ref); err != nil {
+	err = chat.WithDownloadedFile(ctx, ref, func() error {
+		var readErr error
+		value, readErr = read()
+		return readErr
+	})
+	if err != nil {
 		var failure *core.S4TransferError
 		if errors.As(err, &failure) && v1.Reason_value[failure.Reason] > 0 {
 			return value, s2Failure(v1.Reason_value[failure.Reason])
 		}
-		return value, err
 	}
-	return read()
+	return value, err
 }
 
 func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {

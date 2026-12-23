@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +27,12 @@ func emptyTransferReply(method string, out any) error {
 // Reopen a device with encrypted source metadata, independently paged task
 // rows, and two different sources referencing the same sent ciphertext.
 func TestS4CacheRecovery(t *testing.T) {
+	for _, index := range []string{"accurate", "missing", "undersized", "oversized"} {
+		t.Run(index, func(t *testing.T) { checkCacheRecovery(t, index) })
+	}
+}
+
+func checkCacheRecovery(t *testing.T, indexState string) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	var metered atomic.Bool
@@ -43,7 +51,17 @@ func TestS4CacheRecovery(t *testing.T) {
 		case "file.get_policy":
 			return s3TestReply(out, S4FileState{"cache_quota_bytes": 2 << 30})
 		case "file.list_cache":
-			return s3TestReply(out, S4FileState{"items": entries})
+			indexed := append([]cacheEntry(nil), entries...)
+			last := len(indexed) - 1
+			switch indexState {
+			case "missing":
+				indexed = indexed[:last]
+			case "undersized":
+				indexed[last].Size = 1
+			case "oversized":
+				indexed[last].Size *= 2
+			}
+			return s3TestReply(out, S4FileState{"items": indexed})
 		case "file.list_transfers":
 			if input.(S4FileState)["after"] == nil {
 				return s3TestReply(out, S4FileState{"items": rows[:1], "next": rows[0].ID})
@@ -129,6 +147,10 @@ func TestS4CacheRecovery(t *testing.T) {
 	}
 	policy := snap.Policy
 	policy.CacheQuotaBytes = entries[0].Size * 4
+	if indexState == "undersized" {
+		// The stale one-byte index would make all five files appear to fit.
+		policy.CacheQuotaBytes++
+	}
 	retried.Store(false)
 	failDelete.Store(true)
 	if err := chat.SetS4TransferPolicy(ctx, policy); err == nil {
@@ -190,5 +212,19 @@ func TestS4CacheRecovery(t *testing.T) {
 	chat.Close()
 	if _, err := chat.ClearTransferCache(ctx); err == nil {
 		t.Fatal("stale session")
+	}
+}
+
+func TestS4MaintenanceJoinedFailure(t *testing.T) {
+	var output bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+	reportTransferError(errors.Join(context.Canceled, errS3StaleSession))
+	if output.Len() != 0 {
+		t.Fatal(output.String())
+	}
+	reportTransferError(errors.Join(errS3NotFound, context.Canceled, errS3StaleSession))
+	if !bytes.Contains(output.Bytes(), []byte("REASON_NOT_FOUND")) {
+		t.Fatalf("lost maintenance failure: %q", output.String())
 	}
 }

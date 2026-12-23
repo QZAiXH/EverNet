@@ -401,6 +401,12 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 
 // DownloadForRead joins the transfer until the source is ready or requires user action.
 func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
+	return c.WithDownloadedFile(ctx, ref, func() error { return nil })
+}
+
+// WithDownloadedFile keeps the ciphertext pinned until read returns.
+// The callback can open a preview or save the file without holding c.mu.
+func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read func() error) error {
 	c.mu.Lock()
 	c.foreground[ref]++
 	idContent := c.contents[ref]
@@ -411,7 +417,7 @@ func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
 		c.mu.Lock()
 		c.foreground[ref]--
 		c.pool.pins[idContent]--
-		c.interruptDownloadsLocked()
+		c.interruptDownloadsLocked(false)
 		c.mu.Unlock()
 	}()
 	id, err := c.StartFileDownload(ctx, ref)
@@ -429,7 +435,7 @@ func (c *S4Chat) DownloadForRead(ctx context.Context, ref S4SourceRef) error {
 		c.mu.Unlock()
 		switch row.Status {
 		case "completed":
-			return nil
+			return read()
 		case "revoked":
 			return errS4PermitRevoked
 		case "active", "queued":
@@ -656,9 +662,11 @@ func (c *S4Chat) blockedDownloadLocked(row chatRow) bool {
 	return row.Status == "active" && row.Total > 10<<20 && c.pauseReason == "metered_network" && c.foreground[row.S4SourceRef] == 0
 }
 
-func (c *S4Chat) interruptDownloadsLocked() {
+// Sharing is negotiated at dial time. Reconnect all peers on policy
+// changes, or only interrupt blocked background pulls after a read.
+func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 	for _, t := range c.tasks {
-		if t.interrupt != nil && c.blockedDownloadLocked(t.row) {
+		if t.interrupt != nil && !t.interrupted && (reconnect || c.blockedDownloadLocked(t.row)) {
 			t.interrupted = true
 			t.interrupt()
 		}

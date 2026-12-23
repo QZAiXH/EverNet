@@ -290,7 +290,7 @@ func (p *S4Peer) Subscribe() ([]byte, error) {
 		return nil, err
 	}
 	var hdr [9]byte
-	if _, err := io.ReadFull(p, hdr[:]); err != nil {
+	if _, err := io.ReadFull(peerIdleReader{p}, hdr[:]); err != nil {
 		return nil, err
 	}
 	count := blockCount(p.Size)
@@ -299,16 +299,24 @@ func (p *S4Peer) Subscribe() ([]byte, error) {
 		return nil, errS4Content
 	}
 	field := make([]byte, size)
-	_, err := io.ReadFull(p, field)
+	_, err := io.ReadFull(peerIdleReader{p}, field)
 	return field, err
+}
+
+// Reset the idle deadline on each underlying read, including short reads
+// within one ENF1 frame. The flow lifetime still bounds the transfer.
+type peerIdleReader struct{ peer *S4Peer }
+
+func (r peerIdleReader) Read(buf []byte) (int, error) {
+	if err := r.peer.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return 0, err
+	}
+	return r.peer.Read(buf)
 }
 
 func (p *S4Peer) header(field []byte) (byte, uint32, error) {
 	var h [5]byte
-	if err := p.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return 0, 0, err
-	}
-	if _, err := io.ReadFull(p, h[:]); err != nil {
+	if _, err := io.ReadFull(peerIdleReader{p}, h[:]); err != nil {
 		return 0, 0, err
 	}
 	i := enf.Uint32(h[1:])
@@ -362,7 +370,7 @@ func (p *S4Peer) pull(start, n uint32, field []byte, accept func(S4MerkleProof) 
 			return errS4Content
 		}
 		var size [4]byte
-		if _, err = io.ReadFull(p, size[:]); err != nil {
+		if _, err = io.ReadFull(peerIdleReader{p}, size[:]); err != nil {
 			return err
 		}
 		length := enf.Uint32(size[:])
@@ -370,10 +378,10 @@ func (p *S4Peer) pull(start, n uint32, field []byte, accept func(S4MerkleProof) 
 			return errS4Content
 		}
 		proof := S4MerkleProof{Index: int(i), Leaf: make([]byte, length)}
-		if _, err = io.ReadFull(p, proof.Leaf); err != nil {
+		if _, err = io.ReadFull(peerIdleReader{p}, proof.Leaf); err != nil {
 			return err
 		}
-		if _, err = io.ReadFull(p, size[:1]); err != nil {
+		if _, err = io.ReadFull(peerIdleReader{p}, size[:1]); err != nil {
 			return err
 		}
 		if size[0] > 32 {
@@ -381,7 +389,7 @@ func (p *S4Peer) pull(start, n uint32, field []byte, accept func(S4MerkleProof) 
 		}
 		proof.Siblings = make([][32]byte, size[0])
 		for j := range proof.Siblings {
-			if _, err = io.ReadFull(p, proof.Siblings[j][:]); err != nil {
+			if _, err = io.ReadFull(peerIdleReader{p}, proof.Siblings[j][:]); err != nil {
 				return err
 			}
 		}
