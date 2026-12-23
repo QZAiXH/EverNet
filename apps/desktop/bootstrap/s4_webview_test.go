@@ -41,7 +41,8 @@ func TestMain(m *testing.M) {
 	}
 }
 
-func TestS4WebView(t *testing.T) {
+func fileViewSetup(t *testing.T) ([]byte, string) {
+	t.Helper()
 	script, err := os.ReadFile(os.Args[0] + ".js")
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +51,11 @@ func TestS4WebView(t *testing.T) {
 	t.Setenv("TMPDIR", storage)
 	t.Setenv("XDG_CACHE_HOME", storage)
 	t.Setenv("XDG_DATA_HOME", storage)
+	return script, storage
+}
+
+func TestS4WebView(t *testing.T) {
+	script, storage := fileViewSetup(t)
 	b, dest, photo := fileTestSession(t, &feedFixture{})
 	dir := filepath.Dir(dest)
 	wave := func(size int) []byte {
@@ -80,6 +86,18 @@ func TestS4WebView(t *testing.T) {
 		saves = saves[1:]
 		return path, nil
 	}
+	runFileView(t, b, script, photo, storage)
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "file contents" {
+		t.Error("verified export", err)
+	}
+
+	if data, err := os.ReadFile(dest + ".wav"); err != nil || !bytes.Equal(data, large) {
+		t.Error("oversized export", err)
+	}
+}
+
+func runFileView(t *testing.T, b *BootstrapBridge, script, photo []byte, storage string, peers ...any) {
+	t.Helper()
 	result := make(chan string, 1)
 	finished := make(chan struct{})
 	mux := http.NewServeMux()
@@ -113,8 +131,9 @@ func TestS4WebView(t *testing.T) {
 			return err
 		}
 		mygo.Bind(b)
+		mygo.Bind(peers...)
 		mygo.App.WhenReady(func() {
-			window := mygo.NewWindow(mygo.WindowOptions{Title: "S4a", URL: "mygo://localhost/", Width: 640, Height: 480, Page: mygo.PageOptions{Autoplay: mygo.AutoplayAllow}})
+			window := mygo.NewWindow(mygo.WindowOptions{Title: "S4", URL: "mygo://localhost/", Width: 640, Height: 480, Page: mygo.PageOptions{Autoplay: mygo.AutoplayAllow}})
 			window.Page().SetPermissionHandler(DesktopPermission)
 		})
 		return mygo.App.Run()
@@ -129,13 +148,6 @@ func TestS4WebView(t *testing.T) {
 	}
 	mygo.App.Quit()
 	<-finished
-	if data, err := os.ReadFile(dest); err != nil || string(data) != "file contents" {
-		t.Error("verified export", err)
-	}
-
-	if data, err := os.ReadFile(dest + ".wav"); err != nil || !bytes.Equal(data, large) {
-		t.Error("oversized export", err)
-	}
 }
 
 // Inspect open descriptors, including already unlinked temporary files.

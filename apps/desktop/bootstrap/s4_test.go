@@ -48,3 +48,24 @@ func TestS4NativeSelection(t *testing.T) {
 		t.Fatal("selection survived session end")
 	}
 }
+
+func TestPrivateFileSessionScope(t *testing.T) {
+	b := s3TestBridge(t, func(context.Context, string, json.RawMessage, any) error { return core.ErrHelperProtocol })
+	setS3TestAccount(b, b.homeserver.DefaultURL)
+	generation := awaitS3TestGeneration(t, b)
+	for name, call := range map[string]func(json.RawMessage) S2Result[any]{
+		"publish": b.PublishPrivateFile, "close": b.ClosePrivateFile,
+		"space": b.ListSpaceFiles, "direct": b.ListDirectFiles,
+		"create": b.CreateFileSource, "withdraw": b.RevokeFileSource,
+		"request": b.RequestFileGrant, "grants": b.ListFileGrants,
+		"approve": b.ApproveFileGrant, "revoke": b.RevokeFileGrant,
+	} {
+		stale := fmt.Appendf(nil, `{"session_generation":%d}`, generation+1)
+		if reply := call(stale); reply.OK || reply.Value != nil || reply.Reason != "stale_session" {
+			t.Errorf("%s stale session: %+v", name, reply)
+		}
+		if reply := call([]byte("{}")); reply.OK || reply.Reason != "REASON_INVALID_REQUEST" {
+			t.Errorf("%s missing session: %+v", name, reply)
+		}
+	}
+}

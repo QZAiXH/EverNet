@@ -7,11 +7,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"github.com/egoist/mygo"
+	"github.com/google/uuid"
 )
 
 type desktopFiles struct {
@@ -102,20 +104,28 @@ type sendFileInput struct {
 	SelectionToken string `json:"selection_token"`
 }
 
+func (f *desktopFiles) takeSelection(token, kind string) (string, error) {
+	f.mu.Lock()
+	selection, ok := f.selections[token]
+	delete(f.selections, token)
+	f.mu.Unlock()
+	if !ok || selection.kind != kind {
+		return "", invalidFileInput
+	}
+	info, err := os.Stat(selection.path)
+	if err != nil || !os.SameFile(selection.info, info) || selection.info.Size() != info.Size() || !selection.info.ModTime().Equal(info.ModTime()) {
+		return "", invalidFileInput
+	}
+	return selection.path, nil
+}
+
 func (b *BootstrapBridge) SendChatAttachment(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in sendFileInput) (any, error) {
-		f.mu.Lock()
-		selection, ok := f.selections[in.SelectionToken]
-		delete(f.selections, in.SelectionToken)
-		f.mu.Unlock()
-		if !ok || selection.kind != in.MediaKind {
-			return nil, invalidFileInput
+		path, err := f.takeSelection(in.SelectionToken, in.MediaKind)
+		if err != nil {
+			return nil, err
 		}
-		info, err := os.Stat(selection.path)
-		if err != nil || !os.SameFile(selection.info, info) || selection.info.Size() != info.Size() || !selection.info.ModTime().Equal(info.ModTime()) {
-			return nil, invalidFileInput
-		}
-		return chat.SendChatAttachmentFromPath(ctx, in.RoomID, in.OperationID, in.MediaKind, selection.path)
+		return chat.SendChatAttachmentFromPath(ctx, in.RoomID, in.OperationID, in.MediaKind, path)
 	})
 }
 
@@ -180,8 +190,15 @@ func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4So
 
 func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in fileInput) (any, error) {
-		if in.SourceID == "" || in.ResourceRef != "chat:"+in.SourceID {
+		if in.SourceID == "" {
 			return nil, invalidFileInput
+		}
+		if in.ResourceRef != "chat:"+in.SourceID {
+			version, private := strings.CutPrefix(in.ResourceRef, "priv:")
+			id, err := uuid.Parse(version)
+			if !private || err != nil || id == uuid.Nil || id.String() != version {
+				return nil, invalidFileInput
+			}
 		}
 		path, err := b.s4Save()
 		if err != nil || path == "" {

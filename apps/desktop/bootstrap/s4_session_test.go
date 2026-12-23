@@ -24,11 +24,16 @@ import (
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 // Exercise the desktop session and real S4Chat with local substitutes for
 // the external control plane, Matrix helper and user dialog choices.
 type feedFixture struct {
+	binding   *v1.S4FileEncryptionKeyBinding
+	permitPub string
+	handle    func(http.ResponseWriter, *http.Request) bool
+	helper    func(string, map[string]any, map[string]any) error
 	fail      chan struct{}
 	failed    atomic.Bool
 	withdrawn atomic.Bool
@@ -53,20 +58,29 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 	}
 	close(choices)
 	encode := base64.RawURLEncoding.EncodeToString
-	pub := encode(make([]byte, 32))
+	binding, permitPub := feed.binding, feed.permitPub
+	if binding == nil {
+		permitPub = encode(make([]byte, 32))
+		binding = &v1.S4FileEncryptionKeyBinding{DeviceId: "fixture", DeviceRef: "fixture", Mxid: "@fixture:matrix.example", DevicePub: permitPub, DeviceAgePub: permitPub}
+	}
+	device, ref, mxid := binding.DeviceId, binding.DeviceRef, binding.Mxid
+	pub := binding.DevicePub
 	signature := encode(make([]byte, 64))
-	const mxid = "@fixture:matrix.example"
-	digest := sha256.Sum256([]byte("evernet.s2.register-device.v1\n" + encode([]byte(mxid)) + "\n" + encode([]byte("fixture")) + "\n" + pub + "\n"))
+
+	digest := sha256.Sum256([]byte("evernet.s2.register-device.v1\n" + encode([]byte(mxid)) + "\n" + encode([]byte(device)) + "\n" + pub + "\n"))
 	var sources atomic.Uint32
 	var published, bound atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/protojson")
+		if feed.handle != nil && feed.handle(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/s2/registrationChallenges":
-			fmt.Fprintf(w, `{"challenge":{"aud":"https://%s","challengeId":"id","mxid":"%s","deviceId":"fixture","devicePub":"%s","operationDigest":"%s","nonce":"%s","expiresAt":"%d"}}`, r.Host, mxid, pub, encode(digest[:]), pub, time.Now().Unix()+60)
+			fmt.Fprintf(w, `{"challenge":{"aud":"https://%s","challengeId":"id","mxid":"%s","deviceId":"%s","devicePub":"%s","operationDigest":"%s","nonce":"%s","expiresAt":"%d"}}`, r.Host, mxid, device, pub, encode(digest[:]), pub, time.Now().Unix()+60)
 		case "/v1/s2/devices":
-			fmt.Fprintf(w, `{"device":{"deviceRef":"fixture","mxid":"%s","deviceId":"fixture","devicePub":"%s"}}`, mxid, pub)
-		case "/v1/s4/deviceFileEncryptionKeys/fixture":
+			fmt.Fprintf(w, `{"device":{"deviceRef":"%s","mxid":"%s","deviceId":"%s","devicePub":"%s"}}`, ref, mxid, device, pub)
+		case "/v1/s4/deviceFileEncryptionKeys/" + ref:
 			http.Error(w, `{"reason":"REASON_NOT_FOUND"}`, 404)
 		case "/v1/s4/deviceFileEncryptionKeys":
 			var request struct{ Binding json.RawMessage }
@@ -81,7 +95,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			if !bound.Load() {
 				t.Error("file session opened before binding")
 			}
-			fmt.Fprintf(w, `{"issuer":"https://%s","keys":[{"alg":"Ed25519","kid":"key","publicKey":"%s"}]}`, r.Host, pub)
+			fmt.Fprintf(w, `{"issuer":"https://%s","keys":[{"alg":"Ed25519","kid":"key","publicKey":"%s"}]}`, r.Host, permitPub)
 		case "/v1/s4/fileContents":
 			if _, err := io.Copy(w, r.Body); err != nil {
 				t.Error(err)
@@ -182,16 +196,16 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			reply["transaction_request_binding"] = true
 		case "business.getPublicKey":
 			reply["mxid"] = mxid
-			reply["device_id"] = "fixture"
+			reply["device_id"] = device
 			reply["device_pub"] = pub
 		case "business.signRegistrationChallenge", "business.sign":
 			reply["business_signature"] = signature
 			reply["matrix_signature"] = signature
 		case "file.sign_encryption_key_binding":
-			if p["aud"] != server.URL || p["device_ref"] != "fixture" {
+			if p["aud"] != server.URL || p["device_ref"] != ref {
 				t.Error("wrong device binding scope")
 			}
-			reply = map[string]any{"mxid": mxid, "device_id": "fixture", "device_ref": "fixture", "device_pub": pub, "device_age_pub": pub, "bound_at": p["bound_at"], "matrix_signature": signature, "business_signature": signature}
+			reply = map[string]any{"mxid": mxid, "device_id": device, "device_ref": ref, "device_pub": pub, "device_age_pub": binding.DeviceAgePub, "bound_at": p["bound_at"], "matrix_signature": signature, "business_signature": signature}
 		case "file.get_revocation_state":
 			return json.Unmarshal([]byte("null"), out)
 		case "file.list_transfers", "rooms.list":
@@ -201,8 +215,8 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "file.get_key":
 			reply, _ = keys[p["source_id"].(string)].(map[string]any)
 		case "file.revoke_key":
-			delete(keys, p["source_id"].(string))
-		case "file.put_cache":
+			keys[p["source_id"].(string)] = map[string]any{"revoked": true, "content_id": p["content_id"]}
+		case "file.put_cache", "file.put_transfer":
 		case "file.put_revocation_state":
 			if p["stream"] == "global" && p["cursor"] == "1" {
 				feed.failed.Store(true)
@@ -228,7 +242,14 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "auth.logout":
 			reply["loggedOut"] = true
 		default:
-			return &core.HelperRPCError{Code: -32001}
+			if feed.helper == nil {
+				return &core.HelperRPCError{Code: -32001}
+			}
+		}
+		if feed.helper != nil {
+			if err := feed.helper(method, p, reply); err != nil {
+				return err
+			}
 		}
 		data, err := json.Marshal(reply)
 		if err != nil {
@@ -237,7 +258,10 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		return json.Unmarshal(data, out)
 	})}
 	t.Cleanup(b.stopS2)
-	setS3TestAccount(b, b.homeserver.DefaultURL)
+	b.mu.Lock()
+	b.restoring = false
+	b.setAccountLocked(&matrixAccount{Account: Account{MXID: mxid, DeviceID: device, VerificationState: "verified", HomeserverURL: b.homeserver.DefaultURL}, Generation: 1})
+	b.mu.Unlock()
 	awaitS3TestGeneration(t, b)
 	return b, dest, photo.Bytes()
 }
@@ -354,6 +378,10 @@ func TestS4SessionTransfer(t *testing.T) {
 		}
 	}
 	b.s4Save = func() (string, error) { return "", nil }
+	private := []byte(`{"session_generation":1,"resource_ref":"priv:749fc200-11e5-4f8a-8057-f52a2ff492f4","source_id":"direct"}`)
+	if result := b.SaveS4File(private); !result.OK {
+		t.Error("private save cancellation", result.Reason)
+	}
 	canceled, err := json.Marshal(b.SaveS4File(source))
 	if err != nil {
 		t.Fatal(err)
