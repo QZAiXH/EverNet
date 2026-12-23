@@ -2,9 +2,13 @@ package core
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
@@ -43,9 +47,37 @@ func (client *S2Client) CreateSeederChallenge(ctx context.Context, contentID str
 	return result, client.signed(ctx, http.MethodPost, "/v1/s4/seederChallenges", &v1.CreateSeederChallengeRequest{ContentId: contentID, ClaimedBlockIndex: claimedBlockIndex}, result)
 }
 
+func validS4DirectAddress(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	return len(address) <= 512 && utf8.ValidString(address) && err == nil && host != "" && portErr == nil && number > 0 &&
+		!strings.ContainsAny(host, `/\@?#`) && !strings.ContainsFunc(host, unicode.IsSpace) && !strings.ContainsFunc(host, unicode.IsControl)
+}
+
+// ValidateS4SeederEndpoints checks the complete set advertised by a seeder.
+func ValidateS4SeederEndpoints(ep *v1.S4SeederEndpoints) error {
+	if ep.GetDirectAddress() == "" && ep.GetOverlayAddress() == "" {
+		return errInvalidS3Input
+	}
+	if ep.DirectAddress != "" {
+		if !validS4DirectAddress(ep.DirectAddress) {
+			return errInvalidS3Input
+		}
+		if _, err := S4PinnedTLSConfig(ep.DirectSpkiSha256); err != nil {
+			return errInvalidS3Input
+		}
+	}
+	if ep.OverlayAddress != "" {
+		if _, err := overlayAddress(ep.OverlayAddress); err != nil {
+			return errInvalidS3Input
+		}
+	}
+	return nil
+}
+
 func (client *S2Client) RegisterSeeder(ctx context.Context, request *v1.RegisterSeederRequest) (*v1.RegisterSeederResponse, error) {
 	result := new(v1.RegisterSeederResponse)
-	if request == nil || len(request.GetContentId()) != 64 || request.GetProof() == nil || request.GetEndpoints() == nil {
+	if request == nil || len(request.GetContentId()) != 64 || request.GetProof() == nil || ValidateS4SeederEndpoints(request.GetEndpoints()) != nil {
 		return result, errInvalidS3Input
 	}
 	return result, client.signed(ctx, http.MethodPost, "/v1/s4/seeders", request, result)

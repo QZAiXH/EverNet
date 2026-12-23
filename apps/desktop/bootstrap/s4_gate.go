@@ -81,6 +81,9 @@ func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatCo
 		})
 	}
 	if config.DirectListenIP != "" || config.Relay != "" {
+		if err := core.ValidateS4SeederEndpoints(&g.endpoints); err != nil {
+			return err
+		}
 		cfg.Publish = g.publish
 	}
 	return nil
@@ -108,6 +111,9 @@ func (g *fileGate) publish(ctx context.Context, seed *core.S4Blocks) error {
 	defer cancel()
 	detach := context.AfterFunc(g.ctx, cancel)
 	defer detach()
+	if err := g.client.EnsureFileEncryptionKeyBound(ctx); err != nil {
+		return err
+	}
 	proof, err := g.proof(ctx, seed)
 	if err != nil {
 		return err

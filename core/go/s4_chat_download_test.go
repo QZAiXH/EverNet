@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,7 +35,7 @@ func TestS4ChatDownload(t *testing.T) {
 	gate := startGate(t, mustS4Seed(t, data), obj.ContentID, false, nil)
 	priv := gate.control
 	pub := priv.Public().(ed25519.PublicKey)
-	var p2p atomic.Bool
+	var p2p, bound atomic.Bool
 	var requests atomic.Int32
 	var redacted atomic.Bool
 	var mu sync.Mutex
@@ -67,7 +69,18 @@ func TestS4ChatDownload(t *testing.T) {
 			default:
 				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 			}
+		case "/v1/s4/deviceFileEncryptionKeys/s3-device":
+			http.Error(w, `{"reason":"REASON_NOT_FOUND"}`, 404)
+		case "/v1/s4/deviceFileEncryptionKeys":
+			binding := readFileBinding(t, r)
+			bound.Store(true)
+			testWriteProto(t, w, &v1.BindFileEncryptionKeyResponse{Binding: binding})
 		case "/v1/s4/seeders:discover":
+			if !bound.Load() {
+				t.Error("discovery before binding")
+				w.WriteHeader(403)
+				return
+			}
 			page := &v1.DiscoverFileSeedersResponse{Content: content}
 			if p2p.Load() {
 				page.Seeders = []*v1.S4Seeder{{SeederDeviceRef: "seed", Endpoints: &v1.S4SeederEndpoints{DirectAddress: gate.addr, DirectSpkiSha256: gate.pin}}}
@@ -80,6 +93,8 @@ func TestS4ChatDownload(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch method {
+		case "file.sign_encryption_key_binding":
+			return testFileBinding(t, makeTestBusinessRPC("DEV-S3", 3).identity(), params, result)
 		case "room.timeline":
 			item := map[string]any{"kind": "attachment", "event_id": "$msg", "attachment": a}
 			if redacted.Load() {
@@ -125,6 +140,9 @@ func TestS4ChatDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { chat.Close() }()
+	if bound.Load() {
+		t.Fatal("offline open attempted binding")
+	}
 	cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{})
 	if err != nil || len(cards.Items) != 1 {
 		t.Fatal(cards, err)
@@ -219,5 +237,26 @@ func TestS4ChatDownload(t *testing.T) {
 	}
 	if err := chat.SaveFileToPath(ctx, ref, dst+"2"); err == nil {
 		t.Fatal("redaction ignored")
+	}
+}
+
+func TestS4ChatPeerFallback(t *testing.T) {
+	// A stopped tier returns net.ErrClosed only once a valid route reaches forwarding.
+	chat := &S4Chat{cfg: S4ChatConfig{Tier: &EasyTier{}}}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, direct := range []string{"https://" + address, address} {
+		ep := &v1.S4SeederEndpoints{DirectAddress: direct, DirectSpkiSha256: s2Digest(nil), OverlayAddress: "10.0.0.2:443"}
+		seed := &v1.S4Seeder{SeederDeviceRef: "seed", Endpoints: ep}
+		source := chat.peerSource(seed, chatRow{}, "permit")
+		if _, err := source.Dial(t.Context(), false); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("%q failed to reach overlay: %v", direct, err)
+		}
 	}
 }

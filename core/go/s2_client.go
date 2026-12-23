@@ -29,6 +29,11 @@ type S2Client struct {
 	identity     businessIdentity
 	registration *v1.RegisterDeviceResponse
 	blocked      string
+
+	// The origin is immutable for the lifetime of this client.
+	bindingSerial   chan struct{}
+	boundDeviceRef  string
+	loginGeneration uint64
 }
 
 func NewS2Client(origin string, rpc BusinessRPC, timeout time.Duration) (*S2Client, error) {
@@ -40,7 +45,7 @@ func NewS2Client(origin string, rpc BusinessRPC, timeout time.Duration) (*S2Clie
 	if err != nil {
 		return nil, err
 	}
-	return &S2Client{plane: plane, rpc: rpc}, nil
+	return &S2Client{plane: plane, rpc: rpc, bindingSerial: make(chan struct{}, 1)}, nil
 }
 
 func (client *S2Client) Close() { client.plane.Close() }
@@ -63,6 +68,7 @@ func (client *S2Client) register(ctx context.Context, refresh bool) (*v1.Registe
 		return nil, err
 	}
 	if identity != client.identity {
+		client.boundDeviceRef = ""
 		client.identity, client.registration, client.blocked = identity, nil, ""
 	}
 	if !refresh {
@@ -77,6 +83,7 @@ func (client *S2Client) register(ctx context.Context, refresh bool) (*v1.Registe
 	if err != nil {
 		return nil, err
 	}
+	client.boundDeviceRef = ""
 	client.registration, client.blocked = registration, ""
 	return proto.CloneOf(registration), nil
 }

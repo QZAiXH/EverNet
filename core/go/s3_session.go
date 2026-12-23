@@ -98,6 +98,7 @@ func (core *S3Core) StartSession(ctx context.Context, client *S2Client, identity
 		return current.generation, nil
 	}
 	core.endSessionLocked()
+	client.resetFileBindingForLogin()
 	core.generation = max(core.generation+1, identity.HelperGeneration)
 	sessionCtx, cancel := context.WithCancel(ctx)
 	session := &s3Session{

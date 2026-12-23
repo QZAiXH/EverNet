@@ -25,6 +25,9 @@ type S4FilePopSigner func(seederNonce [32]byte) ([]byte, error)
 // DialS4FileGateDirect authenticates a direct File Gate and returns the
 // connection after the permit proof and ENF1 request have been accepted.
 func DialS4FileGateDirect(ctx context.Context, address, spkiPin, permit string, signFilePop S4FilePopSigner, rawID []byte, sharing bool) (*S4Peer, error) {
+	if !validS4DirectAddress(address) {
+		return nil, errInvalidS3Input
+	}
 	cfg, err := S4PinnedTLSConfig(spkiPin)
 	if err != nil {
 		return nil, err

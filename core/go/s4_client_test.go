@@ -82,8 +82,8 @@ func TestS4ClientContracts(t *testing.T) {
 		{"POST /fileContents", `{"content":{"contentId":"` + id + `","piecesRoot":"root","ciphertextSize":"3"}}`, &v1.RegisterFileContentResponse{Content: content}, func(c *S2Client) (proto.Message, error) { return c.RegisterFileContent(ctx, content) }},
 		{"POST /seederChallenges", `{"contentId":"` + id + `"}`, challenge, func(c *S2Client) (proto.Message, error) { return c.CreateSeederChallenge(ctx, id, nil) }},
 		{"POST /seederChallenges", `{"contentId":"` + id + `","claimedBlockIndex":"0"}`, challenge, func(c *S2Client) (proto.Message, error) { return c.CreateSeederChallenge(ctx, id, &zero) }},
-		{"POST /seeders", `{"contentId":"` + id + `","proof":{"challengeId":"challenge"},"endpoints":{}}`, &v1.RegisterSeederResponse{Seeder: seed}, func(c *S2Client) (proto.Message, error) {
-			return c.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: id, Proof: proof, Endpoints: &v1.S4SeederEndpoints{}})
+		{"POST /seeders", `{"contentId":"` + id + `","proof":{"challengeId":"challenge"},"endpoints":{"overlayAddress":"10.0.0.2:443"}}`, &v1.RegisterSeederResponse{Seeder: seed}, func(c *S2Client) (proto.Message, error) {
+			return c.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: id, Proof: proof, Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}})
 		}},
 		{"POST /seeders/seed:renew", `{"seederId":"seed","proof":{"challengeId":"challenge"}}`, &v1.RenewSeederResponse{LeaseExp: 123}, func(c *S2Client) (proto.Message, error) { return c.RenewSeeder(ctx, "seed", proof) }},
 		{"DELETE /seeders/seed", "", &v1.UnregisterSeederResponse{}, func(c *S2Client) (proto.Message, error) {
@@ -127,5 +127,37 @@ func TestS4ClientContracts(t *testing.T) {
 				t.Fatalf("device error %v", err)
 			}
 		})
+	}
+}
+
+func TestS4SeederEndpoints(t *testing.T) {
+	client := s4HTTP(t, func(w http.ResponseWriter, r *http.Request) { testWriteProto(t, w, &v1.RegisterSeederResponse{}) })
+	pin := s2Digest([]byte("pin"))
+	check := func(direct, spki, overlay string, valid bool) {
+		t.Helper()
+		ep := &v1.S4SeederEndpoints{DirectAddress: direct, DirectSpkiSha256: spki, OverlayAddress: overlay}
+		_, err := client.RegisterSeeder(t.Context(), &v1.RegisterSeederRequest{ContentId: strings.Repeat("a", 64), Proof: &v1.S4SeederProof{}, Endpoints: ep})
+		if valid && err != nil || !valid && !errors.Is(err, errInvalidS3Input) {
+			t.Errorf("direct %q overlay %q: %v", direct, overlay, err)
+		}
+	}
+	const overlay = "10.0.0.2:4000"
+	for _, address := range []string{"127.0.0.1:1", "[::1]:65535", "seed.example:443"} {
+		check(address, pin, "", true)
+		check(address, pin, overlay, true)
+	}
+	check("", "", overlay, true)
+	check("", "", "", false)
+	check("seed:443", "bad", overlay, false)
+	for _, address := range []string{"https://seed:443", "seed", "seed:0", "seed:65536", ":123", "seed/path:443", "seed:443/path", "user@seed:443", "a b:443", "a\\b:443", "a?b:443", "a#b:443", strings.Repeat("a", 511) + ":1"} {
+		check(address, pin, overlay, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := DialS4FileGateDirect(ctx, address, pin, "", nil, nil, false); !errors.Is(err, errInvalidS3Input) {
+			t.Errorf("dial %q: %v", address, err)
+		}
+	}
+	for _, address := range []string{"https://10.0.0.2:4", "easytier://10.0.0.2:4", "seed:443", "[::1]:4", "127.0.0.1:4", "0.0.0.0:4", "224.1.1.1:4", "10.0.0.2:0"} {
+		check("seed:443", pin, address, false)
 	}
 }

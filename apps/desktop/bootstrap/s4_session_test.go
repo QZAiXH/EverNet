@@ -58,7 +58,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 	const mxid = "@fixture:matrix.example"
 	digest := sha256.Sum256([]byte("evernet.s2.register-device.v1\n" + encode([]byte(mxid)) + "\n" + encode([]byte("fixture")) + "\n" + pub + "\n"))
 	var sources atomic.Uint32
-	var published atomic.Bool
+	var published, bound atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/protojson")
 		switch r.URL.Path {
@@ -66,7 +66,21 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			fmt.Fprintf(w, `{"challenge":{"aud":"https://%s","challengeId":"id","mxid":"%s","deviceId":"fixture","devicePub":"%s","operationDigest":"%s","nonce":"%s","expiresAt":"%d"}}`, r.Host, mxid, pub, encode(digest[:]), pub, time.Now().Unix()+60)
 		case "/v1/s2/devices":
 			fmt.Fprintf(w, `{"device":{"deviceRef":"fixture","mxid":"%s","deviceId":"fixture","devicePub":"%s"}}`, mxid, pub)
+		case "/v1/s4/deviceFileEncryptionKeys/fixture":
+			http.Error(w, `{"reason":"REASON_NOT_FOUND"}`, 404)
+		case "/v1/s4/deviceFileEncryptionKeys":
+			var request struct{ Binding json.RawMessage }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Binding) == 0 {
+				t.Error("missing binding")
+				w.WriteHeader(400)
+				return
+			}
+			bound.Store(true)
+			fmt.Fprintf(w, `{"binding":%s}`, request.Binding)
 		case "/v1/s2/permitSigningKeys":
+			if !bound.Load() {
+				t.Error("file session opened before binding")
+			}
 			fmt.Fprintf(w, `{"issuer":"https://%s","keys":[{"alg":"Ed25519","kid":"key","publicKey":"%s"}]}`, r.Host, pub)
 		case "/v1/s4/fileContents":
 			_, _ = io.Copy(w, r.Body)
@@ -161,6 +175,11 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "business.signRegistrationChallenge", "business.sign":
 			reply["business_signature"] = signature
 			reply["matrix_signature"] = signature
+		case "file.sign_encryption_key_binding":
+			if p["aud"] != server.URL || p["device_ref"] != "fixture" {
+				t.Error("wrong device binding scope")
+			}
+			reply = map[string]any{"mxid": mxid, "device_id": "fixture", "device_ref": "fixture", "device_pub": pub, "device_age_pub": pub, "bound_at": p["bound_at"], "matrix_signature": signature, "business_signature": signature}
 		case "file.get_revocation_state":
 			return json.Unmarshal([]byte("null"), out)
 		case "file.list_transfers", "rooms.list":

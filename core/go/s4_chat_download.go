@@ -103,6 +103,9 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 			return nil, "", "authorization", err
 		}
 	}
+	if err := client.EnsureFileEncryptionKeyBound(ctx); err != nil {
+		return nil, "", "authorization", err
+	}
 	// The frozen Matrix event carries the info hash, while discovery supplies
 	// the independently registered ciphertext SHA-256 even with zero seeders.
 	req := &v1.DiscoverFileSeedersRequest{ContentId: row.Content, FilePermit: token}
@@ -169,11 +172,14 @@ func (c *S4Chat) peerSource(seed *v1.S4Seeder, row chatRow, token string) S4Sour
 		}
 		raw, _ := hex.DecodeString(row.Content)
 		ep := seed.Endpoints
-		if ep.DirectAddress != "" {
+		if validS4DirectAddress(ep.GetDirectAddress()) {
 			peer, err := DialS4FileGateDirect(ctx, ep.DirectAddress, ep.DirectSpkiSha256, token, sign, raw, sharing)
 			if err == nil || c.cfg.Tier == nil || ep.OverlayAddress == "" {
 				return peer, err
 			}
+		}
+		if c.cfg.Tier == nil || ep.GetOverlayAddress() == "" {
+			return nil, errInvalidS3Input
 		}
 		return DialS4FileGateViaEasyTier(ctx, c.cfg.Tier, ep.OverlayAddress, seed.SeederDeviceRef, token, sign, raw, sharing)
 	}}

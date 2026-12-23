@@ -157,7 +157,7 @@ func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4Downl
 			t.Error(r.URL.Path)
 		}
 	})
-	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase, renewed
+	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase, renewed
 }
 
 type observedSeed struct {
