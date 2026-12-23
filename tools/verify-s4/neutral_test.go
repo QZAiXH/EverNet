@@ -94,9 +94,28 @@ func seeder(page *v1.DiscoverFileSeedersResponse, ref string) *v1.S4Seeder {
 	return nil
 }
 
+func storedCursor(t *testing.T, row core.S4FileState, key string) uint64 {
+	t.Helper()
+	value, _ := row[key].(string)
+	cursor, err := strconv.ParseUint(value, 10, 64)
+	require(t, "parse "+key, err)
+	return cursor
+}
+
+func globalCursor(t *testing.T, store *core.HelperS4RevocationStore) uint64 {
+	t.Helper()
+	row, found, err := store.Load(t.Context(), core.S4FileState{"stream": "global"})
+	require(t, "read global cursor", err)
+	if !found {
+		return 0
+	}
+	return storedCursor(t, row, "cursor")
+}
+
 func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S4FileGrant, token, id string, backlog string) *v1.S4Seeder {
 	ref := d.deviceRef(t)
 	var remote *v1.S4Seeder
+	var target uint64
 	store := core.NewHelperS4RevocationStore(d.helper)
 	awaitChat(t, "registered and persisted content snapshot", func() bool {
 		remote = seeder(reader.discover(t, id, token), ref)
@@ -105,6 +124,7 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 		if remote == nil || remote.Partial || !found || row["snapshot_cursor"] != row["head_cursor"] {
 			return false
 		}
+		target = max(storedCursor(t, row, "snapshot_cursor"), storedCursor(t, row, "head_cursor"))
 		if backlog == "" {
 			return true
 		}
@@ -113,17 +133,8 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 		if !containsRef(snapshot["active_revoked_grant_ids"], backlog) {
 			return false
 		}
-		head, err := strconv.ParseUint(row["head_cursor"].(string), 10, 64)
-		require(t, "parse snapshot head", err)
-		global, exists, err := store.Load(t.Context(), core.S4FileState{"stream": "global"})
-		require(t, "read held global cursor", err)
-		var cursor uint64
-		if exists {
-			cursor, err = strconv.ParseUint(global["cursor"].(string), 10, 64)
-			require(t, "parse global cursor", err)
-		}
-		if cursor >= head {
-			t.Fatalf("expected backlog, cursor=%d snapshot=%d", cursor, head)
+		if cursor := globalCursor(t, store); cursor >= target {
+			t.Fatalf("expected backlog, cursor=%d snapshot=%d", cursor, target)
 		}
 		return true
 	})
@@ -133,6 +144,13 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 	reject(t, reader.privateSource(t, remote, token, id, grant), enfContentMismatch)
 	d.probes.hold.Store(false)
 	awaitChat(t, "open caught-up seed", func() bool { return d.probes.pool.Has(id) })
+	// Sample exactly once at the first visible lease. Retrying this read
+	// would hide early admission behind eventual feed progress.
+	if cursor := globalCursor(t, store); cursor < target {
+		t.Fatalf("seed opened at global cursor %d before snapshot target %d", cursor, target)
+	} else {
+		t.Logf("first visible seed: global cursor=%d target=%d", cursor, target)
+	}
 	return remote
 }
 
