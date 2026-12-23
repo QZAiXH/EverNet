@@ -153,8 +153,9 @@ func TestS4Live(t *testing.T) {
 		require(t, "mapped port", err)
 		stack.env = append(stack.env, key+"="+port)
 	}
-	offline := startProxy(t, listener, control, &cache)
-	f := &fixture{matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
+	var binding bindingFixture
+	offline := startProxy(t, listener, control, &cache, &binding)
+	f := &fixture{binding: &binding, matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
 	f.samples = append(vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password))
 	t.Run("direct_and_overlay_transfer", f.transfer)
 	t.Run("partial_seeding_swarm", f.swarm)
@@ -236,7 +237,7 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 	return ""
 }
 
-func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map) func(bool) {
+func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, binding *bindingFixture) func(bool) {
 	cert, err := serverCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +250,9 @@ func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map) 
 	require(t, "parse control URL", err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.StatusCode == http.StatusOK && strings.HasPrefix(r.Request.URL.Path, "/v1/s4/deviceFileEncryptionKeys/") {
+			return binding.respond(r)
+		}
 		if id, ok := strings.CutPrefix(r.Request.URL.Path, "/v1/s4/offlineCache/"); ok {
 			cache.Store(r.Request.Method+id, r.StatusCode)
 		}

@@ -17,6 +17,7 @@ import (
 )
 
 type fixture struct {
+	binding        *bindingFixture
 	cacheResponses *sync.Map
 	offline        func(bool)
 	matrix         *matrixServer

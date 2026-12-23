@@ -228,9 +228,13 @@ func (owner *chatDevice) confirm(t *testing.T, op core.S3Operation) string {
 type countedSeed struct {
 	*core.S4Blocks
 	served *atomic.Int64
+	delay  time.Duration
 }
 
 func (s countedSeed) ReadBlock(id string, index uint32) (core.S4MerkleProof, bool) {
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	proof, ok := s.S4Blocks.ReadBlock(id, index)
 	if ok {
 		s.served.Add(1)
@@ -245,6 +249,8 @@ type chatDevice struct {
 	crashed   bool
 	fixture   *fixture
 	stopGates []func()
+	seeds     sync.Map // content ID to publisher blocks for live gate checks
+	seedDelay time.Duration
 	overlay   *chatNetwork
 	served    atomic.Int64
 	session   uint64
@@ -260,7 +266,6 @@ func (f *fixture) chatDevice(t *testing.T) *chatDevice {
 	return f.deviceOnTier(t, nil, *verifyS4Helper)
 }
 func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string) *chatDevice {
-	ctx := t.Context()
 	profile := "chat" + randomHex(6)
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+profile)
 	h := helperAt(t, profile, binary)
@@ -268,6 +273,11 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 	f.samples = append(f.samples, []byte(password))
 	d := &chatDevice{password: password, fixture: f,
 		identity: registerSession(t, h, f.matrix.base, password), helper: h, cache: filepath.Join(f.root, profile, "files")}
+	return f.openDevice(t, d, tier)
+}
+
+func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *chatDevice {
+	ctx, h := t.Context(), d.helper
 	var err error
 	d.client, err = core.NewS2Client(f.origin, h, 22*time.Second)
 	require(t, "start control client", err)
@@ -301,8 +311,9 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 	require(t, "restore chat feed", s.Restore(ctx, nil))
 	publish := func(ctx context.Context, seed *core.S4Blocks) error {
 		id := seed.ContentID()
+		d.seeds.Store(id, seed)
 		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin,
-			SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: countedSeed{seed, &d.served}})
+			SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: countedSeed{seed, &d.served, d.seedDelay}})
 		ep := &v1.S4SeederEndpoints{}
 		if n := d.overlay; n != nil {
 			// Advertise a closed direct listener to force production overlay fallback.
