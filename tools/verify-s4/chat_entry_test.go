@@ -114,7 +114,8 @@ func (p *entryProbe) probe(t *testing.T, proxy http.Handler, r *http.Request) {
 			Event string `json:"event_id"`
 		} `json:"m.relates_to"`
 	}
-	if json.Unmarshal(raw, &event) != nil || event.Cipher == "" || r.Header.Get(attachmentHeader) != "" || event.Relation.Event != p.target || p.target != "" && event.Relation.Kind != "m.replace" {
+	if json.Unmarshal(raw, &event) != nil || event.Cipher == "" || r.Header.Get(attachmentHeader) != "" ||
+		event.Relation.Event != p.target || p.target != "" && event.Relation.Kind != "m.replace" {
 		t.Error("unexpected encrypted event relation")
 		return
 	}
@@ -151,10 +152,8 @@ func (f *fixture) chatEntry(t *testing.T, stack *liveStack) {
 	scoped.matrix = newMatrixServer(probe.proxy(t, f.matrix.base))
 	owner, guest := scoped.deviceOnTier(t, nil, sender), scoped.chatDevice(t)
 	room, _ := scoped.chatRoom(t, "temporary", owner, guest)
-	data := []byte(randomHex(20000))
-	event := owner.send(t, room, "file", ".bin", data)
-	original := guest.card(t, room, event)
-	a := guest.attachment(t, room, event)
+	file := owner.sendFile(t, room, guest)
+	event, a := file.card.EventID, file.meta
 	source, err := owner.client.CreateChatAttachmentSource(ctx, room, a.Content, true)
 	require(t, "eligible unbound source", err)
 	probe.send(t, guest, room, source.SourceId, "")
@@ -175,13 +174,12 @@ func (f *fixture) chatEntry(t *testing.T, stack *liveStack) {
 		}
 		return false
 	})
-	if guest.card(t, room, event) != original || guest.attachment(t, room, event) != a {
+	if guest.card(t, room, event) != file.card || guest.attachment(t, room, event) != a {
 		t.Fatal("edit changed attachment or binding")
 	}
-	guest.download(t, original.S4SourceRef, data)
-	second := owner.send(t, room, "file", ".bin", []byte(randomHex(20000)))
-	guest.card(t, room, second)
-	pending := guest.attachment(t, room, second)
+	guest.download(t, file.card.S4SourceRef, file.data)
+	second := owner.sendFile(t, room, guest)
+	pending := second.meta
 	guest.permit(t, pending)
 	// A separate test login sends Matrix requests outside S4Chat.
 	raw := newMatrixServer(f.matrix.base)
@@ -207,7 +205,7 @@ func (f *fixture) chatEntry(t *testing.T, stack *liveStack) {
 	guest.files.Close()
 	guest.chat.EndSession(guest.session)
 	guest.permit(t, pending)
-	stack.interruptRedaction(t, room, second, func() { redact(second, 503) })
+	stack.interruptRedaction(t, room, second.card.EventID, func() { redact(second.card.EventID, 503) })
 	eventually(t, ctx, 30*time.Second, "startup revocation", func() error {
 		_, err := guest.client.IssueChatAttachmentPermit(ctx, pending.Source, pending.Secret)
 		if err == nil {

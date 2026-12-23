@@ -110,7 +110,7 @@ func TestS4Live(t *testing.T) {
 	config, err := os.ReadFile(filepath.Join(serverDir, "deploy/synapse/homeserver.yaml"))
 	require(t, "read Synapse config", err)
 	path := filepath.Join(dir, "homeserver.yaml")
-	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\nrc_message: {per_second: 100, burst_count: 1000}\nrc_invites: {per_room: {per_second: 100, burst_count: 100}, per_user: {per_second: 100, burst_count: 100}}\n")...)
+	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\n")...)
 	require(t, "write isolated Synapse config", os.WriteFile(path, config, 0644))
 	stack.override = filepath.Join(dir, "compose.json")
 	override, err := json.Marshal(map[string]any{"services": map[string]any{"synapse": map[string]any{"volumes": []string{path + ":/etc/evernet/synapse/homeserver.yaml:ro"}}}})

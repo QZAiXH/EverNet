@@ -91,14 +91,30 @@ func deniedChat(t *testing.T, err error, status int, reason string) {
 	}
 }
 
+type chatFile struct {
+	data []byte
+	card core.S4AttachmentCard
+	meta attachment
+}
+
+func (owner *chatDevice) sendFile(t *testing.T, room string, guest *chatDevice) chatFile {
+	t.Helper()
+	data := []byte(randomHex(20000))
+	event := owner.send(t, room, "file", ".bin", data)
+	card := guest.card(t, room, event)
+	meta := guest.attachment(t, room, event)
+	if card.SourceID != meta.Source || card.MediaKind != "file" {
+		t.Fatal("file card and event disagree")
+	}
+	return chatFile{data, card, meta}
+}
+
 func (f *fixture) chatSources(t *testing.T) {
 	ctx := t.Context()
 	owner, guest := f.chatDevice(t), f.chatDevice(t)
 	room, _ := f.chatRoom(t, "temporary", owner, guest)
-	data := []byte(randomHex(20000))
-	event := owner.send(t, room, "file", ".bin", data)
-	card := guest.card(t, room, event)
-	a := guest.attachment(t, room, event)
+	file := owner.sendFile(t, room, guest)
+	a := file.meta
 	ciphertext, err := os.ReadFile(filepath.Join(owner.cache, a.Content+".age"))
 	require(t, "read published ciphertext", err)
 	source, err := owner.client.CreateChatAttachmentSource(ctx, room, a.Content, true)
@@ -116,7 +132,7 @@ func (f *fixture) chatSources(t *testing.T) {
 	require(t, "enqueue second source", owner.helper.Call(ctx, "message.enqueue", params, &result))
 	second := owner.confirm(t, result)
 	other := guest.card(t, room, second)
-	if second == event || other.SourceID == card.SourceID || other.SourceID != twin.Source || guest.attachment(t, room, second).Content != a.Content {
+	if second == file.card.EventID || other.SourceID == file.card.SourceID || other.SourceID != twin.Source || guest.attachment(t, room, second).Content != a.Content {
 		t.Fatal("expected distinct sources bound to shared ciphertext")
 	}
 	for _, source := range []attachment{a, twin} {
@@ -128,13 +144,13 @@ func (f *fixture) chatSources(t *testing.T) {
 	}
 	deniedChat(t, guest.client.RevokeChatAttachmentSource(ctx, a.Source), 403, "REASON_FORBIDDEN")
 	old := guest.permit(t, a)
-	require(t, "withdraw attachment", owner.files.RevokeChatAttachment(ctx, card.S4SourceRef, room, event))
+	require(t, "withdraw attachment", owner.files.RevokeChatAttachment(ctx, file.card.S4SourceRef, room, file.card.EventID))
 	_, err = guest.client.IssueChatAttachmentPermit(ctx, a.Source, a.Secret)
 	deniedChat(t, err, 410, "REASON_SOURCE_REVOKED")
 	deniedChat(t, guest.client.GetOfflineCache(ctx, a.Content, old, a.Size, io.Discard), 403, "")
 	owner.stop()
 	f.cacheResponses.Delete("GET" + a.Content)
-	guest.download(t, other.S4SourceRef, data)
+	guest.download(t, other.S4SourceRef, file.data)
 	f.checkCache(t, a.Content, 204, 206)
 }
 
@@ -148,12 +164,10 @@ func (f *fixture) chatDeparture(t *testing.T, exit string) {
 		kind = "space"
 	}
 	room, space := f.chatRoom(t, kind, owner, witness, guest)
-	data := []byte(randomHex(20000))
-	event := owner.send(t, room, "file", ".bin", data)
-	guest.card(t, room, event)
-	a := guest.attachment(t, room, event)
-	card := witness.card(t, room, event)
-	witness.download(t, card.S4SourceRef, data)
+	file := owner.sendFile(t, room, guest)
+	a := file.meta
+	card := witness.card(t, room, file.card.EventID)
+	witness.download(t, card.S4SourceRef, file.data)
 	require(t, "clear local ciphertext", os.Remove(filepath.Join(witness.cache, a.Content+".age")))
 	guest.permit(t, a)
 	switch exit {
@@ -190,7 +204,7 @@ func (f *fixture) chatDeparture(t *testing.T, exit string) {
 		deniedChat(t, err, 403, "REASON_FORBIDDEN")
 	}
 	f.cacheResponses.Delete("GET" + a.Content)
-	witness.download(t, card.S4SourceRef, data)
+	witness.download(t, card.S4SourceRef, file.data)
 	f.checkCache(t, a.Content, 204, 206)
 }
 
@@ -204,28 +218,17 @@ func (f *fixture) chatFallback(t *testing.T, mode string) {
 	}
 	guest := f.deviceOnTier(t, tier, *verifyS4Helper)
 	room, _ := f.chatRoom(t, "direct", owner, guest)
-	type object struct {
-		data []byte
-		card core.S4AttachmentCard
-		meta attachment
-	}
-	send := func() object {
-		data := []byte(randomHex(20000))
-		event := owner.send(t, room, "file", ".bin", data)
-		card := guest.card(t, room, event)
-		return object{data, card, guest.attachment(t, room, event)}
-	}
-	var missed object
+	var missed chatFile
 	var put int
 	if mode == "lru" {
 		put = 204
-		first := send()
-		missed = send()
+		first := owner.sendFile(t, room, guest)
+		missed = owner.sendFile(t, room, guest)
 		guest.download(t, first.card.S4SourceRef, first.data)
 		f.checkCache(t, first.meta.Content, 204, 206)
 		require(t, "remove touched copy", os.Remove(filepath.Join(guest.cache, first.meta.Content+".age")))
-		third := send()
-		for _, hit := range []object{first, third} {
+		third := owner.sendFile(t, room, guest)
+		for _, hit := range []chatFile{first, third} {
 			f.cacheResponses.Delete("GET" + hit.meta.Content)
 			guest.download(t, hit.card.S4SourceRef, hit.data)
 			f.checkCache(t, hit.meta.Content, 204, 206)
@@ -234,7 +237,7 @@ func (f *fixture) chatFallback(t *testing.T, mode string) {
 			t.Fatal("expected only cache hits")
 		}
 	} else {
-		missed = send()
+		missed = owner.sendFile(t, room, guest)
 	}
 	guest.download(t, missed.card.S4SourceRef, missed.data)
 	f.checkCache(t, missed.meta.Content, put, 404)

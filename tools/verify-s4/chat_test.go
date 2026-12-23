@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
-	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"image"
 	"image/png"
 	"io"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 func (f *fixture) chatRoom(t *testing.T, kind string, owner *chatDevice, guests ...*chatDevice) (string, string) {
@@ -113,7 +113,8 @@ func (f *fixture) chatMedia(t *testing.T, kind string) {
 		{imageEvent, "image", picture.Bytes()}, {fileEvent, "file", data}, {voiceEvent, "audio", voice},
 	} {
 		card := guest.card(t, room, item.event)
-		if card.MediaKind != item.kind || card.PlaintextSize != int64(len(item.data)) || item.kind == "image" && card.Thumbnail == "" || item.kind == "audio" && card.DurationMS != 60000 {
+		if card.MediaKind != item.kind || card.PlaintextSize != int64(len(item.data)) ||
+			item.kind == "image" && card.Thumbnail == "" || item.kind == "audio" && card.DurationMS != 60000 {
 			t.Fatal("incorrect media card")
 		}
 		a := guest.attachment(t, room, item.event)
@@ -135,37 +136,30 @@ func (f *fixture) chatMedia(t *testing.T, kind string) {
 
 func (d *chatDevice) voice(t *testing.T, room string, wave []byte) string {
 	ctx := t.Context()
-	d.fixture.samples = append(d.fixture.samples, wave[44:92])
-	for _, duration := range []int{60001, 60000} {
+	d.fixture.samples = append(d.fixture.samples, bytes.Clone(wave[44:92]))
+	recordMinute := func() string {
 		id, err := d.files.BeginAudioRecording(ctx, room, "audio/wav")
 		require(t, "begin recording", err)
-		for i, pcm := 0, wave[44:]; len(pcm) > 0; i, pcm = i+1, pcm[32000:] {
-			require(t, "append voice", d.files.AppendAudioRecordingChunk(ctx, id, i, base64.StdEncoding.EncodeToString(pcm[:32000])))
+		for i := range 60 {
+			offset := 44 + i*32000
+			chunk := base64.StdEncoding.EncodeToString(wave[offset : offset+32000])
+			require(t, "append voice", d.files.AppendAudioRecordingChunk(ctx, id, i, chunk))
 		}
-		if duration > 60000 {
-			if _, err := d.files.FinishAudioRecordingAndSend(ctx, id, randomHex(16), duration); err == nil {
-				t.Fatal("accepted reported voice duration over 60s")
-			}
-			id, err = d.files.BeginAudioRecording(ctx, room, "audio/wav")
-			require(t, "begin oversized recording", err)
-			chunk := base64.StdEncoding.EncodeToString(wave[44:32044])
-			for i := range 60 {
-				require(t, "fill recording", d.files.AppendAudioRecordingChunk(ctx, id, i, chunk))
-			}
-			if d.files.AppendAudioRecordingChunk(ctx, id, 60, "AAA=") == nil {
-				t.Fatal("accepted voice over 60s")
-			}
-			if _, err := d.files.FinishAudioRecordingAndSend(ctx, id, randomHex(16), 60001); err == nil {
-				t.Fatal("sent voice over 60s")
-			}
-			continue
-		}
-		op, err := d.files.FinishAudioRecordingAndSend(ctx, id, randomHex(16), 60000)
-		require(t, "send voice", err)
-		return d.confirm(t, op)
+		return id
 	}
-	t.Fatal("no voice operation")
-	return ""
+	if _, err := d.files.FinishAudioRecordingAndSend(ctx, recordMinute(), randomHex(16), 60001); err == nil {
+		t.Fatal("accepted reported voice duration over 60s")
+	}
+	id := recordMinute()
+	if d.files.AppendAudioRecordingChunk(ctx, id, 60, "AAA=") == nil {
+		t.Fatal("accepted extra PCM frame after 60s")
+	}
+	if _, err := d.files.FinishAudioRecordingAndSend(ctx, id, randomHex(16), 60000); err == nil {
+		t.Fatal("sent oversized recording")
+	}
+	op, err := d.files.FinishAudioRecordingAndSend(ctx, recordMinute(), randomHex(16), 60000)
+	require(t, "send voice", err)
+	return d.confirm(t, op)
 }
 
 func chatWave(size int) []byte {
@@ -272,7 +266,8 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 	h := helperAt(t, profile, binary)
 	password := randomHex(24)
 	f.samples = append(f.samples, []byte(password))
-	d := &chatDevice{password: password, fixture: f, identity: registerSession(t, h, f.matrix.base, password), helper: h, cache: filepath.Join(f.root, profile, "files")}
+	d := &chatDevice{password: password, fixture: f,
+		identity: registerSession(t, h, f.matrix.base, password), helper: h, cache: filepath.Join(f.root, profile, "files")}
 	var err error
 	d.client, err = core.NewS2Client(f.origin, h, 22*time.Second)
 	require(t, "start control client", err)
@@ -294,7 +289,8 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 		}
 	})
 	t.Cleanup(d.stop)
-	d.session, err = d.chat.StartSession(ctx, d.client, core.S3SessionIdentity{HelperGeneration: d.Generation, MXID: d.MXID, DeviceID: d.Device, HomeserverURL: f.matrix.base, ManagedHomeserverURL: f.matrix.base})
+	d.session, err = d.chat.StartSession(ctx, d.client, core.S3SessionIdentity{HelperGeneration: d.Generation, MXID: d.MXID, DeviceID: d.Device,
+		HomeserverURL: f.matrix.base, ManagedHomeserverURL: f.matrix.base})
 	require(t, "start chat", err)
 	h.OnNotification(func(note core.HelperNotification) { d.chat.ObserveHelperNotification(d.session, note) })
 	reg, err := d.client.EnsureRegistered(ctx)
@@ -305,7 +301,8 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 	require(t, "restore chat feed", s.Restore(ctx, nil))
 	publish := func(ctx context.Context, seed *core.S4Blocks) error {
 		id := seed.ContentID()
-		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: countedSeed{seed, &d.served}})
+		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin,
+			SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: countedSeed{seed, &d.served}})
 		ep := &v1.S4SeederEndpoints{}
 		if n := d.overlay; n != nil {
 			// Advertise a closed direct listener to force production overlay fallback.
@@ -330,7 +327,8 @@ func (f *fixture) deviceOnTier(t *testing.T, tier *core.EasyTier, binary string)
 		require(t, "install chat snapshot", s.RegisterContentSnapshot(ctx, snapshot))
 		return nil
 	}
-	d.files, err = d.chat.OpenS4Chat(ctx, d.session, core.S4ChatConfig{CacheDir: d.cache, PermitKey: f.key.Public().(ed25519.PublicKey), Sync: s, Tier: tier, Publish: publish})
+	d.files, err = d.chat.OpenS4Chat(ctx, d.session, core.S4ChatConfig{CacheDir: d.cache, PermitKey: f.key.Public().(ed25519.PublicKey),
+		Sync: s, Tier: tier, Publish: publish})
 	require(t, "open files", err)
 	stopFeed = runFeed(t, s)
 	return d
@@ -353,13 +351,12 @@ func (d *chatDevice) verify(t *testing.T, peer *chatDevice) {
 
 func awaitChat(t *testing.T, step string, ready func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(45 * time.Second)
-	for !ready() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timeout waiting for %s", step)
+	eventually(t, t.Context(), 45*time.Second, step, func() error {
+		if ready() {
+			return nil
 		}
-		time.Sleep(200 * time.Millisecond)
-	}
+		return errors.New("still pending")
+	})
 }
 
 func (d *chatDevice) accept(t *testing.T, room, anchor string) string {

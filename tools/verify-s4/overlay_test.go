@@ -275,7 +275,11 @@ type chatNetwork struct {
 func overlayNetwork(t *testing.T, ctx context.Context) chatNetwork {
 	l, err := core.ListenOverlayGate()
 	require(t, "overlay listener", err)
-	t.Cleanup(func() { l.Close() })
+	t.Cleanup(func() {
+		if err := l.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
 	network, secret := "evernet-s4-"+randomHex(6), randomHex(32)
 	bundle, err := filepath.Abs(*verifyS4EasyTier)
 	require(t, "bundle", err)
@@ -332,7 +336,7 @@ func (f *fixture) transfer(t *testing.T) {
 	if peer.Conn.(*tls.Conn).ConnectionState().Version != tls.VersionTLS13 {
 		t.Fatal("TLS version")
 	}
-	peer.Close()
+	require(t, "close direct peer", peer.Close())
 
 	network := overlayNetwork(t, ctx)
 	l, node, visitor, r, dst := network.listener, network.node, network.visitor, network.relay, network.address
