@@ -29,12 +29,13 @@ type S4PrivateFileTarget struct {
 
 type S4PrivateFileCard struct {
 	S4SourceRef
-	Target        S4PrivateFileTarget `json:"target"`
-	Filename      string              `json:"filename"`
-	MIMEType      string              `json:"mime_type"`
-	PlaintextSize int64               `json:"plaintext_size"`
-	OriginMXID    string              `json:"origin_mxid"`
-	PublishedAt   int64               `json:"published_at"`
+	Target          S4PrivateFileTarget `json:"target"`
+	Filename        string              `json:"filename"`
+	MIMEType        string              `json:"mime_type"`
+	PlaintextSize   int64               `json:"plaintext_size"`
+	OriginMXID      string              `json:"origin_mxid"`
+	OriginDeviceRef string              `json:"-"`
+	PublishedAt     int64               `json:"published_at"`
 }
 
 type privateAccess struct{ GrantID, Visitor, Recipient string }
@@ -62,7 +63,7 @@ func privateCard(m *v1.S4PrivateFileManifest, s *v1.S4FileSource) S4PrivateFileC
 	return S4PrivateFileCard{
 		S4SourceRef: S4SourceRef{m.ResourceRef, s.SourceId}, Target: target, Filename: m.Filename,
 		MIMEType: m.MimeType, PlaintextSize: int64(m.PlaintextSize), OriginMXID: m.OriginMxid,
-		PublishedAt: m.PublishedAt,
+		OriginDeviceRef: m.OriginDeviceRef, PublishedAt: m.PublishedAt,
 	}
 }
 

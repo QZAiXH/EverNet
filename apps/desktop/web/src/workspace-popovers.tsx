@@ -280,11 +280,11 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
     }
   }, [confirm])
   const { resource_ref } = task.source
-  if (isPrivateResource(resource_ref) && session.closedFileVersions.has(resource_ref)) {
-    return <li className="transfer-row">版本已关闭</li>
-  }
+  const closed = isPrivateResource(resource_ref) && session.closedFileVersions.has(resource_ref)
+  const versionStatus = <span aria-live="polite" className={closed ? undefined : 'sr-only'}>{closed && '版本已关闭'}</span>
+  if (closed) return <li className="transfer-row">{versionStatus}</li>
   const revoked = task.status === 'revoked' || session.revokedSources.has(task.source.source_id)
-  if (revoked) return <li className="transfer-row">已撤权</li>
+  if (revoked) return <li className="transfer-row">{versionStatus}已撤权</li>
   const percent = task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
   const command = task.status === 'paused' ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
   function submit(name: keyof typeof commands) {
@@ -301,6 +301,7 @@ function LiveTransferRow({ session, task, refresh, dismiss }: {
     })
   }
   return <li className="transfer-row">
+    {versionStatus}
     <strong id={id}>{task.filename}</strong>
     <progress aria-labelledby={id} max={100} value={percent} data-paused={task.status === 'paused'} />
     <div className="popover-row">

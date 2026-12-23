@@ -38,6 +38,23 @@ func (b *BootstrapBridge) ClosePrivateFile(raw json.RawMessage) S2Result[any] {
 	})
 }
 
+// Only desktop listings need the verified origin to choose device-specific controls.
+type desktopPrivateCard struct {
+	core.S4PrivateFileCard
+	OriginDeviceRef string `json:"origin_device_ref"`
+}
+
+func desktopPrivatePage(page core.S3Page[core.S4PrivateFileCard], err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	items := make([]desktopPrivateCard, len(page.Items))
+	for i, card := range page.Items {
+		items[i] = desktopPrivateCard{card, card.OriginDeviceRef}
+	}
+	return core.S3Page[desktopPrivateCard]{Items: items, NextCursor: page.NextCursor}, nil
+}
+
 type spaceFilesInput struct {
 	s3SpaceInput
 	core.S3PageRequest
@@ -45,13 +62,13 @@ type spaceFilesInput struct {
 
 func (b *BootstrapBridge) ListSpaceFiles(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in spaceFilesInput) (any, error) {
-		return chat.ListSpaceFiles(ctx, in.SpaceID, in.S3PageRequest)
+		return desktopPrivatePage(chat.ListSpaceFiles(ctx, in.SpaceID, in.S3PageRequest))
 	})
 }
 
 func (b *BootstrapBridge) ListDirectFiles(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in s3PageInput) (any, error) {
-		return chat.ListDirectFiles(ctx, in.S3PageRequest)
+		return desktopPrivatePage(chat.ListDirectFiles(ctx, in.S3PageRequest))
 	})
 }
 

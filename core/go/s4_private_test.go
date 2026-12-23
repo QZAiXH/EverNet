@@ -83,7 +83,7 @@ func TestS4PrivateVerifiedListing(t *testing.T) {
 				if len(page.Items) != 0 || s3Reason(err) != tc.reason {
 					t.Fatal(err, len(page.Items))
 				}
-			} else if err != nil || len(page.Items) != 1 || page.Items[0].Filename != "hello.txt" {
+			} else if err != nil || len(page.Items) != 1 || page.Items[0].Filename != "hello.txt" || page.Items[0].OriginDeviceRef != "origin" {
 				t.Fatal(err, page)
 			}
 		})
@@ -91,7 +91,7 @@ func TestS4PrivateVerifiedListing(t *testing.T) {
 }
 
 func TestS4PrivateGrantRestartAndRevocation(t *testing.T) {
-	for _, scenario := range []string{"binding reconnect", "binding expiry", "index failure", "lost reply", "restart after lost reply"} {
+	for _, scenario := range []string{"binding reconnect", "binding expiry", "cached expiry", "index failure", "lost reply", "restart after lost reply"} {
 		t.Run(scenario, func(t *testing.T) { privateVisitor(t, scenario) })
 	}
 	t.Run("pause reconnect and revoke", func(t *testing.T) { privateVisitor(t, "download") })
@@ -123,7 +123,7 @@ func privateVisitor(t *testing.T, scenario string) {
 		KeyEnvelope: "sealed",
 	}
 	var mu sync.Mutex
-	if scenario == "expire" || scenario == "binding expiry" {
+	if scenario == "expire" || strings.HasSuffix(scenario, " expiry") {
 		grant.HardExp = time.Now().Unix() + 2
 	}
 	var stored S4FileState
@@ -157,7 +157,7 @@ func privateVisitor(t *testing.T, scenario string) {
 			}
 			claims, err := json.Marshal(v1.S4FilePermitClaims{
 				PermitID: "p", Issuer: "issuer", Aud: "file:" + m.ResourceRef, StateVersion: "1", SourceID: "src",
-				GrantID: "grant", ContentID: m.ContentId, ResourceRef: m.ResourceRef, VisitorDeviceRef: "s3-device",
+				GrantID: grant.GrantId, ContentID: m.ContentId, ResourceRef: m.ResourceRef, VisitorDeviceRef: "s3-device",
 				MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: exp, HardExp: hard,
 			})
 			if err != nil {
@@ -179,7 +179,7 @@ func privateVisitor(t *testing.T, scenario string) {
 				w.WriteHeader(503)
 				return
 			}
-			if requests.Load() == 1 {
+			if requests.Load() == 1 && scenario != "cached expiry" {
 				close(blocked)
 				<-r.Context().Done()
 				return
@@ -195,6 +195,8 @@ func privateVisitor(t *testing.T, scenario string) {
 		case "/v1/s4/deviceFileEncryptionKeys/origin":
 			testWriteProto(t, w, &v1.GetDeviceFileEncryptionKeyResponse{Binding: b})
 		case "/v1/s4/fileGrants":
+			mu.Lock()
+			defer mu.Unlock()
 			testWriteProto(t, w, &v1.RequestFileGrantResponse{Grant: grant})
 		case "/v1/s4/privateFiles/" + m.ResourceRef + "/grants":
 			testWriteProto(t, w, &v1.ListFileGrantsResponse{Grants: []*v1.S4FileGrant{grant}})
@@ -223,7 +225,7 @@ func privateVisitor(t *testing.T, scenario string) {
 				Context  v1.S4KeyEnvelopePayload
 				Envelope string `json:"key_envelope"`
 			}
-			if err := s3TestReply(&payload, input); err != nil || payload.Context != (v1.S4KeyEnvelopePayload{Version: 1, GrantID: "grant", SourceID: "src", ResourceRef: m.ResourceRef, ContentID: m.ContentId, VisitorDeviceRef: "s3-device", VisitorDeviceAgePub: grant.VisitorDeviceAgePub}) || payload.Envelope != "sealed" {
+			if err := s3TestReply(&payload, input); err != nil || payload.Context != (v1.S4KeyEnvelopePayload{Version: 1, GrantID: grant.GrantId, SourceID: "src", ResourceRef: m.ResourceRef, ContentID: m.ContentId, VisitorDeviceRef: "s3-device", VisitorDeviceAgePub: grant.VisitorDeviceAgePub}) || payload.Envelope != grant.KeyEnvelope {
 				return ErrHelperProtocol
 			}
 			return s3TestReply(out, S4FileState{"file_key": s2Base64(key)})
@@ -316,6 +318,17 @@ func privateVisitor(t *testing.T, scenario string) {
 	if g, err := c.RequestFileGrant(ctx, ref); err != nil || g.Status != "approved" {
 		t.Fatal(g, err)
 	}
+	if scenario == "expire" {
+		mu.Lock()
+		grant.GrantId = "premature"
+		mu.Unlock()
+		if _, err := c.RequestFileGrant(ctx, ref); !IsS4PermitRevoked(err) {
+			t.Fatal("replaced unexpired approval", err)
+		}
+		mu.Lock()
+		grant.GrantId = "grant"
+		mu.Unlock()
+	}
 	c.Close()
 	c = open()
 	client.resetFileBindingForLogin()
@@ -336,6 +349,26 @@ func privateVisitor(t *testing.T, scenario string) {
 		}
 		return
 	}
+	if scenario == "cached expiry" {
+		if err := c.DownloadForRead(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		<-time.After(time.Until(time.Unix(grant.HardExp, 0)))
+		mu.Lock()
+		grant.GrantId = "replacement"
+		grant.KeyEnvelope = "fresh"
+		grant.HardExp = time.Now().Unix() + 300
+		mu.Unlock()
+		if _, err := c.ListFileGrants(ctx, ref.ResourceRef, S3PageRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		c = open()
+		if err := c.SaveFileToPath(ctx, ref, filepath.Join(t.TempDir(), "cached")); err != nil {
+			t.Fatal("lost verified download on reapproval", err)
+		}
+		return
+	}
 	select {
 	case <-blocked:
 	case <-time.After(3 * time.Second):
@@ -349,6 +382,36 @@ func privateVisitor(t *testing.T, scenario string) {
 		}
 		if err := c.SetFileTaskAction(ctx, id, "retry"); !IsS4PermitRevoked(err) || requests.Load() != 1 {
 			t.Fatal("expired grant refreshed", err)
+		}
+		c.Close()
+		c = open()
+		mu.Lock()
+		grant.HardExp = time.Now().Unix() + 300
+		mu.Unlock()
+		if _, err := c.RequestFileGrant(ctx, ref); !IsS4PermitRevoked(err) {
+			t.Fatal("accepted extended deadline on old grant", err)
+		}
+		mu.Lock()
+		grant.GrantId = "replacement"
+		grant.KeyEnvelope = "fresh"
+		mu.Unlock()
+		if g, err := c.RequestFileGrant(ctx, ref); err != nil || g.Status != "approved" || g.GrantID != "replacement" {
+			t.Fatal("fresh approval after expiry", g, err)
+		}
+		c.Close()
+		c = open()
+		if err := c.SetFileTaskAction(ctx, id, "retry"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DownloadForRead(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), "renewed")
+		if err := c.SaveFileToPath(ctx, ref, dst); err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := os.ReadFile(dst); err != nil || string(saved) != "hello" || unwraps != 2 {
+			t.Fatal("fresh approval was not persisted", err)
 		}
 		return
 	}
@@ -388,6 +451,10 @@ func privateVisitor(t *testing.T, scenario string) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].Status != "revoked" {
 		t.Fatal(page, err)
 	}
+	mu.Lock()
+	grant.GrantId = "after-tombstone"
+	grant.KeyEnvelope = "fresh"
+	mu.Unlock()
 	if g, err := c.RequestFileGrant(ctx, ref); err != nil || g.Status != "revoked" {
 		t.Fatal(g, err)
 	}

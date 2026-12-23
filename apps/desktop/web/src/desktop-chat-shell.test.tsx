@@ -9594,12 +9594,28 @@ it('S4 private grant follows this device through request, download, preview, sav
   expect(panel.queryByText('预览')).toBeNull()
 })
 
+it('S4 private space files let a sibling device request access without publisher controls', async () => {
+  const bridge = Object.assign(privateFixture(), {
+    requestFileGrant: vi.fn<S4Bridge['requestFileGrant']>().mockResolvedValue({ ok: true, value: pendingGrant }),
+  })
+  const sibling = { ...privateCard, origin_mxid: account.mxid, origin_device_ref: 'other-device' }
+  bridge.listSpaceFiles.mockResolvedValue({ ok: true, value: { items: [sibling], next_cursor: null } })
+  render(<App bridge={bridge} />)
+  const panel = await openPrivateFiles()
+  await panel.findByText(privateCard.filename)
+  expect(panel.queryByText('关闭版本')).toBeNull()
+  expect(panel.queryByText('撤销来源')).toBeNull()
+  fireEvent.click(await panel.findByText('申请访问'))
+  await waitFor(() => expect(bridge.requestFileGrant).toHaveBeenCalledWith({ ...privateSource, session_generation: 42 }))
+})
+
 it('S4 private approval binds one device and immutable Unix deadline, handles binding failures and isolates revocation', async () => {
   const bridge = Object.assign(privateFixture(), {
     approveFileGrant: vi.fn<S4Bridge['approveFileGrant']>().mockResolvedValueOnce({ ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }),
     revokeFileGrant: vi.fn<S4Bridge['revokeFileGrant']>().mockResolvedValue({ ok: true, value: null }),
   })
-  bridge.listSpaceFiles.mockResolvedValue({ ok: true, value: { items: [{ ...privateCard, origin_mxid: account.mxid }], next_cursor: null } })
+  const published = { ...privateCard, origin_mxid: account.mxid, origin_device_ref: 'this-device' }
+  bridge.listSpaceFiles.mockResolvedValue({ ok: true, value: { items: [published], next_cursor: null } })
   const other = { ...approvedGrant, grant_id: 'b', visitor_device_ref: 'device-b' }
   const pending = { ...pendingGrant, visitor_device_ref: 'device-a' }
   const approved = { ...approvedGrant, visitor_device_ref: 'device-a' }
@@ -9634,7 +9650,7 @@ it('S4 private approval binds one device and immutable Unix deadline, handles bi
 })
 
 it('S4 private publishing creates an immutable version and confines source management to its space', async () => {
-  const card = { ...privateCard, origin_mxid: account.mxid }
+  const card = { ...privateCard, origin_mxid: account.mxid, origin_device_ref: 'this-device' }
   const bridge = Object.assign(privateFixture(), {
     chooseS4File: vi.fn<S4Bridge['chooseS4File']>().mockResolvedValue({ ok: true, value: {
       selection_token: 'selection', filename: card.filename, size: 512 } }),
@@ -9662,6 +9678,7 @@ it('S4 private publishing creates an immutable version and confines source manag
   expect(bridge.createFileSource).toHaveBeenCalledWith({ ...input, target: card.target })
   await panel.findByText('来源已添加')
   fireEvent.click(panel.getByText('撤销来源'))
+  within(screen.getByRole('dialog', { name: '撤销来源' })).getByText(card.source_id)
   fireEvent.click(screen.getByText('确认撤销'))
   await waitFor(() => expect(bridge.revokeFileSource).toHaveBeenCalledWith({ ...input, source_id: card.source_id }))
   fireEvent.click(panel.getByText('关闭版本'))
@@ -9691,25 +9708,40 @@ it('S4 private task revocation overrides approved grants across drawer remounts'
   expect(reopened.queryByText('另存为')).toBeNull()
 })
 
-it('S4 private publication retains the version on retry and locks the selection during native submission', async () => {
+it('S4 private publication consumes each native selection once and requires a fresh choice after failure', async () => {
   const pending = pendingS3<Awaited<ReturnType<S4Bridge['publishPrivateFile']>>>()
+  const available = new Set<string>()
+  let choices = 0
   const bridge = Object.assign(privateFixture(), {
-    chooseS4File: vi.fn<S4Bridge['chooseS4File']>().mockResolvedValue({ ok: true, value: {
-      selection_token: 'retry', filename: '营地.png', size: 512 } }),
-    publishPrivateFile: vi.fn<S4Bridge['publishPrivateFile']>().mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ok: false, reason: 'REASON_FORBIDDEN' }),
+    chooseS4File: vi.fn<S4Bridge['chooseS4File']>(async () => {
+      const selection_token = 'selection-' + ++choices
+      available.add(selection_token)
+      return { ok: true, value: { selection_token, filename: '营地.png', size: 512 } }
+    }),
+    publishPrivateFile: vi.fn<S4Bridge['publishPrivateFile']>(async ({ selection_token, resource_ref }) => {
+      if (!available.delete(selection_token)) return { ok: false, reason: 'REASON_FORBIDDEN' }
+      if (choices === 1) return pending.promise
+      return { ok: true, value: { ...privateCard, resource_ref } }
+    }),
   })
   render(<App bridge={bridge} />)
   const panel = await openPrivateFiles()
-  fireEvent.click(panel.getByText('选择文件'))
+  const choose = panel.getByText('选择文件')
+  fireEvent.click(choose)
   fireEvent.click(await panel.findByText('发布固定版本'))
   fireEvent.click(panel.getByText('取消选择'))
-  fireEvent.click(panel.getByText('选择文件'))
+  fireEvent.click(choose)
   expect(bridge.chooseS4File).toHaveBeenCalledOnce()
+  panel.getByText('正在发布…')
   await act(async () => pending.finish({ ok: false, reason: 'REASON_UNAVAILABLE' }))
-  fireEvent.click(panel.getByText('发布固定版本'))
-  await panel.findByText(/这台设备没有执行此操作的权限/)
-  expect(bridge.publishPrivateFile.mock.calls[1]).toEqual(bridge.publishPrivateFile.mock.calls[0])
+  expect(panel.queryByText('发布固定版本')).toBeNull()
+  panel.getByText(/请重新选择文件/)
+  expect(document.activeElement).toBe(choose)
+  fireEvent.click(choose)
+  fireEvent.click(await panel.findByText('发布固定版本'))
+  await waitFor(() => expect(panel.queryByText('取消选择')).toBeNull())
+  expect(bridge.publishPrivateFile.mock.calls.map(([input]) => input.selection_token)).toEqual(['selection-1', 'selection-2'])
+  expect(available.size).toBe(0)
 })
 
 it('S4 private download denial suspends stale approved actions until a fresh grant check', async () => {

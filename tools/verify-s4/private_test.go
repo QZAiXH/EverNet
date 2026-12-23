@@ -25,6 +25,11 @@ func (f *fixture) privateFiles(t *testing.T) {
 	b := f.sibling(t, a)
 	data := f.markedWave(256 * 1024)
 	direct := publishPrivate(t, owner, core.S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: a.deviceRef(t)}, data)
+	published, err := owner.files.ListDirectFiles(t.Context(), core.S3PageRequest{})
+	require(t, "publisher direct listing", err)
+	if !slices.Contains(published.Items, direct) || direct.OriginDeviceRef != owner.deviceRef(t) {
+		t.Fatal("publisher lost its direct source after refresh")
+	}
 	page, err := b.files.ListDirectFiles(t.Context(), core.S3PageRequest{})
 	require(t, "sibling direct listing", err)
 	if len(page.Items) != 0 {

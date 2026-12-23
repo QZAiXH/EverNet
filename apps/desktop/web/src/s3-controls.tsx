@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react'
 import { messagingError } from './s3-session'
 import { Button, Dialog } from './ui'
 
@@ -32,7 +32,7 @@ export function useMessagingAction() {
 
 type Confirmation = {
   title: string
-  description: string
+  description: ReactNode
   label: string
   control: HTMLElement
   invalidated?(): boolean

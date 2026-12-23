@@ -175,12 +175,20 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	old, oldKey, err := c.load(ctx, ref)
 	clear(oldKey)
 	if err == nil {
-		if old.Access != access || old.HardExp != g.HardExp || old.Manifest.GetSignature() != m.Signature {
+		if old.Manifest.GetSignature() != m.Signature || old.Access.Visitor != access.Visitor || old.Access.Recipient != access.Recipient {
 			return errS4PermitRevoked
 		}
-		return nil
-	}
-	if !errors.Is(err, errS4PermitRevoked) && !errors.Is(err, os.ErrNotExist) {
+		if old.Access.GrantID == access.GrantID {
+			if old.HardExp != g.HardExp {
+				return errS4PermitRevoked
+			}
+			return nil
+		}
+		// Only natural expiry permits a new, independently unwrapped grant.
+		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, old.Access) {
+			return errS4PermitRevoked
+		}
+	} else if !errors.Is(err, errS4PermitRevoked) && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if g.KeyEnvelope == "" || g.HardExp <= time.Now().Unix() {
@@ -203,6 +211,8 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	}
 	defer clear(key)
 	index := privateIndex(m, ref.SourceID)
+	// A completed download keeps its verified digest across grants for this manifest.
+	index.CipherDigest = old.CipherDigest
 	index.Access = access
 	index.HardExp = g.HardExp
 	return c.savePrivateLocked(ctx, index, key)

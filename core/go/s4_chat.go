@@ -27,7 +27,9 @@ type S4SourceRef struct {
 }
 
 func chatRef(source string) S4SourceRef { return S4SourceRef{"chat:" + source, source} }
-func (r S4SourceRef) valid() bool {
+
+// Valid reports whether the reference identifies a chat attachment or private file source.
+func (r S4SourceRef) Valid() bool {
 	return r.isChat() || r.private()
 }
 
@@ -255,7 +257,7 @@ type s4FileKeyRow struct {
 
 func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, error) {
 	var index chatIndex
-	if !ref.valid() {
+	if !ref.Valid() {
 		return index, nil, errInvalidS3Input
 	}
 	var row s4FileKeyRow
@@ -482,7 +484,7 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 			id, source, _ := strings.Cut(raw, ".")
 			ref = S4SourceRef{"priv:" + id, source}
 		}
-		if !ref.valid() || ref.metadataName() != name {
+		if !ref.Valid() || ref.metadataName() != name {
 			continue
 		}
 		index, _, err := c.load(ctx, ref)

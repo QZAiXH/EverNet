@@ -3,13 +3,15 @@ import { approvalDeadline, atDeadline, formatDeadline } from './s2'
 import { useConfirmation, useMessagingAction } from './s3-controls'
 import { Preview, previewLimit, audioTypes } from './s4-attachments'
 import type { S4FileSelection, S4PrivateResourceRef, S4PrivateFileTarget, S4FileGrant, S2Space, S3Page, S3PageRequest, S4Bridge, S4PrivateFileCard, S4Result } from '@evernet/shared-ts'
-import { randomUUID, MessagingError, useMessagingQuery, type MessagingSession } from './s3-session'
+import { randomUUID, MessagingError, messagingError, useMessagingQuery, type MessagingSession } from './s3-session'
 import { Button, Field, submitOnEnter } from './ui'
 
 class IdentityError extends MessagingError {}
 
 type FileFailure = Extract<S4Result<never>, { ok: false }>
-type Context = { session: MessagingSession; space?: S2Space; mxid: string; deviceRef: string }
+type DesktopFileCard = S4PrivateFileCard & { origin_device_ref?: string }
+
+type Context = { session: MessagingSession; space?: S2Space; deviceRef: string }
 
 function fileValue<T>(result: S4Result<T>, session?: MessagingSession, resourceRef?: S4PrivateResourceRef) {
   if (result.ok) return result.value
@@ -62,7 +64,7 @@ async function pages<T>(read: (input: S3PageRequest) => Promise<S4Result<S3Page<
   return items
 }
 
-export function PrivateFiles({ session, space, mxid, deviceRef }: Context) {
+export function PrivateFiles({ session, space, deviceRef }: Context) {
   const bridge = session.bridge as S4Bridge
   const session_generation = session.generation
   const [failures, setFailures] = useState(new Map<S4PrivateResourceRef, string>())
@@ -70,14 +72,14 @@ export function PrivateFiles({ session, space, mxid, deviceRef }: Context) {
     setFailures((current) => new Map(current).set(ref, message))
   }
   const files = useMessagingQuery(session, 'private-files', async (_, progress) => {
-    const cards = await pages<S4PrivateFileCard>((input) => space ?
+    const cards = await pages<DesktopFileCard>((input) => space ?
       bridge.listSpaceFiles({ ...input, session_generation, space_id: space.spaceId }) :
       bridge.listDirectFiles({ ...input, session_generation }), progress, session)
     // A read started before a failed verification cannot clear that failure.
     if (failures.size) setFailures((current) => current === failures ? new Map() : current)
-    return cards.filter(({ target, origin_mxid }) => space ?
+    return cards.filter(({ target, origin_device_ref }) => space ?
       target.kind === 'space_file' && target.space_id === space.spaceId :
-      target.kind === 'direct_file' && (target.visitor_device_ref === deviceRef || origin_mxid === mxid))
+      target.kind === 'direct_file' && (target.visitor_device_ref === deviceRef || origin_device_ref === deviceRef))
   })
   const panel = useRef<HTMLElement>(null)
   const lastFocus = useRef<HTMLElement>(null)
@@ -97,17 +99,18 @@ export function PrivateFiles({ session, space, mxid, deviceRef }: Context) {
     {files.error ? <p className="field-error" role="alert">{files.error}</p> :
       !files.value ? <p role="status">正在核验文件…</p> :
       !files.value.length ? <p>暂无私有文件</p> :
-      files.value.map((card) => <article tabIndex={-1} className="s2-service" key={JSON.stringify([card.resource_ref, card.source_id])} aria-label={card.filename}>
+      files.value.map((card) => <article tabIndex={-1} className="s2-service private-file" key={JSON.stringify([card.resource_ref, card.source_id])} aria-label={card.filename}>
         <h4>{card.filename}</h4>
-        <span>{card.plaintext_size.toLocaleString()} B</span>
-        <span>{card.origin_mxid}</span>
-        <span className="s2-address">{card.resource_ref}</span>
-        {card.target.kind === 'direct_file' && <span>目标设备 {card.target.visitor_device_ref}</span>}
+        <span>{card.plaintext_size.toLocaleString()}&nbsp;B</span>
+        <span translate="no">{card.origin_mxid}</span>
+        <span className="s2-address" translate="no">{card.resource_ref}</span>
+        <span className="s2-address">来源 <span translate="no">{card.source_id}</span></span>
+        {card.target.kind === 'direct_file' && <span translate="no">目标设备 {card.target.visitor_device_ref}</span>}
         {failures.has(card.resource_ref) ?
           <p className="field-error" role="alert">{failures.get(card.resource_ref)}</p> : <>
             <span>发布者已核验</span>
-            {card.origin_mxid === mxid && <SourceControls session={session} card={card} />}
-            <FileAccess publisher={card.origin_mxid === mxid} session={session} card={card} deviceRef={deviceRef}
+            {card.origin_device_ref === deviceRef && <SourceControls session={session} card={card} />}
+            <FileAccess publisher={card.origin_device_ref === deviceRef} session={session} card={card} deviceRef={deviceRef}
               onIdentityFailure={(message) => reportFailure(card.resource_ref, message)} />
           </>}
       </article>)}
@@ -140,7 +143,6 @@ function FileAccess({ session, card, deviceRef, publisher, onIdentityFailure }: 
   const own = grants.value.filter((grant) => grant.visitor_device_ref === deviceRef)
   const mine = own.find((grant) => grant.status === 'approved' && grant.hard_exp * 1000 > Date.now()) ??
     own.find((grant) => grant.status === 'pending') ?? own[0]
-  // Account identity controls presentation only. The host checks the publishing device on each action.
   return <>
     {publisher && grants.value.map((grant) =>
       <Approval key={grant.grant_id} session={session} grant={grant} />)}
@@ -276,16 +278,16 @@ function Approval({ session, grant }: { session: MessagingSession; grant: S4File
     })
   }
   return <div className="s2-grant" ref={group} role="group" tabIndex={-1} aria-label={`申请设备 ${visitor_device_ref}`}>
-    <strong>申请设备 {visitor_device_ref}</strong>
+    <strong translate="no">申请设备 {visitor_device_ref}</strong>
     {summary}
     {status === 'pending' && <form ref={restoreGrantFocus} className="s2-form" noValidate onSubmit={approve} onKeyDown={submitOnEnter}>
-      <Field label="固定截止时间" name="deadline" type="datetime-local" required {...fieldProps} />
+      <Field label="固定截止时间" name="deadline" autoComplete="off" type="datetime-local" required {...fieldProps} />
       <p className="dialog-note">使用本地时间，批准后无法修改。</p>
-      <Button type="submit" variant="primary" aria-disabled={action.busy}>批准申请</Button>
+      <Button type="submit" variant="primary" aria-disabled={action.busy}>{action.busy ? '正在批准…' : '批准申请'}</Button>
     </form>}
     {(status === 'pending' || status === 'approved') && <Button ref={restoreGrantFocus} variant="danger" disabled={action.busy}
       onClick={(event) => confirmation.set({ control: event.currentTarget, title: '撤销授权',
-        description: `撤销设备 ${visitor_device_ref} 对此文件的访问权限？`, label: '确认撤销',
+        description: <>撤销设备 <span translate="no">{visitor_device_ref}</span> 对此文件的访问权限？</>, label: '确认撤销',
         async submit() {
           fileValue(await bridge.revokeFileGrant(input), session, grant.resource_ref)
           session.refresh()
@@ -299,6 +301,7 @@ type Destination = { space?: S2Space; session: MessagingSession }
 
 function Publication({ session, space }: Destination) {
   const action = useMessagingAction()
+  const chooseButton = useRef<HTMLButtonElement>(null)
   const [selection, setSelection] = useState<S4FileSelection | null>(null)
   const bridge = session.bridge as S4Bridge
   const session_generation = session.generation
@@ -307,15 +310,22 @@ function Publication({ session, space }: Destination) {
     if (file) setSelection(file)
   }
   return <div className="s2-form">
-    <Button aria-disabled={action.busy} onClick={() => void action.run(choose)}>选择文件</Button>
+    <Button ref={chooseButton} aria-disabled={action.busy} onClick={() => void action.run(choose)}>选择文件</Button>
     {!selection && action.error && <p role="alert" className="field-error">{action.error}</p>}
     {selection && <div key={selection.selection_token} className="s2-form">
-      <strong>{selection.filename} · {selection.size.toLocaleString()} B</strong>
+      <strong>{selection.filename} · {selection.size.toLocaleString()}&nbsp;B</strong>
       <PublishForm action={action} space={space} submit={async (resource_ref, target) => {
-        fileValue(await bridge.publishPrivateFile({ session_generation, selection_token: selection.selection_token,
-          resource_ref, target }), session, resource_ref)
-        setSelection(null)
-        session.refresh()
+        try {
+          fileValue(await bridge.publishPrivateFile({ session_generation, selection_token: selection.selection_token,
+            resource_ref, target }), session, resource_ref)
+          session.refresh()
+        } catch (failure) {
+          const reason = failure instanceof MessagingError ? failure.reason : 'REASON_UNAVAILABLE'
+          throw new MessagingError(reason, `${messagingError(failure)}请重新选择文件。`)
+        } finally {
+          setSelection(null)
+          chooseButton.current?.focus()
+        }
       }} />
       <Button disabled={action.busy} variant="ghost" onClick={() => {
         setSelection(null)
@@ -330,16 +340,8 @@ function PublishForm({ space, submit, action }: {
   space?: S2Space; submit(resourceRef: S4PrivateResourceRef, target: S4PrivateFileTarget): Promise<void>
 }) {
   const fieldProps = useActionField(action)
-  const attempt = useRef<{ ref: S4PrivateResourceRef; target: S4PrivateFileTarget }>(undefined)
   function publish(target: S4PrivateFileTarget) {
-    void action.run(() => {
-      const previous = attempt.current
-      if (previous && previous.target.visitor_device_ref === target.visitor_device_ref && previous.target.space_id === target.space_id) {
-        return submit(previous.ref, target)
-      }
-      attempt.current = { ref: `priv:${randomUUID()}`, target }
-      return submit(attempt.current.ref, target)
-    })
+    void action.run(() => submit(`priv:${randomUUID()}`, target))
   }
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -357,8 +359,8 @@ function PublishForm({ space, submit, action }: {
     publish({ kind: 'direct_file', visitor_device_ref })
   }
   return <form className="s2-form" aria-label="发布固定版本" onSubmit={send} noValidate onKeyDown={submitOnEnter}>
-    {!space && <Field disabled={action.busy} label="目标设备标识" name="device" required {...fieldProps} />}
-    <Button type="submit" aria-disabled={action.busy}>发布固定版本</Button>
+    {!space && <Field disabled={action.busy} label="目标设备标识" name="device" autoComplete="off" spellCheck={false} required {...fieldProps} />}
+    <Button type="submit" aria-disabled={action.busy}>{action.busy ? '正在发布…' : '发布固定版本'}</Button>
     {space && action.error && <p role="alert" className="field-error">{action.error}</p>}
   </form>
 }
@@ -380,7 +382,7 @@ function SourceControls({ session, card }: CardProps) {
   function confirm(control: HTMLElement, close: boolean) {
     confirmation.set({ control, title: close ? '关闭版本' : '撤销来源', label: close ? '确认关闭' : '确认撤销',
       description: close ? `关闭「${card.filename}」的此版本？所有来源和授权将失效。` :
-        `撤销「${card.filename}」的此来源及其设备授权？`,
+        <>撤销「{card.filename}」的来源 <span translate="no">{card.source_id}</span> 及其设备授权？</>,
       async submit() {
         if (close) {
           fileValue(await bridge.closePrivateFile(version), session, card.resource_ref)

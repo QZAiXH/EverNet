@@ -7,13 +7,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"github.com/egoist/mygo"
-	"github.com/google/uuid"
 )
 
 type desktopFiles struct {
@@ -190,15 +188,8 @@ func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4So
 
 func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in fileInput) (any, error) {
-		if in.SourceID == "" {
+		if !in.S4SourceRef.Valid() {
 			return nil, invalidFileInput
-		}
-		if in.ResourceRef != "chat:"+in.SourceID {
-			version, private := strings.CutPrefix(in.ResourceRef, "priv:")
-			id, err := uuid.Parse(version)
-			if !private || err != nil || id == uuid.Nil || id.String() != version {
-				return nil, invalidFileInput
-			}
 		}
 		path, err := b.s4Save()
 		if err != nil || path == "" {

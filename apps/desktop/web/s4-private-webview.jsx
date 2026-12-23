@@ -18,7 +18,7 @@ async function waitFor(name, predicate) {
 
 function Visitor({ generation, deviceRef }) {
   const { session } = useMessagingSession(bridge, generation, true, () => true, () => true)
-  return session && <PrivateFiles session={session} deviceRef={deviceRef} mxid="@fixture:matrix.example" />
+  return session && <PrivateFiles session={session} deviceRef={deviceRef} />
 }
 
 async function exercise() {
@@ -44,6 +44,8 @@ async function exercise() {
   const card = await callPublisher('PublishPrivateFile', publication)
   if (card.resource_ref !== resource_ref || card.target.visitor_device_ref !== 'A') throw Error(stage)
   if ((await peer('Publisher', 'PublishPrivateFile', publication)).ok) throw Error(stage)
+  const [published] = (await callPublisher('ListDirectFiles', {})).items
+  if (published?.source_id !== card.source_id || published.origin_device_ref !== 'publisher') throw Error(stage)
   const source = {resource_ref, source_id: card.source_id}
   if ((await callPublisher('ListSpaceFiles', {space_id: 'space'})).items.length) throw Error(stage)
 

@@ -1591,6 +1591,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         },
       }
       if (s3) spaces.push({ spaceId: 's3-space', name: '雪线空间' })
+      let selections = 0
       const directFiles: unknown[] = []
       const source = { resource_ref: 'priv:cb86a8a4-67fe-4182-8a33-0faa44ad00a4', source_id: 'pass' }
       let privateGrant = { ...source, grant_id: 'pass-a', visitor_device_ref: 'device-a',
@@ -1621,7 +1622,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
             [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
           case 'ListSpaceFiles': return page([{ ...source, target: { kind: 'space_file', space_id: 's3-space' },
-            origin_mxid: account.mxid, filename: '山口.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100 }])
+            origin_mxid: account.mxid, origin_device_ref: 'this-device', filename: '山口.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100 }])
           case 'ListDirectFiles': return page(directFiles)
           case 'ListFileGrants': return page(input.resource_ref === source.resource_ref ? [privateGrant] : [])
           case 'ApproveFileGrant':
@@ -1630,13 +1631,13 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
             }
             privateGrant = { ...privateGrant, status: 'approved', hard_exp: Number(input.hard_exp) }
             return response(privateGrant)
-          case 'ChooseS4File': return response({ filename: '冰湖.png', size: 512, selection_token: 'native' })
+          case 'ChooseS4File': return response({ filename: '冰湖.png', size: 512, selection_token: 'native-' + ++selections })
           case 'PublishPrivateFile':
           case 'CreateFileSource': {
             if ((input.target as { visitor_device_ref?: string }).visitor_device_ref === 'unverified') {
               return { ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }
             }
-            const card = { resource_ref: input.resource_ref, target: input.target, origin_mxid: account.mxid,
+            const card = { resource_ref: input.resource_ref, target: input.target, origin_mxid: account.mxid, origin_device_ref: 'this-device',
               filename: '冰湖.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100,
               source_id: 'lake-' + directFiles.length }
             directFiles.push(card)
@@ -3501,9 +3502,10 @@ it('S4 private direct files support keyboard publishing, single-device sources a
     expect(await target.getAttribute('aria-invalid')).toBe('true')
     await target.fill('unverified')
     await publish.press('Enter')
-    await expectFocus(target)
-    expect(await target.evaluate((field) => document.getElementById(field.getAttribute('aria-describedby')!)?.textContent))
-      .toMatch(/身份核验失败/)
+    const choose = drawer.getByRole('button', { name: '选择文件' })
+    await drawer.getByRole('alert').filter({ hasText: /身份核验失败.*请重新选择文件/ }).waitFor()
+    await expectFocus(choose)
+    await choose.press('Enter')
     await target.fill('device-a')
     await publish.press('Enter')
     const card = drawer.getByRole('article', { name: '冰湖.png' }).first()
@@ -3519,7 +3521,7 @@ it('S4 private direct files support keyboard publishing, single-device sources a
       .filter(({ method }) => ['PublishPrivateFile', 'CreateFileSource'].includes(method)).map(({ input }) => input))
     expect(calls[0].resource_ref).not.toBe(calls[1].resource_ref)
     expect(calls.slice(1)).toEqual([
-      { session_generation: 41, resource_ref: expect.stringMatching(/^priv:/), selection_token: 'native',
+      { session_generation: 41, resource_ref: expect.stringMatching(/^priv:/), selection_token: 'native-2',
         target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
       { session_generation: 41, resource_ref: calls[1].resource_ref, target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
     ])

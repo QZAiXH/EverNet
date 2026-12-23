@@ -122,7 +122,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const deviceRef = s2.registration?.state === 'registered' ? s2.registration.deviceRef : undefined
   const privateFiles = messaging && (dm || s2Space) ? connected && deviceRef ?
     <PrivateFiles key={JSON.stringify([messaging.generation, deviceRef, s2Space?.spaceId, room?.room_id])}
-      session={messaging} space={s2Space} mxid={account.mxid} deviceRef={deviceRef} /> :
+      session={messaging} space={s2Space} deviceRef={deviceRef} /> :
     <p role="status">{connected ? '请先登记本机设备。' : '联网后可查看私有文件。'}</p> : null
   const files = conversation?.files ?? space?.files ?? []
   const hasUnread = messaging ? rooms.some((entry) => entry.kind !== 'space_room' && entry.membership === 'joined' && entry.unread.unread_count > 0)

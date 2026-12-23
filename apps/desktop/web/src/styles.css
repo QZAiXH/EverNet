@@ -478,6 +478,7 @@
 .s2-services h3, .s2-services h4 { color: var(--ink); font-size: 14px; font-weight: 600; }
 .s2-service-heading, .s2-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .s2-service-heading { justify-content: space-between; }
+.private-file, .private-file .s2-grant { content-visibility: auto; contain-intrinsic-block-size: auto 12rem; }
 .s2-service, .s2-source, .s2-grant { border-block-start: 1px solid var(--border); padding-block-start: 8px; }
 .s2-form input { inline-size: 100%; }
 .s2-address, .s2-fingerprints dd { overflow-wrap: anywhere; user-select: text; }

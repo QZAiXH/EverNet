@@ -266,7 +266,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 			return err
 		}
 		for _, r := range page.Items {
-			if !r.S4SourceRef.valid() || r.ID != r.S4SourceRef.id() {
+			if !r.S4SourceRef.Valid() || r.ID != r.S4SourceRef.id() {
 				continue
 			}
 			t := &chatTask{row: r}

@@ -147,7 +147,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[index.ref()] {
+	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()] != index.Access {
 		return errS4PermitRevoked
 	}
 	return c.storeIndex(index, key)
