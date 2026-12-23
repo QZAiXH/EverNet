@@ -62,7 +62,7 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 			continue
 		}
 		ref := chatRef(a.Source)
-		if !ref.valid() || !validContentID(a.Content) || !validS3MatrixID(item.Event, '$') {
+		if !ref.isChat() || !validContentID(a.Content) || !validS3MatrixID(item.Event, '$') {
 			return result, ErrHelperProtocol
 		}
 		access := "available"
@@ -266,7 +266,7 @@ func (c *S4Chat) restore(ctx context.Context) error {
 			return err
 		}
 		for _, r := range page.Items {
-			if (!r.S4SourceRef.valid() && !r.S4SourceRef.private()) || r.ID != r.S4SourceRef.id() {
+			if !r.S4SourceRef.valid() || r.ID != r.S4SourceRef.id() {
 				continue
 			}
 			t := &chatTask{row: r}

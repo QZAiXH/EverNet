@@ -198,7 +198,7 @@ func (c *S4Chat) SaveFileToPath(ctx context.Context, ref S4SourceRef, path strin
 func (c *S4Chat) RevokeChatAttachment(ctx context.Context, ref S4SourceRef, room, event string) error {
 	ctx, done := c.request(ctx)
 	defer done()
-	if !ref.valid() || !validS3MatrixID(room, '!') || !validS3MatrixID(event, '$') {
+	if !ref.isChat() || !validS3MatrixID(room, '!') || !validS3MatrixID(event, '$') {
 		return errInvalidS3Input
 	}
 	if err := c.session.client.RevokeChatAttachmentSource(ctx, ref.SourceID); err != nil {

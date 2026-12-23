@@ -134,7 +134,7 @@ func (c *S4Chat) publisher(ctx context.Context, ref S4SourceRef) (chatIndex, []b
 	}
 	m := index.Manifest
 	if m == nil || index.Access.GrantID != "" || device.DeviceRef != m.OriginDeviceRef ||
-		device.DevicePub != m.OriginDevicePub || device.Mxid != m.OriginMxid || !validManifestSignature(m) {
+		device.DevicePub != m.OriginDevicePub || device.Mxid != m.OriginMxid {
 		clear(key)
 		return chatIndex{}, nil, fileDenial(v1.Reason_REASON_FORBIDDEN)
 	}
@@ -150,7 +150,7 @@ func (c *S4Chat) CreateFileSource(ctx context.Context, resource string, target S
 		return empty, err
 	}
 	defer clear(key)
-	if !target.valid() || index.Target.SpaceID != target.SpaceID {
+	if !target.valid() || index.Target != target {
 		return empty, errInvalidS3Input
 	}
 	req := &v1.CreateFileSourceRequest{ResourceRef: resource}
@@ -164,8 +164,8 @@ func (c *S4Chat) CreateFileSource(ctx context.Context, resource string, target S
 		return empty, err
 	}
 	s := reply.Source
-	if s.GetResourceRef() != resource || !validS2Ref(s.SourceId) || len(s.SourceId) > 128 ||
-		s.SourceId == publisherRef(resource).SourceID || s.GetSpaceId() != target.SpaceID ||
+	ref := S4SourceRef{s.GetResourceRef(), s.GetSourceId()}
+	if !ref.privateSource() || ref.ResourceRef != resource || s.GetSpaceId() != target.SpaceID ||
 		s.GetVisitorDeviceRef() != target.VisitorDeviceRef {
 		return empty, ErrHelperProtocol
 	}
@@ -288,7 +288,7 @@ func (c *S4Chat) RevokeFileGrant(ctx context.Context, id string) error {
 func (c *S4Chat) RevokeFileSource(ctx context.Context, ref S4SourceRef) error {
 	ctx, done := c.request(ctx)
 	defer done()
-	if !ref.private() || ref == publisherRef(ref.ResourceRef) {
+	if !ref.privateSource() {
 		return errInvalidS3Input
 	}
 	index, key, err := c.publisher(ctx, publisherRef(ref.ResourceRef))

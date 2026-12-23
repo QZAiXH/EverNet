@@ -122,7 +122,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 			continue
 		}
 		if err != nil {
-			if index.Manifest != nil && stage == stageTransport && waitPrivateReconnect(ctx, err, &reconnect) {
+			if index.Manifest != nil && (stage == stageTransport || stage == stageAuthorization) && waitPrivateReconnect(ctx, err, &reconnect) {
 				continue
 			}
 			return stage, err
@@ -157,7 +157,7 @@ func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string) ([]byte, 
 	client := c.session.client
 	var cache bytes.Buffer
 	hit := false
-	if row.S4SourceRef.valid() {
+	if row.S4SourceRef.isChat() {
 		err := client.GetOfflineCache(ctx, row.Content, token, row.Total, &cache)
 		hit = err == nil
 		var status *HTTPError

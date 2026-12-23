@@ -91,11 +91,14 @@ func TestS4PrivateVerifiedListing(t *testing.T) {
 }
 
 func TestS4PrivateGrantRestartAndRevocation(t *testing.T) {
-	t.Run("pause reconnect and revoke", func(t *testing.T) { privateVisitor(t, false) })
-	t.Run("hard expiry during discovery", func(t *testing.T) { privateVisitor(t, true) })
+	for _, scenario := range []string{"binding reconnect", "binding expiry", "index failure", "lost reply", "restart after lost reply"} {
+		t.Run(scenario, func(t *testing.T) { privateVisitor(t, scenario) })
+	}
+	t.Run("pause reconnect and revoke", func(t *testing.T) { privateVisitor(t, "download") })
+	t.Run("hard expiry during discovery", func(t *testing.T) { privateVisitor(t, "expire") })
 }
 
-func privateVisitor(t *testing.T, expire bool) {
+func privateVisitor(t *testing.T, scenario string) {
 	ctx := t.Context()
 	data, key, obj := encryptedChatObject(t, []byte("hello"))
 	signer := makeTestBusinessRPC("ORIGIN", 7)
@@ -120,19 +123,24 @@ func privateVisitor(t *testing.T, expire bool) {
 		KeyEnvelope: "sealed",
 	}
 	var mu sync.Mutex
-	if expire {
+	if scenario == "expire" || scenario == "binding expiry" {
 		grant.HardExp = time.Now().Unix() + 2
 	}
 	var stored S4FileState
 	revoked := make(chan struct{})
 	var unwraps int
 	gate := startGate(t, mustS4Seed(t, data), obj.ContentID, false, nil)
-	var requests atomic.Int32
+	var requests, bindingFailures atomic.Int32
 	var savedTask any
 	blocked := make(chan struct{})
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/s4/deviceFileEncryptionKeys/s3-device":
+			if requests.Load() > 0 && (scenario == "binding expiry" || scenario == "binding reconnect" && requests.Load() == 1) {
+				bindingFailures.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			testWriteProto(t, w, &v1.GetDeviceFileEncryptionKeyResponse{Binding: &v1.S4FileEncryptionKeyBinding{DeviceRef: "s3-device", BoundAt: 1}})
 		case "/v1/s4/deviceFileEncryptionKeys":
 			testWriteProto(t, w, &v1.BindFileEncryptionKeyResponse{Binding: readFileBinding(t, r)})
@@ -144,18 +152,25 @@ func privateVisitor(t *testing.T, expire bool) {
 			if attempt == 3 {
 				exp = time.Now().Unix() + 1
 			}
-			if attempt == 2 {
+			if attempt == 2 && scenario == "download" {
 				hard++
 			}
-			claims, _ := json.Marshal(v1.S4FilePermitClaims{
+			claims, err := json.Marshal(v1.S4FilePermitClaims{
 				PermitID: "p", Issuer: "issuer", Aud: "file:" + m.ResourceRef, StateVersion: "1", SourceID: "src",
 				GrantID: "grant", ContentID: m.ContentId, ResourceRef: m.ResourceRef, VisitorDeviceRef: "s3-device",
 				MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: exp, HardExp: hard,
 			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
 			body := s2Base64([]byte(`{"typ":"evernet-file-permit-v1","alg":"Ed25519"}`)) + "." + s2Base64(claims)
 			testWriteProto(t, w, &v1.IssueFilePermitResponse{FilePermit: body + "." + s2Base64(ed25519.Sign(gate.control, []byte(body)))})
 		case "/v1/s4/seeders:discover":
-			_, _ = io.Copy(io.Discard, r.Body)
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+				return
+			}
 			if requests.Load() == 3 {
 				<-r.Context().Done()
 				return
@@ -216,6 +231,9 @@ func privateVisitor(t *testing.T, expire bool) {
 			return s3TestReply(out, stored)
 		case "file.put_key":
 			stored = input.(S4FileState)
+			if strings.HasSuffix(scenario, "lost reply") {
+				return io.ErrUnexpectedEOF
+			}
 		case "file.revoke_key":
 			stored = S4FileState{"revoked": true, "content_id": m.ContentId}
 			select {
@@ -232,7 +250,10 @@ func privateVisitor(t *testing.T, expire bool) {
 	baseRPC := client.rpc
 	client.rpc = s3TestRPC(func(ctx context.Context, method string, input, out any) error {
 		if proof, ok := input.(map[string]string); ok && proof["purpose"] == "file_pop" {
-			nonce, _ := decodeS2Bytes(proof["challenge_nonce"], 32)
+			nonce, ok := decodeS2Bytes(proof["challenge_nonce"], 32)
+			if !ok {
+				return ErrHelperProtocol
+			}
 			message := "evernet.s4.file-pop.v1\n" + s2Base64([]byte("seed")) + "\n" + s2Base64([]byte(m.ContentId)) + "\n" + s2Base64([]byte(m.ResourceRef)) + "\n" + s2Base64(nonce) + "\n" + proof["permit_sha256"] + "\n"
 			return s3TestReply(out, S4FileState{"business_signature": s2Base64(ed25519.Sign(makeTestBusinessRPC("DEV-S3", 3).key, []byte(message)))})
 		}
@@ -255,21 +276,72 @@ func privateVisitor(t *testing.T, expire bool) {
 	}
 	c := open()
 	ref := S4SourceRef{privateTestResource, "src"}
+	revoke := func() {
+		t.Helper()
+		if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, ContentID: m.ContentId, GrantID: "grant"}}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-revoked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing persistent tombstone")
+		}
+
+	}
+	if scenario == "index failure" {
+		if err := os.Mkdir(filepath.Join(cfg.CacheDir, ref.metadataName()), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.RequestFileGrant(ctx, ref); err == nil {
+			t.Fatal("expected index failure")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if stored != nil {
+			t.Fatal("key stored without recoverable index")
+		}
+		return
+	}
+	if strings.HasSuffix(scenario, "lost reply") {
+		if _, err := c.RequestFileGrant(ctx, ref); err == nil {
+			t.Fatal("expected lost reply")
+		}
+		if scenario == "restart after lost reply" {
+			c.Close()
+			c = open()
+		}
+		revoke()
+		return
+	}
 	if g, err := c.RequestFileGrant(ctx, ref); err != nil || g.Status != "approved" {
 		t.Fatal(g, err)
 	}
 	c.Close()
 	c = open()
+	client.resetFileBindingForLogin()
 	id, err := c.StartFileDownload(ctx, ref)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.HasPrefix(scenario, "binding ") {
+		until, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		err := c.DownloadForRead(until, ref)
+		if scenario == "binding reconnect" {
+			if err != nil || bindingFailures.Load() != 1 || requests.Load() != 2 {
+				t.Fatal("binding reconnect", err, requests.Load())
+			}
+		} else if err == nil || bindingFailures.Load() == 0 || until.Err() != nil || time.Now().Unix() < grant.HardExp {
+			t.Fatal("binding missed hard expiry", err)
+		}
+		return
 	}
 	select {
 	case <-blocked:
 	case <-time.After(3 * time.Second):
 		t.Fatal("discovery missing", c.GetS4TransferSnapshot())
 	}
-	if expire {
+	if scenario == "expire" {
 		until, cancel := context.WithDeadline(ctx, time.Unix(grant.HardExp, 0).Add(time.Second))
 		defer cancel()
 		if err := c.DownloadForRead(until, ref); err == nil || until.Err() != nil || time.Now().Unix() < grant.HardExp {
@@ -305,14 +377,7 @@ func privateVisitor(t *testing.T, expire bool) {
 	if saved, err := os.ReadFile(dst); err != nil || string(saved) != "hello" {
 		t.Fatal("incorrect saved file", err)
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, ContentID: m.ContentId, GrantID: "grant"}}}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-revoked:
-	case <-time.After(2 * time.Second):
-		t.Fatal("missing persistent tombstone")
-	}
+	revoke()
 	c.Close()
 	cfg.Sync = nil
 	c = open()
@@ -356,7 +421,7 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 	var mu sync.Mutex
 	keys := map[string]S4FileState{}
 	var forged atomic.Bool
-	var approvals atomic.Int32
+	var approvals, sources atomic.Int32
 	var manifest *v1.S4PrivateFileManifest
 	var envelope string
 	deadline := time.Now().Unix() + 3600
@@ -423,7 +488,10 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 			}
 			testWriteProto(t, w, &v1.GetDeviceFileEncryptionKeyResponse{Binding: &v1.S4FileEncryptionKeyBinding{DeviceRef: "visitor", DeviceAgePub: pub, BoundAt: 1}})
 		case s4FileContentsPath:
-			_, _ = io.Copy(w, r.Body)
+			if _, err := io.Copy(w, r.Body); err != nil {
+				t.Error(err)
+				return
+			}
 		case "/v1/s4/privateFiles":
 			var req v1.PublishPrivateFileRequest
 			body, err := io.ReadAll(r.Body)
@@ -441,7 +509,7 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 				return
 			}
 			source := "direct"
-			if req.GetVisitorDeviceRef() == "second" {
+			if sources.Add(1) > 1 {
 				source = "other"
 			}
 			testWriteProto(t, w, &v1.CreateFileSourceResponse{Source: &v1.S4FileSource{SourceId: source, ResourceRef: manifest.ResourceRef, Target: &v1.S4FileSource_VisitorDeviceRef{VisitorDeviceRef: req.GetVisitorDeviceRef()}}})
@@ -449,7 +517,10 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 			if r.Method != "DELETE" {
 				t.Error("expected delete")
 			}
-			_, _ = io.WriteString(w, "{}")
+			if _, err := io.WriteString(w, "{}"); err != nil {
+				t.Error(err)
+				return
+			}
 		default:
 			g := &v1.S4FileGrant{
 				GrantId: "g", VisitorDeviceRef: "visitor", VisitorDeviceAgePub: visitorPub, SourceId: "direct",
@@ -461,7 +532,10 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 				if r.Method != "DELETE" {
 					t.Error("expected close")
 				}
-				_, _ = io.WriteString(w, "{}")
+				if _, err := io.WriteString(w, "{}"); err != nil {
+					t.Error(err)
+					return
+				}
 			case "/v1/s4/privateFiles/" + manifest.ResourceRef + "/grants":
 				other := &v1.S4FileGrant{
 					GrantId: "sibling-grant", VisitorDeviceRef: "sibling", SourceId: g.SourceId,
@@ -524,11 +598,28 @@ func TestS4PrivatePublicationAndApproval(t *testing.T) {
 	if err := c.RevokeFileGrant(ctx, "g"); err != nil {
 		t.Fatal(err)
 	}
-	second, err := c.CreateFileSource(ctx, card.ResourceRef, S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: "second"})
+	rejectRetarget := func() {
+		t.Helper()
+		before := sources.Load()
+		_, err := c.CreateFileSource(ctx, card.ResourceRef, S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: "second"})
+		if err != errInvalidS3Input || sources.Load() != before {
+			t.Error("retargeted direct version", err)
+		}
+	}
+	rejectRetarget()
+	if err := c.RevokeFileSource(ctx, card.S4SourceRef); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	core = new(S3Core)
+	c, err = core.OpenS4Chat(ctx, startS3TestSession(t, core, client, identity), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RevokeFileSource(ctx, card.S4SourceRef); err != nil {
+	defer c.Close()
+	rejectRetarget()
+	second, err := c.CreateFileSource(ctx, card.ResourceRef, S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: "visitor"})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.SaveFileToPath(ctx, card.S4SourceRef, filepath.Join(t.TempDir(), "revoked")); !IsS4PermitRevoked(err) {

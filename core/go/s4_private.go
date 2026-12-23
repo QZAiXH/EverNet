@@ -50,6 +50,10 @@ func (t S4PrivateFileTarget) valid() bool {
 		t.Kind == "direct_file" && validS2Ref(t.VisitorDeviceRef) && t.SpaceID == ""
 }
 
+func (r S4SourceRef) privateSource() bool {
+	return r.private() && r != publisherRef(r.ResourceRef)
+}
+
 func privateCard(m *v1.S4PrivateFileManifest, s *v1.S4FileSource) S4PrivateFileCard {
 	target := S4PrivateFileTarget{Kind: "direct_file", VisitorDeviceRef: s.GetVisitorDeviceRef()}
 	if s.GetSpaceId() != "" {
@@ -179,8 +183,8 @@ func (c *S4Chat) listFiles(ctx context.Context, space string, q S3PageRequest) (
 	}
 	for _, entry := range files {
 		m, s := entry.GetManifest(), entry.GetSource()
-		if m == nil || !validS2Ref(s.GetSourceId()) || len(s.SourceId) > 128 ||
-			s.SourceId == publisherRef(m.ResourceRef).SourceID || s.ResourceRef != m.ResourceRef || s.GetSpaceId() != space ||
+		ref := S4SourceRef{s.GetResourceRef(), s.GetSourceId()}
+		if m == nil || !ref.privateSource() || ref.ResourceRef != m.ResourceRef || s.GetSpaceId() != space ||
 			space == "" && !validS2Ref(s.GetVisitorDeviceRef()) {
 			return empty, fileDenial(v1.Reason_REASON_FILE_MANIFEST_INVALID)
 		}

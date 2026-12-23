@@ -30,7 +30,7 @@ func grantView(g *v1.S4FileGrant) (S4FileGrant, error) {
 		return empty, ErrHelperProtocol
 	}
 	view := S4FileGrant{S4SourceRef: S4SourceRef{g.ResourceRef, g.SourceId}, GrantID: g.GrantId, VisitorDeviceRef: g.VisitorDeviceRef}
-	if !view.S4SourceRef.private() || view.S4SourceRef == publisherRef(g.ResourceRef) {
+	if !view.S4SourceRef.privateSource() {
 		return empty, ErrHelperProtocol
 	}
 	if g.HardExp != 0 {
@@ -63,7 +63,7 @@ func (c *S4Chat) RequestFileGrant(ctx context.Context, ref S4SourceRef) (S4FileG
 	ctx, done := c.request(ctx)
 	defer done()
 	var empty S4FileGrant
-	if !ref.private() || ref == publisherRef(ref.ResourceRef) {
+	if !ref.privateSource() {
 		return empty, errInvalidS3Input
 	}
 	client := c.session.client
@@ -225,12 +225,25 @@ func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []b
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
-	if err := c.file(ctx, "put_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": ref.SourceID, "content_id": index.Attachment.Content, "age_key": s2Base64(key)}, nil); err != nil {
+	var row s4FileKeyRow
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return err
 	}
+	if row.Revoked {
+		return errS4PermitRevoked
+	}
+	encoded := s2Base64(key)
+	if row.Key != "" && (row.Key != encoded || row.Content != index.Attachment.Content) {
+		return ErrHelperProtocol
+	}
+	// The encrypted index must be discoverable before SQLCipher can commit.
+	// Keep watching even on RPC failure: the reply may have been lost.
 	if err := c.storeIndex(index, key); err != nil {
 		return err
 	}
 	c.track(index)
-	return nil
+	return c.file(ctx, "put_key", S4FileState{
+		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
+		"content_id": index.Attachment.Content, "age_key": encoded,
+	}, nil)
 }

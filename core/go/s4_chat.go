@@ -28,6 +28,10 @@ type S4SourceRef struct {
 
 func chatRef(source string) S4SourceRef { return S4SourceRef{"chat:" + source, source} }
 func (r S4SourceRef) valid() bool {
+	return r.isChat() || r.private()
+}
+
+func (r S4SourceRef) isChat() bool {
 	return validS2Ref(r.SourceID) && len(r.SourceID) <= 128 && r == chatRef(r.SourceID)
 }
 func (r S4SourceRef) private() bool {
@@ -243,16 +247,18 @@ func (c *S4Chat) storeIndex(index chatIndex, key []byte) error {
 	return c.write(index.ref().metadataName(), data.Bytes())
 }
 
+type s4FileKeyRow struct {
+	Key     string `json:"age_key"`
+	Content string `json:"content_id"`
+	Revoked bool
+}
+
 func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, error) {
 	var index chatIndex
-	if !ref.valid() && !ref.private() {
+	if !ref.valid() {
 		return index, nil, errInvalidS3Input
 	}
-	var row struct {
-		Key     string `json:"age_key"`
-		Content string `json:"content_id"`
-		Revoked bool
-	}
+	var row s4FileKeyRow
 	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return index, nil, err
 	}
@@ -283,7 +289,7 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	a := index.Attachment
 	ref := chatRef(a.Source)
 	key, ok := decodeS2Bytes(a.Key, 32)
-	if !ok || !ref.valid() || !validContentID(a.Content) {
+	if !ok || !ref.isChat() || !validContentID(a.Content) {
 		return errS4Content
 	}
 	c.mu.Lock()
@@ -378,7 +384,7 @@ func (c *S4Chat) sendAttachment(ctx context.Context, room, op, kind, name string
 		return empty, err
 	}
 	a.Content, a.CipherSize, a.Source, a.Secret, a.Key = content.ContentId, int64(size), source.SourceId, source.SourceSecret, s2Base64(key)
-	if _, ok := decodeS2Bytes(a.Secret, 32); !ok || !chatRef(a.Source).valid() {
+	if _, ok := decodeS2Bytes(a.Secret, 32); !ok || !chatRef(a.Source).isChat() {
 		return empty, ErrHelperProtocol
 	}
 	// Establish a delivery route before tracking a pending Matrix operation.
@@ -476,7 +482,7 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 			id, source, _ := strings.Cut(raw, ".")
 			ref = S4SourceRef{"priv:" + id, source}
 		}
-		if (!ref.valid() && !ref.private()) || ref.metadataName() != name {
+		if !ref.valid() || ref.metadataName() != name {
 			continue
 		}
 		index, _, err := c.load(ctx, ref)
