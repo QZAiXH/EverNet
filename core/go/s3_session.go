@@ -98,6 +98,10 @@ func (core *S3Core) StartSession(ctx context.Context, client *S2Client, identity
 		return current.generation, nil
 	}
 	core.endSessionLocked()
+	client.mu.Lock()
+	client.loginGeneration++
+	client.boundDeviceRef = ""
+	client.mu.Unlock()
 	core.generation = max(core.generation+1, identity.HelperGeneration)
 	sessionCtx, cancel := context.WithCancel(ctx)
 	session := &s3Session{

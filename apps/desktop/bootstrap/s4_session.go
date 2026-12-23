@@ -63,6 +63,9 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if device.GetDeviceRef() == "" || device.GetMxid() != identity.MXID || device.GetDeviceId() != identity.DeviceID {
 		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_INVALID)
 	}
+	if err := session.client.EnsureFileEncryptionKeyBound(ctx); err != nil {
+		return nil, err
+	}
 	session.mu.Lock()
 	config := session.config
 	session.mu.Unlock()
