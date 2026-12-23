@@ -90,15 +90,34 @@ func TestS4PrivateVerifiedListing(t *testing.T) {
 	}
 }
 
-func TestS4PrivateGrantRestartAndRevocation(t *testing.T) {
-	for _, scenario := range []string{"binding reconnect", "binding expiry", "cached expiry", "index failure", "lost reply", "restart after lost reply"} {
-		t.Run(scenario, func(t *testing.T) { privateVisitor(t, scenario) })
-	}
-	t.Run("pause reconnect and revoke", func(t *testing.T) { privateVisitor(t, "download") })
-	t.Run("hard expiry during discovery", func(t *testing.T) { privateVisitor(t, "expire") })
+type privateVisitorCase struct {
+	name                  string
+	failBinding           bool
+	expireDuringBinding   bool
+	expireAfterCache      bool
+	expireDuringDiscovery bool
+	failIndex             bool
+	loseKeyReply          bool
+	restartAfterLoss      bool
+	extendSecondPermit    bool
 }
 
-func privateVisitor(t *testing.T, scenario string) {
+func TestS4PrivateGrantRestartAndRevocation(t *testing.T) {
+	for _, tc := range []privateVisitorCase{
+		{name: "binding reconnect", failBinding: true},
+		{name: "binding expiry", failBinding: true, expireDuringBinding: true},
+		{name: "cached expiry", expireAfterCache: true},
+		{name: "index failure", failIndex: true},
+		{name: "lost reply", loseKeyReply: true},
+		{name: "restart after lost reply", loseKeyReply: true, restartAfterLoss: true},
+		{name: "pause reconnect and revoke", extendSecondPermit: true},
+		{name: "hard expiry during discovery", expireDuringDiscovery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { privateVisitor(t, tc) })
+	}
+}
+
+func privateVisitor(t *testing.T, tc privateVisitorCase) {
 	ctx := t.Context()
 	data, key, obj := encryptedChatObject(t, []byte("hello"))
 	signer := makeTestBusinessRPC("ORIGIN", 7)
@@ -123,7 +142,7 @@ func privateVisitor(t *testing.T, scenario string) {
 		KeyEnvelope: "sealed",
 	}
 	var mu sync.Mutex
-	if scenario == "expire" || strings.HasSuffix(scenario, " expiry") {
+	if tc.expireDuringBinding || tc.expireAfterCache || tc.expireDuringDiscovery {
 		grant.HardExp = time.Now().Unix() + 2
 	}
 	var stored S4FileState
@@ -136,7 +155,7 @@ func privateVisitor(t *testing.T, scenario string) {
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/s4/deviceFileEncryptionKeys/s3-device":
-			if requests.Load() > 0 && (scenario == "binding expiry" || scenario == "binding reconnect" && requests.Load() == 1) {
+			if attempt := requests.Load(); tc.failBinding && attempt > 0 && (tc.expireDuringBinding || attempt == 1) {
 				bindingFailures.Add(1)
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -152,7 +171,7 @@ func privateVisitor(t *testing.T, scenario string) {
 			if attempt == 3 {
 				exp = time.Now().Unix() + 1
 			}
-			if attempt == 2 && scenario == "download" {
+			if attempt == 2 && tc.extendSecondPermit {
 				hard++
 			}
 			claims, err := json.Marshal(v1.S4FilePermitClaims{
@@ -179,7 +198,7 @@ func privateVisitor(t *testing.T, scenario string) {
 				w.WriteHeader(503)
 				return
 			}
-			if requests.Load() == 1 && scenario != "cached expiry" {
+			if requests.Load() == 1 && !tc.expireAfterCache {
 				close(blocked)
 				<-r.Context().Done()
 				return
@@ -233,7 +252,7 @@ func privateVisitor(t *testing.T, scenario string) {
 			return s3TestReply(out, stored)
 		case "file.put_key":
 			stored = input.(S4FileState)
-			if strings.HasSuffix(scenario, "lost reply") {
+			if tc.loseKeyReply {
 				return io.ErrUnexpectedEOF
 			}
 		case "file.revoke_key":
@@ -290,7 +309,7 @@ func privateVisitor(t *testing.T, scenario string) {
 		}
 
 	}
-	if scenario == "index failure" {
+	if tc.failIndex {
 		if err := os.Mkdir(filepath.Join(cfg.CacheDir, ref.metadataName()), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -304,11 +323,11 @@ func privateVisitor(t *testing.T, scenario string) {
 		}
 		return
 	}
-	if strings.HasSuffix(scenario, "lost reply") {
+	if tc.loseKeyReply {
 		if _, err := c.RequestFileGrant(ctx, ref); err == nil {
 			t.Fatal("expected lost reply")
 		}
-		if scenario == "restart after lost reply" {
+		if tc.restartAfterLoss {
 			c.Close()
 			c = open()
 		}
@@ -318,7 +337,7 @@ func privateVisitor(t *testing.T, scenario string) {
 	if g, err := c.RequestFileGrant(ctx, ref); err != nil || g.Status != "approved" {
 		t.Fatal(g, err)
 	}
-	if scenario == "expire" {
+	if tc.expireDuringDiscovery {
 		mu.Lock()
 		grant.GrantId = "premature"
 		mu.Unlock()
@@ -336,11 +355,11 @@ func privateVisitor(t *testing.T, scenario string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.HasPrefix(scenario, "binding ") {
+	if tc.failBinding {
 		until, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		err := c.DownloadForRead(until, ref)
-		if scenario == "binding reconnect" {
+		if !tc.expireDuringBinding {
 			if err != nil || bindingFailures.Load() != 1 || requests.Load() != 2 {
 				t.Fatal("binding reconnect", err, requests.Load())
 			}
@@ -349,7 +368,7 @@ func privateVisitor(t *testing.T, scenario string) {
 		}
 		return
 	}
-	if scenario == "cached expiry" {
+	if tc.expireAfterCache {
 		if err := c.DownloadForRead(ctx, ref); err != nil {
 			t.Fatal(err)
 		}
@@ -374,7 +393,7 @@ func privateVisitor(t *testing.T, scenario string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("discovery missing", c.GetS4TransferSnapshot())
 	}
-	if scenario == "expire" {
+	if tc.expireDuringDiscovery {
 		until, cancel := context.WithDeadline(ctx, time.Unix(grant.HardExp, 0).Add(time.Second))
 		defer cancel()
 		if err := c.DownloadForRead(until, ref); err == nil || until.Err() != nil || time.Now().Unix() < grant.HardExp {
