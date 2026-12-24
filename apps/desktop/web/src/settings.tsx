@@ -6,7 +6,7 @@ import { SecurityCredentialDialog } from './recovery'
 import type { RecoveryKeyMode } from './recovery'
 import { Button, Dialog, Switch, Tabs } from './ui'
 import { TransferSettings } from './s4-transfer-settings'
-import { gameConnectionHint, type Transfers } from './workspace-popovers'
+import { MeshControl, type Transfers } from './workspace-popovers'
 
 const themeOptions: Record<Theme, string> = { system: '跟随系统', dark: '深色', light: '浅色' }
 const deviceRefreshMillis = 5000
@@ -99,9 +99,10 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
   return { ...list, retry: () => loader.current.retry?.(), remove }
 }
 
-export function Settings({ transfers, account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
+export function Settings({ mesh, transfers, account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
   deviceList, signOutStatus, onSignOut, onCancelSignOut }: {
   transfers?: Transfers
+  mesh: import('./s2').S2Workspace['mesh']
   account: Account; clientVersion: string; connection: ConnectionState; preferences: Preferences; onChange(value: Preferences): void
   onClose(): void; tab: SettingsTab; onTabChange(value: SettingsTab): void
   security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void; deviceList: ReturnType<typeof useDeviceList>
@@ -189,8 +190,7 @@ export function Settings({ transfers, account, clientVersion, connection, prefer
       </Tabs.Content>
       <Tabs.Content className="settings-panel" value="network">
         <h3>联机与传输</h3>
-        <Switch label="允许游戏客户端联机" description={gameConnectionHint} checked={preferences.allowGameConnections}
-          aria-disabled={connection !== 'online'} onChange={(allowGameConnections) => onChange({ ...preferences, allowGameConnections })} />
+        <MeshControl mesh={mesh} />
         {transfers ? <TransferSettings key={transfers.session.generation} transfers={transfers} /> : <>
           <div className="settings-row"><span>文件保存位置</span><span>~/Downloads/EverNet</span></div>
           <p className="settings-note">文件传输功能将于后续版本开放</p>

@@ -7758,6 +7758,62 @@ describe('独立登录页', () => {
 })
 
 describe('聊天工作区', () => {
+  it('系统组网取消后显示通俗提示，详情默认折叠，重试恢复开关焦点', async () => {
+    const bridge = mockS2Bridge()
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+    const on = { state: 'on', dns: true, addresses: {} } as const
+    bridge.setSystemMesh.mockResolvedValueOnce(ok({ state: 'failed', detail: 'mesh_cancelled', dns: false, addresses: {} }))
+      .mockImplementationOnce(async () => {
+        bridge.getSystemMesh.mockResolvedValue(ok(on))
+        return ok(on)
+      })
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '联机状态', description: '当前状态：联机运行中' }))
+    const panel = screen.getByRole('dialog', { name: '联机状态' })
+    const toggle = within(panel).getByRole('switch', { name: '系统组网' })
+    fireEvent.click(toggle)
+    await within(panel).findByText('未开启系统组网，聊天和文件仍可正常使用')
+    const details = within(panel).getByText('查看详情').closest('details')!
+    expect(details.open).toBe(false)
+    expect(details.textContent).toContain('mesh_cancelled')
+    const main = panel.cloneNode(true) as HTMLElement
+    main.querySelector('details')!.remove()
+    expect(main.textContent).not.toMatch(/TUN|no-TUN|fail-closed|Permit|PoP|systemd-resolved|REASON_|mesh_|stale_session/i)
+    fireEvent.click(within(panel).getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
+    expect(document.activeElement).toBe(toggle)
+    expect(bridge.setSystemMesh).toHaveBeenCalledWith({ session_generation: 42, enabled: true })
+  })
+
+  it('系统组网仅显示当前设备有效地址，域名不可用时保留虚拟 IP 和本地连接', async () => {
+    const bridge = mockS2Bridge()
+    bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
+    const source = { kind: 'direct_share', visitorDeviceRef: 'this-device', sourceId: 'game', resourceRef: 'service' } as const
+    const access = { protocol: 'TCP+UDP' as const, ports: [25565, 25566] }
+    const grant = { state: 'approved', visitorDeviceRef: 'this-device', grantId: 'grant', sourceId: 'game',
+      resourceRef: 'service', hardExp: '2099-01-01T00:00:00Z', access } as const
+    bridge.listGrants.mockResolvedValue(ok([grant]))
+    bridge.listServices.mockResolvedValue(ok([{ name: '游戏', providerDeviceRef: 'other', resourceRef: 'service', sources: [source], access }]))
+    const address = { sourceId: 'game', ip: '100.118.2.8', hostname: 'svc-game.evernet.internal', hardExp: grant.hardExp, access }
+    const on = { state: 'on', dns: true, addresses: { grant: address } } as const
+    bridge.getSystemMesh.mockResolvedValue(ok(on))
+    render(<App bridge={bridge} />)
+    fireEvent.click(await screen.findByRole('button', { name: '空间信息' }))
+    fireEvent.click(await screen.findByRole('button', { name: '复制域名' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(address.hostname))
+    expect(screen.getByRole('button', { name: '连接服务' })).toBeTruthy()
+    bridge.getSystemMesh.mockResolvedValue(ok({ ...on, dns: false }))
+    click('刷新')
+    await within(screen.getByRole('region', { name: '联机服务操作' })).findByText('本地域名暂不可用，可直接复制虚拟 IP 访问')
+    expect(screen.queryByRole('button', { name: '复制域名' })).toBeNull()
+    click('复制虚拟 IP')
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(address.ip))
+    bridge.listGrants.mockResolvedValue(ok([{ ...grant, state: 'revoked' }]))
+    click('刷新')
+    await screen.findByText('访问权限已失效，如需继续请重新申请')
+    expect(screen.queryByText(address.ip)).toBeNull()
+  })
+
   it('原生联机浮层的打开事件晚到时保留开关焦点', async () => {
     // jsdom lacks native popovers. Deliver the opening toggle after focus moves inside.
     Object.defineProperty(HTMLElement.prototype, 'showPopover', { configurable: true, value: vi.fn() })
@@ -7765,7 +7821,7 @@ describe('聊天工作区', () => {
     const trigger = await screen.findByRole('button', { name: '联机状态' })
     const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
     panel.style.display = 'block'
-    const toggle = within(panel).getByRole('switch', { name: '允许游戏客户端联机' })
+    const toggle = within(panel).getByRole('switch', { name: '系统组网' })
     const matches = panel.matches.bind(panel)
     vi.spyOn(panel, 'matches').mockImplementation((selector) => selector === ':popover-open' || matches(selector))
     toggle.focus()
@@ -7788,7 +7844,7 @@ describe('聊天工作区', () => {
     const trigger = await screen.findByRole('button', { name: '联机状态', description: `当前状态：${label}` })
     fireEvent.click(trigger)
     const panel = within(screen.getByRole('dialog', { name: '联机状态' }))
-    expect(panel.getByText('no-TUN')).toBeTruthy()
+    expect(panel.getByText('本地连接')).toBeTruthy()
     fireEvent.change(panel.getByLabelText('自建中继地址'), { target: { value: 'bad-relay-value' } })
     fireEvent.click(panel.getByRole('button', { name: '切换中继' }))
     expect(panel.getByText('请输入含协议和主机、且不含账号密码的中继地址。')).toBeTruthy()
@@ -8006,9 +8062,11 @@ describe('聊天工作区', () => {
     expect(await screen.findByText('暂无联机服务')).toBeTruthy()
     fireEvent.change(screen.getByLabelText('服务名称'), { target: { value: service.name } })
     fireEvent.change(screen.getByLabelText('本地目标'), { target: { value: '127.0.0.1:25565' } })
+    fireEvent.change(screen.getByLabelText('协议'), { target: { value: 'TCP+UDP' } })
+    fireEvent.change(screen.getByLabelText('端口列表'), { target: { value: '25565,25566' } })
     click('开放服务')
     fireEvent.click(await screen.findByRole('button', { name: '共享到当前空间' }))
-    expect(bridge.publishService).toHaveBeenCalledExactlyOnceWith({ name: service.name, localTarget: '127.0.0.1:25565' })
+    expect(bridge.publishService).toHaveBeenCalledExactlyOnceWith({ name: service.name, localTarget: '127.0.0.1:25565', access: { protocol: 'TCP+UDP', ports: [25565, 25566] } })
     expect(bridge.createSource).toHaveBeenCalledExactlyOnceWith(service.resourceRef, { kind: 'space_service', spaceId: space.spaceId })
     const deadline = await screen.findByLabelText('固定截止时间')
     fireEvent.change(deadline, { target: { value: '2000-01-01T00:00' } })
@@ -8560,9 +8618,10 @@ describe('聊天工作区', () => {
     fireEvent.click(statusTrigger)
     const status = screen.getByRole('dialog', { name: '联机状态' })
     expect(within(status).getByText('14 ms')).toBeTruthy()
-    const toggle = within(status).getByRole('switch', { name: '允许游戏客户端联机' })
+    const toggle = within(status).getByRole('switch', { name: '系统组网' })
     fireEvent.click(toggle)
-    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(toggle.getAttribute('aria-disabled')).toBe('true')
     expect(screen.queryByRole('tab', { name: '联机服务' })).toBeNull()
     fireEvent.keyDown(toggle, { key: 'Escape' })
     expect(screen.queryByRole('dialog', { name: '联机状态' })).toBeNull()
@@ -8729,9 +8788,10 @@ describe('聊天工作区', () => {
     expect(within(dialog).getByText('备份未启用')).toBeTruthy()
     expect(await within(dialog).findByText('暂无设备。')).toBeTruthy()
     fireEvent.mouseDown(within(tabs).getByRole('tab', { name: '联机与传输' }), { button: 0 })
-    const toggle = within(dialog).getByRole('switch', { name: '允许游戏客户端联机' })
+    const toggle = within(dialog).getByRole('switch', { name: '系统组网' })
     fireEvent.click(toggle)
-    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(toggle.getAttribute('aria-disabled')).toBe('true')
     expect(within(dialog).getByText('~/Downloads/EverNet')).toBeTruthy()
     expect(within(dialog).getByText('文件传输功能将于后续版本开放')).toBeTruthy()
     expect(within(dialog).queryByText(/诊断|服务器地址|127\.0\.0\.1/)).toBeNull()

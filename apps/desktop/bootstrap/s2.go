@@ -11,6 +11,7 @@ import (
 )
 
 type S2Config struct {
+	meshAdapter    core.MeshSystemAdapter
 	CorePath       string
 	NetworkName    string
 	NetworkSecret  string
@@ -34,6 +35,9 @@ type S2Registration struct {
 }
 
 type s2Session struct {
+	meshAdapter  core.MeshSystemAdapter
+	mesh         *desktopMesh
+	meshPaused   bool
 	mu           sync.Mutex
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -92,7 +96,7 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
 	session := &s2Session{
-		ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
+		meshAdapter: b.s2Config.meshAdapter, ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
 		fileCacheDir: fileCacheDir(b.s2Config.origin, b.account.MXID, b.account.DeviceID),
 		registration: S2Registration{State: "unregistered"},
 		gates:        make(map[string]*publishedGate), closing: make(map[string]struct{}), visitors: make(map[string]*core.VisitorProxy),

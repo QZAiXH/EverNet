@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,9 @@ import (
 )
 
 type S2PublishInput struct {
-	Name        string `json:"name"`
-	LocalTarget string `json:"localTarget"`
+	Access      *v1.ServiceAccess `json:"access,omitempty"`
+	Name        string            `json:"name"`
+	LocalTarget string            `json:"localTarget"`
 }
 
 type S2NetworkStatus struct {
@@ -92,6 +94,7 @@ func (gate *publishedGate) closeOverlay() {
 }
 
 func (session *s2Session) stopNetworking() {
+	session.stopMesh()
 	session.stopRelay()
 	for resource, gate := range session.gates {
 		gate.close()
@@ -178,6 +181,9 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	if err := session.approved(grant, time.Now()); err != nil {
 		return S2ServiceConnection{}, err
 	}
+	if grant.GetAccess().GetProtocol() == "UDP" {
+		return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
+	}
 	if err := session.ensureRelay(); err != nil {
 		return S2ServiceConnection{}, err
 	}
@@ -229,6 +235,13 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		name == "" || len(name) > 200 || strings.ContainsFunc(name, unicode.IsControl) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 	}
+	access := input.Access
+	if access == nil {
+		access = &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(target.Port())}}
+	}
+	if access.Validate() != nil || !slices.Contains(access.Ports, uint32(target.Port())) || target.Addr().Unmap() == netip.MustParseAddr("127.255.255.255") {
+		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
+	}
 	overlay := session.config.NetworkName != "" && session.config.NetworkSecret != ""
 	if session.config.DirectListenIP == "" && (!overlay || session.config.Relay == "") {
 		return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
@@ -264,7 +277,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	endpoints := &v1.ServiceEndpoints{}
 	var certificate tls.Certificate
 	if session.config.DirectListenIP != "" {
-		listener, certificate, endpoints.Direct, err = listenDirectGate(gateCtx, session.config.DirectListenIP, target)
+		listener, certificate, endpoints.Direct, err = listenDirectGate(gateCtx, session.config.DirectListenIP, target, access.Ports...)
 		if err != nil {
 			return S2Service{}, err
 		}
@@ -274,7 +287,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		if err != nil {
 			return S2Service{}, err
 		}
-		if target.Addr().Unmap() == netip.MustParseAddr("127.0.0.1") && target.Port() == gate.overlay.Port() {
+		if target.Addr().Unmap() == netip.MustParseAddr("127.0.0.1") && slices.Contains(access.Ports, uint32(gate.overlay.Port())) {
 			return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 		}
 		gate.virtualIP = overlayIP()
@@ -287,7 +300,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 			}
 		}
 	}
-	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints, Access: &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(target.Port())}}})
+	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints, Access: access})
 	if err != nil {
 		return S2Service{}, err
 	}
@@ -296,7 +309,10 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 	}
 	resource = service.GetResourceRef()
-	gate.runtime, err = core.NewTCPGate(session.revocations, keys, resource, input.LocalTarget)
+	if !service.Access.Includes(access) || !access.Includes(service.Access) {
+		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
+	}
+	gate.runtime, err = core.NewServiceGate(session.revocations, keys, resource, input.LocalTarget, access)
 	if err != nil {
 		return S2Service{}, err
 	}
@@ -314,7 +330,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	return serviceView(service, nil), nil
 }
 
-func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort) (net.Listener, tls.Certificate, *v1.DirectServiceEndpoint, error) {
+func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort, ports ...uint32) (net.Listener, tls.Certificate, *v1.DirectServiceEndpoint, error) {
 	ip, err := netip.ParseAddr(bindIP)
 	if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, tls.Certificate{}, nil, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
@@ -332,7 +348,7 @@ func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort)
 		return nil, tls.Certificate{}, nil, err
 	}
 	bound := listener.Addr().(*net.TCPAddr).AddrPort()
-	if bound.Addr().Unmap() == target.Addr().Unmap() && bound.Port() == target.Port() {
+	if bound.Addr().Unmap() == target.Addr().Unmap() && (bound.Port() == target.Port() || slices.Contains(ports, uint32(bound.Port()))) {
 		_ = listener.Close()
 		return nil, tls.Certificate{}, nil, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 	}
@@ -409,6 +425,7 @@ func (gate *publishedGate) serveOverlay() {
 
 func (session *s2Session) stopRelay() {
 	if session.tier != nil {
+		session.stopMesh()
 		_ = session.tier.Close()
 		session.tier = nil
 	}

@@ -173,6 +173,8 @@ export function mockS2Bridge() {
     ...mockBridge({ account }),
     getS2Registration: vi.fn<S2Bridge['getS2Registration']>().mockResolvedValue(ok({ state: 'registered', deviceRef: 'this-device' })),
     registerS2Device: vi.fn<S2Bridge['registerS2Device']>(unimplemented),
+    getSystemMesh: vi.fn<S2Bridge['getSystemMesh']>().mockResolvedValue(ok({ state: 'off', dns: false, addresses: {} })),
+    setSystemMesh: vi.fn<S2Bridge['setSystemMesh']>(unimplemented),
     getNetworkStatus: vi.fn<S2Bridge['getNetworkStatus']>().mockResolvedValue(ok({ state: 'online', relayUrl: null })),
     listSpaces: vi.fn<S2Bridge['listSpaces']>().mockResolvedValue(ok([])),
     listServices: vi.fn<S2Bridge['listServices']>().mockResolvedValue(ok([])),

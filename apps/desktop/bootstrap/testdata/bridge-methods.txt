@@ -36,6 +36,7 @@ GetS2Registration
 GetS4TransferSnapshot
 GetSanitizedDiagnostics
 GetSnapshot
+GetSystemMesh
 InspectContactCard
 InviteToRoom
 JoinSpace
@@ -92,6 +93,7 @@ SetCustomHomeserver
 SetFileTaskAction
 SetRelay
 SetS4TransferPolicy
+SetSystemMesh
 SetupRecoveryKey
 SignIn
 SignInForHomeserver

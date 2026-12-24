@@ -29,7 +29,7 @@ type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDi
   'ListSpaces' | 'CreateSpace' | 'CreateSpaceInvite' | 'JoinSpace' |
   'ListServices' | 'PublishService' | 'CloseService' | 'CreateSource' | 'RevokeSource' |
   'ListGrants' | 'RequestGrant' | 'ApproveGrant' | 'RevokeGrant' | 'ConnectService' | 'DisconnectService' |
-  'GetNetworkStatus' | 'SetRelay'
+  'GetNetworkStatus' | 'SetRelay' | 'GetSystemMesh' | 'SetSystemMesh'
 
 const messagingMethods = [
   'listRooms', 'listRoomMembers', 'listTimeline', 'markReadPrivately',
@@ -106,6 +106,8 @@ export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   revokeGrant: (grantId) => call('RevokeGrant', grantId),
   connectService: (grantId) => call('ConnectService', grantId),
   disconnectService: (grantId) => call('DisconnectService', grantId),
+  getSystemMesh: (input) => call('GetSystemMesh', input),
+  setSystemMesh: (input) => call('SetSystemMesh', input),
   getNetworkStatus: () => call('GetNetworkStatus'),
   setRelay: (relayUrl) => call('SetRelay', relayUrl),
 }

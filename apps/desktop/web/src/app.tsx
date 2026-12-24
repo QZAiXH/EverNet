@@ -7,7 +7,7 @@ import type { SecurityActions } from './device-verification'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
 import { Workspace } from './workspace'
 
-const defaults: Preferences = { theme: 'system', allowGameConnections: false, downloadNotifications: true }
+const defaults: Preferences = { theme: 'system', downloadNotifications: true }
 const unavailable: Diagnostics = { checking: false, configuration: 'valid', localCore: 'error', service: 'unconfigured' }
 
 function readPreferences(): Preferences {
@@ -15,7 +15,6 @@ function readPreferences(): Preferences {
     const saved = JSON.parse(localStorage.getItem(preferenceKey) ?? '{}') as Partial<Preferences>
     return {
       theme: readTheme(),
-      allowGameConnections: saved.allowGameConnections === true,
       downloadNotifications: saved.downloadNotifications !== false,
     }
   } catch { return { ...defaults, theme: readTheme() } }

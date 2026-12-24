@@ -14,7 +14,28 @@ import type { S2Workspace } from './s2'
 import { Button, Field, Status, Switch, submitOnEnter } from './ui'
 import { S2Feedback } from './workspace-dialogs'
 
-export const gameConnectionHint = '仅在局域网游戏内搜不到房间时开启。'
+export function MeshControl({ mesh }: { mesh: S2Workspace['mesh'] }) {
+  const { status, disabled, toggle } = mesh
+  const checked = status.state === 'on' || status.state === 'paused'
+  const failed = status.state === 'failed'
+  const labels = { off: '已关闭', starting: '开启中…', on: '已开启', paused: '等待解锁', failed: '已关闭' }
+  const region = useRef<HTMLDivElement>(null)
+  return <div ref={region}>
+    <Switch label="系统组网" description="用原端口连接已获准的服务。" checked={checked}
+      aria-disabled={disabled} onChange={toggle} />
+    <p role="status">{failed ? '未开启系统组网，聊天和文件仍可正常使用'
+      : checked && status.state === 'on' && !status.dns ? '本地域名暂不可用，可直接复制虚拟 IP 访问'
+        : labels[status.state]}</p>
+    {failed && <>
+      <Button aria-disabled={disabled} onClick={() => {
+        if (disabled) return
+        region.current?.querySelector<HTMLElement>('[role="switch"]')?.focus()
+        toggle(true)
+      }}>重试</Button>
+      <details><summary>查看详情</summary>{status.detail}</details>
+    </>}
+  </div>
+}
 
 function CapsulePopover({ kind, title, description, icon, children, blocked, dismissRef }: {
   dismissRef?: RefObject<HTMLButtonElement | null>
@@ -96,8 +117,8 @@ const networkLabels: Record<S2NetworkStatus['state'], { state: ConnectionState; 
   error: { state: 'core-error', label: '联机运行异常' },
 }
 
-export function ConnectionPopover({ connection, statusLabel = connectionCopy[connection].label, latencyMillis, checked, setChecked, blocked, s2 }: {
-  connection: ConnectionState; statusLabel?: string; latencyMillis?: number; checked: boolean; setChecked(value: boolean): void
+export function ConnectionPopover({ connection, statusLabel = connectionCopy[connection].label, latencyMillis, blocked, s2 }: {
+  connection: ConnectionState; statusLabel?: string; latencyMillis?: number
   blocked: boolean; s2: S2Workspace
 }) {
   const display = s2.networkError ? { state: 'core-error' as const, label: '无法读取联机状态' }
@@ -105,13 +126,12 @@ export function ConnectionPopover({ connection, statusLabel = connectionCopy[con
   const paths = [...new Set(s2.usableConnections.map(({ path }) => path === 'direct' ? '直连' : '中继'))]
   return <CapsulePopover kind="status" title="联机状态" description={`当前状态：${display.label}${paths.length ? ` · ${paths.join('、')}` : ''}`} blocked={blocked}
     icon={<><Activity aria-hidden /><span className="capsule-mark" data-state={display.state} aria-hidden /></>}>
-    <div className="popover-row"><span>{s2.network || s2.networkError ? 'no-TUN' : '当前连接'}</span><Status {...display} /></div>
+    <div className="popover-row"><span>{s2.network || s2.networkError ? '本地连接' : '当前连接'}</span><Status {...display} /></div>
     {(s2.network || s2.networkError) && <RelayControls s2={s2} paths={paths} />}
     {connection === 'online' && latencyMillis !== undefined && <div className="popover-row">
       <span>服务响应耗时</span><strong>{latencyMillis < 1 ? '< 1' : Math.round(latencyMillis)} ms</strong>
     </div>}
-    <Switch label="允许游戏客户端联机" description={gameConnectionHint} checked={checked} onChange={setChecked}
-      aria-disabled={connection !== 'online'} />
+    <MeshControl mesh={s2.mesh} />
   </CapsulePopover>
 }
 

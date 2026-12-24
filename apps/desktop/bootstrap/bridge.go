@@ -127,6 +127,8 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 		bridge.matrixHealth = newMatrixHealthClient()
 	}
 	config.origin = endpoint
+	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
+	config.meshAdapter, _ = core.NewPlatformMeshAdapter()
 	bridge.s2Config = config
 	done := make(chan struct{})
 	go func() {

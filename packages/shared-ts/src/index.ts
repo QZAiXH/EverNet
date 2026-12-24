@@ -1,5 +1,6 @@
 import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
 
+import type { ServiceAccess } from './s5-contract'
 export * from './s5-contract'
 
 export type ConnectionState = 'online' | 'connecting' | 'offline' | 'core-error'
@@ -146,7 +147,25 @@ export type S2SourceScope =
 
 export type S2Source = S2SourceScope & { sourceId: string; resourceRef: string }
 
+export interface MeshAddress {
+  sourceId: string
+  ip: string
+  hostname?: string
+  access: ServiceAccess
+  hardExp: string
+}
+
+export interface MeshStatus {
+  state: 'off' | 'starting' | 'on' | 'paused' | 'failed'
+  dns: boolean
+  detail?: string
+  addresses: Record<string, MeshAddress>
+}
+
+export type MeshResult = S2Result<MeshStatus> | { ok: false; reason: 'stale_session' }
+
 export interface S2Service {
+  access?: ServiceAccess
   resourceRef: string
   name: string
   providerDeviceRef: string
@@ -154,6 +173,7 @@ export interface S2Service {
 }
 
 interface S2GrantIdentity {
+  access?: ServiceAccess
   grantId: string
   sourceId: string
   resourceRef: string
@@ -183,6 +203,8 @@ export interface S2ServiceConnection {
 }
 
 export interface S2Bridge extends BootstrapBridge {
+  getSystemMesh(input: S3SessionInput): Promise<MeshResult>
+  setSystemMesh(input: S3SessionInput<{ enabled: boolean }>): Promise<MeshResult>
   getS2Registration(): Promise<S2Result<S2Registration>>
   registerS2Device(): Promise<S2Result<S2Registration>>
   revokeS2Device(deviceId: DeviceInfo['deviceId']): Promise<S2Result<null>>
@@ -191,7 +213,7 @@ export interface S2Bridge extends BootstrapBridge {
   createSpaceInvite(spaceId: string, options?: { maxUses?: number; ttlSeconds?: number }): Promise<S2Result<S2SpaceInvite>>
   joinSpace(code: string): Promise<S2Result<S2Space>>
   listServices(spaceId?: string): Promise<S2Result<S2Service[]>>
-  publishService(input: { name: string; localTarget: string }): Promise<S2Result<S2Service>>
+  publishService(input: { name: string; localTarget: string; access?: ServiceAccess }): Promise<S2Result<S2Service>>
   closeService(resourceRef: string): Promise<S2Result<null>>
   createSource(resourceRef: string, scope: S2SourceScope): Promise<S2Result<S2Source>>
   revokeSource(sourceId: string): Promise<S2Result<null>>
@@ -609,7 +631,6 @@ export interface WorkspaceData {
 
 export interface Preferences {
   theme: Theme
-  allowGameConnections: boolean
   downloadNotifications: boolean
 }
 

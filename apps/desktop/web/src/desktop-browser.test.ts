@@ -597,9 +597,15 @@ it('用加入码建立空间、按来源审批服务，并从胶囊切换中继'
     await drawer.getByLabel('本地目标').fill('invalid')
     await drawer.getByRole('button', { name: '开放服务' }).click()
     await drawer.getByText('请检查输入后重试。').waitFor()
+    await expectFocus(drawer.getByLabel('本地目标'))
     await drawer.getByLabel('本地目标').fill('127.0.0.1:25565')
+    const protocol = drawer.getByRole('combobox', { name: '协议' })
+    await protocol.press('End')
+    await drawer.getByLabel('端口列表').fill('25565,25566')
     await drawer.getByRole('button', { name: '开放服务' }).click()
     await drawer.getByRole('button', { name: '共享到当前空间' }).click()
+    expect(await page.evaluate(() => window.browserFixture.s2Calls.find(({ method }) => method === 'PublishService')?.args))
+      .toEqual([{ name: '本地服务', localTarget: '127.0.0.1:25565', access: { protocol: 'TCP+UDP', ports: [25565, 25566] } }])
     const deadline = drawer.getByLabel('固定截止时间')
     await deadline.fill('2000-01-01T12:00')
     await drawer.getByRole('button', { name: '批准申请' }).click()
@@ -1525,6 +1531,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       if (s2 === 'unregistered') registration = { state: 'unregistered' }
       if (s2 === 'frozen') registration = { state: 'frozen', reason: 'REASON_ACCOUNT_KEY_FROZEN',
         previousFingerprint: 'old-fingerprint', currentFingerprint: 'new-fingerprint' }
+      let meshState = 'off'
       let network: S2NetworkStatus = { state: 'online', relayUrl: null }
       const spaces: S2Space[] = []
       const services: S2Service[] = []
@@ -1597,6 +1604,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       let privateGrant = { ...source, grant_id: 'pass-a', visitor_device_ref: 'device-a',
         status: 'pending', hard_exp: null as number | null }
       function s3Call(method: string, input: Record<string, unknown>) {
+        if (method === 'GetSystemMesh' || method === 'SetSystemMesh') {
+          if (method === 'SetSystemMesh') meshState = input.enabled ? 'on' : 'off'
+          return { ok: true, value: { state: meshState, dns: true, addresses: {} } }
+        }
         if (typeof input.max_bytes === 'number' && input.max_bytes > 96 * 1024) throw new Error('RPC page byte limit exceeded')
         const roomId = String(input.room_id)
         const response = (value: unknown) => ({ ok: true, value: structuredClone(value), session_generation: 41, revision: ++s3Revision })
@@ -3270,6 +3281,34 @@ it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无�
   }, { offline: true })
 })
 
+it('系统组网开关支持键盘，在胶囊和设置间共享会话状态，重启关闭', async () => {
+  await withDesktop({ width: 1100, height: 780 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '联机状态' })
+    await trigger.press('Enter')
+    const panel = page.getByRole('dialog', { name: '联机状态' })
+    const toggle = panel.getByRole('switch', { name: '系统组网' })
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    await holdS2(page, 'SetSystemMesh')
+    await toggle.press('Space')
+    await expectHeldS2(page, 'SetSystemMesh')
+    await panel.getByText('开启中…').waitFor()
+    await expectFocus(toggle)
+    await page.evaluate(() => window.browserFixture.finishS2.SetSystemMesh())
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+    expect(await panel.innerText()).not.toMatch(/TUN|fail-closed|Permit|PoP|systemd-resolved|REASON_|mesh_/i)
+    await page.keyboard.press('Escape')
+    await expectFocus(trigger)
+    await page.getByRole('button', { name: '设置', exact: true }).press('Enter')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    expect(await settings.getByRole('switch', { name: '系统组网' }).getAttribute('aria-checked')).toBe('true')
+    await page.reload()
+    await trigger.press('Enter')
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+  }, s3Browser)
+})
+
 it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
     const trigger = page.getByRole('button', { name: '联机状态' })
@@ -3277,8 +3316,9 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     const panel = page.getByRole('dialog', { name: '联机状态' })
     expect(await panel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
     await expectFocus(panel.getByRole('button', { name: '关闭联机状态' }))
-    const toggle = panel.getByRole('switch', { name: '允许游戏客户端联机' })
-    await page.keyboard.press('Tab')
+    const toggle = panel.getByRole('switch', { name: '系统组网' })
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    await toggle.focus()
     await expectFocus(toggle)
     await watchFocusLoss(panel)
     expect(await toggle.isEnabled()).toBe(true)
@@ -3309,27 +3349,26 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     await expectFocus(toggle)
     await page.keyboard.press('Enter')
     expect(await toggle.getAttribute('aria-checked')).toBe(checked)
-  })
+  }, s3Browser)
 })
 
 it.each([
   { label: '正在检查服务', readiness: { checking: true } },
   { label: '连接已断开', readiness: { service: 'degraded' } },
   { label: '本地组件异常', readiness: { localCore: 'error' } },
-] satisfies { label: string; readiness: Partial<Readiness> }[])('$label 时设置和联机浮层均阻止改写联机偏好', async ({ label, readiness }) => {
+] satisfies { label: string; readiness: Partial<Readiness> }[])('$label 时设置和联机浮层均阻止改写联机偏好', async ({ readiness }) => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
     const capsule = page.getByRole('button', { name: '联机状态' })
     const popover = page.getByRole('dialog', { name: '联机状态' })
-    const switchName = '允许游戏客户端联机'
+    const switchName = '系统组网'
     const capsuleSwitch = popover.getByRole('switch', { name: switchName })
     await capsule.click()
-    await capsuleSwitch.click()
-    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('false')
     await page.keyboard.press('Escape')
     await popover.waitFor({ state: 'hidden' })
     const savedPreferences = () => page.evaluate((key) => localStorage.getItem(key), preferenceKey)
     const saved = await savedPreferences()
-    expect(JSON.parse(saved!).allowGameConnections).toBe(true)
+    expect(saved ?? '').not.toContain('allowGameConnections')
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const settings = page.getByRole('dialog', { name: '设置' })
@@ -3342,19 +3381,19 @@ it.each([
     await expectFocus(settingsSwitch)
     await page.keyboard.press('Space')
     await settingsSwitch.click({ force: true })
-    expect(await settingsSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await settingsSwitch.getAttribute('aria-checked')).toBe('false')
     expect(await settings.getByRole('switch', { name: '下载完成提醒' }).isEnabled()).toBe(true)
 
     await page.keyboard.press('Escape')
     await settings.waitFor({ state: 'detached' })
     await capsule.click()
-    expect(await popover.getByText(label, { exact: true }).isVisible()).toBe(true)
+    expect(await popover.getByText('联机运行中', { exact: true }).isVisible()).toBe(true)
     expect(await capsuleSwitch.getAttribute('aria-disabled')).toBe('true')
     await capsuleSwitch.click({ force: true })
     await page.keyboard.press('Enter')
-    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('false')
     expect(await savedPreferences()).toBe(saved)
-  })
+  }, s3Browser)
 })
 
 it('S4 attachment thumbnail, preview and transfer controls support keyboard navigation', async () => {
