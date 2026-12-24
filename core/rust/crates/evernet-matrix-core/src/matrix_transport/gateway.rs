@@ -19,6 +19,7 @@ use crate::network::{NetworkError, authenticated_http_client};
 const HOST: &str = "matrix.invalid";
 const PRIVATE_HEADER: &str = "evernet-local";
 pub(super) const LIST_HEADER: &str = "evernet-local-room-list";
+pub(super) const ATTACHMENT_HEADER: &str = "evernet-attachment-source-id";
 const HEADER_LIMIT: usize = 32 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
@@ -317,6 +318,17 @@ impl Upstream {
             generation,
             account.as_ref(),
         )?;
+        validate_attachment_source(
+            &self.base,
+            &method,
+            &url,
+            generation,
+            fields
+                .get(ATTACHMENT_HEADER)
+                .map(HeaderValue::to_str)
+                .transpose()
+                .map_err(|_| ())?,
+        )?;
         if let Some(kind) = url
             .path()
             .strip_prefix(self.base.path().trim_end_matches('/'))
@@ -353,6 +365,7 @@ impl Upstream {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::HeaderName::from_static("evernet-room-generation"),
+            header::HeaderName::from_static(ATTACHMENT_HEADER),
         ] {
             if let Some(value) = fields.remove(&name) {
                 request = request.header(name, value);
@@ -365,6 +378,45 @@ impl Upstream {
             request,
             fields.get(LIST_HEADER).is_some_and(|value| value == "1"),
         ))
+    }
+}
+
+pub(super) fn validate_attachment_source(
+    base: &Url,
+    method: &Method,
+    url: &Url,
+    generation: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), ()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let route = url
+        .path()
+        .strip_prefix(base.path().trim_end_matches('/'))
+        .ok_or(())?;
+    let parts = route.split('/').collect::<Vec<_>>();
+    if *method == Method::PUT
+        && generation.is_some()
+        && crate::identity::files::token(source)
+        && matches!(
+            parts.as_slice(),
+            [
+                "",
+                "_matrix",
+                "client",
+                "v3",
+                "rooms",
+                _,
+                "send",
+                "m.room.encrypted",
+                _
+            ]
+        )
+    {
+        Ok(())
+    } else {
+        Err(())
     }
 }
 
@@ -788,5 +840,24 @@ mod tests {
                 .await
                 .is_ok()
         );
+        let headers = "EverNet-Room-Generation: s4\r\nEverNet-Attachment-Source-Id: src-1\r\n";
+        let send = "PUT /prefix/_matrix/client/v3/rooms/!r:x/send/m.room.encrypted/op";
+        let encrypted = r#"{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"opaque","org.evernet.send_generation":"s4"}"#;
+        let request = parse(send, headers, encrypted).await.unwrap();
+        assert_eq!(request.headers()[ATTACHMENT_HEADER], "src-1");
+        assert!(
+            !parse(send, "EverNet-Room-Generation: s4\r\n", encrypted)
+                .await
+                .unwrap()
+                .headers()
+                .contains_key(ATTACHMENT_HEADER)
+        );
+        for route in [
+            "PUT /prefix/_matrix/client/v3/rooms/!r:x/redact/$event/op",
+            "PUT /prefix/_matrix/client/v3/rooms/!r:x/send/m.room.message/op",
+            "POST /prefix/_matrix/media/v3/upload",
+        ] {
+            assert!(parse(route, headers, encrypted).await.is_err(), "{route}");
+        }
     }
 }

@@ -1,9 +1,24 @@
-import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, Snapshot, VerificationState } from '@evernet/shared-ts'
+import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, S3SessionInput, S4Bridge, S4Result, Snapshot, VerificationState } from '@evernet/shared-ts'
 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
 
-type Method = 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
+type PreviewRevocation = { session_generation: number; token: string; source_id: string }
+
+export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {
+  const host = window as Window & {
+    mygo?: { on?(name: string, handler: typeof listener): () => void }
+  }
+  return host.mygo?.on?.('s4:preview-revoked', listener)
+}
+
+type CacheCounts = { cleared: number; skipped: number }
+
+export interface DesktopCacheBridge {
+  clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<CacheCounts> & { value?: CacheCounts }>
+}
+
+type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
   'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
@@ -25,7 +40,13 @@ const messagingMethods = [
   'clearRoomHistory', 'restoreRoomHistory', 'createS3SpaceInvite', 'listSpaceInvites', 'revokeSpaceInvite',
   'listSpaceMembers', 'listSpaceRooms', 'unbindSpaceRoom', 'leaveSpace', 'removeSpaceMember',
   'listSpaceDepartures', 'confirmSpaceDeparture',
-] as const satisfies readonly (keyof S3Bridge)[]
+  'beginAudioRecording', 'appendAudioRecordingChunk', 'finishAudioRecordingAndSend', 'cancelAudioRecording',
+  'chooseS4File', 'sendChatAttachment', 'listAttachmentCards', 'saveS4File', 'revokeChatAttachment',
+  'listSpaceFiles', 'listDirectFiles', 'listFileGrants', 'requestFileGrant', 'startFileDownload',
+  'publishPrivateFile', 'closePrivateFile', 'createFileSource', 'revokeFileSource',
+  'approveFileGrant', 'revokeFileGrant',
+  'openFilePreview', 'closeFilePreview', 'getS4TransferSnapshot', 'setFileTaskAction', 'setS4TransferPolicy',
+] as const satisfies readonly (keyof S4Bridge)[]
 
 type MessagingMethod = typeof messagingMethods[number]
 
@@ -36,9 +57,10 @@ function call<T>(method: Method | Capitalize<MessagingMethod>, ...args: unknown[
 
 const messaging = Object.fromEntries(messagingMethods.map((name) => [
   name, (input: unknown) => call(`${name[0].toUpperCase()}${name.slice(1)}` as Capitalize<MessagingMethod>, input),
-])) as Pick<S3Bridge, MessagingMethod>
+])) as Pick<S4Bridge, MessagingMethod>
 
-export const desktopBridge: S3Bridge = {
+export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
+  clearS4TransferCache: runtime && ((input) => call('ClearS4TransferCache', input)),
   ...messaging,
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),

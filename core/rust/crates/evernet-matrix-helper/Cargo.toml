@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+verify-linux-vault = ["evernet-matrix-core/verify-linux-vault"]
 verify-s1 = [
     "evernet-matrix-core/verify-s1",
     "dep:core-foundation",

@@ -119,38 +119,37 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	services := regexp.MustCompile(`(?m)^export const (\w+) = \{`).FindAllStringSubmatch(string(source), -1)
-	if len(services) != 1 || services[0][1] != "BootstrapBridge" {
+	if len(services) != 2 || services[0][1] != "BootstrapBridge" || services[1][1] != "events" {
 		t.Fatalf("unexpected application services: %v", services)
 	}
-	for _, method := range []string{"SignOut", "SignUpWithToken", "ClaimOneTimeRecoveryKey", "ConfirmSasVerification"} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing Bridge binding for %s", method)
-		}
+	events := regexp.MustCompile(`(?m)^  .+: event<.+>\("([^"]+)"\),$`).FindAllStringSubmatch(string(source), -1)
+	if len(events) != 1 || events[0][1] != "s4:preview-revoked" {
+		t.Fatalf("unexpected events: %v", events)
 	}
-	for _, method := range []string{
-		"GetS2Registration", "RegisterS2Device", "RevokeS2Device",
-		"ListSpaces", "CreateSpace", "CreateSpaceInvite", "JoinSpace",
-		"ListServices", "PublishService", "CloseService", "CreateSource", "RevokeSource",
-		"ListGrants", "RequestGrant", "ApproveGrant", "RevokeGrant",
-		"ConnectService", "DisconnectService", "GetNetworkStatus", "SetRelay",
-	} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing S2 Bridge binding for %s", method)
-		}
+	methods, err := os.ReadFile("bootstrap/testdata/bridge-methods.txt")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, method := range []string{
-		"ListRooms", "ListRoomMembers", "ListTimeline", "MarkReadPrivately",
-		"GetContactCard", "InspectContactCard", "VerifyContact", "StartDirectChat",
-		"CreateTemporaryRoom", "CreateSpaceRoom", "InviteToRoom", "ListRoomInvites",
-		"AcceptRoomInvite", "DeclineRoomInvite", "RevokeRoomInvite", "LeaveRoom", "RemoveRoomMember",
-		"SendChatOperation", "ListChatOperations", "RetryChatOperation", "CancelChatOperation",
-		"ClearRoomHistory", "RestoreRoomHistory", "CreateS3SpaceInvite", "ListSpaceInvites", "RevokeSpaceInvite",
-		"ListSpaceMembers", "ListSpaceRooms", "UnbindSpaceRoom", "LeaveSpace", "RemoveSpaceMember",
-		"ListSpaceDepartures", "ConfirmSpaceDeparture",
-	} {
-		if !strings.Contains(string(source), "BootstrapBridge."+method) {
-			t.Errorf("missing S3 Bridge binding for %s", method)
+	expected := strings.Fields(string(methods))
+	bound := map[string]bool{}
+	for _, match := range regexp.MustCompile(`BootstrapBridge\.(\w+)`).FindAllStringSubmatch(string(source), -1) {
+		bound[match[1]] = true
+	}
+	for _, method := range expected {
+		if !bound[method] {
+			t.Errorf("missing binding %s", method)
 		}
+		delete(bound, method)
+	}
+	if len(bound) != 0 {
+		t.Errorf("unexpected bindings %v", bound)
+	}
+}
+
+func TestS4DesktopCSP(t *testing.T) {
+	shared, err := os.ReadFile("../../packages/shared-ts/src/index.ts")
+	if err != nil || !strings.Contains(string(shared), `export const s4DesktopCSP = "`+frontendCSP+`"`) {
+		t.Fatal("desktop CSP differs from shared contract", err)
 	}
 }
 

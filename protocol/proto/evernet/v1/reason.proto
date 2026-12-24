@@ -37,6 +37,16 @@ enum Reason {
   REASON_REVOCATION_CURSOR_INVALID = 25 [(errors.code) = 400];
   REASON_REVOCATION_NOT_CAUGHT_UP = 26 [(errors.code) = 503];
   REASON_SPACE_MEMBERSHIP_REVOKED = 27 [(errors.code) = 410];
+  REASON_FILE_ENCRYPTION_KEY_CONFLICT = 28 [(errors.code) = 409];
+  REASON_FILE_BINDING_PROOF_INVALID = 29 [(errors.code) = 403];
+  REASON_FILE_CONTENT_INVALID = 30 [(errors.code) = 400];
+  REASON_FILE_MANIFEST_INVALID = 31 [(errors.code) = 403];
+  REASON_FILE_CLOSED = 32 [(errors.code) = 410];
+  REASON_FILE_GRANT_KEY_MISMATCH = 33 [(errors.code) = 409];
+  REASON_FILE_SOURCE_SECRET_INVALID = 34 [(errors.code) = 403];
+  REASON_FILE_UPLOAD_TICKET_INVALID = 35 [(errors.code) = 403];
+  REASON_FILE_OFFLINE_CACHE_MISS = 36 [(errors.code) = 404];
+  REASON_FILE_SEEDER_PROOF_INVALID = 37 [(errors.code) = 403];
 }
 
 // ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.

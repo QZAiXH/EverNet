@@ -205,6 +205,7 @@ where
         &query,
         (!body.is_empty()).then_some(body.as_slice()),
         None,
+        None,
     )
     .await?;
     if !status.is_success() {
@@ -252,6 +253,28 @@ pub(crate) async fn request(
         query,
         body.as_ref().map(|value| value.as_slice()),
         generation,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn send_attachment(
+    client: &Client,
+    segments: &[&str],
+    ciphertext: &Value,
+    generation: &str,
+    source_id: &str,
+) -> Result<(StatusCode, Value), TransportError> {
+    let body =
+        Zeroizing::new(serde_json::to_vec(ciphertext).map_err(|_| TransportError::InvalidRequest)?);
+    request_bytes(
+        client,
+        Method::PUT,
+        segments,
+        &[],
+        Some(&body),
+        Some(generation),
+        Some(source_id),
     )
     .await
 }
@@ -295,6 +318,7 @@ async fn request_bytes(
     query: &[(&str, &str)],
     body: Option<&[u8]>,
     generation: Option<&str>,
+    attachment_source: Option<&str>,
 ) -> Result<(StatusCode, Value), TransportError> {
     let url = prepare_url(client.homeserver(), &method, segments, query, body)?;
     if (room_write(&method, segments) && generation.is_none())
@@ -302,6 +326,14 @@ async fn request_bytes(
     {
         return Err(TransportError::InvalidRequest);
     }
+    gateway::validate_attachment_source(
+        &client.homeserver(),
+        &method,
+        &url,
+        generation,
+        attachment_source,
+    )
+    .map_err(|_| TransportError::InvalidRequest)?;
     let token = Zeroizing::new(client.access_token().ok_or(TransportError::Unavailable)?);
     let mut request = client
         .http_client()
@@ -316,6 +348,9 @@ async fn request_bytes(
     }
     if let Some(generation) = generation {
         request = request.header("EverNet-Room-Generation", generation);
+    }
+    if let Some(source) = attachment_source {
+        request = request.header(gateway::ATTACHMENT_HEADER, source);
     }
     if matches!(
         REQUESTS_LEFT.try_with(|budget| budget.replace(budget.get().saturating_sub(1))),
@@ -1120,7 +1155,7 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                request_bytes(&client, method, route, query, body, None).await,
+                request_bytes(&client, method, route, query, body, None, None).await,
                 Err(TransportError::InvalidRequest),
             ));
         }

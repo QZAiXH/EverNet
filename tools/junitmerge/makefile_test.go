@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMakefileUsesProjectVitest(t *testing.T) {
@@ -305,5 +307,492 @@ esac
 				t.Fatalf("runner calls = %q (%v), want %q", log, err, want)
 			}
 		})
+	}
+}
+
+func TestMakefileCargoTarget(t *testing.T) {
+	dir := t.TempDir()
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"protocol", "core/rust"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"core/rust/Cargo.toml": "",
+		"core/rust/Cargo.lock": "",
+		"go": `#!/bin/sh
+[ -z "$EVERNET_TEST_HELPER_BIN" ]
+`,
+		"cargo": `#!/bin/sh
+set -eu
+[ "$1" = test ]
+mkdir -p "$CARGO_TARGET_DIR"
+cd "$CARGO_TARGET_DIR"
+pwd > "$FIXTURE/target"
+echo run >> calls
+exit "$TEST_STATUS"
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Exercise the temporary fallback even on hosts with evernet-cache installed.
+	for _, name := range []string{"make", "sh", "mkdir", "mktemp", "cat", "rm"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FIXTURE", dir)
+	t.Setenv("EVERNET_TEST_HELPER_BIN", "")
+	t.Setenv("MAKEFLAGS", "")
+	t.Setenv("CARGO_TARGET_DIR", "")
+	run := func(status string, args ...string) string {
+		t.Helper()
+		command := exec.Command("make", append([]string{"-f", makefile, "test"}, args...)...)
+		command.Dir = dir
+		command.Env = append(command.Environ(), "TEST_STATUS="+status)
+		if out, err := command.CombinedOutput(); (err != nil) != (status != "0") {
+			t.Fatalf("cargo status %s: make returned %v\n%s", status, err, out)
+		}
+		target, err := os.ReadFile(filepath.Join(dir, "target"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(string(target), "\n")
+	}
+
+	cache := filepath.Join(dir, "cargo cache")
+	if got := run("0", "CARGO_TARGET_DIR=cargo cache"); got != cache {
+		t.Fatalf("cargo used %q, want %q", got, cache)
+	}
+	t.Setenv("CARGO_TARGET_DIR", cache)
+	run("1")
+	if calls, err := os.ReadFile(filepath.Join(cache, "calls")); err != nil || string(calls) != "run\nrun\n" {
+		t.Fatalf("cargo calls in persistent target: %q, %v", calls, err)
+	}
+	if err := os.Unsetenv("CARGO_TARGET_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range [][]string{{"CARGO_TARGET_DIR="}, nil} {
+		target := run("0", arg...)
+		if target == "" {
+			t.Fatal("missing temporary target")
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temporary target %q was not cleaned up: %v", target, err)
+		}
+	}
+}
+
+func TestMakefileCargoSlotAndHelper(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, want     string
+		status         int
+		externalTarget bool
+	}{
+		{"cache slot", "built", 0, false},
+		{"caller target", "built", 0, true},
+		{"caller helper", "caller", 0, false},
+		{"failure after helper", "built", 101, false},
+		{"failure before helper", "fallback", 101, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"protocol/.keep":                       "",
+				"core/rust/Cargo.toml":                 "",
+				"core/rust/Cargo.lock":                 "",
+				"packages/shared-ts/package.json":      "{}",
+				"packages/shared-ts/package-lock.json": "{}",
+				"apps/desktop/web/package.json":        "{}",
+				"apps/desktop/web/package-lock.json":   "{}",
+				"caller helper":                        "#!/bin/sh\necho caller\n",
+				"evernet-cache": `#!/bin/sh
+set -eu
+[ -z "${CARGO_TARGET_DIR:-}" ]
+mkdir "$FIXTURE/locked"
+export CARGO_TARGET_DIR="$FIXTURE/cache slot" INSIDE_CACHE=1
+status=0
+"$@" || status=$?
+rm -rf "$CARGO_TARGET_DIR"
+rmdir "$FIXTURE/locked"
+exit "$status"
+`,
+				"cargo": `#!/bin/sh
+set -eu
+[ "$*" = "test --workspace --no-fail-fast --locked" ]
+if [ "$CARGO_TARGET_DIR" = "$FIXTURE/cache slot" ]; then
+  [ -d "$FIXTURE/locked" ]
+else
+  [ "$CARGO_TARGET_DIR" = "$FIXTURE/external target" ]
+fi
+if [ "$EXPECTED" = fallback ]; then exit "$TEST_STATUS"; fi
+mkdir -p "$CARGO_TARGET_DIR/debug"
+printf '#!/bin/sh\necho built\n' > "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
+chmod +x "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
+exit "$TEST_STATUS"
+`,
+				"go": `#!/bin/sh
+set -eu
+if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ] && [ "$EXPECTED" = fallback ]; then
+  [ -z "${EVERNET_TEST_HELPER_BIN:-}" ]
+  [ "$INSIDE_CACHE" = 1 ]
+  [ -d "$FIXTURE/locked" ]
+  [ "$CARGO_TARGET_DIR" = "$FIXTURE/cache slot" ]
+  echo fallback > "$FIXTURE/result"
+  exit 0
+fi
+[ -z "${INSIDE_CACHE:-}" ]
+if [ "$PWD" = "$FIXTURE" ]; then [ ! -d "$FIXTURE/locked" ]; fi
+if [ "$1" = run ]; then printf '%s\n' "$@" > "$FIXTURE/merge-args"; fi
+if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ]; then
+  if [ "$EXPECTED" = caller ]; then
+    [ "$EVERNET_TEST_HELPER_BIN" = "$FIXTURE/caller helper" ]
+  else
+    [ "$EVERNET_TEST_HELPER_BIN" = "${NODE_COMPILE_CACHE%/*}/evernet-matrix-helper" ]
+  fi
+  "$EVERNET_TEST_HELPER_BIN" > "$FIXTURE/result"
+fi
+`,
+				"npm": `#!/bin/sh
+set -eu
+[ -z "${INSIDE_CACHE:-}" ]
+if [ "$1" = ci ]; then
+  mkdir -p node_modules/.bin
+  cp "$FIXTURE/npm" node_modules/.bin/vitest
+fi
+`,
+			} {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("make", "-f", makefile, "test")
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FIXTURE=" + dir, "EXPECTED=" + tc.want, fmt.Sprintf("TEST_STATUS=%d", tc.status)}
+			if tc.externalTarget {
+				cmd.Env = append(cmd.Env, "CARGO_TARGET_DIR="+filepath.Join(dir, "external target"))
+			}
+			if tc.want == "caller" {
+				cmd.Env = append(cmd.Env, "EVERNET_TEST_HELPER_BIN="+filepath.Join(dir, "caller helper"))
+			}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tc.status != 0) {
+				t.Fatalf("make test: %v\n%s", err, out)
+			}
+			args, err := os.ReadFile(filepath.Join(dir, "merge-args"))
+			if err != nil || !strings.Contains(string(args), fmt.Sprintf("rust=%d=rust=", tc.status)) ||
+				!strings.Contains(string(args), "go=0=go/root=") {
+				t.Fatalf("unexpected runner statuses: %s (%v)\n%s", args, err, out)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "result")); err != nil || string(got) != tc.want+"\n" {
+				t.Fatalf("root helper output = %q (%v), want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMakefileVerifyS4Run(t *testing.T) {
+	for _, tc := range []struct{ filter, want string }{
+		{"", "^TestS4Live$"},
+		{"chat_kick", "^TestS4Live$/^(chat_kick)$"},
+		{"chat_.*|private_files", "^TestS4Live$/^(chat_.*|private_files)$"},
+	} {
+		args := []string{"-n", "verify-s4"}
+		if tc.filter != "" {
+			args = append(args, "VERIFY_S4_RUN="+tc.filter)
+		}
+		cmd := exec.Command("make", args...)
+		cmd.Dir = "../.."
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "-run '"+tc.want+"' -args") {
+			t.Errorf("filter %q: expected %q, got %s (%v)", tc.filter, tc.want, out, err)
+		}
+	}
+}
+
+func TestMakefileTestLanes(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeBin := filepath.Join(t.TempDir(), "junitmerge")
+	if out, err := exec.Command("go", "build", "-o", mergeBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("building junitmerge: %v\n%s", err, out)
+	}
+	const runner = `#!/bin/sh
+set -eu
+case "${0##*/}" in
+  go)
+    if [ "$1" = run ]; then
+      [ "$2" = ./tools/junitmerge ] && [ "$3" = -check ] || exit 91
+      shift 2
+      exec "$MERGER" "$@"
+    fi
+    if [ "$PWD" = "$FIXTURE" ]; then
+      name=root
+      test -f "$FIXTURE/rust.done"
+    else
+      name=protocol
+    fi ;;
+  cargo) name=rust ;;
+  npm)
+    case "$PWD" in
+      */shared-ts) name=shared ;;
+      */web) name=desktop; test -f "$FIXTURE/shared.done" ;;
+    esac
+    case "$1 $2" in
+      'ci --prefer-offline') mkdir -p node_modules/.bin; cp "$0" node_modules/.bin/vitest; exit ;;
+      'run build') exit 0 ;;
+      'run test:junit') ;;
+      *) exit 92 ;;
+    esac ;;
+esac
+cd "$FIXTURE"
+echo "start $name" >> events
+touch "$name.started"
+# Require the first wave to rendezvous before any member can finish.
+if [ "$EVERNET_TEST_JOBS" != 1 ]; then
+  for peer in protocol rust shared; do
+    if [ "$EVERNET_TEST_JOBS" = 2 ] && [ "$peer" = shared ]; then break; fi
+    attempts=0
+    until [ -f "$peer.started" ]; do
+      attempts=$((attempts+1))
+      [ "$attempts" -lt 200 ] || exit 93
+      sleep 0.02
+    done
+  done
+fi
+case "$name" in
+  protocol|root)
+    printf '{"Action":"pass","Package":"%s","Test":"case-%s"}\n' "$name" "$name"
+    printf '{"Action":"pass","Package":"%s"}\n' "$name" ;;
+  rust)
+    echo '     Running unittests src/lib.rs (/target/debug/deps/fixture-abc)'
+    echo 'running 1 test'
+    echo 'test case-rust ... ok'
+    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' ;;
+  shared|desktop)
+    id=$name
+    if [ "$FAIL" = duplicate ]; then id=shared; fi
+    printf '<testsuite name="%s"><testcase classname="ts" name="case-%s"/></testsuite>\n' "$name" "$id" > "$JUNIT_OUTPUT_FILE" ;;
+esac
+echo "end $name" >> events
+touch "$name.done"
+if [ "$FAIL" = "$name" ] || [ "$FAIL" = all ]; then
+  echo "failure from $name" >&2
+  exit 7
+fi
+`
+	order := []string{"protocol", "root", "rust", "shared", "desktop"}
+	for _, tc := range []struct{ jobs, fail string }{
+		{"1", ""}, {"2", ""}, {"3", ""},
+		{"3", "protocol"}, {"3", "root"}, {"3", "rust"}, {"3", "shared"}, {"3", "desktop"},
+		{"3", "all"}, {"3", "duplicate"},
+	} {
+		t.Run("jobs="+tc.jobs+"/fail="+tc.fail, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"go": runner, "cargo": runner, "npm": runner,
+				"protocol/.keep": "", "core/rust/Cargo.toml": "", "core/rust/Cargo.lock": "",
+				"packages/shared-ts/package.json": "{}", "packages/shared-ts/package-lock.json": "{}",
+				"apps/desktop/web/package.json": "{}", "apps/desktop/web/package-lock.json": "{}",
+			} {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("make", "-f", makefile, "test", "EVERNET_TEST_JOBS="+tc.jobs)
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FIXTURE=" + dir, "MERGER=" + mergeBin, "FAIL=" + tc.fail, "CARGO_TARGET_DIR=" + dir + "/target"}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tc.fail != "") {
+				t.Fatalf("unexpected make result: %v\n%s", err, out)
+			}
+			if tc.fail == "duplicate" {
+				if !strings.Contains(string(out), "duplicate test ID ts::case-shared") {
+					t.Fatalf("expected duplicate ID error: %s", out)
+				}
+				return
+			}
+			events, err := os.ReadFile(filepath.Join(dir, "events"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			active, peak := 0, 0
+			for _, event := range strings.Split(strings.TrimSpace(string(events)), "\n") {
+				if strings.HasPrefix(event, "start ") {
+					active++
+					peak = max(peak, active)
+				} else {
+					active--
+				}
+			}
+			if active != 0 || fmt.Sprint(peak) != tc.jobs {
+				t.Fatalf("unexpected concurrency:\n%s", events)
+			}
+			report, err := os.ReadFile(filepath.Join(dir, "junit.xml"))
+			if err != nil {
+				t.Fatalf("missing report: %v\n%s", err, out)
+			}
+			xml, logs := string(report), string(out)
+			for _, name := range order {
+				var found bool
+				_, xml, found = strings.Cut(xml, `name="case-`+name+`"`)
+				if !found {
+					t.Fatalf("missing or misordered %s:\n%s\n%s", name, report, out)
+				}
+				if tc.fail == name || tc.fail == "all" {
+					_, logs, found = strings.Cut(logs, "failure from "+name)
+					if !found {
+						t.Fatalf("missing or misordered failure for %s:\n%s", name, out)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMakefileInterruptStopsDescendants(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const runner = `#!/bin/sh
+start_child() {
+  sh -c 'trap "" TERM; echo "$$" > "$TMPDIR/child"; exec sleep 60' &
+}
+if [ "$LATE" = yes ]; then
+  (trap '' TERM; exec sleep 60) &
+  trap 'trap "" TERM; start_child; exit 0' TERM
+  touch "$TMPDIR/ready"
+else
+  start_child
+fi
+wait
+`
+	for _, tc := range []struct {
+		signal      syscall.Signal
+		late, ready string
+	}{
+		{syscall.SIGINT, "no", "child"},
+		{syscall.SIGTERM, "yes", "ready"},
+	} {
+		t.Run(tc.signal.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "protocol"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go"), []byte(runner), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const remove = `#!/bin/sh
+if read -r pid < "$TMPDIR/child"; then
+  ps -o stat= -p "$pid" > "$TMPDIR/state-at-removal"
+fi
+exec /bin/rm "$@"
+`
+			if err := os.WriteFile(filepath.Join(dir, "rm"), []byte(remove), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("make", "-f", makefile, "test", "EVERNET_TEST_JOBS=1")
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "TMPDIR=" + dir, "LATE=" + tc.late}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			timeout := time.After(5 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(dir, tc.ready)); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("make exited before runner started: %v", err)
+				case <-timeout:
+					t.Fatal("runner did not start")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			// Ctrl-C reaches the entire foreground group. Make forwards TERM itself.
+			pid := cmd.Process.Pid
+			if tc.signal == syscall.SIGINT {
+				pid = -pid
+			}
+			if err := syscall.Kill(pid, tc.signal); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("interrupted make succeeded")
+				}
+			case <-timeout:
+				t.Fatal("make hung during cleanup")
+			}
+			child, err := os.ReadFile(filepath.Join(dir, "child"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var childPID int
+			if _, err := fmt.Sscan(string(child), &childPID); err != nil {
+				t.Fatal(err)
+			}
+			state, err := os.ReadFile(filepath.Join(dir, "state-at-removal"))
+			if status := strings.TrimSpace(string(state)); err != nil || (status != "" && !strings.HasPrefix(status, "Z")) {
+				syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("descendant %d at temporary directory removal: %q (%v)", childPID, status, err)
+			}
+			// An orphan may take a moment to be reaped after make exits.
+			deadline := time.Now().Add(time.Second)
+			for !errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH) {
+				if time.Now().After(deadline) {
+					t.Fatalf("descendant %d survived cleanup", childPID)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if dirs, err := filepath.Glob(filepath.Join(dir, "evernet-test.*")); err != nil || len(dirs) != 0 {
+				t.Errorf("temporary directories after cleanup: %v (%v)", dirs, err)
+			}
+		})
+	}
+}
+
+func TestMakefileRejectsInvalidJobs(t *testing.T) {
+	for _, jobs := range []string{"", "0", "-1", "1.5", "auto"} {
+		cmd := exec.Command("make", "-f", "../../Makefile", "test", "EVERNET_TEST_JOBS="+jobs)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "EVERNET_TEST_JOBS must be a positive integer") {
+			t.Errorf("jobs=%q: %v\n%s", jobs, err, out)
+		}
 	}
 }

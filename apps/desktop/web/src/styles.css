@@ -381,6 +381,7 @@
 .switch-row p { color: var(--muted); font-size: 12px; }
 .transfer-list, .transfer-row { display: grid; gap: 7px; min-inline-size: 0; }
 .transfer-row { padding-block: 5px; overflow-wrap: anywhere; }
+.transfer-row:nth-child(n + 51) { content-visibility: auto; contain-intrinsic-block-size: auto 120px; }
 .transfer-row + .transfer-row { border-block-start: 1px solid var(--border); }
 .transfer-row progress { inline-size: 100%; block-size: 7px; accent-color: var(--online); }
 .transfer-row progress[data-paused="true"] { accent-color: var(--degraded); }
@@ -478,6 +479,7 @@
 .s2-services h3, .s2-services h4 { color: var(--ink); font-size: 14px; font-weight: 600; }
 .s2-service-heading, .s2-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .s2-service-heading { justify-content: space-between; }
+.private-file, .private-file .s2-grant { content-visibility: auto; contain-intrinsic-block-size: auto 12rem; }
 .s2-service, .s2-source, .s2-grant { border-block-start: 1px solid var(--border); padding-block-start: 8px; }
 .s2-form input { inline-size: 100%; }
 .s2-address, .s2-fingerprints dd { overflow-wrap: anywhere; user-select: text; }
@@ -610,6 +612,22 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
 .s3-queue li > span:first-child { display: inline-flex; align-items: center; gap: 4px; }
 .s3-messages { flex: 1; min-block-size: 0; overflow: auto; padding: 4px 16px; }
 .s3-messages .message-list { padding-inline: 0; overflow: visible; }
+.attachment-actions { margin-block-end: 6px; }
+.attachment-card {
+  display: grid;
+  gap: 6px;
+  inline-size: min(100%, 22rem);
+  margin-block: 6px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.attachment-card > span { color: var(--muted); font-size: 12px; }
+.attachment-card > img { max-inline-size: 100%; max-block-size: 12rem; border-radius: 5px; }
+.attachment-preview { width: fit-content; overflow-wrap: anywhere; }
+.attachment-preview img { max-inline-size: 100%; max-block-size: calc(100vh - 90px); object-fit: contain; margin: auto; }
+.attachment-preview audio, .attachment-preview p { max-inline-size: 100%; padding: 10px; }
 .s3-recovery { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; margin: 6px 0 0; }
 .s3-recovery dt { color: var(--muted); }
 .s3-recovery dd { margin: 0; overflow-wrap: anywhere; }
@@ -624,3 +642,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: r
   .welcome-foot { flex-wrap: wrap; }
   .settings-row { flex-wrap: wrap; gap: 4px 8px; padding-block: 5px; }
 }
+
+.pause-reason { padding: 1px 7px; border-radius: 9px; background: var(--subtle); color: var(--ink); font-size: 12px; }
+.transfer-limits { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); margin-block: 12px; }
+.transfer-limits input { min-inline-size: 0; width: 100%; }

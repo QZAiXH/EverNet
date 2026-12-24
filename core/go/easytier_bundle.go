@@ -16,7 +16,7 @@ const (
 	easyTierBundleManifest        = "evernet-easytier.json"
 	easyTierVersion               = "v2.7.1"
 	easyTierRevision              = "0d9c52b169dc2112687ddefcf571cd01d383193c"
-	easyTierPatchSHA256           = "26dd75b6f7d168882f1935eea0ae05308fc88fb7f82246e4cf2cd754d0e04cb9"
+	easyTierPatchSHA256           = "57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb"
 	easyTierManagementPatchSHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
 )
 
@@ -29,6 +29,25 @@ type easyTierManifest struct {
 	GOARCH                string `json:"goarch"`
 	CoreSHA256            string `json:"core_sha256"`
 	CLISHA256             string `json:"cli_sha256"`
+}
+
+// ValidateEasyTierBundle checks the installed release without starting EasyTier.
+func ValidateEasyTierBundle(dir string) error {
+	if dir == "" {
+		return errors.New("EasyTier bundle directory is required")
+	}
+	name, _ := easyTierExecutableNames()
+	_, _, err := verifiedEasyTierPair(filepath.Join(dir, name), "")
+	return err
+}
+
+func easyTierExecutableNames() (string, string) {
+	coreName, cliName := "easytier-core", "easytier-cli"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+		cliName += ".exe"
+	}
+	return coreName, cliName
 }
 
 func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
@@ -49,11 +68,7 @@ func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	coreName, cliName := "easytier-core", "easytier-cli"
-	if runtime.GOOS == "windows" {
-		coreName += ".exe"
-		cliName += ".exe"
-	}
+	coreName, cliName := easyTierExecutableNames()
 	coreBinary, cliBinary := filepath.Join(dir, coreName), filepath.Join(dir, cliName)
 	for _, path := range [][2]string{{corePath, coreBinary}, {cliPath, cliBinary}} {
 		if path[0] == "" {

@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
 mod identity;
+#[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
+pub mod linux_fixture_vault;
 mod local;
 mod matrix_transport;
 pub mod network;
@@ -272,8 +274,9 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
                 "methods": METHODS,
                 "businessMethods": BUSINESS_METHODS,
                 "messagingMethods": identity::messaging::METHODS,
+                "fileMethods": identity::files::METHODS,
                 "sqlcipherVersion": storage::sqlcipher_version().unwrap_or_default(),
-                "secretStore": if cfg!(target_os = "macos") { "macos-keychain" } else { "unsupported" },
+                "secretStore": service.secret_store_name(),
             })),
             false,
         ),
@@ -282,7 +285,8 @@ async fn dispatch_request(service: &mut MatrixService, request: &mut Value) -> D
         method
             if METHODS.contains(&method)
                 || BUSINESS_METHODS.contains(&method)
-                || identity::messaging::METHODS.contains(&method) =>
+                || identity::messaging::METHODS.contains(&method)
+                || identity::files::METHODS.contains(&method) =>
         {
             (service.call(method, &params.0, no_params).await, false)
         }
@@ -329,6 +333,16 @@ mod tests {
                 let (output, _input) = mpsc::channel(4);
                 super::dispatch(&mut MatrixService::from_env(output), input).await
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn environment_service_reports_unsupported_even_with_core_vault_feature() {
+        let reply = dispatch(br#"{"jsonrpc":"2.0","method":"system.capabilities","id":1}"#);
+        assert_eq!(
+            reply.response.unwrap()["result"]["secretStore"],
+            "unsupported"
+        );
     }
 
     #[test]

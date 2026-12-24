@@ -350,6 +350,156 @@ fn sqlite_failure(code: c_int) -> rusqlite::Error {
 }
 
 #[cfg(test)]
+// On busy WSL disks, syncing the five encrypted databases during initial
+// migrations alone can exhaust the RPC deadline. tmpfs keeps real files,
+// WALs and process locks across child termination without disk contention.
+pub(crate) fn rpc_profile_root() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        // Leave room for concurrent profiles and their WALs. In particular,
+        // skip the small shared-memory mounts common in containers.
+        const MIN_FREE: u64 = 128 * 1024 * 1024;
+        let shared_root = || -> std::io::Result<tempfile::TempDir> {
+            let stats = rustix::fs::statvfs("/dev/shm")?;
+            let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+            if free < MIN_FREE {
+                return Err(std::io::Error::other(format!("only {free} bytes free")));
+            }
+            tempfile::tempdir_in("/dev/shm")
+        };
+        match shared_root() {
+            Ok(root) => return root,
+            Err(err) => eprintln!("RPC profile: falling back from /dev/shm to temp dir: {err}"),
+        }
+    }
+    tempfile::tempdir().expect("create temporary RPC profile directory")
+}
+
+#[cfg(test)]
+pub(crate) fn test_local_database(directory: &Path) -> (PathBuf, impl Drop) {
+    let path = directory.canonicalize().unwrap();
+    let key = RegisteredKey::new(path.clone(), Zeroizing::new(vec![42; 32])).unwrap();
+    (path.join(LOCAL_DATABASE), key)
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use crate::local::{LocalStore, Scope};
+    use serde_json::json;
+
+    const MARKER: &str = "s4-local-file-secret-wal-check";
+    const AGE_KEY: &str = "FxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxc";
+
+    #[test]
+    fn file_database_and_wal_are_opaque_and_recover_after_unclean_exit() {
+        const CHILD: &str = "EVERNET_TEST_S4_FILE_WAL_PATH";
+        let scope = Scope {
+            mxid: "@file:test",
+            device: "device",
+        };
+        let source = json!({"resource_ref":"priv:wal","source_id":"wal"});
+        if let Some(path) = std::env::var_os(CHILD) {
+            let directory = std::path::PathBuf::from(path).canonicalize().unwrap();
+            let (database, _key) = test_local_database(&directory);
+            let local = LocalStore::open(&database).unwrap();
+            local.file_identity(&scope).unwrap();
+            local
+                .file_state(
+                    "file.put_revocation_state",
+                    &scope,
+                    &json!({
+                        "stream":"visitor","cursor":"2","snapshot_cursor":"2","head_cursor":"3",
+                        "snapshot":{"marker":MARKER},
+                    }),
+                )
+                .unwrap();
+            local.file_state("file.put_key",&scope,&json!({
+                "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+            })).unwrap();
+            std::process::exit(77);
+        }
+
+        let directory = rpc_profile_root();
+        let path = directory.path().canonicalize().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit"])
+            .env(CHILD,&path).status().unwrap();
+        assert_eq!(status.code(), Some(77));
+        let scan = |bytes: &[u8], seed: &[u8; 32]| {
+            assert!(!bytes.is_empty());
+            for plaintext in [
+                b"SQLite format 3".as_slice(),
+                MARKER.as_bytes(),
+                AGE_KEY.as_bytes(),
+                seed.as_slice(),
+            ] {
+                assert!(
+                    !bytes
+                        .windows(plaintext.len())
+                        .any(|window| window == plaintext)
+                );
+            }
+        };
+        let database = fs::read(path.join(LOCAL_DATABASE)).unwrap();
+        let wal = fs::read(path.join("evernet-local.sqlite3-wal")).unwrap();
+        let (database_path, _key) = test_local_database(&path);
+        let local = LocalStore::open(&database_path).unwrap();
+        assert_eq!(
+            local
+                .file_state(
+                    "file.get_revocation_state",
+                    &scope,
+                    &json!({"stream":"visitor"})
+                )
+                .unwrap()["snapshot"]["marker"],
+            MARKER
+        );
+        assert_eq!(
+            local.file_state("file.get_key", &scope, &source).unwrap()["age_key"],
+            AGE_KEY
+        );
+        let secret = local.file_identity(&scope).unwrap();
+        let public = x25519_dalek::PublicKey::from(&secret);
+        scan(&database, secret.as_bytes());
+        scan(&wal, secret.as_bytes());
+        local
+            .file_state(
+                "file.revoke_key",
+                &scope,
+                &json!({
+                    "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),
+                }),
+            )
+            .unwrap();
+        drop(local);
+        scan(
+            &fs::read(path.join(LOCAL_DATABASE)).unwrap(),
+            secret.as_bytes(),
+        );
+        match fs::read(path.join("evernet-local.sqlite3-wal")) {
+            Ok(bytes) if !bytes.is_empty() => scan(&bytes, secret.as_bytes()),
+            Ok(_) => {}
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
+        let reopened = LocalStore::open(&path.join(LOCAL_DATABASE)).unwrap();
+        assert_eq!(
+            x25519_dalek::PublicKey::from(&reopened.file_identity(&scope).unwrap()),
+            public
+        );
+        assert_eq!(
+            reopened
+                .file_state("file.get_key", &scope, &source)
+                .unwrap()["revoked"],
+            true
+        );
+        assert!(reopened.file_state("file.put_key",&scope,&json!({
+            "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+        })).is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -361,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_store_is_encrypted_and_reopens_with_the_profile_key() {
         println!("PRAGMA cipher_version = {}", sqlcipher_version().unwrap());
-        let root = tempfile::tempdir().unwrap();
+        let root = rpc_profile_root();
         let secrets = MemorySecretStore::default();
         let endpoint = "http://127.0.0.1:19999";
         let first = Profile::open(root.path(), "first").unwrap();

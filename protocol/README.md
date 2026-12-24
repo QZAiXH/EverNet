@@ -123,3 +123,9 @@ Provider 从已应用且持久化的游标继续，或从 `"0"` 重建。`GET /v
 [`S2Bridge`](../packages/shared-ts/src/index.ts) 扩展 `BootstrapBridge`。通过 `S2Result` 表达业务结果，冻结登记作为已处理的结果返回 `state: "frozen"` 与两份指纹。正常的连接结果提供可复制的本机回环地址、连接路径和绝对截止时间。发布时的 `localTarget` 由宿主用于启动 Gate，控制面收到 Gate 的地址。宿主负责持有和使用 Permit、设备签名及撤销游标。
 
 桌面可将 `listDevices()` 返回的原始 `deviceId` 传给 `revokeS2Device(deviceId)`。宿主编码撤销路由的路径段并签名请求。
+
+## S4 做种端点校验
+
+[v1 契约样例](testdata/s4-seeder-endpoints-v1.json)是客户端与控制面共用的校验依据。Go 测试可导入 `github.com/QZAiXH/EverNet/protocol`，调用 `protocol.LoadS4SeederEndpointsV1()`，将每例的 `Input`（可为 nil）传给校验函数，按 `Valid` 核对结果。`id` 唯一标识样例，`description` 和 `reason_category` 说明预期结果。
+
+`S4SeederEndpoints` 至少提供一条路由。直连地址为最多 512 字节的 `host:port`，须附带 32 字节的规范无填充 base64url SPKI 摘要。覆盖网地址为全局单播 IPv4 加端口。两者端口范围均为 1 至 65535。每种路由只有一个字符串字段，两种路由可以使用相同地址。重复和超量样例在单个字段内用逗号拼接多个地址，按地址格式错误处理。

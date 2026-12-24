@@ -17,7 +17,7 @@ use matrix_sdk_crypto::{
 };
 
 use super::{super::tests::rpc, *};
-use crate::secrets::MemorySecretStore;
+use crate::{secrets::MemorySecretStore, storage::rpc_profile_root};
 
 const MXID: &str = "@a:example.test";
 const AUD: &str = "https://control.example.test";
@@ -105,9 +105,29 @@ async fn registration_uses_the_shared_signing_vector() {
     );
 }
 
+fn read_business_public(stdout: impl BufRead) -> std::io::Result<Option<String>> {
+    for line in stdout.lines() {
+        if let Some(public) = line?.strip_prefix("business-public ") {
+            return Ok(Some(public.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn business_public_distinguishes_stdout_read_error_from_eof() {
+    assert_eq!(read_business_public(&b"starting\n"[..]).unwrap(), None);
+    assert_eq!(
+        read_business_public(&b"starting\n\xff\n"[..])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
 #[tokio::test]
 async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_profiles() {
-    let root = tempfile::tempdir().unwrap();
+    let root = rpc_profile_root();
 
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -118,21 +138,25 @@ async fn business_rpc_persists_through_crash_and_clean_restart_and_isolates_prof
         .env(CHILD_ROOT, root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let public = BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix("business-public ").map(str::to_owned));
+        let public = read_business_public(BufReader::new(stdout));
         let _ = send.send(public);
     });
     let public = receive.recv_timeout(Duration::from_secs(20));
     let killed = child.kill();
     let status = child.wait().unwrap();
-    let public: Value = serde_json::from_str(&public.unwrap().unwrap()).unwrap();
+    let public = public
+        .unwrap_or_else(|err| panic!("waiting for business-public: {err} (child {status})"))
+        .unwrap_or_else(|err| {
+            panic!("reading child stdout for business-public: {err} (child {status})")
+        })
+        .unwrap_or_else(|| panic!("child closed stdout before business-public ({status})"));
+    let public: Value = serde_json::from_str(&public).unwrap();
     killed.unwrap();
     assert!(!status.success());
     let first_path = root.path().join("profiles/first");
@@ -543,6 +567,43 @@ fn assert_no_plaintext_seed(files: &[Vec<u8>], seed: &[u8; SEED_LEN]) {
                     .windows(plaintext.len())
                     .any(|window| window == plaintext)
             );
+        }
+    }
+}
+#[test]
+fn file_manifest_and_pop_match_f2_shared_vectors() {
+    let fixtures = super::super::files::vectors();
+    for (purpose, account, seed) in [
+        ("file_manifest", "@publisher:example.test", [4; 32]),
+        ("file_pop", "@visitor:example.test", [2; 32]),
+    ] {
+        let mut request = fixtures[purpose].clone();
+        let fields = request.as_object_mut().unwrap();
+        let expected = fields.remove("signing_text").unwrap();
+        let signature = fields.remove("signature").unwrap();
+        fields.remove("origin_device_pub");
+        fields.insert("purpose".into(), json!(purpose));
+        if purpose == "file_pop" {
+            let permit = fields.remove("file_permit").unwrap();
+            let digest = sha256_b64(permit.as_str().unwrap().as_bytes()).unwrap();
+            fields.insert("permit_sha256".into(), json!(digest));
+        }
+        let message = SigningRequest::deserialize(&request)
+            .unwrap()
+            .signing_message(account, "DEV")
+            .unwrap();
+        assert_eq!(message, expected.as_str().unwrap());
+        let key = Ed25519SecretKey::from_slice(&seed);
+        assert_eq!(
+            b64(key.sign(message.as_bytes()).to_bytes()),
+            signature.as_str().unwrap()
+        );
+        for length in [123, 124, 128, 129] {
+            request["resource_ref"] = json!(format!("chat:{}", "s".repeat(length)));
+            let result = SigningRequest::deserialize(&request)
+                .unwrap()
+                .signing_message(account, "DEV");
+            assert_eq!(result.is_ok(), length <= 128);
         }
     }
 }

@@ -1,24 +1,17 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Account, BootstrapBridge, DeviceInfo, S2Bridge, S2Grant, S2NetworkStatus, S2Registration, S2Result, S2Service, Snapshot, WorkspaceData } from '@evernet/shared-ts'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import type { DeviceInfo, S2Grant, S2NetworkStatus, S2Registration, S2Result, S2Service, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import type { S3Bridge, S3ChatAction, S3Operation, S3Result, S3Room, S3RoomMember, S3RoomSendState, S3SpaceDeparture, S3SpaceMember, S3TimelineItem } from '@evernet/shared-ts'
 import { App } from './app'
 import { AuthScreen } from './auth'
 import { readTheme } from './theme'
+import {
+  account, click, currentMessage, escapeDialog, mockBridge, mockS2Bridge, observeS3Polling, ok, openS3Room,
+  openS3Space, pendingS3, ready, recommended, resize, s3Fixture, s3Group, s3SpaceFixture, s3Unread, setWidth,
+  verifiedDirect, writeText,
+} from './desktop-chat-shell.test-helpers'
 
-const recommended = 'https://matrix.example'
-const account: Account = {
-  mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
-  isFirstDevice: false, crossSigningReady: true, recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
-}
-const ready: Snapshot = {
-  checking: false, localCore: 'healthy', service: 'healthy', configuration: 'valid',
-  account: null, sessionState: 'ready', activeVerification: null, homeserver: {
-    defaultUrl: recommended, effectiveUrl: recommended, customUrl: '',
-    displayName: '', accountRecoveryGuidance: '', registrationMode: 'open',
-  },
-}
 const sample: WorkspaceData = {
   spaces: [{ id: 'space', name: '山友', channels: [{ id: 'lobby', name: '大厅',
     messages: [{ id: 'm', author: '阿川', text: '今晚走山路', time: '20:20' }],
@@ -27,102 +20,10 @@ const sample: WorkspaceData = {
   directMessages: [{ id: 'c', name: '好友', unread: true }],
 }
 
-const s3Unread = { unread_count: 0, last_read_event_id: null }
-const s3Group = { room_id: '!temporary', name: '临时山友', kind: 'temporary_group',
-  membership: 'joined', join_event_id: '$firstJoin', unread: s3Unread,
-  permissions: { can_invite: true }, send: { state: 'ready', send_generation: 'first' } } as const satisfies S3Room
-
-function s3Fixture() {
-  const host = {
-    room: s3Group as S3Room,
-    timeline: [] as S3TimelineItem[],
-    operations: [] as S3Operation[],
-    members: [] as S3RoomMember[],
-    departures: [] as S3SpaceDeparture[],
-    revision: 1,
-  }
-  const result = <Value,>(value: Value): S3Result<Value> => ({ ok: true, value, revision: host.revision, session_generation: 42 })
-  const page = <Item,>(items: Item[]) => result({ items: items.slice(), next_cursor: null })
-  const bridge = {
-    ...mockS2Bridge(),
-    getSnapshot: vi.fn(async () => ({ ...ready, account, sessionGeneration: 42 })),
-    listRooms: vi.fn<S3Bridge['listRooms']>(async () => page([host.room])),
-    listRoomMembers: vi.fn<S3Bridge['listRoomMembers']>(async () => page(host.members)),
-    listTimeline: vi.fn<S3Bridge['listTimeline']>(async () => page(host.timeline)),
-    listChatOperations: vi.fn<S3Bridge['listChatOperations']>(async () => page(host.operations)),
-    listSpaceDepartures: vi.fn<S3Bridge['listSpaceDepartures']>(async () => result(host.departures.slice())),
-    listSpaceMembers: vi.fn<S3Bridge['listSpaceMembers']>(async () => result([])),
-    listSpaceRooms: vi.fn<S3Bridge['listSpaceRooms']>(async () => result([])),
-    listSpaceInvites: vi.fn<S3Bridge['listSpaceInvites']>(async () => result([])),
-    createS3SpaceInvite: vi.fn<S3Bridge['createS3SpaceInvite']>(),
-    getContactCard: vi.fn<S3Bridge['getContactCard']>(),
-    inspectContactCard: vi.fn<S3Bridge['inspectContactCard']>(),
-    verifyContact: vi.fn<S3Bridge['verifyContact']>(),
-    startDirectChat: vi.fn<S3Bridge['startDirectChat']>(),
-    leaveSpace: vi.fn<S3Bridge['leaveSpace']>(),
-    removeSpaceMember: vi.fn<S3Bridge['removeSpaceMember']>(),
-    confirmSpaceDeparture: vi.fn<S3Bridge['confirmSpaceDeparture']>(),
-    acceptRoomInvite: vi.fn<S3Bridge['acceptRoomInvite']>(),
-    declineRoomInvite: vi.fn<S3Bridge['declineRoomInvite']>(),
-    revokeRoomInvite: vi.fn<S3Bridge['revokeRoomInvite']>(),
-    markReadPrivately: vi.fn<S3Bridge['markReadPrivately']>(async () => result(s3Unread)),
-    sendChatOperation: vi.fn<S3Bridge['sendChatOperation']>(),
-    retryChatOperation: vi.fn<S3Bridge['retryChatOperation']>(),
-    cancelChatOperation: vi.fn<S3Bridge['cancelChatOperation']>(),
-    clearRoomHistory: vi.fn<S3Bridge['clearRoomHistory']>(),
-    restoreRoomHistory: vi.fn<S3Bridge['restoreRoomHistory']>(),
-    leaveRoom: vi.fn<S3Bridge['leaveRoom']>(async () => result(null)),
-    removeRoomMember: vi.fn<S3Bridge['removeRoomMember']>(async () => result(null)),
-  }
-  return { host, bridge, result }
-}
-
-async function openS3Room() {
-  fireEvent.click(await screen.findByRole('button', { name: '私聊' }))
-  fireEvent.click(await screen.findByRole('button', { name: s3Group.name }))
-}
-
-function s3SpaceFixture() {
-  const fixture = s3Fixture()
-  const { host, bridge, result } = fixture
-  const room = { ...s3Group, kind: 'space_room', space_id: 'space-a', binding_id: 'binding-a' } as const
-  const own = { mxid: account.mxid, role: 'owner', membership_id: 'own-space' } as const
-  const peer = { mxid: '@peer:matrix.example', role: 'member', membership_id: 'peer-space' } as const
-  const binding = { matrix_room_id: room.room_id, name: room.name, creator_mxid: own.mxid,
-    binding_id: room.binding_id, send_generation: room.send.send_generation, frozen: false }
-  host.room = room
-  bridge.listSpaces.mockResolvedValue(ok([{ spaceId: room.space_id, name: '山脊空间' }]))
-  bridge.listSpaceMembers.mockImplementation(async () => result([own, peer]))
-  bridge.listSpaceRooms.mockImplementation(async () => result([binding]))
-  return { ...fixture, room, own, peer, binding }
-}
-
-async function openS3Space() {
-  fireEvent.click(await screen.findByRole('button', { name: '山脊空间' }))
-  fireEvent.click(await screen.findByRole('button', { name: s3Group.name }))
-}
-
-function observeS3Polling() {
-  const intervals = vi.spyOn(window, 'setInterval')
-  return async (milliseconds: 1000 | 2000 | 3000) => act(async () => {
-    const callbacks = intervals.mock.calls.filter(([, delay]) => delay === milliseconds)
-    expect(callbacks.length).toBeGreaterThan(0)
-    for (const [callback] of callbacks) if (typeof callback === 'function') callback()
-  })
-}
-
-function pendingS3<Value>() {
-  let finish!: (value: Value) => void
-  const promise = new Promise<Value>((resolve) => { finish = resolve })
-  return { promise, finish }
-}
-
 const offlineSnapshot = { ...ready, account, sessionGeneration: 42, service: 'error' } as const
 const unavailable = { ok: false, session_generation: 42, revision: 1, reason: 'REASON_UNAVAILABLE' } as const
 const queuedMessage = { room_id: s3Group.room_id, operation_id: 'before-page', state: 'failed',
   action: { kind: 'text', text: '待重试' }, reason: 'REASON_UNAVAILABLE' } as const
-const currentMessage = { event_id: '$current', kind: 'message', text: '当前可读正文', sender_mxid: account.mxid,
-  timestamp_ms: 2, edited: false } as const
 
 function rejoinFixture(self: boolean) {
   const fixture = s3SpaceFixture()
@@ -521,10 +422,6 @@ const targetActions = [
   ['回复', { kind: 'reply', target_event_id: currentMessage.event_id, text: '原回复' }],
   ['撤回', { kind: 'redact', target_event_id: currentMessage.event_id }],
 ] as const
-
-const verifiedDirect = { room_id: s3Group.room_id, name: s3Group.name, kind: 'dm', peer_mxid: '@peer:matrix.example',
-  membership: 'joined', join_event_id: '$self', unread: s3Unread,
-  trust: { state: 'verified', invite_event_id: '$invite', join_event_id: '$peer' } } as const satisfies S3Room
 
 describe('私聊首次解密', () => {
   const incoming = { ...currentMessage, event_id: '$incoming', sender_mxid: verifiedDirect.peer_mxid, text: '对方发来的正文' } as const
@@ -7558,149 +7455,6 @@ it('空间授权已撤时只恢复已确认的房间，并禁止冻结房间发�
     departure_id: 'departure-a', membership_id: 'peer-space', matrix_room_id: first.room_id, binding_id: first.binding_id })
 })
 
-function mockBridge(initial: Partial<Snapshot> = {}) {
-  const snapshot = { ...ready, ...initial }
-  function authenticate(..._args: string[]) {
-    snapshot.account = account
-    return Promise.resolve(account)
-  }
-  return {
-    getSnapshot: vi.fn(async () => ({ ...snapshot })),
-    retry: vi.fn(async () => ({ ...snapshot, checking: true })),
-    getSanitizedDiagnostics: vi.fn(async () => ({ ...ready, service: 'degraded' as const,
-      rustVersion: '0.1.0', protocolVersion: 'file:///private/token', rawStderr: '/private/token' })),
-    setCustomHomeserver: vi.fn(async (url: string) => {
-      snapshot.homeserver = { ...snapshot.homeserver, customUrl: url, effectiveUrl: url, registrationMode: 'unknown' }
-      snapshot.serverConfigInvalid = false
-      return { ...snapshot }
-    }),
-    clearCustomHomeserver: vi.fn(async () => {
-      snapshot.homeserver = { ...snapshot.homeserver, customUrl: '', effectiveUrl: snapshot.homeserver.defaultUrl, registrationMode: 'unknown' }
-      snapshot.serverConfigInvalid = !snapshot.homeserver.effectiveUrl
-      return { ...snapshot }
-    }),
-    probeHomeserver: vi.fn(async () => ({ ...snapshot })),
-    signIn: vi.fn(authenticate),
-    signUp: vi.fn(authenticate),
-    signUpWithToken: vi.fn(authenticate),
-    signOut: vi.fn(async () => { snapshot.account = null }),
-    requestSelfVerification: vi.fn(),
-    acceptVerification: vi.fn(),
-    startSasVerification: vi.fn(),
-    confirmSasVerification: vi.fn(),
-    mismatchSasVerification: vi.fn(),
-    cancelVerification: vi.fn(),
-    dismissFirstDeviceRecoveryPrompt: vi.fn(async () => {
-      if (snapshot.account) snapshot.account = { ...snapshot.account, needsRecoveryPrompt: false }
-      return { ...snapshot }
-    }),
-    setupRecoveryKey: vi.fn(),
-    resetRecoveryKey: vi.fn(),
-    claimOneTimeRecoveryKey: vi.fn(),
-    recoverWithKey: vi.fn(),
-    resetCryptoIdentity: vi.fn(),
-    listDevices: vi.fn(async (): Promise<DeviceInfo[]> => []),
-    deleteDevice: vi.fn(),
-  } satisfies BootstrapBridge
-}
-
-function click(name: string) {
-  fireEvent.click(screen.getByRole('button', { name }))
-}
-
-function ok<Value>(value: Value): S2Result<Value> {
-  return { ok: true, value }
-}
-
-function mockS2Bridge() {
-  const unimplemented = async () => ({ ok: false, reason: 'REASON_UNAVAILABLE' }) as const
-  return {
-    ...mockBridge({ account }),
-    getS2Registration: vi.fn<S2Bridge['getS2Registration']>().mockResolvedValue(ok({ state: 'registered', deviceRef: 'this-device' })),
-    registerS2Device: vi.fn<S2Bridge['registerS2Device']>(unimplemented),
-    getNetworkStatus: vi.fn<S2Bridge['getNetworkStatus']>().mockResolvedValue(ok({ state: 'online', relayUrl: null })),
-    listSpaces: vi.fn<S2Bridge['listSpaces']>().mockResolvedValue(ok([])),
-    listServices: vi.fn<S2Bridge['listServices']>().mockResolvedValue(ok([])),
-    listGrants: vi.fn<S2Bridge['listGrants']>().mockResolvedValue(ok([])),
-    revokeS2Device: vi.fn<S2Bridge['revokeS2Device']>(unimplemented),
-    createSpace: vi.fn<S2Bridge['createSpace']>(unimplemented),
-    createSpaceInvite: vi.fn<S2Bridge['createSpaceInvite']>(unimplemented),
-    joinSpace: vi.fn<S2Bridge['joinSpace']>(unimplemented),
-    publishService: vi.fn<S2Bridge['publishService']>(unimplemented),
-    closeService: vi.fn<S2Bridge['closeService']>(unimplemented),
-    createSource: vi.fn<S2Bridge['createSource']>(unimplemented),
-    revokeSource: vi.fn<S2Bridge['revokeSource']>(unimplemented),
-    requestGrant: vi.fn<S2Bridge['requestGrant']>(unimplemented),
-    approveGrant: vi.fn<S2Bridge['approveGrant']>(unimplemented),
-    revokeGrant: vi.fn<S2Bridge['revokeGrant']>(unimplemented),
-    connectService: vi.fn<S2Bridge['connectService']>(unimplemented),
-    disconnectService: vi.fn<S2Bridge['disconnectService']>(unimplemented),
-    setRelay: vi.fn<S2Bridge['setRelay']>(unimplemented),
-  } satisfies S2Bridge
-}
-
-let width: number
-let resize: () => void
-let writeText: ReturnType<typeof vi.fn>
-const overrides: [object, PropertyKey][] = [
-  [HTMLElement.prototype, 'scrollIntoView'],
-  [HTMLDialogElement.prototype, 'showModal'],
-  [HTMLDialogElement.prototype, 'close'],
-  [navigator, 'clipboard'],
-  [document, 'execCommand'],
-]
-const originalDescriptors = overrides.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key))
-const returnFocus = new WeakMap<HTMLDialogElement, Element | null>()
-
-// JSDOM has no modal top layer or default Escape behavior. Chromium exercises those separately.
-function escapeDialog(dialog: HTMLDialogElement) {
-  if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
-}
-
-beforeEach(() => {
-  localStorage.clear()
-  width = 1280
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, width, 800))
-  vi.stubGlobal('ResizeObserver', class {
-    constructor(callback: () => void) { resize = callback }
-    observe() {}
-    disconnect() {}
-  })
-  vi.stubGlobal('CSS', { supports: () => false })
-  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
-  Object.defineProperties(HTMLDialogElement.prototype, {
-    showModal: { configurable: true, value(this: HTMLDialogElement) {
-      returnFocus.set(this, document.activeElement)
-      this.open = true
-      this.querySelector<HTMLElement>('button, input')?.focus()
-    } },
-    close: { configurable: true, value(this: HTMLDialogElement) {
-      if (!this.open) return
-      this.open = false
-      const previous = returnFocus.get(this)
-      if (previous instanceof HTMLElement && !previous.closest('[inert]')) previous.focus()
-      returnFocus.delete(this)
-      setTimeout(() => this.dispatchEvent(new Event('close')), 0)
-    } },
-  })
-  writeText = vi.fn().mockResolvedValue(undefined)
-  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
-})
-
-afterEach(() => {
-  cleanup()
-  vi.restoreAllMocks()
-  vi.unstubAllGlobals()
-  overrides.forEach(([target, key], index) => {
-    const original = originalDescriptors[index]
-    if (original) Object.defineProperty(target, key, original)
-    else Reflect.deleteProperty(target, key)
-  })
-  delete document.documentElement.dataset.theme
-  document.documentElement.style.removeProperty('color-scheme')
-})
-
 describe('独立登录页', () => {
   it('只显示登录卡，加载真实就绪状态与自动填充字段', async () => {
     const { container } = render(<App bridge={mockBridge()} />)
@@ -8004,6 +7758,22 @@ describe('独立登录页', () => {
 })
 
 describe('聊天工作区', () => {
+  it('原生联机浮层的打开事件晚到时保留开关焦点', async () => {
+    // jsdom lacks native popovers. Deliver the opening toggle after focus moves inside.
+    Object.defineProperty(HTMLElement.prototype, 'showPopover', { configurable: true, value: vi.fn() })
+    render(<App bridge={mockBridge({ account })} />)
+    const trigger = await screen.findByRole('button', { name: '联机状态' })
+    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
+    panel.style.display = 'block'
+    const toggle = within(panel).getByRole('switch', { name: '允许游戏客户端联机' })
+    const matches = panel.matches.bind(panel)
+    vi.spyOn(panel, 'matches').mockImplementation((selector) => selector === ':popover-open' || matches(selector))
+    toggle.focus()
+    fireEvent(panel, new Event('toggle'))
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(toggle)
+  })
+
   it.each([
     ['online', '联机运行中'], ['connecting', '联机连接中'], ['offline', '联机已离线'], ['error', '联机运行异常'],
   ] as const)('联机胶囊映射宿主 no-TUN 状态 %s，切换中继显示宿主回执', async (state, label) => {
@@ -8826,7 +8596,7 @@ describe('聊天工作区', () => {
     trigger.focus()
     fireEvent.click(trigger)
     expect(screen.getByRole('complementary', { name: '空间信息' })).toBeTruthy()
-    width = 960
+    setWidth(960)
     act(() => resize())
     const drawer = screen.getByRole<HTMLDialogElement>('dialog', { name: '空间信息' })
     expect(drawer.open).toBe(true)
@@ -9042,7 +8812,7 @@ it.each(['重试', '复制诊断'] as const)('连接恢复后把 %s 的焦点还
 })
 
 it('320px 默认收起会话栏，可打开并用 Escape 恢复标题栏焦点', async () => {
-  width = 320
+  setWidth(320)
   render(<App bridge={mockBridge({ account })} data={sample} />)
   const trigger = await screen.findByRole('button', { name: '展开会话栏' })
   expect(screen.queryByRole('complementary', { name: '会话列表' })).toBeNull()

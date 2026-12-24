@@ -1296,6 +1296,1021 @@ paths:
                     description: Control plane error
             security:
                 - S2DeviceSignature: []
+    /v1/s4/chatAttachmentPermits:
+        post:
+            tags:
+                - S4FileService
+            description: Requires the source secret and live room JOIN and space membership checks.
+            operationId: S4FileService_IssueChatAttachmentPermit
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/IssueChatAttachmentPermitRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/IssueChatAttachmentPermitRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/IssueChatAttachmentPermitResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/IssueChatAttachmentPermitResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/chatAttachmentSources:
+        post:
+            tags:
+                - S4FileService
+            description: Binds room and creator to a source. Returns its secret only on creation.
+            operationId: S4FileService_CreateChatAttachmentSource
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateChatAttachmentSourceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/CreateChatAttachmentSourceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateChatAttachmentSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateChatAttachmentSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/chatAttachmentSources/{sourceId}:
+        delete:
+            tags:
+                - S4FileService
+            operationId: S4FileService_RevokeChatAttachmentSource
+            parameters:
+                - name: sourceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeChatAttachmentSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeChatAttachmentSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/deviceFileEncryptionKeys:
+        post:
+            tags:
+                - S4FileService
+            description: Binds the calling device once. An exact retry is idempotent; rebind is rejected.
+            operationId: S4FileService_BindFileEncryptionKey
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/BindFileEncryptionKeyRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/BindFileEncryptionKeyRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/BindFileEncryptionKeyResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/BindFileEncryptionKeyResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/deviceFileEncryptionKeys/{deviceRef}:
+        get:
+            tags:
+                - S4FileService
+            description: |-
+                Returns the original binding. Verify both signatures using the peer's locally
+                 verified Matrix cross-signing chain before using the age or business public key.
+            operationId: S4FileService_GetDeviceFileEncryptionKey
+            parameters:
+                - name: deviceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetDeviceFileEncryptionKeyResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetDeviceFileEncryptionKeyResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/directFiles:
+        get:
+            tags:
+                - S4FileService
+            operationId: S4FileService_ListDirectFiles
+            parameters:
+                - name: cursor
+                  in: query
+                  schema:
+                    type: string
+                - name: limit
+                  in: query
+                  schema:
+                    type: integer
+                    format: uint32
+                    minimum: 1
+                    maximum: 100
+                    default: 50
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListDirectFilesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListDirectFilesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileContents:
+        post:
+            tags:
+                - S4FileService
+            description: |-
+                Body smaller than 2 KiB. Recompute the BEP 52 v2 info hash and require
+                 all metadata to match on an idempotent repeat of the same content_id.
+            operationId: S4FileService_RegisterFileContent
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RegisterFileContentRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/RegisterFileContentRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RegisterFileContentResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RegisterFileContentResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileContents/{contentId}/revocationSnapshot:
+        get:
+            tags:
+                - S4FileRevocationService
+            operationId: S4FileRevocationService_GetContentRevocationSnapshot
+            parameters:
+                - name: contentId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetContentRevocationSnapshotResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetContentRevocationSnapshotResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileGrants:
+        post:
+            tags:
+                - S4FileService
+            description: |-
+                Creates or reads the caller's grant for this source. An approved grant
+                 returns the previously fixed key envelope and hard expiration to that device.
+            operationId: S4FileService_RequestFileGrant
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RequestFileGrantRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/RequestFileGrantRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RequestFileGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RequestFileGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileGrants/{grantId}:
+        delete:
+            tags:
+                - S4FileService
+            operationId: S4FileService_RevokeFileGrant
+            parameters:
+                - name: grantId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeFileGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeFileGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileGrants/{grantId}:approve:
+        post:
+            tags:
+                - S4FileService
+            description: Atomically pins visitor_device_age_pub, key_envelope and hard_exp for this grant.
+            operationId: S4FileService_ApproveFileGrant
+            parameters:
+                - name: grantId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/S4FileGrantApproval'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/S4FileGrantApproval'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApproveFileGrantResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ApproveFileGrantResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/filePermits:
+        post:
+            tags:
+                - S4FileService
+            description: Signs a short-lived File Permit after the authorization transaction commits.
+            operationId: S4FileService_IssueFilePermit
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/IssueFilePermitRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/IssueFilePermitRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/IssueFilePermitResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/IssueFilePermitResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileRevocations:
+        get:
+            tags:
+                - S4FileRevocationService
+            operationId: S4FileRevocationService_ListFileRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  description: Exclusive canonical uint64 decimal cursor. Start at "0".
+                  schema:
+                    type: string
+                  required: true
+                - name: limit
+                  in: query
+                  description: Maximum global entries scanned before visibility filtering, from 1 to 100.
+                  schema:
+                    type: integer
+                    format: uint32
+                    minimum: 1
+                    maximum: 100
+                    default: 50
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListFileRevocationsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListFileRevocationsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileRevocations/sse:
+        get:
+            tags:
+                - S4FileRevocationService
+            description: SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
+            operationId: S4FileRevocationService_WatchFileRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "200":
+                    content:
+                        text/event-stream:
+                            schema:
+                                type: string
+                            x-error-schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                            x-message-schema:
+                                $ref: '#/components/schemas/WatchFileRevocationsResponse'
+                    description: Revocation stream with message and terminal error events
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileRevocations/ws:
+        get:
+            tags:
+                - S4FileRevocationService
+            description: |-
+                GET /v1/s4/fileRevocations/ws signs afterCursor before the upgrade.
+                 Frames are ProtoJSON text; client application frames are prohibited.
+            operationId: S4FileRevocationService_WatchFileRevocationsWebSocket
+            parameters:
+                - name: afterCursor
+                  in: query
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "101":
+                    description: Switching Protocols
+                    x-message-schema:
+                        $ref: '#/components/schemas/WatchFileRevocationsWebSocketResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileSources:
+        post:
+            tags:
+                - S4FileService
+            description: Creates either a source in the same space or a source scoped to one target device.
+            operationId: S4FileService_CreateFileSource
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateFileSourceRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/CreateFileSourceRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateFileSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateFileSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/fileSources/{sourceId}:
+        delete:
+            tags:
+                - S4FileService
+            operationId: S4FileService_RevokeFileSource
+            parameters:
+                - name: sourceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RevokeFileSourceResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RevokeFileSourceResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/privateFiles:
+        post:
+            tags:
+                - S4FileService
+            description: Publishes one immutable private version using the client-generated priv:<uuid>.
+            operationId: S4FileService_PublishPrivateFile
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/PublishPrivateFileRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/PublishPrivateFileRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/PublishPrivateFileResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/PublishPrivateFileResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/privateFiles/{resourceRef}:
+        delete:
+            tags:
+                - S4FileService
+            description: Idempotent close. Revokes the file's sources and outstanding authorizations.
+            operationId: S4FileService_ClosePrivateFile
+            parameters:
+                - name: resourceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ClosePrivateFileResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ClosePrivateFileResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/privateFiles/{resourceRef}/grants:
+        get:
+            tags:
+                - S4FileService
+            operationId: S4FileService_ListFileGrants
+            parameters:
+                - name: resourceRef
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: cursor
+                  in: query
+                  schema:
+                    type: string
+                - name: limit
+                  in: query
+                  schema:
+                    type: integer
+                    format: uint32
+                    minimum: 1
+                    maximum: 100
+                    default: 50
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListFileGrantsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListFileGrantsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/seederChallenges:
+        post:
+            tags:
+                - S4FileService
+            operationId: S4FileService_CreateSeederChallenge
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateSeederChallengeRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/CreateSeederChallengeRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/CreateSeederChallengeResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/CreateSeederChallengeResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/seeders:
+        post:
+            tags:
+                - S4FileService
+            description: |-
+                Registers after proof verification, idempotent for the same device and content.
+                 Registration and snapshot share one atomic cut; the File Gate stays closed
+                 until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+            operationId: S4FileService_RegisterSeeder
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RegisterSeederRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/RegisterSeederRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RegisterSeederResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RegisterSeederResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/seeders/{seederId}:
+        delete:
+            tags:
+                - S4FileService
+            operationId: S4FileService_UnregisterSeeder
+            parameters:
+                - name: seederId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/UnregisterSeederResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/UnregisterSeederResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/seeders/{seederId}:renew:
+        post:
+            tags:
+                - S4FileService
+            operationId: S4FileService_RenewSeeder
+            parameters:
+                - name: seederId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/S4SeederProof'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/S4SeederProof'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RenewSeederResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/RenewSeederResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/seeders:discover:
+        post:
+            tags:
+                - S4FileService
+            description: Requires a File Permit. The POST body keeps the Permit out of request URLs.
+            operationId: S4FileService_DiscoverFileSeeders
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/DiscoverFileSeedersRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/DiscoverFileSeedersRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/DiscoverFileSeedersResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/DiscoverFileSeedersResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/spaces/{spaceId}/files:
+        get:
+            tags:
+                - S4FileService
+            operationId: S4FileService_ListSpaceFiles
+            parameters:
+                - name: spaceId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: cursor
+                  in: query
+                  schema:
+                    type: string
+                - name: limit
+                  in: query
+                  schema:
+                    type: integer
+                    format: uint32
+                    minimum: 1
+                    maximum: 100
+                    default: 50
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceFilesResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ListSpaceFilesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s4/offlineCache/{content_id}:
+        put:
+            tags: [S4FileService]
+            operationId: S4FileService_UploadOfflineCache
+            description: >-
+                Independent non-buffered HTTP upload. The EverNet-S2 body digest is the ticket's declared B64(ciphertext_sha256). The ticket binds content_id, source_id, creator_device_ref, ciphertext_size, ciphertext_sha256 and pieces_root. Require the exact Content-Length. Stream and verify size, SHA-256 and BEP 52 pieces_root before inserting ciphertext into the cache. The upload uses a separate 30-second idle deadline renewed on progress. The per-request cap defaults to 10 MiB and can be set to zero to disable caching.
+            x-evernet-s2-body-digest: B64(ciphertext_sha256)
+            security:
+                - S2DeviceSignature: []
+                  S4UploadTicket: []
+            parameters:
+                - name: content_id
+                  in: path
+                  required: true
+                  schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+                - name: Content-Length
+                  in: header
+                  required: true
+                  schema: {type: integer, format: int64, minimum: 1}
+            requestBody:
+                required: true
+                content:
+                    application/octet-stream:
+                        schema: {type: string, format: binary}
+            responses:
+                '204': {description: Verified ciphertext accepted}
+                default:
+                    description: Control plane error
+                    content:
+                        application/json:
+                            schema: {$ref: '#/components/schemas/ErrorResponse'}
+                        application/protojson:
+                            schema: {$ref: '#/components/schemas/ErrorResponse'}
+        get:
+            tags: [S4FileService]
+            operationId: S4FileService_DownloadOfflineCache
+            description: >-
+                Independent non-buffered HTTP download. Sign the empty request body digest B64(SHA-256(empty)). Verify Permit content and caller device and recheck live revocations before returning a byte range. Renew the 30-second idle deadline on progress. A cache miss permits P2P fallback.
+            x-evernet-s2-body-digest: B64(SHA-256(empty))
+            security:
+                - S2DeviceSignature: []
+                  S4FilePermit: []
+            parameters:
+                - name: content_id
+                  in: path
+                  required: true
+                  schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+                - name: Range
+                  in: header
+                  required: true
+                  schema: {type: string}
+            responses:
+                '206':
+                    description: Ciphertext byte range
+                    headers:
+                        Content-Range:
+                            schema: {type: string}
+                        Content-Length:
+                            schema: {type: integer, format: int64}
+                    content:
+                        application/octet-stream:
+                            schema: {type: string, format: binary}
+                default:
+                    description: Control plane error
+                    content:
+                        application/json:
+                            schema: {$ref: '#/components/schemas/ErrorResponse'}
+                        application/protojson:
+                            schema: {$ref: '#/components/schemas/ErrorResponse'}
 components:
     schemas:
         AccountKeyFrozen:
@@ -1313,16 +2328,34 @@ components:
                 currentFingerprint:
                     type: string
                     description: Unpadded Base64url SHA-256 of the raw currently observed Matrix master public key.
+        ApproveFileGrantResponse:
+            type: object
+            properties:
+                grant:
+                    $ref: '#/components/schemas/S4FileGrant'
         ApproveGrantResponse:
             type: object
             properties:
                 grant:
                     $ref: '#/components/schemas/Grant'
+        BindFileEncryptionKeyRequest:
+            type: object
+            properties:
+                binding:
+                    $ref: '#/components/schemas/S4FileEncryptionKeyBinding'
+        BindFileEncryptionKeyResponse:
+            type: object
+            properties:
+                binding:
+                    $ref: '#/components/schemas/S4FileEncryptionKeyBinding'
         BindSpaceRoomResponse:
             type: object
             properties:
                 room:
                     $ref: '#/components/schemas/S3SpaceRoom'
+        ClosePrivateFileResponse:
+            type: object
+            properties: {}
         CloseServiceResponse:
             type: object
             properties: {}
@@ -1331,6 +2364,51 @@ components:
             properties:
                 departure:
                     $ref: '#/components/schemas/SpaceDeparture'
+        CreateChatAttachmentSourceRequest:
+            type: object
+            properties:
+                roomId:
+                    type: string
+                contentId:
+                    type: string
+                requestOfflineCache:
+                    type: boolean
+        CreateChatAttachmentSourceResponse:
+            type: object
+            properties:
+                sourceId:
+                    type: string
+                creatorMxid:
+                    type: string
+                sourceSecret:
+                    type: string
+                    description: Creation-only B64 secret. Store only its hash; reusable for live Permit issuance.
+                uploadTicket:
+                    type: string
+                    description: |-
+                        Optional short-lived single-use credential. Binds content_id, source_id,
+                         creator_device_ref, ciphertext_size, ciphertext_sha256 and pieces_root.
+                uploadTicketExp:
+                    type: string
+        CreateFileSourceRequest:
+            type: object
+            oneOf:
+                - required:
+                    - spaceId
+                - required:
+                    - visitorDeviceRef
+            properties:
+                resourceRef:
+                    type: string
+                spaceId:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+        CreateFileSourceResponse:
+            type: object
+            properties:
+                source:
+                    $ref: '#/components/schemas/S4FileSource'
         CreateRegistrationChallengeRequest:
             type: object
             properties:
@@ -1364,6 +2442,33 @@ components:
                 maxUses:
                     type: integer
                     format: uint32
+        CreateSeederChallengeRequest:
+            type: object
+            properties:
+                contentId:
+                    type: string
+                claimedBlockIndex:
+                    type: string
+                    description: |-
+                        Omit for a random server challenge to a full seeder. A partial seeder
+                         specifies a verified block index, including zero. The server still checks
+                         the one-time nonce and BEP 52 Merkle proof for the actual 16 KiB ciphertext block.
+        CreateSeederChallengeResponse:
+            type: object
+            properties:
+                challengeId:
+                    type: string
+                contentId:
+                    type: string
+                seederDeviceRef:
+                    type: string
+                nonce:
+                    type: string
+                    description: One-time 32-byte B64 nonce bound to the device, content and block index.
+                blockIndex:
+                    type: string
+                exp:
+                    type: string
         CreateSourceResponse:
             type: object
             properties:
@@ -1400,6 +2505,32 @@ components:
                 tlsSpkiSha256:
                     type: string
                     description: Unpadded Base64url SHA-256 of the TLS leaf certificate's DER SPKI.
+        DiscoverFileSeedersRequest:
+            type: object
+            properties:
+                contentId:
+                    type: string
+                filePermit:
+                    type: string
+                cursor:
+                    type: string
+                limit:
+                    maximum: !!float 100
+                    minimum: !!float 1
+                    type: integer
+                    default: !!float 50
+                    format: uint32
+        DiscoverFileSeedersResponse:
+            type: object
+            properties:
+                seeders:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S4Seeder'
+                nextCursor:
+                    type: string
+                content:
+                    $ref: '#/components/schemas/S4FileContent'
         DiscoverServiceResponse:
             type: object
             properties:
@@ -1447,6 +2578,16 @@ components:
                 accountRecoveryGuidance:
                     type: string
                     description: Instructions for recovering an account with this service.
+        GetContentRevocationSnapshotResponse:
+            type: object
+            properties:
+                snapshot:
+                    $ref: '#/components/schemas/S4ContentRevocationSnapshot'
+        GetDeviceFileEncryptionKeyResponse:
+            type: object
+            properties:
+                binding:
+                    $ref: '#/components/schemas/S4FileEncryptionKeyBinding'
         GetHealthResponse:
             type: object
             properties:
@@ -1502,6 +2643,28 @@ components:
                     type: string
                     description: Absolute deadline selected by the Provider, at whole Unix-second precision.
                     format: date-time
+        IssueChatAttachmentPermitRequest:
+            type: object
+            properties:
+                sourceId:
+                    type: string
+                sourceSecret:
+                    type: string
+        IssueChatAttachmentPermitResponse:
+            type: object
+            properties:
+                filePermit:
+                    type: string
+        IssueFilePermitRequest:
+            type: object
+            properties:
+                grantId:
+                    type: string
+        IssueFilePermitResponse:
+            type: object
+            properties:
+                filePermit:
+                    type: string
         IssuePermitRequest:
             type: object
             properties:
@@ -1528,6 +2691,29 @@ components:
             properties:
                 departure:
                     $ref: '#/components/schemas/SpaceDeparture'
+        ListDirectFilesResponse:
+            type: object
+            properties:
+                files:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S4FileListing'
+                nextCursor:
+                    type: string
+        ListFileGrantsResponse:
+            type: object
+            properties:
+                grants:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S4FileGrant'
+                nextCursor:
+                    type: string
+        ListFileRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S4FileRevocationBatch'
         ListGrantsResponse:
             type: object
             properties:
@@ -1554,6 +2740,15 @@ components:
                     type: array
                     items:
                         $ref: '#/components/schemas/SpaceDeparture'
+        ListSpaceFilesResponse:
+            type: object
+            properties:
+                files:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S4FileListing'
+                nextCursor:
+                    type: string
         ListSpaceInvitesResponse:
             type: object
             properties:
@@ -1602,6 +2797,19 @@ components:
                 expiresAt:
                     type: string
                     format: date-time
+        PublishPrivateFileRequest:
+            type: object
+            properties:
+                manifest:
+                    $ref: '#/components/schemas/S4PrivateFileManifest'
+                spaceId:
+                    type: string
+                    description: A space-scoped version can only have sources in this space. Omit for direct delivery.
+        PublishPrivateFileResponse:
+            type: object
+            properties:
+                manifest:
+                    $ref: '#/components/schemas/S4PrivateFileManifest'
         PublishServiceRequest:
             type: object
             properties:
@@ -1639,6 +2847,32 @@ components:
                     $ref: '#/components/schemas/RegisteredDevice'
                 frozen:
                     $ref: '#/components/schemas/AccountKeyFrozen'
+        RegisterFileContentRequest:
+            type: object
+            properties:
+                content:
+                    $ref: '#/components/schemas/S4FileContent'
+        RegisterFileContentResponse:
+            type: object
+            properties:
+                content:
+                    $ref: '#/components/schemas/S4FileContent'
+        RegisterSeederRequest:
+            type: object
+            properties:
+                contentId:
+                    type: string
+                proof:
+                    $ref: '#/components/schemas/S4SeederProof'
+                endpoints:
+                    $ref: '#/components/schemas/S4SeederEndpoints'
+        RegisterSeederResponse:
+            type: object
+            properties:
+                seeder:
+                    $ref: '#/components/schemas/S4Seeder'
+                snapshot:
+                    $ref: '#/components/schemas/S4ContentRevocationSnapshot'
         RegisteredDevice:
             type: object
             properties:
@@ -1679,6 +2913,21 @@ components:
             properties:
                 departure:
                     $ref: '#/components/schemas/SpaceDeparture'
+        RenewSeederResponse:
+            type: object
+            properties:
+                leaseExp:
+                    type: string
+        RequestFileGrantRequest:
+            type: object
+            properties:
+                sourceId:
+                    type: string
+        RequestFileGrantResponse:
+            type: object
+            properties:
+                grant:
+                    $ref: '#/components/schemas/S4FileGrant'
         RequestGrantRequest:
             type: object
             properties:
@@ -1718,7 +2967,16 @@ components:
                 reason:
                     type: string
                     format: reason
+        RevokeChatAttachmentSourceResponse:
+            type: object
+            properties: {}
         RevokeDeviceResponse:
+            type: object
+            properties: {}
+        RevokeFileGrantResponse:
+            type: object
+            properties: {}
+        RevokeFileSourceResponse:
             type: object
             properties: {}
         RevokeGrantResponse:
@@ -1805,6 +3063,241 @@ components:
                 frozen:
                     type: boolean
                     description: Frozen rooms reject new messages and key shares while departures are pending.
+        S4ContentRevocationSnapshot:
+            type: object
+            properties:
+                contentId:
+                    type: string
+                snapshotCursor:
+                    type: string
+                headCursor:
+                    type: string
+                activeRevokedPermitIds:
+                    type: array
+                    items:
+                        type: string
+                activeRevokedSourceIds:
+                    type: array
+                    items:
+                        type: string
+                activeRevokedDeviceRefs:
+                    type: array
+                    items:
+                        type: string
+                activeRevokedGrantIds:
+                    type: array
+                    items:
+                        type: string
+        S4FileContent:
+            type: object
+            properties:
+                contentId:
+                    type: string
+                    description: Lowercase 64-character hex SHA-256 of the canonical bencoded info dictionary.
+                piecesRoot:
+                    type: string
+                    description: B64 of the 32-byte BEP 52 v2 Merkle root over 16 KiB leaves.
+                pieceLength:
+                    type: integer
+                    description: 256 KiB through 16 MiB of ciphertext, 1 MiB through 256 MiB, 4 MiB above that.
+                    format: uint32
+                ciphertextSize:
+                    type: string
+                ciphertextSha256:
+                    type: string
+                    description: B64 of the raw 32-byte SHA-256; also the signed upload body digest.
+        S4FileEncryptionKeyBinding:
+            type: object
+            properties:
+                deviceRef:
+                    type: string
+                mxid:
+                    type: string
+                deviceId:
+                    type: string
+                devicePub:
+                    type: string
+                deviceAgePub:
+                    type: string
+                    description: B64 of the raw 32-byte X25519 recipient public key.
+                boundAt:
+                    type: string
+                    description: Unix seconds used in evernet.s4.file-enc-key.v1.
+                matrixSignature:
+                    type: string
+                businessSignature:
+                    type: string
+        S4FileGrant:
+            type: object
+            properties:
+                grantId:
+                    type: string
+                sourceId:
+                    type: string
+                resourceRef:
+                    type: string
+                contentId:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+                visitorDeviceAgePub:
+                    type: string
+                status:
+                    enum:
+                        - S4_FILE_GRANT_STATUS_PENDING
+                        - S4_FILE_GRANT_STATUS_APPROVED
+                        - S4_FILE_GRANT_STATUS_REVOKED
+                        - S4_FILE_GRANT_STATUS_EXPIRED
+                    type: string
+                    format: enum
+                hardExp:
+                    type: string
+                    description: Immutable after approval, in Unix seconds. Zero before approval.
+                keyEnvelope:
+                    type: string
+                    description: B64 of standard age v1 ciphertext, visible to the authorized visitor device.
+        S4FileGrantApproval:
+            type: object
+            properties:
+                visitorDeviceAgePub:
+                    type: string
+                keyEnvelope:
+                    type: string
+                hardExp:
+                    type: string
+        S4FileListing:
+            type: object
+            properties:
+                manifest:
+                    $ref: '#/components/schemas/S4PrivateFileManifest'
+                source:
+                    $ref: '#/components/schemas/S4FileSource'
+        S4FileRevocationBatch:
+            required:
+                - events
+                - scannedThroughCursor
+                - headCursor
+            type: object
+            properties:
+                events:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S4FileRevocationEvent'
+                    description: Visible events ordered by cursor, possibly empty even while advancing.
+                scannedThroughCursor:
+                    type: string
+                headCursor:
+                    type: string
+        S4FileRevocationEvent:
+            type: object
+            properties:
+                cursor:
+                    type: string
+                contentId:
+                    type: string
+                sourceId:
+                    type: string
+                resourceRef:
+                    type: string
+                permitId:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+                reason:
+                    type: string
+                    format: reason
+                grantId:
+                    type: string
+        S4FileSource:
+            type: object
+            oneOf:
+                - required:
+                    - spaceId
+                - required:
+                    - visitorDeviceRef
+            properties:
+                sourceId:
+                    type: string
+                resourceRef:
+                    type: string
+                spaceId:
+                    type: string
+                visitorDeviceRef:
+                    type: string
+        S4PrivateFileManifest:
+            type: object
+            properties:
+                resourceRef:
+                    type: string
+                contentId:
+                    type: string
+                plaintextSha256:
+                    type: string
+                plaintextSize:
+                    type: string
+                ciphertextSize:
+                    type: string
+                filename:
+                    type: string
+                mimeType:
+                    type: string
+                originMxid:
+                    type: string
+                originDeviceRef:
+                    type: string
+                originDevicePub:
+                    type: string
+                originMasterKeyFingerprint:
+                    type: string
+                publishedAt:
+                    type: string
+                signature:
+                    type: string
+        S4Seeder:
+            type: object
+            properties:
+                seederId:
+                    type: string
+                seederDeviceRef:
+                    type: string
+                endpoints:
+                    $ref: '#/components/schemas/S4SeederEndpoints'
+                leaseExp:
+                    type: string
+                seederDevicePub:
+                    type: string
+                    description: B64 Ed25519 key for authentication of the overlay File Gate.
+                partial:
+                    type: boolean
+                    description: True while sharing verified blocks during download, false for a full seeder.
+        S4SeederEndpoints:
+            type: object
+            properties:
+                directAddress:
+                    type: string
+                directSpkiSha256:
+                    type: string
+                overlayAddress:
+                    type: string
+        S4SeederProof:
+            type: object
+            properties:
+                challengeId:
+                    type: string
+                nonce:
+                    type: string
+                block:
+                    type: string
+                    description: |-
+                        B64 of the selected 16 KiB block, or its exact remaining bytes at EOF.
+                         Files below 16 KiB prove the entire block 0 with no sibling hashes.
+                siblingHashes:
+                    type: array
+                    items:
+                        type: string
+                    description: |-
+                        B64 32-byte siblings from leaf to root. Direction comes from block_index.
+                         Use BEP 52 zero hashes for leaves beyond the end of the file.
         Service:
             type: object
             properties:
@@ -1968,6 +3461,26 @@ components:
         UnbindSpaceRoomResponse:
             type: object
             properties: {}
+        UnregisterSeederResponse:
+            type: object
+            properties: {}
+        WatchFileRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S4FileRevocationBatch'
+        WatchFileRevocationsWebSocketResponse:
+            type: object
+            oneOf:
+                - required:
+                    - batch
+                - required:
+                    - error
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S4FileRevocationBatch'
+                error:
+                    $ref: '#/components/schemas/ErrorResponse'
         WatchRevocationsResponse:
             type: object
             properties:
@@ -1993,6 +3506,16 @@ components:
             description: EverNet-S2 B64(mxid).B64(device_id).unix_seconds.nonce.signature. See protocol/README.md for the Ed25519 signing input.
             name: Authorization
             in: header
+        S4UploadTicket:
+            description: Short-lived single-use ticket from CreateChatAttachmentSource
+            in: header
+            name: EverNet-Upload-Ticket
+            type: apiKey
+        S4FilePermit:
+            description: Compact JWS with typ=evernet-file-permit-v1
+            in: header
+            name: EverNet-File-Permit
+            type: apiKey
 tags:
     - name: ControlPlaneService
       description: |-
@@ -2008,3 +3531,12 @@ tags:
       description: |-
         HTTP-only space administration. Every operation requires the EverNet-S2
          device signature and a refreshed Matrix master key.
+    - name: S4FileRevocationService
+      description: |-
+        Cursor and stream are independent from S2/S3. Refresh active Permit/Grant
+         holder Matrix master keys during both catch-up and watch. Deliver to seeders
+         serving the content and to the affected visitor devices.
+    - name: S4FileService
+      description: |-
+        HTTP only. Every operation requires an EverNet-S2 device signature and
+         freshly checked Matrix master key. Hashes and keys marked B64 use unpadded Base64url.

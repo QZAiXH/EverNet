@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
+import type { S4Result, S4PrivateResourceRef, S4SourceRef, S3Bridge, S3ChatAction, S3MatrixEventId, S3Operation, S3Page, S3PageRequest, S3Reason, S3Result, S3Room, S3RoomMembership, S3SessionInput } from '@evernet/shared-ts'
 import type { S3DepartureResult, S3RecoveryResult, S3RoomMember, S3SpaceDeparture, S3SpaceMember, S3SpaceRoom, S3TimelineItem } from '@evernet/shared-ts'
 import { s2Error } from './s2'
+
+export function isPrivateResource(ref: S4SourceRef['resource_ref']): ref is S4PrivateResourceRef {
+  return ref.startsWith('priv:')
+}
+
+export function randomUUID() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const token = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
+  return `${token.slice(0, 8)}-${token.slice(8, 12)}-${token.slice(12, 16)}-${token.slice(16, 20)}-${token.slice(20)}`
+}
 
 export const s3PageSize = { limit: 12, max_bytes: 96 * 1024 }
 
@@ -1096,6 +1108,8 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   let revision = -1
   const revisions = new Map<string, number>()
   const subscribers = new Set<(reconnected: boolean) => void>()
+  const revokedSources = new Set<string>()
+  const closedFileVersions = new Set<S4PrivateResourceRef>()
   const input = { session_generation: generation }
   const drafts = new Map<string, string>()
   const clearing = new Set<string>()
@@ -1112,6 +1126,12 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
     publish(index)
   }, () => ++authorizationReads, recheckGroupHistories)
   const exits = trackDepartures(memberships.accepts, bindings.accepts, memberships.revoke, changed)
+  function rejectStaleSession(result: S4Result<unknown>) {
+    if (result.ok || result.reason !== 'stale_session') return false
+    active = false
+    invalidate()
+    return true
+  }
   async function receive<Value, Result>(request: (scope: S3SessionInput) => Promise<S3Result<Value>>,
     apply: (response: S3Result<Value>, late: boolean, beforeRequest: boolean) => Result, onError?: (error: unknown) => void,
     isCurrent?: () => boolean) {
@@ -1121,11 +1141,7 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
       const response = await request(input)
       if (!active || !isVerifiedSession()) throw new Superseded()
       if (response.session_generation !== generation) throw new ForeignSession()
-      if (!response.ok && response.reason === 'stale_session') {
-        active = false
-        invalidate()
-        throw new Superseded()
-      }
+      if (rejectStaleSession(response)) throw new Superseded()
       if (isCurrent && !isCurrent()) throw new Superseded()
       if (!Number.isSafeInteger(response.revision) || response.revision < 0) throw new Superseded()
       const late = response.revision < revision
@@ -1297,7 +1313,24 @@ function bindSession(bridge: S3Bridge, generation: number, isVerifiedSession: ()
   }
 
   return {
-    bridge, drafts, clearing, read, rooms, roomMembers, members, bindings: spaceRooms, departures, exits, spaceAccess,
+    acceptTransferResult(result: S4Result<unknown>) {
+      return active && isVerifiedSession() && !rejectStaleSession(result)
+    },
+    closedFileVersions,
+    closeFileVersion(resourceRef: S4PrivateResourceRef) {
+      if (active && !closedFileVersions.has(resourceRef)) {
+        closedFileVersions.add(resourceRef)
+        changed()
+      }
+    },
+    revokedSources,
+    revokeSource(sourceId: string) {
+      if (active && !revokedSources.has(sourceId)) {
+        revokedSources.add(sourceId)
+        changed()
+      }
+    },
+    bridge, generation, drafts, clearing, read, rooms, roomMembers, members, bindings: spaceRooms, departures, exits, spaceAccess,
     currentRoom,
     checkSpaceOwner(spaceId: string, mxid: string, membershipId: string | undefined) {
       if (!active || !isVerifiedSession() || !online || !canQueue(online) || !membershipId ||
@@ -1394,9 +1427,9 @@ export function useAccessList<Item>(session: MessagingSession | undefined, key: 
 export function useMessagingQuery<Value>(session: MessagingSession | undefined, key: string | undefined,
   load: (session: MessagingSession, progress: () => void) => Promise<Value>,
   { interval = 2000, retainOnError = false, retainOnUnavailable = false, local = false, readOnceOffline = false,
-    paused = false, pages = 1, spaceList = false, sanitize }: {
+    paused = false, pages = 1, refreshKey, spaceList = false, sanitize }: {
     interval?: number; retainOnError?: boolean; retainOnUnavailable?: boolean; local?: boolean; readOnceOffline?: boolean
-    paused?: boolean; pages?: number; spaceList?: boolean; sanitize?: (value: Value) => Value
+    paused?: boolean; pages?: number; refreshKey?: string; spaceList?: boolean; sanitize?: (value: Value) => Value
   } = {}) {
   const [result, setResult] = useState<{
     session: MessagingSession; key: string; value?: Value; error?: string; unavailable?: boolean; rechecking?: boolean
@@ -1446,7 +1479,7 @@ export function useMessagingQuery<Value>(session: MessagingSession | undefined, 
       unsubscribe()
       clearInterval(timer)
     }
-  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages, spaceList])
+  }, [session, key, interval, retainOnError, retainOnUnavailable, local, readOnceOffline, paused, pages, refreshKey, spaceList])
   const refresh = useCallback(() => refreshRef.current?.(), [])
   const current = result?.session === session && result?.key === key ? result : undefined
   const value = current?.value !== undefined && sanitize ? sanitize(current.value) : current?.value

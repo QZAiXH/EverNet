@@ -53,6 +53,16 @@ const (
 	Reason_REASON_REVOCATION_CURSOR_INVALID       Reason = 25
 	Reason_REASON_REVOCATION_NOT_CAUGHT_UP        Reason = 26
 	Reason_REASON_SPACE_MEMBERSHIP_REVOKED        Reason = 27
+	Reason_REASON_FILE_ENCRYPTION_KEY_CONFLICT    Reason = 28
+	Reason_REASON_FILE_BINDING_PROOF_INVALID      Reason = 29
+	Reason_REASON_FILE_CONTENT_INVALID            Reason = 30
+	Reason_REASON_FILE_MANIFEST_INVALID           Reason = 31
+	Reason_REASON_FILE_CLOSED                     Reason = 32
+	Reason_REASON_FILE_GRANT_KEY_MISMATCH         Reason = 33
+	Reason_REASON_FILE_SOURCE_SECRET_INVALID      Reason = 34
+	Reason_REASON_FILE_UPLOAD_TICKET_INVALID      Reason = 35
+	Reason_REASON_FILE_OFFLINE_CACHE_MISS         Reason = 36
+	Reason_REASON_FILE_SEEDER_PROOF_INVALID       Reason = 37
 )
 
 // Enum value maps for Reason.
@@ -86,6 +96,16 @@ var (
 		25: "REASON_REVOCATION_CURSOR_INVALID",
 		26: "REASON_REVOCATION_NOT_CAUGHT_UP",
 		27: "REASON_SPACE_MEMBERSHIP_REVOKED",
+		28: "REASON_FILE_ENCRYPTION_KEY_CONFLICT",
+		29: "REASON_FILE_BINDING_PROOF_INVALID",
+		30: "REASON_FILE_CONTENT_INVALID",
+		31: "REASON_FILE_MANIFEST_INVALID",
+		32: "REASON_FILE_CLOSED",
+		33: "REASON_FILE_GRANT_KEY_MISMATCH",
+		34: "REASON_FILE_SOURCE_SECRET_INVALID",
+		35: "REASON_FILE_UPLOAD_TICKET_INVALID",
+		36: "REASON_FILE_OFFLINE_CACHE_MISS",
+		37: "REASON_FILE_SEEDER_PROOF_INVALID",
 	}
 	Reason_value = map[string]int32{
 		"REASON_UNSPECIFIED":                     0,
@@ -116,6 +136,16 @@ var (
 		"REASON_REVOCATION_CURSOR_INVALID":       25,
 		"REASON_REVOCATION_NOT_CAUGHT_UP":        26,
 		"REASON_SPACE_MEMBERSHIP_REVOKED":        27,
+		"REASON_FILE_ENCRYPTION_KEY_CONFLICT":    28,
+		"REASON_FILE_BINDING_PROOF_INVALID":      29,
+		"REASON_FILE_CONTENT_INVALID":            30,
+		"REASON_FILE_MANIFEST_INVALID":           31,
+		"REASON_FILE_CLOSED":                     32,
+		"REASON_FILE_GRANT_KEY_MISMATCH":         33,
+		"REASON_FILE_SOURCE_SECRET_INVALID":      34,
+		"REASON_FILE_UPLOAD_TICKET_INVALID":      35,
+		"REASON_FILE_OFFLINE_CACHE_MISS":         36,
+		"REASON_FILE_SEEDER_PROOF_INVALID":       37,
 	}
 )
 
@@ -228,7 +258,7 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2'.evernet.v1.ErrorResponse.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x8b\b\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xae\v\n" +
 	"\x06Reason\x12\x16\n" +
 	"\x12REASON_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x16REASON_INVALID_REQUEST\x10\x01\x1a\x04\xa8E\x90\x03\x12\x19\n" +
@@ -258,7 +288,17 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\x15REASON_PERMIT_REVOKED\x10\x18\x1a\x04\xa8E\x9a\x03\x12*\n" +
 	" REASON_REVOCATION_CURSOR_INVALID\x10\x19\x1a\x04\xa8E\x90\x03\x12)\n" +
 	"\x1fREASON_REVOCATION_NOT_CAUGHT_UP\x10\x1a\x1a\x04\xa8E\xf7\x03\x12)\n" +
-	"\x1fREASON_SPACE_MEMBERSHIP_REVOKED\x10\x1b\x1a\x04\xa8E\x9a\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	"\x1fREASON_SPACE_MEMBERSHIP_REVOKED\x10\x1b\x1a\x04\xa8E\x9a\x03\x12-\n" +
+	"#REASON_FILE_ENCRYPTION_KEY_CONFLICT\x10\x1c\x1a\x04\xa8E\x99\x03\x12+\n" +
+	"!REASON_FILE_BINDING_PROOF_INVALID\x10\x1d\x1a\x04\xa8E\x93\x03\x12%\n" +
+	"\x1bREASON_FILE_CONTENT_INVALID\x10\x1e\x1a\x04\xa8E\x90\x03\x12&\n" +
+	"\x1cREASON_FILE_MANIFEST_INVALID\x10\x1f\x1a\x04\xa8E\x93\x03\x12\x1c\n" +
+	"\x12REASON_FILE_CLOSED\x10 \x1a\x04\xa8E\x9a\x03\x12(\n" +
+	"\x1eREASON_FILE_GRANT_KEY_MISMATCH\x10!\x1a\x04\xa8E\x99\x03\x12+\n" +
+	"!REASON_FILE_SOURCE_SECRET_INVALID\x10\"\x1a\x04\xa8E\x93\x03\x12+\n" +
+	"!REASON_FILE_UPLOAD_TICKET_INVALID\x10#\x1a\x04\xa8E\x93\x03\x12(\n" +
+	"\x1eREASON_FILE_OFFLINE_CACHE_MISS\x10$\x1a\x04\xa8E\x94\x03\x12*\n" +
+	" REASON_FILE_SEEDER_PROOF_INVALID\x10%\x1a\x04\xa8E\x93\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_reason_proto_rawDescOnce sync.Once

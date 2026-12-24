@@ -1,51 +1,69 @@
 # EverNet
 
-## 用户与使用场景
+## Users and Scenarios
 
-EverNet 面向想和朋友聊天、传大文件和一起局域网开黑的普通用户，也服务于需要长时间保持联系的小团队。桌面端采用 **Operate** 模式，日间协作与夜间开黑共用同一套紧凑布局。打开软件先进入独立登录页，登录后以聊天为主，联机服务、文件和成员随需展开。
+EverNet is built for everyday users who want to chat with friends, share large files, and play LAN multiplayer together, as well as small teams that stay connected over long sessions. The desktop app adopts an **Operate** layout that shares the same compact structure for daytime collaboration and late-night gaming. Launching the app opens a dedicated sign-in screen; once signed in, chat stays primary while connectivity services, files, and members expand on demand.
 
-## S0a 边界
+## S0a Boundary
 
-S0a 交付桌面壳、受控引导探测和本次运行内的本地会话。登录与创建账号表单用于验证流程，真实身份验证、空间创建与加入、消息同步、联机和文件传输由后续阶段接入。首次进入工作区时，频道、私聊、成员、文件和传输均呈现真实空态。消息输入仅保留当前窗口中的草稿。
+S0a delivers the desktop shell, controlled bootstrap probing, and an in-run local session. Sign-in and account-creation forms validate the flow, while real authentication, space creation/joining, message sync, connectivity, and file transfers connect in later stages. Entering the workspace for the first time presents genuine empty states for channels, direct messages, members, files, and transfers. Message input retains only the current window's draft.
 
-控制面默认使用 `http://127.0.0.1:8080`。维护者可在启动前通过 `EVERNET_CONTROL_PLANE_URL` 覆盖，宿主用核心库校验地址。应用内提供连接诊断和按状态可用的重试，设置专注外观、账号及联机与传输偏好。
+The control plane defaults to `http://127.0.0.1:8080`. Maintainers can override it before startup via `EVERNET_CONTROL_PLANE_URL`, validated by the host through the core library. The app provides connection diagnostics and state-gated retries, while Settings focuses on appearance, account, and connectivity/transfer preferences.
 
-公开 HTTP 协议独立于桌面端，Go 宿主监管 Rust 受控子进程。WebView 通过 `BootstrapBridge` 读取服务就绪情况、复制脱敏摘要与管理本地会话。登录凭据只用于表单边界校验，账号偏好不授予任何联机权限。
+The public HTTP protocol stays decoupled from the desktop frontend, and the Go host supervises managed Rust child processes. The WebView reads service readiness, copies redacted summaries, and manages local sessions through `BootstrapBridge`. Sign-in credentials are used only for form boundary checks, and account preferences never grant connectivity permissions.
 
-## S1a 引导契约
+## S1a Bootstrap Contract
 
-桌面端通过 `/v1/health` 检查控制面健康，通过 `/v1/bootstrap` 获取公开能力和默认推荐的 Matrix Homeserver。默认地址缺失或非法且核心未选定合法覆盖地址时，登录页与工作区提示「服务配置异常，请稍后重试」。登录和注册暂停，服务恢复后可重新提交，无需填写 Homeserver。若本地控制面地址非法，界面提示「服务配置异常，请联系维护人员。」并隐藏重试。
+The desktop client checks control-plane health via `/v1/health` and fetches public capabilities plus the default recommended Matrix Homeserver via `/v1/bootstrap`. When the default URL is missing or invalid and the core has no valid override, both sign-in and workspace display a service configuration error and pause sign-in/registration until recovery—without forcing users to type a Homeserver. When the local control-plane URL itself is invalid, the UI prompts users to contact the maintainer and hides Retry.
 
-## S1c 桌面账号与服务选择
+## S1c Desktop Account and Server Selection
 
-登录页默认连接推荐的 Matrix 服务。高级服务设置可保存、探测或清除自选地址。自选地址由桌面宿主按本机配置档保存，清除后回到推荐服务。宿主确认已退出当前会话后才能修改地址。注册表单依据当前服务探测结果显示开放注册或令牌注册，关闭或未知时可重新探测。登录和注册绑定表单对应的服务地址，地址变更后需对照新服务重新提交。
+Sign-in connects to the recommended Matrix server by default. Advanced Service Settings lets users save, probe, or clear a custom server address. Custom addresses are stored per local profile by the desktop host; clearing restores the recommended server. The host permits changing the server only after confirming sign-out from the current session. Registration renders open or token-gated signup based on live server probe results, allowing re-probes when closed or unknown. Sign-in and registration bind to the form's target server and require resubmission if the server changes.
 
-启动期间先确认本机会话。工作区仅在宿主明确报告当前设备为 `verified` 时可用，失去验证或会话结束时返回相应门禁。主题和既有设置继续可用。密码与注册令牌仅用于当次请求，账号快照与通用诊断均不包含凭据。
+Startup checks the local session first. The workspace unlocks only when the host explicitly reports the current device as `verified`; losing verification or ending the session returns to the corresponding gate while keeping themes and saved settings available. Passwords and registration tokens are scoped strictly to the immediate request and never appear in account snapshots or diagnostics.
 
-已验证的首台设备可以边使用工作区边决定何时设置恢复密钥。后续设备可请另一台已验证设备比对表情或数字，也可用之前保存的单把恢复密钥。重置加密身份前需要确认历史消息可能无法恢复，并用 Matrix 密码确认。验证、恢复或重置完成后，宿主确认设备状态才开放工作区。
+A verified first device may enter the workspace immediately and decide when to set up a recovery key. Subsequent devices can verify via emoji/decimal comparison with another verified device or by entering the saved recovery key. Resetting encrypted identity requires confirming potential history loss and authenticating with the Matrix password. After verification, recovery, or reset finishes, the host confirms device status before opening the workspace.
 
-设置提供通用、账号、安全与设备、联机与传输四栏。安全与设备显示备份状态和设备的验证状态，打开时定期读取设备清单，收到宿主的设备变更提示时提前刷新，并可设置或轮换恢复密钥。密钥仅在当前会话的一次性弹窗显示，由用户主动复制。注销其他设备须确认具体设备并输入 Matrix 密码，成功后显示宿主返回的设备清单。当前设备从账号栏退出登录。
+Settings provides four sections: General, Account, Security & Devices, and Connectivity & Transfers. Security & Devices displays backup state and device verification status, refreshes the device list periodically while open, refreshes early on host device-change notifications, and supports creating or rotating recovery keys. Keys appear only in a one-time modal during the current session for manual copying. Signing out another device requires confirming the specific device and entering the Matrix password, then displays the host-returned device list. The current device signs out from the Account section.
 
-## 使用体验
+## User Experience
 
-以确认的 v3.1 原型和「高山等高线图志」为基准。键盘可完成登录、切换会话、使用抽屉及设置。连接状态同时使用文字与图形，中文输入法选词回车保留输入焦点。系统深浅色默认跟随系统，可从登录页或设置切换。
+Grounded in the approved v3.1 prototype and the "Alpine Trail Atlas" visual language. Full keyboard operation covers sign-in, conversation switching, drawers, and Settings. Connection status combines text with iconography, and confirming IME candidates preserves composer focus. Light/dark appearance follows the system by default and can be toggled from sign-in or Settings.
 
-## S2 空间与联机服务
+## S2 Spaces and Connectivity Services
 
-设备通过 Matrix 验证后，在工作区完成联机登记。空间创建者可以生成带有效期和使用次数的加入码。成员在空间轨输入加入码后进入空间，联机服务仍需要单独申请和批准。
+After Matrix verification, a device completes connectivity enrollment inside the workspace. Space creators can generate join codes with fixed expiration and usage limits. Members enter a join code from the space rail to join a space, while individual connectivity services still require explicit request and approval.
 
-「联机服务」抽屉可以开放本机 TCP 服务，向空间或指定设备共享。服务开放者按设备和共享来源批准访问，并设置固定的结束时间。获准的访客通过「连接服务」获得本机回环地址，再用「复制地址」交给游戏客户端。撤销设备或相应授权会中断受影响的活动连接。重新连接沿用原截止时间。
+The "Connectivity Services" drawer exposes local TCP services to a space or designated device. Providers approve access per device and shared source with a fixed expiration time. Approved visitors click "Connect Service" to obtain a local loopback address and use "Copy Address" for their game client. Revoking a device or grant terminates affected active connections; reconnecting inherits the original deadline.
 
-左下角联机状态显示 no-TUN 联机状态和当前中继地址，允许切换自建中继。退出登录或当前设备失去验证时，宿主关闭本次会话的联机入口并回收受控进程。确认退出后，宿主尝试下架该设备发布的服务。Matrix 主密钥变更会冻结联机权限。服务端管理员核对账号和新旧指纹后，桌面端可重新登记并提交新的访问申请。
+The bottom-left connectivity status displays no-TUN connectivity state and the active relay address, supporting custom relay selection. On sign-out or loss of device verification, the host closes active connectivity entrypoints and reclaims managed child processes; after confirmed logout, the host attempts to unpublish the device's advertised services. Changing the Matrix master key freezes connectivity permissions until a server administrator verifies the account plus old and new fingerprints, after which the desktop client re-enrolls and submits fresh access requests.
 
-## S3 消息与空间
+## S3 Messaging and Spaces
 
-S3 聊天供使用受控 Matrix 服务的已验证设备使用。私聊双方通过可信渠道交换名片，各自核对对方主公钥指纹。受邀方实际加入、双方已验证设备完成本次邀请的确认后方可发送。对方更换主公钥时须重新双向核验。临时群独立于空间，空间所有者可创建经服务核验并绑定的关联群。每个发送者都须核验当前群成员，群消息仅向可信设备分发密钥。
+S3 chat serves verified devices on a controlled Matrix server. Direct-message peers exchange contact cards over a trusted channel and mutually verify master public-key fingerprints. Messaging unlocks once the invitee actually joins and both verified devices confirm that specific invite; master-key rotation requires fresh mutual verification. Temporary groups are independent of spaces, while space owners can create server-verified linked groups. Every sender verifies current group members, distributing room keys strictly to trusted devices.
 
-空间所有者可创建、撤销或重发邀请，默认使用 1 次、有效 7 天，次数和时长仅在创建时设置。原 S2 短码、S3 邀请链接和二维码共用加入入口。名片和邀请可粘贴或通过本机导入清晰、正向的 PNG 或 SVG 二维码。加入空间后仍需单独接受群邀请。普通成员单独退群时保有空间成员资格和联机授权。自退空间或被移出时先撤销相关空间授权，待处理的关联群暂停发送与分钥，按房间确认退群、同步成员并换钥后才恢复发送。
+Space owners can create, revoke, or resend invites (defaulting to 1 use and 7-day validity, fixed at creation). Legacy S2 short codes, S3 invite links, and QR codes share one join entrypoint. Contact cards and invites can be pasted or imported locally from clear, upright PNG or SVG QR images. Joining a space still requires accepting group invites separately. Leaving a group voluntarily keeps space membership and connectivity grants intact. Leaving or being removed from a space revokes space grants first, pauses sending and key distribution in affected linked groups, and resumes only after per-room leave confirmation, member sync, and key rotation.
 
-临时群和关联群均从服务端确认的实际入群事件起计算可读历史。群邀请取消附带历史的选项。受邀前、等待加入及离群期间的消息均不可读，重新加入后仍可读取此前在群期间有权查看且能解密的消息。回复、编辑和撤回受原消息的可读边界约束。旧邀请失效后，须选择新邀请才能加入。
+Both temporary and linked groups define readable history starting from the server-confirmed join event. Group invites omit history-sharing options. Messages sent before joining, while pending, or while absent remain unreadable; rejoining restores access only to messages the user was authorized to read and decrypt during prior join windows. Replies, edits, and redactions obey the original message's readability boundary. Once an invite expires, joining requires a new invite.
 
-聊天支持文本、回复、编辑和撤回。待服务确认时显示发送中或未确认。发送操作绑定本人原入群记录，仅在同一次入群且仍获准时可按原操作重试，需要换钥时先完成核验与换钥。重新入群后，失效的旧操作只显示状态，可核对，确认未发出后才可取消。服务已确认的消息可在时间线上撤回。未读状态可在本人设备间私密同步，聊天不公开已读、输入或在线状态。
+Chat supports text, replies, edits, and redactions, showing sending or unconfirmed states until server confirmation. Send operations bind to the user's original join record and can be retried in place only while in the same join and still authorized (verifying and rotating keys first if needed). After rejoining, invalidated operations show status only, allowing status checks and cancellation only once non-delivery is confirmed. Server-confirmed messages can be redacted on the timeline. Unread state syncs privately across the user's own devices; chat never exposes read receipts, typing indicators, or online presence.
 
-「清理本机历史」隐藏当前设备该会话已清理的记录，之后同步、翻页或重启都不会自动回填。服务端和其他设备的历史仍可按原权限读取。使用恢复密钥启用匹配的备份时，客户端会尝试整批导入备份中的加密会话密钥。主动恢复本机历史时，缺少密钥可按单个加密会话尝试从备份补取。界面分别报告密钥与密文状态，只恢复仍有权读取且可解密的消息。
+"Clear Local History" hides cleared records on the current device so subsequent sync, pagination, or restarts never backfill them, while server and other-device history stays governed by normal permissions. Enabling a matching backup with a recovery key imports encrypted session keys in bulk; during active local-history recovery, missing keys can be fetched per encrypted session from backup. The UI reports key status and ciphertext status separately and recovers only messages that remain authorized and decryptable.
+
+## S4 Encrypted Files
+
+In direct chats, temporary groups, and linked space groups, verified devices authorized to send messages can send encrypted images, files, and voice notes. Local audio files are chosen via "Send File". "Voice" records from the microphone with cancel or early stop-and-send controls, auto-sending at the 60-second limit. Images and supported audio up to 30 MiB decrypted can be viewed or played in-app strictly in memory; saving plaintext locally requires "Save As".
+
+Chat attachments may use temporary server-side ciphertext caching (default 10 MiB encrypted per item) so recipients can still fetch attachments while the sender is offline. If a short-lived permit expires mid-download, the client re-authorizes and resumes from the breakpoint. When an item exceeds the limit, expires, or is evicted, the client fetches from online seeding devices. Leaving a group prevents requesting attachment permits for old messages. Recalling an attachment stops retrieval through that message while other valid sources referencing the same content remain usable.
+
+The "Files" drawer publishes private files to the active space or a single target device, fixing one version per publication. Visitors request access per source; publishers verify the requesting device's identity, approve devices individually, and set a non-extendable deadline (other devices on the same account require separate approval). Accessing devices verify the publisher's identity and version manifest before downloading, previewing, or saving under the grant. Expired grants allow re-requesting.
+
+Publishers can revoke a single device's grant, revoke a source, or close an entire version. Leaving or being removed from a space revokes all file grants both issued and received in that space, leaving other spaces and directed shares unaffected. Receiving a revocation immediately halts affected transfers and previews and purges decryption keys for that source; restarts or refreshes keep the source unavailable, while previously saved user copies remain under user control.
+
+The bottom-left "Transfer Tasks" popover centralizes progress and pause reasons, supporting pause, resume, retry, and confirmed cancel by task state. Interrupted downloads can resume within the original grant deadline, and completed downloads support integrity verification and "Save As".
+
+Files sent or published locally seed by default. "Voluntary Seeding" is off by default; when enabled, the device distributes verified ciphertext chunks to peers holding valid permits without decrypting the file. Even after one source's access is revoked, eligible voluntary seeders may continue serving ciphertext for other valid sources.
+
+Under Settings → Connectivity & Transfers, a single rate limit caps upload and download independently (blank means unlimited). The local encrypted cache quota defaults to 2 GiB, evicting least-recently-used eligible items when exceeded. "Pause contribution on battery" and "Pause contribution and background large downloads on metered networks" default to on, depending on OS state availability; users can also manually mark the current network as metered. Metered restrictions apply to background downloads exceeding 10 MiB encrypted.
+
+"Clear Encrypted Cache" removes only idle locally downloaded ciphertext, preserving self-sent/published files, active transfers/previews/saves, resume state, keys, revocation records, and transfer preferences. Items with incomplete recovery, unknown ownership, or unconfirmed seeder unregistration are skipped. After clearing, the UI reports cleared and skipped counts, retaining both counts with a retry prompt on partial failure. Re-downloading remains possible whenever access and a valid source exist.

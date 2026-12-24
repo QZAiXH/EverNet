@@ -14,7 +14,8 @@ import { Button, configurationErrorCopy, Dialog, MountainMark, Status, Tabs, sub
 import { useS2 } from './s2'
 import type { S2Workspace } from './s2'
 import { FrozenAccountDialog, QuickJump, RegistrationNotice, SpaceDialog, SpaceInviteDialog } from './workspace-dialogs'
-import { ConnectionPopover, TransfersPopover } from './workspace-popovers'
+import { ConnectionPopover, TransfersPopover, useTransfers } from './workspace-popovers'
+import { PrivateFiles } from './s4-files'
 import { S2Services } from './workspace-services'
 import { S3RoomStage } from './s3-chat'
 import type { PrivateReadReceipt } from './s3-chat'
@@ -80,6 +81,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const offline = connection === 'offline' && localCoreHealthy && !invalidConfig && !serverConfigInvalid
   const { session: messaging, stale, roomIndex } = useMessagingSession(s3Bridge, sessionGeneration, connected,
     isVerifiedSession, (online) => chatAvailable(online) && s2.canQueueChat())
+  const transfers = useTransfers(messaging)
   const invitationIndex = useMessagingQuery(messaging, s3Bridge?.listRoomInvites ? 'room-invites' : undefined,
     (session) => readMessagingPages(session, (input) => session.bridge.listRoomInvites(input), { resource: 'room-invites' }))
   const spaceMembers = useAccessList(messaging, s2SpaceId, messaging?.members)
@@ -118,6 +120,11 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const space = dm || s2Space ? undefined : data.spaces.find(({ id }) => id === selection.spaceId) ?? data.spaces[0]
   const conversations = dm ? data.directMessages : space?.channels ?? []
   const conversation = conversations.find(({ id }) => id === selection.channelId) ?? conversations[0]
+  const deviceRef = s2.registration?.state === 'registered' ? s2.registration.deviceRef : undefined
+  const privateFiles = messaging && (dm || s2Space) ? connected && deviceRef ?
+    <PrivateFiles key={JSON.stringify([messaging.generation, deviceRef, s2Space?.spaceId, room?.room_id])}
+      session={messaging} space={s2Space} deviceRef={deviceRef} /> :
+    <p role="status">{connected ? '请先登记本机设备。' : '联网后可查看私有文件。'}</p> : null
   const files = conversation?.files ?? space?.files ?? []
   const hasUnread = messaging ? rooms.some((entry) => entry.kind !== 'space_room' && entry.membership === 'joined' && entry.unread.unread_count > 0)
     : data.directMessages.some(({ unread }) => unread)
@@ -347,7 +354,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           <div className="rail-capsules">
             <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
               setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
-            <TransfersPopover tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
+            <TransfersPopover transfers={transfers} tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
               aria-haspopup="dialog" onClick={(event) => openModal('settings', event.currentTarget)}><SettingsIcon aria-hidden /></Button>
           </div>
@@ -469,14 +476,14 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
       </div>
       {contextTab && (overlay ? <Dialog title={drawerName} className="drawer-overlay drawer-container" onClose={closeDrawer}>
         <div id="context-drawer"><DrawerPanels dm={directRoom} tab={contextTab} setTab={setDrawer} members={space?.members ?? []}
-          messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} /></div>
+          privateFiles={privateFiles} messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} /></div>
       </Dialog> : <aside id="context-drawer" className="context-drawer drawer-container" aria-label={drawerName}>
         <header><h2>{drawerName}</h2><Button variant="icon" aria-label="关闭抽屉" onClick={closeDrawer}><X aria-hidden /></Button></header>
         <DrawerPanels dm={directRoom} tab={contextTab} setTab={setDrawer} members={space?.members ?? []}
-          messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
+          privateFiles={privateFiles} messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
       </aside>)}
     </div>
-    {modal === 'settings' && <Settings account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
+    {modal === 'settings' && <Settings transfers={transfers} account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}
@@ -521,8 +528,8 @@ function RoomList({ rooms, selected, title, select }: { rooms: readonly S3Room[]
   </>
 }
 
-function DrawerPanels({ dm, tab, setTab, members, messagingMembers, files, connection, statusLabel, s2, space, openFrozen }: {
-  dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; files: SharedFile[]; connection: ConnectionState; statusLabel?: string
+function DrawerPanels({ dm, tab, setTab, members, messagingMembers, privateFiles, files, connection, statusLabel, s2, space, openFrozen }: {
+  dm: boolean; tab: DrawerTab; setTab(tab: DrawerTab): void; members: Member[]; privateFiles: ReactNode; files: SharedFile[]; connection: ConnectionState; statusLabel?: string
   messagingMembers?: ReactNode
   s2: S2Workspace; space?: S2Space; openFrozen(control: HTMLElement): void
 }) {
@@ -537,9 +544,9 @@ function DrawerPanels({ dm, tab, setTab, members, messagingMembers, files, conne
         : <><Status state={connection} label={statusLabel} /><p>暂无联机服务</p></>}
     </Tabs.Content>
     <Tabs.Content className="drawer-panel" value="files">
-      {files.length ? <ul className="file-list">{files.map((file) => <li key={file.id}>
+      {privateFiles ?? (files.length ? <ul className="file-list">{files.map((file) => <li key={file.id}>
         <span>{file.name}</span><span>{file.size}</span>
-      </li>)}</ul> : <p>暂无共享文件</p>}
+      </li>)}</ul> : <p>暂无共享文件</p>)}
     </Tabs.Content>
     {!dm && <Tabs.Content className="drawer-panel" value="members">
       {messagingMembers || (members.length === 0 ? <p>暂无成员</p> : <ul className="member-list">{members.map((member) => <li key={member.id}>

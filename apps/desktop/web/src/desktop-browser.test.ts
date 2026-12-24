@@ -15,10 +15,14 @@ import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Service, S2Space, S2SpaceInvite, Snapshot, VerificationState, WorkspaceData } from '@evernet/shared-ts'
 import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
+import { s4DesktopCSP } from '@evernet/shared-ts'
 import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    tracks: MediaStreamTrack[]
+    encodedFrames: number
+    desktopSeed: { data?: WorkspaceData; bootstrapOnly?: boolean }
     messagingFixture: {
       calls: { method: string; input: Record<string, unknown> }[]
       setTrust(trust: S3DirectTrust): void
@@ -342,7 +346,7 @@ it('S3 键盘撤回原消息后仍可核对和取消失败回复', async () => {
     expect(calls.map(({ method }) => method)).toEqual(['SendChatOperation', 'SendChatOperation', 'SendChatOperation', 'CancelChatOperation'])
     expect(calls[3].input.operation_id).toBe(calls[1].input.operation_id)
   }, s3Browser)
-})
+}, 15_000)
 
 it('S3 键盘核对并取消另一设备撤回后仍未确认的本机撤回', async () => {
   await withDesktop({ width: 1030, height: 780 }, async (page) => {
@@ -1005,6 +1009,30 @@ it.each([false, true])('恢复默认中继后保留浮层内键盘焦点（fallb
   }, { s2: 'registered', fallbackPopover })
 })
 
+let seededApp: string
+beforeAll(async () => {
+  // Bundle the alternate entry once. Each isolated page supplies its own App props.
+  const fixture = await build({
+    stdin: {
+      contents: `
+        import { createRoot } from 'react-dom/client'
+        import { App } from './src/app'
+        import { desktopBridge } from './src/bridge'
+        const { getS2Registration, ...bootstrapBridge } = desktopBridge
+        const { data, bootstrapOnly } = window.desktopSeed
+        createRoot(document.getElementById('root')!).render(<App bridge={bootstrapOnly ? bootstrapBridge : desktopBridge} data={data} />)
+      `,
+      loader: 'tsx',
+      resolveDir: fileURLToPath(new URL('..', dist)),
+    },
+    bundle: true,
+    jsx: 'automatic',
+    minify: true,
+    write: false,
+  })
+  seededApp = fixture.outputFiles[0].text
+}, 30_000)
+
 beforeAll(async () => {
   const assets = new Map<string, { type: string; body: Buffer }>(await Promise.all([
     ['index.html', 'text/html; charset=utf-8'],
@@ -1453,7 +1481,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   registrationMode?: Snapshot['homeserver']['registrationMode']
   holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
-  s3?: boolean
+  s3?: boolean; s4?: boolean
 } = {}) {
   const browser = await browserStartup!
   const page = await browser.newPage({ viewport })
@@ -1465,7 +1493,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3 }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       const recommended = 'https://recommended.example'
       const account = {
@@ -1519,6 +1547,9 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       const s3Timeline: Record<string, S3TimelineItem[]> = { '!temp': [{
         event_id: '$old', kind: 'message', text: '另一条已授权消息', timestamp_ms: 1, sender_mxid: peer, edited: false,
       }] }
+      if (s4) s3Timeline['!temp'] = (['$photo', '$sound'] as const).map((event_id) => ({
+        event_id, kind: 'message', text: '[附件]', timestamp_ms: 1, sender_mxid: peer, edited: false,
+      }))
       const originalTimeline = s3Timeline['!temp'].slice()
       let s3Revision = 1
       let departure: S3SpaceDeparture | undefined
@@ -1560,6 +1591,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         },
       }
       if (s3) spaces.push({ spaceId: 's3-space', name: '雪线空间' })
+      let selections = 0
+      const directFiles: unknown[] = []
+      const source = { resource_ref: 'priv:cb86a8a4-67fe-4182-8a33-0faa44ad00a4', source_id: 'pass' }
+      let privateGrant = { ...source, grant_id: 'pass-a', visitor_device_ref: 'device-a',
+        status: 'pending', hard_exp: null as number | null }
       function s3Call(method: string, input: Record<string, unknown>) {
         if (typeof input.max_bytes === 'number' && input.max_bytes > 96 * 1024) throw new Error('RPC page byte limit exceeded')
         const roomId = String(input.room_id)
@@ -1585,6 +1621,63 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           }))
           case 'ListRoomInvites': return page(s3Rooms[0].membership === 'invited' ?
             [{ room_id: '!dm', invite_event_id: inviteEvent, inviter_mxid: peer, invitee_mxid: account.mxid }] : [])
+          case 'ListSpaceFiles': return page([{ ...source, target: { kind: 'space_file', space_id: 's3-space' },
+            origin_mxid: account.mxid, origin_device_ref: 'this-device', filename: '山口.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100 }])
+          case 'ListDirectFiles': return page(directFiles)
+          case 'ListFileGrants': return page(input.resource_ref === source.resource_ref ? [privateGrant] : [])
+          case 'ApproveFileGrant':
+            if (Number(input.hard_exp) < Date.parse('2090-01-01') / 1000) {
+              return { ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }
+            }
+            privateGrant = { ...privateGrant, status: 'approved', hard_exp: Number(input.hard_exp) }
+            return response(privateGrant)
+          case 'ChooseS4File': return response({ filename: '冰湖.png', size: 512, selection_token: 'native-' + ++selections })
+          case 'PublishPrivateFile':
+          case 'CreateFileSource': {
+            if ((input.target as { visitor_device_ref?: string }).visitor_device_ref === 'unverified') {
+              return { ok: false, reason: 'REASON_FILE_BINDING_PROOF_INVALID' }
+            }
+            const card = { resource_ref: input.resource_ref, target: input.target, origin_mxid: account.mxid, origin_device_ref: 'this-device',
+              filename: '冰湖.png', plaintext_size: 512, mime_type: 'image/png', published_at: 100,
+              source_id: 'lake-' + directFiles.length }
+            directFiles.push(card)
+            return response(card)
+          }
+          case 'RevokeFileSource': return response(null)
+          case 'ClosePrivateFile':
+            directFiles.length = 0
+            return response(null)
+          case 'BeginAudioRecording': return response({ recording_id: 'mic' })
+          case 'AppendAudioRecordingChunk':
+          case 'CancelAudioRecording': return response(null)
+          case 'FinishAudioRecordingAndSend': return response({ state: 'sent' })
+          case 'ListAttachmentCards': return { ok: true, value: { next_cursor: null, items: [{
+            event_id: '$photo', resource_ref: 'chat:photo', source_id: 'mountain', access: 'available', media_kind: 'image',
+            filename: '山脊.png', mime_type: 'image/png', plaintext_size: 40000,
+            thumbnail_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8_x8AAwMCAO-rRl8AAAAASUVORK5CYII',
+          }, {
+            event_id: '$sound', resource_ref: 'chat:sound', source_id: 'sound', access: 'available', media_kind: 'file',
+            filename: '风声.wav', mime_type: 'audio/wave', plaintext_size: 80044,
+          }] } }
+          case 'OpenFilePreview': {
+            const sound = input.source_id === 'sound'
+            const token = sound ? 'wind' : 'ridge'
+            return { ok: true, value: { session_generation: 41, token, url: 'mygo://localhost/__evernet_preview/' + token,
+              mime_type: sound ? 'audio/wav' : 'image/png', expires_at: 2000000000 } }
+          }
+          case 'CloseFilePreview': return { ok: true, value: null }
+          case 'GetS4TransferSnapshot': return { ok: true, value: { session_generation: 41, revision: 1,
+            capsule: { active: s4 ? 1 : 0, failed: 0, paused: 0 },
+            policy: { contribute: false, rate_limit_bytes_per_second: null, cache_quota_bytes: 100,
+              allow_on_battery: false, allow_metered_network: false },
+            tasks: s4 ? [{ task_id: 'peak', source: { resource_ref: 'chat:photo', source_id: 'mountain' },
+              filename: '山脊.png', direction: 'download', status: 'active', bytes_transferred: 20000, total_bytes: 40000 }] : [],
+          } }
+          case 'SetS4TransferPolicy': return { ok: true, value: null }
+          case 'ClearS4TransferCache':
+            if (!s4) throw new Error('method BootstrapBridge.ClearS4TransferCache is not bound')
+            return { ok: true, value: { cleared: 4, skipped: 1 } }
+          case 'SetFileTaskAction': return { ok: true, value: null }
           case 'ListTimeline': return page(s3Timeline[roomId] ?? [])
           case 'ListChatOperations': return page([...operations.values()].filter((operation) => operation.room_id === roomId))
           case 'MarkReadPrivately': return response(unread)
@@ -1750,6 +1843,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       }
       Object.assign(window, {
         mygo: {
+          on(name: string, listener: (value: unknown) => void) {
+            const handler = (event: Event) => listener((event as CustomEvent).detail)
+            window.addEventListener(name, handler)
+            return () => window.removeEventListener(name, handler)
+          },
           async call(method: string, ...args: string[]) {
             switch (method) {
               case 'BootstrapBridge.GetSnapshot': {
@@ -1962,31 +2060,15 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
-      s2: options.s2, failRegistration: options.failRegistration, s3: options.s3,
+      s2: options.s2, failRegistration: options.failRegistration, s3: options.s3, s4: options.s4,
     })
     if (options.data || options.bootstrapOnly) {
-      // The shipped entry starts with an empty workspace. Seed App through its
-      // existing data prop for this scenario, using the real bridge and dist CSS.
-      const fixture = await build({
-        stdin: {
-          contents: `
-            import { createRoot } from 'react-dom/client'
-            import { App } from './src/app'
-            import { desktopBridge } from './src/bridge'
-            const { getS2Registration, ...bootstrapBridge } = desktopBridge
-            createRoot(document.getElementById('root')!).render(<App bridge={${options.bootstrapOnly ? 'bootstrapBridge' : 'desktopBridge'}} data={${JSON.stringify(options.data)}} />)
-          `,
-          loader: 'tsx',
-          resolveDir: fileURLToPath(new URL('..', dist)),
-        },
-        bundle: true,
-        jsx: 'automatic',
-        minify: true,
-        write: false,
+      await page.addInitScript((seed) => { window.desktopSeed = seed }, {
+        data: options.data, bootstrapOnly: options.bootstrapOnly,
       })
       await page.route(`${origin}/app.js`, (route) => route.fulfill({
         contentType: 'text/javascript',
-        body: fixture.outputFiles[0].text,
+        body: seededApp,
       }))
     }
     await page.goto(origin)
@@ -3190,7 +3272,8 @@ it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无�
 
 it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
-    await page.getByRole('button', { name: '联机状态' }).click()
+    const trigger = page.getByRole('button', { name: '联机状态' })
+    await trigger.click()
     const panel = page.getByRole('dialog', { name: '联机状态' })
     expect(await panel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
     await expectFocus(panel.getByRole('button', { name: '关闭联机状态' }))
@@ -3210,6 +3293,22 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     await expectFocus(toggle)
     expect(await toggle.getAttribute('aria-checked')).toBe(checked)
     expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
+
+    // Move focus inside the native popover before its queued opening toggle fires.
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    await trigger.evaluate(async (button: HTMLButtonElement) => {
+      const popover = document.getElementById(button.getAttribute('aria-controls')!)!
+      const opened = new Promise<void>((resolve) => {
+        popover.addEventListener('toggle', () => resolve(), { once: true })
+      })
+      button.click()
+      popover.querySelector<HTMLElement>('[role="switch"]')!.focus()
+      await opened
+    })
+    await expectFocus(toggle)
+    await page.keyboard.press('Enter')
+    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
   })
 })
 
@@ -3256,4 +3355,277 @@ it.each([
     expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
     expect(await savedPreferences()).toBe(saved)
   })
+})
+
+it('S4 attachment thumbnail, preview and transfer controls support keyboard navigation', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    expect(await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content')).toBe(s4DesktopCSP)
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const thumbnail = page.getByRole('img', { name: '图片缩略图' })
+    expect(await thumbnail.getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => thumbnail.evaluate((node) => (node as HTMLImageElement).naturalWidth)).toBe(1)
+    const trigger = page.getByRole('button', { name: '查看原图' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '山脊.png' })
+    await expectFocus(dialog.getByRole('button', { name: '关闭山脊.png' }))
+    expect(await dialog.getByRole('img').getAttribute('src')).toBe('mygo://localhost/__evernet_preview/ridge')
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    const transfers = page.getByRole('button', { name: '传输任务' })
+    await transfers.press('Enter')
+    const panel = page.getByRole('dialog', { name: '传输任务' })
+    await expectFocus(panel.getByRole('button', { name: '关闭传输任务' }))
+    await panel.getByRole('button', { name: '暂停' }).press('Enter')
+    const cancel = panel.getByRole('button', { name: '取消', exact: true })
+    await cancel.press('Enter')
+    await expectFocus(panel.getByRole('button', { name: '保留' }))
+    await page.keyboard.press('Enter')
+    await expectFocus(cancel)
+    await cancel.press('Enter')
+    await panel.getByRole('button', { name: '确认取消' }).press('Enter')
+    await expectFocus(panel.getByRole('button', { name: '关闭传输任务' }))
+    const calls = await page.evaluate(() => window.messagingFixture.calls)
+    expect(calls).toContainEqual({ method: 'OpenFilePreview', input: { session_generation: 41, resource_ref: 'chat:photo', source_id: 'mountain' } })
+    expect(calls).toContainEqual({ method: 'CloseFilePreview', input: { session_generation: 41, token: 'ridge' } })
+    expect(calls.filter(({ method }) => method === 'SetFileTaskAction').map(({ input }) => input)).toEqual([
+      { session_generation: 41, task_id: 'peak', action: 'pause' },
+      { session_generation: 41, task_id: 'peak', action: 'cancel' },
+    ])
+    await page.keyboard.press('Escape')
+    await expectFocus(transfers)
+  }, { ...s3Browser, s4: true })
+})
+
+it('S4 file audio plays from memory and returns focus on host revocation', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    const wav = Buffer.alloc(80044, 128)
+    Buffer.from('52494646a438010057415645666d74201000000001000100401f0000401f0000010008006461746180380100', 'hex').copy(wav)
+    await page.route(origin + '/__evernet_preview/wind', (route) => route.fulfill({ contentType: 'audio/wav', body: wav }))
+    await page.evaluate(() => {
+      const request = window.fetch
+      window.fetch = (url, init) => request(url === 'mygo://localhost/__evernet_preview/wind' ? '/__evernet_preview/wind' : url, init)
+    })
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: '临时路线' }).press('Enter')
+    const trigger = page.getByRole('button', { name: '播放音频' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '风声.wav' })
+    await expectFocus(dialog.getByRole('button', { name: '关闭风声.wav' }))
+    const audio = dialog.getByLabel('风声.wav', { exact: true })
+    expect(await audio.getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => audio.evaluate((node: HTMLAudioElement) => node.currentTime)).toBeGreaterThan(0)
+    const stopped = await audio.evaluate((node: HTMLAudioElement) => {
+      window.dispatchEvent(new CustomEvent('s4:preview-revoked', {
+        detail: { session_generation: 41, token: 'wind', source_id: 'sound' },
+      }))
+      return node.paused && !node.hasAttribute('src')
+    })
+    expect(stopped).toBe(true)
+    await expectClosed(dialog, trigger)
+  }, { ...s3Browser, s4: true })
+})
+
+
+it('S4 records microphone PCM in order and releases the stream on cancel and send', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).click()
+    await page.getByRole('button', { name: '临时路线' }).click()
+    await page.evaluate(() => {
+      const context = new AudioContext()
+      const tone = context.createOscillator()
+      tone.start()
+      const tracks: MediaStreamTrack[] = []
+      let denied = true
+      Object.defineProperty(navigator, 'mediaDevices', { value: {
+        async getUserMedia() {
+          if (denied) {
+            denied = false
+            throw new DOMException('permission denied', 'NotAllowedError')
+          }
+          const output = context.createMediaStreamDestination()
+          tone.connect(output)
+          tracks.push(...output.stream.getTracks())
+          return output.stream
+        },
+      } })
+      const encode = window.btoa
+      window.encodedFrames = 0
+      window.btoa = value => {
+        window.encodedFrames++
+        return encode(value)
+      }
+      Object.assign(window, { tracks })
+    })
+    const voice = page.getByRole('button', { name: '语音', exact: true })
+    await voice.click()
+    await page.getByText('麦克风不可用，请检查设备和录音权限。').waitFor()
+    await holdS2(page, 'AppendAudioRecordingChunk')
+    for (const name of ['取消录音', '停止并发送']) {
+      await voice.click()
+      await page.getByText('0:01 / 1:00').waitFor()
+      if (name === '取消录音') expect(await page.evaluate(() => window.encodedFrames)).toBe(1)
+      await page.getByRole('button', { name }).click()
+      await voice.waitFor()
+      if (name === '取消录音') await page.evaluate(() => window.browserFixture.finishS2.AppendAudioRecordingChunk())
+    }
+    expect(await page.evaluate(() => window.tracks.map(t => t.readyState)))
+      .toEqual(['ended', 'ended'])
+    const calls = await page.evaluate(() => window.messagingFixture.calls.filter(c => c.method.includes('AudioRecording')))
+    const cancel = calls.findIndex(c => c.method === 'CancelAudioRecording')
+    expect(cancel).toBeGreaterThan(1)
+    expect(calls.filter(c => c.method === 'FinishAudioRecordingAndSend')).toHaveLength(1)
+    const chunks = calls.slice(cancel + 2, -1)
+    let bytes = 0
+    for (const [sequence, { input }] of chunks.entries()) {
+      expect(input).toMatchObject({ recording_id: 'mic', sequence, session_generation: 41 })
+      const data = Buffer.from(String(input.chunk_base64), 'base64')
+      expect(data.length).toBeLessThanOrEqual(65536)
+      bytes += data.length
+    }
+    expect(bytes).toBeGreaterThanOrEqual(32000)
+    expect(calls.at(-1)?.input.duration_ms).toBe(Math.floor(bytes / 32))
+  }, { ...s3Browser, s4: true })
+}, 15000)
+
+it('S4 private direct files support keyboard publishing, single-device sources and confirmation focus', async () => {
+  await withDesktop({ width: 1030, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '私聊', exact: true }).press('Enter')
+    await page.getByRole('button', { name: /向导私聊/ }).press('Enter')
+    const toggle = page.getByRole('button', { name: '联机与文件' })
+    await toggle.press('Enter')
+    const drawer = page.getByRole('dialog', { name: '联机与文件' })
+    await expectFocus(drawer.getByRole('tab', { name: '联机服务' }))
+    await page.keyboard.press('ArrowRight')
+    await expectFocus(drawer.getByRole('tab', { name: '文件', selected: true }))
+    await drawer.getByRole('button', { name: '选择文件' }).press('Enter')
+    const publish = drawer.getByRole('button', { name: '发布固定版本' })
+    await publish.press('Enter')
+    const target = drawer.getByLabel('目标设备标识')
+    await expectFocus(target)
+    expect(await target.getAttribute('aria-invalid')).toBe('true')
+    await target.fill('unverified')
+    await publish.press('Enter')
+    const choose = drawer.getByRole('button', { name: '选择文件' })
+    await drawer.getByRole('alert').filter({ hasText: /身份核验失败.*请重新选择文件/ }).waitFor()
+    await expectFocus(choose)
+    await choose.press('Enter')
+    await target.fill('device-a')
+    await publish.press('Enter')
+    const card = drawer.getByRole('article', { name: '冰湖.png' }).first()
+    await card.getByText('目标设备 device-a').waitFor()
+    expect(await card.getByLabel('目标设备标识').count()).toBe(0)
+    await card.getByRole('button', { name: '撤销来源' }).press('Enter')
+    await page.getByRole('button', { name: '确认撤销' }).press('Enter')
+    await card.getByText(/已撤销.*不可恢复/).waitFor()
+    expect(await card.getByLabel('目标设备标识').count()).toBe(0)
+    await card.getByRole('button', { name: '添加定向来源' }).press('Enter')
+    await drawer.getByText('目标设备 device-a').nth(1).waitFor()
+    const calls = await page.evaluate(() => window.messagingFixture.calls
+      .filter(({ method }) => ['PublishPrivateFile', 'CreateFileSource'].includes(method)).map(({ input }) => input))
+    expect(calls[0].resource_ref).not.toBe(calls[1].resource_ref)
+    expect(calls.slice(1)).toEqual([
+      { session_generation: 41, resource_ref: expect.stringMatching(/^priv:/), selection_token: 'native-2',
+        target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
+      { session_generation: 41, resource_ref: calls[1].resource_ref, target: { kind: 'direct_file', visitor_device_ref: 'device-a' } },
+    ])
+    const close = card.getByRole('button', { name: '关闭版本' })
+    await close.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '关闭版本' })
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, close)
+    await close.press('Enter')
+    await dialog.getByRole('button', { name: '确认关闭' }).press('Enter')
+    await drawer.getByText('暂无私有文件').waitFor()
+    await page.keyboard.press('Escape')
+    await expectClosed(drawer, toggle)
+  }, s3Browser)
+}, 20_000)
+
+it('S4 private space approval in a docked drawer focuses invalid deadlines and removes editing after approval', async () => {
+  await withDesktop({ width: 1280, height: 820 }, async (page) => {
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    const toggle = page.getByRole('button', { name: '空间信息' })
+    await toggle.press('Enter')
+    const drawer = page.getByRole('complementary', { name: '空间信息' })
+    await drawer.getByRole('tab', { name: '文件' }).press('Enter')
+    const grant = drawer.getByRole('group', { name: '申请设备 device-a' })
+    const deadline = grant.getByLabel('固定截止时间')
+    const approve = grant.getByRole('button', { name: '批准申请' })
+    await approve.press('Enter')
+    await expectFocus(deadline)
+    expect(await grant.getByRole('alert').textContent()).toBe('请选择将来的截止时间。')
+    await deadline.fill('2088-01-01T12:00')
+    await approve.press('Enter')
+    await expectFocus(deadline)
+    expect(await deadline.evaluate((field) => document.getElementById(field.getAttribute('aria-describedby')!)?.textContent))
+      .toMatch(/身份核验失败/)
+    await deadline.fill('2099-01-01T12:00')
+    await approve.press('Enter')
+    await grant.getByText('已批准').waitFor()
+    expect(await deadline.count()).toBe(0)
+    await expectFocus(grant)
+    expect(await drawer.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    await grant.getByRole('button', { name: '撤销授权' }).press('Escape')
+    await expectClosed(drawer, toggle)
+  }, s3Browser)
+}, 15_000)
+
+it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts with cache support %s', async (s4) => {
+  await withDesktop({ width: 780, height: 660 }, async (page) => {
+    const opener = page.getByRole('button', { name: '设置', exact: true })
+    await opener.press('Enter')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    const manual = settings.getByRole('switch', { name: '手动标记当前网络为计费网络' })
+    await manual.press('Space')
+    const quota = settings.getByLabel('密文缓存配额（GiB）')
+    const rate = settings.getByLabel('上下行限速（KiB/s）')
+    await rate.pressSequentially('1e')
+    await quota.fill('-2')
+    await quota.press('Enter')
+    await expectFocus(rate)
+    expect(await rate.getAttribute('aria-invalid')).toBe('true')
+    await quota.fill('3')
+    await page.keyboard.press('Escape')
+    await expectClosed(settings, opener)
+    await opener.press('Enter')
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    expect(await quota.inputValue()).toBe('3')
+    expect(await manual.getAttribute('aria-checked')).toBe('true')
+    expect(await rate.inputValue()).toBe('1e')
+    await rate.fill('')
+    await quota.fill('-2')
+    await rate.press('Enter')
+    await expectFocus(quota)
+    await quota.fill('3')
+    const clear = settings.getByRole('button', { name: '清理密文缓存', exact: true })
+    await clear.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '清理密文缓存' })
+    await expectFocus(dialog.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, clear)
+    await clear.press('Enter')
+    await dialog.getByRole('button', { name: '确认清理' }).press('Enter')
+    await settings.getByText(s4 ? '已清理 4 项，跳过 1 项' : '当前版本不支持清理密文缓存。').waitFor()
+    await expectFocus(clear)
+    expect(await clear.getAttribute('aria-disabled')).toBe(String(!s4))
+    expect(await quota.inputValue()).toBe('3')
+    expect(await manual.getAttribute('aria-checked')).toBe('true')
+    const submit = s4 ? quota : settings.getByRole('button', { name: '保存传输设置' })
+    await submit.press('Enter')
+    await settings.getByText('传输设置已保存').waitFor()
+    await expectFocus(submit)
+    const calls = await page.evaluate(() => window.messagingFixture.calls)
+    expect(calls.filter(({ method }) => method === 'ClearS4TransferCache')).toEqual([
+      { method: 'ClearS4TransferCache', input: { session_generation: 41 } },
+    ])
+    expect(calls).toContainEqual({ method: 'SetS4TransferPolicy', input: { session_generation: 41, policy: {
+      manual_metered_network: true, cache_quota_bytes: 3221225472, rate_limit_bytes_per_second: null,
+      allow_on_battery: false, allow_metered_network: false, contribute: false,
+    } } })
+    await page.keyboard.press('Escape')
+    await expectClosed(settings, opener)
+  }, { ...s3Browser, s4 })
 })

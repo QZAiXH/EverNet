@@ -76,6 +76,8 @@ type s3Session struct {
 	changed           chan struct{}
 	revision          uint64
 	helperRevision    atomic.Uint64
+	transferRevision  atomic.Uint64
+	attachmentEvents  sync.Map // room and event ID to S4SourceRef
 	restoreCursors    []s3RestoreCursor
 	departureCursor   int
 	pendingDepartures []s3DepartureRequest
@@ -96,6 +98,7 @@ func (core *S3Core) StartSession(ctx context.Context, client *S2Client, identity
 		return current.generation, nil
 	}
 	core.endSessionLocked()
+	client.resetFileBindingForLogin()
 	core.generation = max(core.generation+1, identity.HelperGeneration)
 	sessionCtx, cancel := context.WithCancel(ctx)
 	session := &s3Session{

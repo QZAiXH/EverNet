@@ -1,8 +1,7 @@
 diff --git a/easytier-core/src/gateway/dataplane/mod.rs b/easytier-core/src/gateway/dataplane/mod.rs
-index 9ec1397..90389b5 100644
 --- a/easytier-core/src/gateway/dataplane/mod.rs
 +++ b/easytier-core/src/gateway/dataplane/mod.rs
-@@ -141,6 +141,16 @@ impl DataPlaneTcpConnectOptions {
+@@ -141,6 +141,26 @@ impl DataPlaneTcpConnectOptions {
              deadline: DataPlaneDeadline::from_timeout(timeout),
          }
      }
@@ -16,9 +15,67 @@ index 9ec1397..90389b5 100644
 +            deadline: DataPlaneDeadline::from_timeout(timeout),
 +        }
 +    }
++
++    fn smoltcp_port_lease(self) -> TcpListenOptions {
++        let ip = match (self.policy, self.purpose) {
++            (DataPlaneRoutePolicy::RemoteOverlayOnly, TcpSocketPurpose::PortForward) => {
++                Ipv4Addr::LOCALHOST
++            }
++            _ => Ipv4Addr::UNSPECIFIED,
++        };
++        TcpListenOptions::port_lease(SocketAddr::from((ip, 0)))
++    }
  }
  
  pub(super) struct DataPlaneUdpIo(UdpSocket);
+@@ -660,9 +680,10 @@
+     async fn connect_smoltcp_tcp(
+         &self,
+         dst_addr: SocketAddr,
+-        deadline: DataPlaneDeadline,
++        options: DataPlaneTcpConnectOptions,
+         data_plane_ref: DataPlaneLease,
+     ) -> DataPlaneResult<DataPlaneTcpStream> {
++        let deadline = options.deadline;
+         let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
+-        let listen_options = TcpListenOptions::port_lease("0.0.0.0:0".parse().unwrap());
++        let listen_options = options.smoltcp_port_lease();
+         let reservation = generation
+@@ -807,4 +828,4 @@
+                 };
+-                self.connect_smoltcp_tcp(dst_addr, options.deadline, data_plane_ref)
++                self.connect_smoltcp_tcp(dst_addr, options, data_plane_ref)
+                     .await
+             }
+diff --git a/easytier-core/src/gateway/dataplane/tests.rs b/easytier-core/src/gateway/dataplane/tests.rs
+--- a/easytier-core/src/gateway/dataplane/tests.rs
++++ b/easytier-core/src/gateway/dataplane/tests.rs
+@@ -18,3 +18,25 @@
++#[test]
++fn smoltcp_port_lease_only_restricts_remote_tcp_forwarding() {
++    let timeout = Duration::from_secs(1);
++    let public = DataPlaneTcpConnectOptions::public(timeout);
++    let forward = DataPlaneTcpConnectOptions::overlay_tcp_forward(
++        timeout,
++        "127.0.0.1:1234".parse().unwrap(),
++    );
++    let wildcard = TcpListenOptions::port_lease("0.0.0.0:0".parse().unwrap());
++    assert_eq!(public.smoltcp_port_lease(), wildcard);
++    assert_eq!(
++        forward.smoltcp_port_lease(),
++        TcpListenOptions::port_lease("127.0.0.1:0".parse().unwrap()),
++    );
++    let mut other = public;
++    other.purpose = forward.purpose;
++    assert_eq!(other.smoltcp_port_lease(), wildcard);
++    other = forward;
++    other.purpose = public.purpose;
++    assert_eq!(other.smoltcp_port_lease(), wildcard);
++}
++
+ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
+     let runtime_config = CoreRuntimeConfigStore::new(
+         crate::config::runtime::CoreRuntimeConfig::default(),
 diff --git a/easytier-core/src/gateway/dataplane/route.rs b/easytier-core/src/gateway/dataplane/route.rs
 index 356da53..cd0aa77 100644
 --- a/easytier-core/src/gateway/dataplane/route.rs

@@ -218,6 +218,20 @@ impl MatrixService {
 }
 
 impl Messaging {
+    pub(in crate::identity) async fn file_peer_device(
+        &self,
+        user: &matrix_sdk::ruma::UserId,
+        device: &matrix_sdk::ruma::DeviceId,
+    ) -> Result<(String, String), RpcError> {
+        let peer = if user == self.olm.user_id() {
+            self.own_peer().await?
+        } else {
+            self.trusted_peer(user).await?
+        };
+        let key = peer.devices.get(device).ok_or(TRUST_REQUIRED)?;
+        Ok((key.ed.clone(), peer.fingerprint))
+    }
+
     pub(super) async fn call(&self, method: &str, params: &Value) -> RpcResult {
         let mut params = params.as_object().cloned().ok_or(INVALID_PARAMS)?;
         if params

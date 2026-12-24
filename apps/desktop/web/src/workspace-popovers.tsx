@@ -1,8 +1,14 @@
 import { Activity, Download, X } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode, RefObject } from 'react'
 import { connectionCopy } from '@evernet/shared-ts'
 import type { ConnectionState, S2NetworkStatus, TransferTask } from '@evernet/shared-ts'
+import type { DesktopCacheBridge } from './bridge'
+import type { S4Bridge, S4Result, S4TransferSnapshot, S4TransferTask } from '@evernet/shared-ts'
+import { isPrivateResource, useMessagingQuery, type MessagingSession } from './s3-session'
+import { type DesktopPolicy, useTransferEditor } from './s4-transfer-settings'
+import { closeSource } from './s4-attachments'
+import { useMessagingAction } from './s3-controls'
 import { s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Field, Status, Switch, submitOnEnter } from './ui'
@@ -10,13 +16,15 @@ import { S2Feedback } from './workspace-dialogs'
 
 export const gameConnectionHint = '仅在局域网游戏内搜不到房间时开启。'
 
-function CapsulePopover({ kind, title, description, icon, children, blocked }: {
+function CapsulePopover({ kind, title, description, icon, children, blocked, dismissRef }: {
+  dismissRef?: RefObject<HTMLButtonElement | null>
   kind: 'status' | 'transfers'; title: string; description?: string; icon: ReactNode; children: ReactNode; blocked: boolean
 }) {
   const id = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLElement>(null)
-  const dismiss = useRef<HTMLButtonElement>(null)
+  const localDismiss = useRef<HTMLButtonElement>(null)
+  const dismiss = dismissRef ?? localDismiss
   const [open, setOpen] = useState(false)
   const native = 'showPopover' in HTMLElement.prototype
 
@@ -68,7 +76,9 @@ function CapsulePopover({ kind, title, description, icon, children, blocked }: {
       onToggle={native ? (event) => {
         const shown = event.currentTarget.matches(':popover-open')
         setOpen(shown)
-        if (shown) dismiss.current?.focus({ preventScroll: true })
+        if (shown && !event.currentTarget.contains(document.activeElement)) {
+          dismiss.current?.focus({ preventScroll: true })
+        }
       } : undefined}>
       <header className="capsule-popover-heading">
         <h2 id={`${id}-title`}>{title}</h2>
@@ -165,7 +175,12 @@ function RelayControls({ s2, paths }: { s2: S2Workspace; paths: string[] }) {
   </div>
 }
 
-export function TransfersPopover({ tasks, blocked }: { tasks: TransferTask[]; blocked: boolean }) {
+export function TransfersPopover({ transfers, tasks, blocked }: {
+  transfers?: Transfers; tasks: TransferTask[]; blocked: boolean
+}) {
+  if (transfers) {
+    return <LiveTransfers key={transfers.session.generation} transfers={transfers} blocked={blocked} />
+  }
   return <CapsulePopover kind="transfers" title="传输任务" icon={<Download aria-hidden />} blocked={blocked}>
     {tasks.length ? <ul className="transfer-list">{tasks.map((task) => <TransferRow key={task.id} task={task} />)}</ul> : <p>暂无传输任务</p>}
   </CapsulePopover>
@@ -202,5 +217,207 @@ function TransferRow({ task }: { task: TransferTask }) {
         </>}
       </div>}
     </>}
+  </li>
+}
+
+function applyRevocation(session: MessagingSession, task: S4TransferTask, reason?: Extract<S4Result<never>, { ok: false }>['reason']) {
+  if (reason === 'REASON_FILE_CLOSED') closeSource(session, task.source)
+  else if (task.status === 'revoked' || reason === 'REASON_SOURCE_REVOKED' || reason === 'REASON_GRANT_REVOKED') {
+    session.revokeSource(task.source.source_id)
+  }
+}
+
+const formatCount = new Intl.NumberFormat('zh-CN').format
+
+// Keep the lock for the lifetime of the workspace, including while settings are closed.
+function useCacheClear(session: MessagingSession | undefined, refresh: () => void) {
+  const action = useMessagingAction()
+  const [notice, setNotice] = useState('')
+  const [unsupported, setUnsupported] = useState(false)
+  const bridge = session?.bridge as DesktopCacheBridge | undefined
+  const available = typeof bridge?.clearS4TransferCache === 'function'
+  function clear() {
+    if (!session || !bridge?.clearS4TransferCache || unsupported) return
+    void action.run(async () => {
+      setNotice('')
+      try {
+        const result = await bridge.clearS4TransferCache!({ session_generation: session.generation })
+        if (!session.acceptTransferResult(result)) return
+        refresh()
+        if (result.value) {
+          setNotice(`已清理 ${formatCount(result.value.cleared)} 项，跳过 ${formatCount(result.value.skipped)} 项`)
+        }
+        if (!result.ok) throw new Error()
+      } catch (error) {
+        // MyGo exposes a generic call function even when the older host lacks this binding.
+        if (String(error).includes('method BootstrapBridge.ClearS4TransferCache is not bound')) {
+          setUnsupported(true)
+          return
+        }
+        throw error
+      }
+    })
+  }
+  return { available, unsupported, clear, notice, busy: action.busy, error: action.error }
+}
+
+export function useTransfers(session?: MessagingSession) {
+  const bridge: Partial<S4Bridge> | undefined = session?.bridge
+  const [latest, setLatest] = useState<S4TransferSnapshot>()
+  const revision = useRef(-1)
+  useLayoutEffect(() => {
+    revision.current = -1
+    setLatest(undefined)
+  }, [session])
+  const query = useMessagingQuery(session, bridge?.getS4TransferSnapshot ? 'transfers' : undefined, async (current) => {
+    const result = await (current.bridge as S4Bridge).getS4TransferSnapshot({ session_generation: current.generation })
+    if (!current.acceptTransferResult(result)) return
+    if (!result.ok) throw new Error()
+    const snapshot = result.value
+    // Forced refreshes may finish before a poll with a newer host revision.
+    if (snapshot.session_generation !== current.generation || snapshot.revision <= revision.current) return
+    revision.current = snapshot.revision
+    setLatest(snapshot)
+    for (const task of snapshot.tasks) applyRevocation(current, task, task.error?.reason)
+  }, { interval: 1000, local: true })
+
+  const editor = useTransferEditor()
+  const cache = useCacheClear(session, query.refresh)
+  return session && bridge?.getS4TransferSnapshot ? { session, cache, editor, latest, error: query.error, refresh: query.refresh } : undefined
+}
+
+export type Transfers = NonNullable<ReturnType<typeof useTransfers>>
+
+function useDismissOnRemoval(dismiss: RefObject<HTMLButtonElement | null>) {
+  return useCallback((controls: HTMLElement | null) => {
+    if (!controls) return
+    return () => {
+      if (controls.contains(document.activeElement)) dismiss.current?.focus()
+    }
+  }, [dismiss])
+}
+
+function LiveTransfers({ transfers, blocked }: { transfers: Transfers; blocked: boolean }) {
+  const dismiss = useRef<HTMLButtonElement>(null)
+  const trackRetry = useDismissOnRemoval(dismiss)
+  const { session, latest, error, refresh } = transfers
+  const counts = latest?.capsule
+  const summary = counts && `进行中 ${formatCount(counts.active)} · 已暂停 ${formatCount(counts.paused)} · 失败 ${formatCount(counts.failed)}`
+  const state = error || counts?.failed ? 'core-error' : counts?.active ? 'online' : counts?.paused ? 'connecting' : undefined
+  const tasks = latest?.tasks
+  const policy: DesktopPolicy | undefined = latest?.policy
+  return <CapsulePopover kind="transfers" title="传输任务" description={summary} blocked={blocked} dismissRef={dismiss}
+    icon={<><Download aria-hidden />{state && <span className="capsule-mark" data-state={state} aria-hidden />}</>}>
+    {error && <p role="alert" className="field-error">传输状态更新失败 <Button ref={trackRetry} onClick={refresh}>重新读取</Button></p>}
+    <div aria-live="polite" aria-atomic="true">
+      {summary && <p>{summary}</p>}
+      {!tasks?.length && !error && <p>{tasks ? '暂无传输任务' : '正在读取传输任务…'}</p>}
+    </div>
+    {tasks?.length ? <ul className="transfer-list">{tasks.map((task) =>
+      <LiveTransferRow key={JSON.stringify([task.task_id, task.source.resource_ref, task.source.source_id])}
+        session={session} task={task} manualMetered={policy?.manual_metered_network} refresh={refresh} dismiss={dismiss} />)}</ul> : null}
+  </CapsulePopover>
+}
+
+const pauseReasons = { user: '手动暂停', power: '使用电池', metered_network: '计费网络', cache_quota: '缓存已满' }
+const stages = { authorization: '授权', transport: '传输', verification: '校验', save: '保存' }
+const directions = { upload: '上传中', download: '下载中', seed: '做种中' }
+const states = { queued: '排队中', paused: '已暂停', failed: '失败', revoked: '已撤权', completed: '已完成' }
+const commands = { pause: '暂停', resume: '继续', retry: '重试', cancel: '确认取消' }
+
+function LiveTransferRow({ session, task, manualMetered, refresh, dismiss }: {
+  manualMetered?: boolean
+  session: MessagingSession; task: S4TransferTask; refresh(): void; dismiss: RefObject<HTMLButtonElement | null>
+}) {
+  const id = useId()
+  const action = useMessagingAction()
+  const [saveState, setSaveState] = useState<'saving' | 'saved' | 'failed'>()
+  const [confirm, setConfirm] = useState(false)
+  const confirmCancel = useRef<HTMLButtonElement>(null)
+  const cancel = useRef<HTMLButtonElement>(null)
+  const keep = useRef<HTMLButtonElement>(null)
+  const restoreCancel = useRef(false)
+  const trackControls = useDismissOnRemoval(dismiss)
+  useLayoutEffect(() => {
+    if (confirm) keep.current?.focus()
+    else if (restoreCancel.current) {
+      restoreCancel.current = false
+      cancel.current?.focus()
+    }
+  }, [confirm])
+  const { resource_ref } = task.source
+  const closed = isPrivateResource(resource_ref) && session.closedFileVersions.has(resource_ref)
+  const versionStatus = <span aria-live="polite" className={closed ? undefined : 'sr-only'}>{closed && '版本已关闭'}</span>
+  if (closed) return <li className="transfer-row">{versionStatus}</li>
+  const revoked = task.status === 'revoked' || session.revokedSources.has(task.source.source_id)
+  if (revoked) return <li className="transfer-row">{versionStatus}已撤权</li>
+  const completed = task.status === 'completed'
+  const percent = completed ? 100 : task.total_bytes > 0 ? Math.min(100, Math.floor(task.bytes_transferred * 100 / task.total_bytes)) : 0
+  const metered = task.direction === 'download' && task.status === 'paused' && task.pause_reason === 'metered_network'
+  const command = task.status === 'paused' && !metered ? 'resume' : task.status === 'failed' ? 'retry' : 'pause'
+  const bridge = session.bridge as S4Bridge
+  function accept(result: S4Result<unknown>) {
+    if (!session.acceptTransferResult(result)) return false
+    refresh()
+    if (result.ok) return true
+    applyRevocation(session, task, result.reason)
+    throw new Error()
+  }
+  async function save() {
+    setSaveState('saving')
+    try {
+      const result = await bridge.saveS4File({ session_generation: session.generation, resource_ref, source_id: task.source.source_id })
+      setSaveState(accept(result) && result.ok && result.value.status === 'saved' ? 'saved' : undefined)
+    } catch (error) {
+      setSaveState('failed')
+      throw error
+    }
+  }
+  function submit(name: keyof typeof commands) {
+    void action.run(async () => {
+      setSaveState(undefined)
+      const result = await bridge.setFileTaskAction({
+        session_generation: session.generation, task_id: task.task_id, action: name,
+      })
+      if (!accept(result)) return
+      if (name === 'cancel') {
+        const focused = document.activeElement
+        if (focused === keep.current || focused === confirmCancel.current) dismiss.current?.focus()
+        setConfirm(false)
+      }
+    })
+  }
+  return <li className="transfer-row">
+    {versionStatus}
+    <strong id={id}>{task.filename}</strong>
+    <progress aria-labelledby={id} max={100} value={percent} data-paused={task.status === 'paused'} />
+    <div className="popover-row">
+      <span>{task.status === 'active' ? directions[task.direction] : states[task.status]}</span>
+      <span aria-live="polite" aria-atomic="true" className={task.status === 'paused' && task.pause_reason ? 'pause-reason' : 'sr-only'}>
+        {task.status === 'paused' && task.pause_reason && pauseReasons[task.pause_reason]}
+      </span>
+      <span>{percent}%</span>
+    </div>
+    {metered && <p>{manualMetered ? '取消手动计费标记或关闭计费限制后自动恢复' : '切换到非计费网络或关闭计费限制后自动恢复'}</p>}
+    {task.error && <p role="alert" className="field-error">{stages[task.error.stage]}失败</p>}
+    {action.error && <p role="alert" className="field-error">{saveState === 'failed' ? '校验或另存失败，请重试。' : '任务操作失败，请重试。'}</p>}
+    {completed && task.direction !== 'seed' && <div key="save" ref={trackControls} className="transfer-actions">
+      <Button aria-disabled={action.busy} onClick={() => void action.run(save)}>校验并另存为</Button>
+      <span role="status">{saveState === 'saving' ? '正在校验并另存…' : saveState === 'saved' && '已校验并保存'}</span>
+    </div>}
+    {!completed && <div ref={trackControls} className="transfer-actions">
+      {confirm ? <>
+        <Button ref={keep} disabled={action.busy} onClick={() => {
+          restoreCancel.current = true
+          setConfirm(false)
+        }}>保留</Button>
+        <Button ref={confirmCancel} variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
+      </> : <>
+        {task.status !== 'queued' && <Button ref={trackControls} aria-disabled={action.busy} onClick={() => submit(command)}>
+          {metered ? '手动暂停' : commands[command]}
+        </Button>}
+        <Button ref={cancel} disabled={action.busy} onClick={() => setConfirm(true)}>取消</Button>
+      </>}
+    </div>}
   </li>
 }

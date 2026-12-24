@@ -1,0 +1,385 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+type s4SyncTestCloser struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (c *s4SyncTestCloser) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *s4SyncTestCloser) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func s4ReadySynchronizer(t *testing.T, id string) *S4RevocationSynchronizer {
+	t.Helper()
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{StaleAfter: time.Minute})
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id, SnapshotCursor: 0, HeadCursor: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestS4SynchronizerDynamicSnapshotReopensOnlyAfterHeartbeat(t *testing.T) {
+	s := s4ReadySynchronizer(t, "content-a")
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "content-b", SnapshotCursor: 1, HeadCursor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	flow := &S4FileConnection{ContentID: "content-b", HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}}
+	if _, err := s.Admit(t.Context(), flow); err == nil {
+		t.Fatal("new content opened before a confirming heartbeat")
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := s.Admit(t.Context(), flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+}
+
+func TestS4SynchronizerWaitsForStateVersionWithinHandshakeContext(t *testing.T) {
+	s := s4ReadySynchronizer(t, "content-a")
+	flow := &S4FileConnection{ContentID: "content-a", StateVersion: 2, HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.Admit(ctx, flow)
+		result <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestS4SynchronizerFailClosedClosesFlowsOutsideAdmissionLock(t *testing.T) {
+	s := s4ReadySynchronizer(t, "content-a")
+	closer := &s4SyncTestCloser{}
+	flow := &S4FileConnection{ContentID: "content-a", HardExp: time.Now().Add(time.Minute), conn: closer}
+	if _, err := s.Admit(t.Context(), flow); err != nil {
+		t.Fatal(err)
+	}
+	s.FailClosed()
+	if !closer.isClosed() {
+		t.Fatal("fail-closed did not close active connection")
+	}
+	if _, err := s.Admit(t.Context(), &S4FileConnection{ContentID: "content-a", HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}}); err == nil {
+		t.Fatal("fail-closed admitted a new connection")
+	}
+}
+
+func TestS4SynchronizerRestoreLoadsGlobalAndContentRevocationState(t *testing.T) {
+	store := s4MapStore{
+		"global": {
+			"stream": "global", "cursor": "7", "head_cursor": "9",
+			"snapshot": S4FileState{
+				"active_revoked_permit_ids":  []string{"permit-global"},
+				"active_revoked_source_ids":  []string{"source-global"},
+				"active_revoked_grant_ids":   []string{"grant-global"},
+				"active_revoked_device_refs": []string{"device-global"},
+			},
+		},
+		"content:content-a": {
+			"stream": "content:content-a", "cursor": "7", "snapshot_cursor": "6", "head_cursor": "9",
+			"snapshot": S4FileState{"active_revoked_device_refs": []string{"device-content"}},
+		},
+	}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: store})
+	if err := s.Restore(t.Context(), []string{"content-a"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cursor != 7 || s.head != 9 {
+		t.Fatalf("restored cursors = %d/%d, want 7/9", s.cursor, s.head)
+	}
+	for _, key := range []s4RevocationKey{{permit: "permit-global"}, {source: "source-global"}, {grant: "grant-global"}, {device: "device-global"}} {
+		if _, ok := s.revoked[key]; !ok {
+			t.Fatalf("global revocation %v was not restored", key)
+		}
+	}
+	content := s.contents["content-a"]
+	if content == nil || content.snapshotCursor != 6 || content.targetCursor != 9 {
+		t.Fatalf("content state = %+v", content)
+	}
+	if _, ok := content.revoked[s4RevocationKey{device: "device-content"}]; !ok {
+		t.Fatal("content revocation was not restored")
+	}
+}
+
+func TestS4SynchronizerHeartbeatRenewsProofUntil(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{
+		StaleAfter: time.Minute,
+		Now:        func() time.Time { return now },
+		NewTimer:   func(time.Duration) *time.Timer { return time.NewTimer(time.Hour) },
+	})
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "content-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	proofUntil, lastProof := s.proofUntil, s.lastProof
+	s.mu.Unlock()
+	if !proofUntil.Equal(now.Add(time.Minute)) || !lastProof.Equal(now) {
+		t.Fatalf("heartbeat proof = %v/%v, want %v/%v", proofUntil, lastProof, now.Add(time.Minute), now)
+	}
+}
+
+func TestS4SynchronizerHardExpiryUsesInjectedTimerAndReleaseStopsIt(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	var delays []time.Duration
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{
+		StaleAfter: time.Hour,
+		Now:        func() time.Time { return now },
+		NewTimer: func(delay time.Duration) *time.Timer {
+			delays = append(delays, delay)
+			return time.NewTimer(delay)
+		},
+	})
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "content-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	closer := &s4SyncTestCloser{}
+	flow := &S4FileConnection{ContentID: "content-a", HardExp: now.Add(20 * time.Millisecond), conn: closer}
+	release, err := s.Admit(t.Context(), flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delays) < 2 || delays[len(delays)-1] != 20*time.Millisecond {
+		t.Fatalf("hard expiry delay = %v, want 20ms", delays)
+	}
+	release()
+	release()
+	time.Sleep(50 * time.Millisecond)
+	if closer.isClosed() {
+		t.Fatal("released flow was closed by a stopped hard-expiry timer")
+	}
+}
+
+func TestS4SynchronizerRejectsAllRevocationDimensions(t *testing.T) {
+	cases := []struct {
+		name     string
+		snapshot S4RevocationSnapshot
+		flow     S4FileConnection
+	}{
+		{name: "permit", snapshot: S4RevocationSnapshot{ActiveRevokedPermitIDs: []string{"p"}}, flow: S4FileConnection{PermitID: "p"}},
+		{name: "source", snapshot: S4RevocationSnapshot{ActiveRevokedSourceIDs: []string{"s"}}, flow: S4FileConnection{SourceID: "s"}},
+		{name: "grant", snapshot: S4RevocationSnapshot{ActiveRevokedGrantIDs: []string{"g"}}, flow: S4FileConnection{GrantID: "g"}},
+		{name: "device", snapshot: S4RevocationSnapshot{ActiveRevokedDeviceRefs: []string{"d"}}, flow: S4FileConnection{VisitorDeviceRef: "d"}},
+		{name: "content gate", snapshot: S4RevocationSnapshot{}, flow: S4FileConnection{ContentID: "missing"}},
+	}
+	for i := range cases {
+		test := &cases[i]
+		t.Run(test.name, func(t *testing.T) {
+			s := s4ReadySynchronizer(t, "content-a")
+			if test.name != "content gate" {
+				if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "content-a", ActiveRevokedPermitIDs: test.snapshot.ActiveRevokedPermitIDs, ActiveRevokedSourceIDs: test.snapshot.ActiveRevokedSourceIDs, ActiveRevokedGrantIDs: test.snapshot.ActiveRevokedGrantIDs, ActiveRevokedDeviceRefs: test.snapshot.ActiveRevokedDeviceRefs}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+					t.Fatal(err)
+				}
+				test.flow.ContentID = "content-a"
+			}
+			test.flow.HardExp = time.Now().Add(time.Minute)
+			test.flow.conn = &s4SyncTestCloser{}
+			_, err := s.Admit(t.Context(), &test.flow)
+			if !errors.Is(err, errS4PermitRevoked) && test.name != "content gate" {
+				t.Fatalf("admission error = %v, want revoked", err)
+			}
+			if test.name == "content gate" && !errors.Is(err, errS4RevocationsUnavailable) {
+				t.Fatalf("content admission error = %v, want unavailable", err)
+			}
+		})
+	}
+}
+
+func TestS4SynchronizerConcurrentReleaseAndDisconnectIsSafe(t *testing.T) {
+	s := s4ReadySynchronizer(t, "content-a")
+	releases := make([]func(), 0, 32)
+	for i := 0; i < 32; i++ {
+		flow := &S4FileConnection{ContentID: "content-a", HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}}
+		release, err := s.Admit(t.Context(), flow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, release)
+	}
+	var wg sync.WaitGroup
+	for _, release := range releases {
+		wg.Add(1)
+		go func() { defer wg.Done(); release(); release() }()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); s.Disconnect(nil) }()
+	wg.Wait()
+	s.mu.Lock()
+	remaining := len(s.flows)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("%d flows remained after concurrent release/disconnect", remaining)
+	}
+}
+
+type s4MapStore map[string]S4FileState
+
+func (s s4MapStore) Put(context.Context, S4FileState) error { return nil }
+func (s s4MapStore) Load(_ context.Context, state S4FileState) (S4FileState, bool, error) {
+	stream, _ := state["stream"].(string)
+	value, ok := s[stream]
+	return value, ok, nil
+}
+
+type s4RebuildFeed struct {
+	snapshotCalls []string
+	listCalls     int
+	cancel        context.CancelFunc
+}
+
+func (f *s4RebuildFeed) Snapshot(_ context.Context, id string) (S4RevocationSnapshot, error) {
+	f.snapshotCalls = append(f.snapshotCalls, id)
+	return S4RevocationSnapshot{ContentID: id}, nil
+}
+func (f *s4RebuildFeed) List(ctx context.Context, _ uint64) (S4RevocationBatch, error) {
+	f.listCalls++
+	switch f.listCalls {
+	case 1:
+		return S4RevocationBatch{}, nil
+	case 2:
+		return S4RevocationBatch{ScannedThrough: 1, Head: 1}, nil
+	default:
+		if f.cancel != nil {
+			f.cancel()
+		}
+		return S4RevocationBatch{}, ctx.Err()
+	}
+}
+func (f *s4RebuildFeed) WatchSSE(context.Context, uint64, func(S4RevocationBatch) error) error {
+	return errS4InvalidBatch
+}
+func (f *s4RebuildFeed) WatchWS(context.Context, uint64, func(S4RevocationBatch) error) error {
+	return errors.New("WS fallback failed")
+}
+
+func TestS4SynchronizerCursorInvalidRebuildsEveryContentAfterStreamFallback(t *testing.T) {
+	feed := &s4RebuildFeed{}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, StaleAfter: time.Minute})
+	for _, id := range []string{"content-b", "content-a"} {
+		if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	feed.cancel = cancel
+	err := s.Run(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v, want context canceled", err)
+	}
+	if len(feed.snapshotCalls) != 2 || feed.snapshotCalls[0] != "content-a" || feed.snapshotCalls[1] != "content-b" {
+		t.Fatalf("snapshot calls = %v, want both contents rebuilt", feed.snapshotCalls)
+	}
+}
+
+type batchWrites struct {
+	s4MapStore
+	count int
+}
+
+func (w *batchWrites) Put(_ context.Context, state S4FileState) error {
+	w.count++
+	w.s4MapStore[state["stream"].(string)] = state
+	return nil
+}
+
+func TestS4PersistEmptyBatchProgress(t *testing.T) {
+	w := &batchWrites{s4MapStore: make(s4MapStore)}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: w})
+	defer s.Close()
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: "file"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		cursor, head uint64
+		writes       int
+	}{{2, 2, 2}, {2, 4, 2}, {2, 4, 0}, {4, 4, 2}, {4, 4, 0}} {
+		w.count = 0
+		if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: step.cursor, Head: step.head}); err != nil {
+			t.Fatal(err)
+		}
+		if w.count != step.writes {
+			t.Fatalf("batch %+v: wrote %d", step, w.count)
+		}
+		for _, name := range []string{"global", "content:file"} {
+			if w.s4MapStore[name]["cursor"] != formatS4Cursor(step.cursor) || w.s4MapStore[name]["head_cursor"] != formatS4Cursor(step.head) {
+				t.Fatalf("stale %s after %+v", name, step)
+			}
+		}
+	}
+}
+
+func TestHelperStoreRestoreDeniesHistoricalRevocationsAfterCatchup(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	store := NewHelperS4RevocationStore(rpc)
+	for stream, ref := range map[string]string{"global": "global-device", "content:abc": "content-device"} {
+		if err := store.Put(t.Context(), S4FileState{"stream": stream, "cursor": "7", "snapshot_cursor": "7", "head_cursor": "7", "snapshot": S4FileState{"active_revoked_device_refs": []string{ref}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: NewHelperS4RevocationStore(rpc)})
+	defer s.Close()
+	if err := s.Restore(t.Context(), []string{"abc"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: 7, Head: 7}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"global-device", "content-device"} {
+		release, err := s.Admit(t.Context(), &S4FileConnection{ContentID: "abc", VisitorDeviceRef: ref, HardExp: time.Now().Add(time.Minute), conn: &s4SyncTestCloser{}})
+		if release != nil {
+			release()
+		}
+		if !errors.Is(err, errS4PermitRevoked) {
+			t.Errorf("restored %s admission: %v", ref, err)
+		}
+	}
+}

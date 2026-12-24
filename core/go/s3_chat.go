@@ -434,6 +434,11 @@ func (operation s3OperationWire) project() (*S3Operation, error) {
 
 func (core *S3Core) SendChatOperation(ctx context.Context, generation uint64, roomID, operationID string, action S3ChatAction) S3Result[S3Operation] {
 	return s3Run(ctx, core, generation, func(ctx context.Context, session *s3Session) (S3Operation, error) {
+		if action.Kind == "edit" {
+			if _, known := session.attachmentEvents.Load(chatEvent{roomID, action.TargetEventID}); known {
+				return S3Operation{}, errInvalidS3Input
+			}
+		}
 		if !validS3MatrixID(roomID, '!') || !action.valid() {
 			return S3Operation{}, errInvalidS3Input
 		}
