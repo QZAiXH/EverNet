@@ -1,0 +1,42 @@
+package verifys5
+
+import (
+	"testing"
+	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
+)
+
+func (f *fixture) freeze(t *testing.T) {
+	ctx := t.Context()
+	owner, guest := f.device(t), f.device(t)
+	room, space := f.spaceRoom(t, owner, guest)
+	attachment := owner.sendFile(t, room, guest)
+	guest.download(t, attachment.card.S4SourceRef, attachment.data)
+	guest.permit(t, attachment.meta)
+	file := share(t, owner, guest, space)
+	tcp := publishService(t, owner, false).connect(t, guest, space)
+	// Wait for the active-holder refresh without prompting a control-plane
+	// revalidation from the rotated account.
+	require(t, "rotate Matrix master key", guest.helper.Call(ctx, "recovery.reset_identity", map[string]string{"password": guest.password}, &struct{}{}))
+	deadline := time.Now().Add(15 * time.Second)
+	expectClose(t, file.peer, deadline)
+	expectClose(t, tcp.conn, deadline)
+	cut, err := core.NewS4RevocationFeed(owner.client, owner.ref).Snapshot(ctx, "")
+	require(t, "publisher freeze snapshot", err)
+	want := map[string]bool{tcp.source: true, file.grant.SourceID: true, attachment.meta.Source: true}
+	for _, e := range cut.Events {
+		if e.Reason == v1.Reason_REASON_ACCOUNT_KEY_FROZEN {
+			delete(want, e.SourceID)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("freeze missing %d active sources", len(want))
+	}
+	frozen := v1.ErrorReasonAccountKeyFrozen("")
+	guest.checkPermit(t, file.grant, int(frozen.Code), frozen.Reason)
+	guest.privateRequest(t, "/v1/s4/chatAttachmentPermits", &v1.IssueChatAttachmentPermitRequest{SourceId: attachment.meta.Source, SourceSecret: attachment.meta.Secret}, nil, int(frozen.Code), frozen.Reason)
+	tcp.denied(t)
+	reject(t, file.src, enfUnavailable)
+}
