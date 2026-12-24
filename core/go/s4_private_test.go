@@ -284,6 +284,9 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 	})
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
 	defer syncer.Close()
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+		t.Fatal(err)
+	}
 	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: syncer, PermitKey: gate.control.Public().(ed25519.PublicKey)}
 	open := func() *S4Chat {
 		core := new(S3Core)

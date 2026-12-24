@@ -343,12 +343,8 @@ func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort)
 // Caller holds session.mu.
 func (session *s2Session) ensureRevocations(ref string) (*core.RevocationSync, error) {
 	if current := session.revocations; current != nil {
-		if current.DeviceRef() == ref {
-			select {
-			case <-current.Done():
-			default:
-				return current, nil
-			}
+		if current.ActiveFor(ref) {
+			return current, nil
 		}
 		session.stopNetworking()
 	}

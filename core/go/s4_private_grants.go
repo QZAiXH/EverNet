@@ -252,8 +252,14 @@ func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []b
 		return err
 	}
 	c.track(index)
+	return c.putBoundKey(ctx, index, key)
+}
+
+func (c *S4Chat) putBoundKey(ctx context.Context, index chatIndex, key []byte) error {
+	ref := index.ref()
 	return c.file(ctx, "put_key", S4FileState{
+		"access":       S4FileState{"grant_id": index.Access.GrantID, "permit_id": index.Access.PermitID, "space_id": index.Access.SpaceID},
 		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
-		"content_id": index.Attachment.Content, "age_key": encoded,
+		"content_id": index.Attachment.Content, "age_key": s2Base64(key),
 	}, nil)
 }

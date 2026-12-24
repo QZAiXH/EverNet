@@ -383,3 +383,42 @@ func TestRegistrationSharesOneRevocationSubscription(t *testing.T) {
 		t.Fatal("freeze left signed stream active")
 	}
 }
+
+type restartRevocationRPC struct {
+	testBusinessRPC
+	strictS4RevocationRPC
+	revoked bool
+}
+
+func (h *restartRevocationRPC) Call(ctx context.Context, method string, in, out any) error {
+	if method == "file.revoke_key" {
+		if h.putCalls > 0 || in.(S4FileState)["source_id"] != "clip" {
+			return ErrHelperProtocol
+		}
+		h.revoked = true
+		return nil
+	}
+	return h.testBusinessRPC.Call(ctx, method, in, out)
+}
+func TestRestartRevokesBeforeOpeningChat(t *testing.T) {
+	rpc := &restartRevocationRPC{testBusinessRPC: makeTestBusinessRPC("D", 7)}
+	client := newTestS2Client(t, rpc, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/s5/revocations" {
+			testWriteProto(t, w, &v1.S5ListRevocationsResponse{Batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Seq: "1", Domain: "chat", SourceKind: "attachment", SourceId: "clip", Reason: v1.Reason_REASON_SOURCE_REVOKED})})
+			return
+		}
+		<-r.Context().Done()
+	})
+	registerS3TestDevice(client, rpc.identity())
+	state, err := client.StartRevocationSync(t.Context(), "s3-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	if err = state.awaitProof(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !rpc.revoked || rpc.putCalls != 1 {
+		t.Fatal("checkpoint committed before dormant key tombstone")
+	}
+}

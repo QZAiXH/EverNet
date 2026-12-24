@@ -3,11 +3,12 @@ package core
 import (
 	"context"
 	"errors"
-	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 type s4SyncTestCloser struct {
@@ -454,4 +455,43 @@ func TestUnifiedRejectsIncompleteScopeAndClosesBothGates(t *testing.T) {
 		t.Fatal("accepted grant without registered device or retained file flow")
 	}
 	expectDisconnected(t, conn, time.Second)
+}
+
+type stalledRevocationStore struct {
+	s4MapStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w stalledRevocationStore) Put(context.Context, S4FileState) error {
+	close(w.entered)
+	<-w.release
+	return errors.New("write failed")
+}
+
+func TestUnifiedDrainsBeforeBlockedPersistence(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	s := s4ReadySynchronizer(t, id)
+	w := stalledRevocationStore{entered: make(chan struct{}), release: make(chan struct{})}
+	s.store = w
+	closer := new(s4SyncTestCloser)
+	f := &S4FileConnection{ContentID: id, SourceID: "source", HardExp: time.Now().Add(time.Hour), conn: closer}
+	release, err := s.Admit(t.Context(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.ApplyBatch(S4RevocationBatch{Head: 2, ScannedThrough: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "source", ContentID: id, Reason: v1.Reason_REASON_SOURCE_REVOKED}}})
+	}()
+	<-w.entered
+	closed := closer.isClosed()
+	close(w.release)
+	if <-done == nil || !closed {
+		t.Fatal("flow survived until store failure")
+	}
+	if _, err := s.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Hour)}); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal(err)
+	}
 }

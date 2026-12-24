@@ -356,6 +356,9 @@ func (c *S4Chat) resetDeadline(index chatIndex, key []byte) error {
 func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string, error) {
 	c.actions.Lock()
 	defer c.actions.Unlock()
+	if ready, _ := c.cfg.Sync.readerReady(); !ready {
+		return "", errS4RevocationsUnavailable
+	}
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
 		return "", err
@@ -441,6 +444,9 @@ func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read f
 		}
 		row := task.row
 		c.mu.Unlock()
+		if ready, _ := c.cfg.Sync.readerReady(); !ready {
+			return errS4RevocationsUnavailable
+		}
 		switch row.Status {
 		case "completed":
 			return read()
@@ -478,6 +484,15 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		var err error
 		c.mu.Lock()
 		for ctx.Err() == nil && t.row.Status == "active" {
+			if ready, proof := c.cfg.Sync.readerReady(); !ready {
+				c.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-proof:
+				}
+				c.mu.Lock()
+				continue
+			}
 			if c.blockedDownloadLocked(row) {
 				changed := c.changed
 				c.mu.Unlock()
@@ -564,6 +579,10 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		return errS3NotFound
 	}
 	r := t.row
+	if ready, _ := c.cfg.Sync.readerReady(); !ready && (action == "retry" || action == "resume") {
+		c.mu.Unlock()
+		return errS4RevocationsUnavailable
+	}
 	if action == "verify" && r.Status == "completed" && !t.missing {
 		c.mu.Unlock()
 		reader, err := c.open(ctx, r.S4SourceRef, false)
@@ -680,4 +699,39 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 		}
 	}
 	c.notifyLocked()
+}
+
+func (chat *S4Chat) applyRevocations(events []S4RevocationEvent) error {
+	s := chat.cfg.Sync
+	for _, e := range events {
+		if e.Domain == "network" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != s.deviceRef {
+			continue
+		}
+		if e.SourceKind == "room" {
+			continue
+		}
+		chat.mu.Lock()
+		var matches []S4SourceRef
+		for ref, content := range chat.contents {
+			if eventKey(e).matches(s.reader(ref, content, chat.access[ref])) {
+				matches = append(matches, ref)
+			}
+		}
+		chat.mu.Unlock()
+		for _, ref := range matches {
+			if err := chat.tombstone(chat.ctx, ref, e.ContentID); err != nil && chat.ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *S4Chat) pauseReaders() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p := range c.previews {
+		p.closeLocked()
+	}
+	c.interruptDownloadsLocked(true)
 }

@@ -53,12 +53,8 @@ func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*R
 		return nil, err
 	}
 	if current := client.subscription; current != nil {
-		if current.DeviceRef() == ref {
-			select {
-			case <-current.Done():
-			default:
-				return current, nil
-			}
+		if current.ActiveFor(ref) {
+			return current, nil
 		}
 		current.Close()
 	}
@@ -88,6 +84,18 @@ func (s *RevocationSync) start(ctx context.Context, ref string) {
 	s.deviceRef = ref
 	s.done = make(chan struct{})
 	go func() { defer close(s.done); s.failure = s.Run(ctx) }()
+}
+
+func (s *RevocationSync) ActiveFor(ref string) bool {
+	if s == nil || s.deviceRef != ref {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *RevocationSync) Done() <-chan struct{} { return s.done }

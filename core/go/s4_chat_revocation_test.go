@@ -214,6 +214,29 @@ func testChatMP3(t *testing.T, async bool) {
 			t.Fatal("queued attachment redaction lost after restart", err)
 		}
 	} else {
+		cfg.Sync.Enforce(time.Now().Add(time.Minute))
+		select {
+		case <-preview.Revoked():
+		default:
+			t.Fatal("stale preview still open")
+		}
+		if _, err := chat.OpenPreview(ctx, ref); !errors.Is(err, errS4RevocationsUnavailable) {
+			t.Fatal("stale cached preview", err)
+		}
+		if _, err := chat.StartFileDownload(ctx, ref); !errors.Is(err, errS4RevocationsUnavailable) {
+			t.Fatal("stale download", err)
+		}
+		if revoked {
+			t.Fatal("temporary expiry revoked key")
+		}
+		if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+			t.Fatal(err)
+		}
+		preview, err = chat.OpenPreview(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preview.Close()
 		if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{
 			{Cursor: 2, Domain: "chat", SourceKind: "attachment", SourceID: "clip", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SOURCE_REVOKED},
 		}}); err != nil {

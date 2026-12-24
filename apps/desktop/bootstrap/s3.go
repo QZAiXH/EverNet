@@ -161,7 +161,11 @@ func (b *BootstrapBridge) startS3Locked() {
 		if _, ok := caller.(core.S4RevocationStateRPC); ok {
 			b.s2Sessions.Go(func() {
 				registration, err := session.client.EnsureRegistered(lifetime)
-				if err != nil || registration.GetDevice() == nil {
+				if err == nil && registration.GetDevice() == nil {
+					err = s2Failure(registration.GetFrozen().GetReason())
+				}
+				if err != nil {
+					reportFileWorkerError(lifetime, "register_revocation_session", err)
 					return
 				}
 				session.mu.Lock()
@@ -170,9 +174,11 @@ func (b *BootstrapBridge) startS3Locked() {
 					return
 				}
 				state, err := session.ensureRevocations(registration.GetDevice().DeviceRef)
-				if err == nil {
-					b.s3Core.BindRevocations(generation, state)
+				if err != nil {
+					reportFileWorkerError(lifetime, "start_revocation_session", err)
+					return
 				}
+				b.s3Core.BindRevocations(generation, state)
 			})
 		}
 	})

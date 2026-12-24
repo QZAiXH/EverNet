@@ -54,6 +54,9 @@ func runChatDownload(t *testing.T, scenario string) {
 	}
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+		t.Fatal(err)
+	}
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
 	var requests, permits, stopFailures, stopped atomic.Int32
 	var partial atomic.Bool
@@ -62,6 +65,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	var savedKey, task, policy, cached any
 	var revision atomic.Uint64
 	started := make(chan struct{})
+	interrupted := make(chan struct{})
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/s4/chatAttachmentPermits":
@@ -119,6 +123,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			case 1:
 				close(started)
 				<-r.Context().Done()
+				close(interrupted)
 			case 2:
 				w.WriteHeader(404)
 			case 3:
@@ -386,7 +391,19 @@ func runChatDownload(t *testing.T, scenario string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
+	syncer.Enforce(time.Now().Add(time.Minute))
+	select {
+	case <-interrupted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active download survived freshness expiry")
+	}
 	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal("resumed before catch-up", err)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a pause spanning the original hard deadline.
@@ -472,6 +489,13 @@ func runChatDownload(t *testing.T, scenario string) {
 	chat.Close()
 	chat, err = core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
+		t.Fatal(err)
+	}
+	syncer.FailClosed()
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal("saved cached bytes before catch-up", err)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SetFileTaskAction(ctx, id, "verify"); err != nil {

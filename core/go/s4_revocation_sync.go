@@ -90,6 +90,7 @@ type RevocationSync struct {
 	mu         sync.Mutex
 	feed       S4RevocationFeed
 	store      S4RevocationStore
+	keyRPC     BusinessRPC
 	staleAfter time.Duration
 	now        func() time.Time
 	newTimer   func(time.Duration) *time.Timer
@@ -119,7 +120,15 @@ func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer
 	if c.NewTimer == nil {
 		c.NewTimer = time.NewTimer
 	}
-	return &S4RevocationSynchronizer{
+	var ref string
+	if feed, ok := c.Feed.(*ProductionS4RevocationFeed); ok {
+		ref = feed.deviceRef
+	}
+	var keys BusinessRPC
+	if store, ok := c.Store.(*HelperS4RevocationStore); ok {
+		keys, _ = store.helper.(BusinessRPC)
+	}
+	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys,
 		update: make(chan struct{}, 1),
 		chats:  make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
 		changed: make(chan struct{}), revoked: make(map[s4RevocationKey]struct{}),
@@ -153,9 +162,9 @@ func (s *RevocationSync) Enforce(now time.Time) {
 	s.proofUntil = time.Time{}
 	s.stopProofTimerLocked()
 	s.signalLocked()
-	closers := s.drainAllLocked()
+	drain := s.drainAllLocked()
 	s.mu.Unlock()
-	closeS4Closers(closers)
+	drain()
 }
 
 func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (func(), error) {
@@ -296,17 +305,23 @@ func (s *RevocationSync) Disconnect(match func(*S4FileConnection) bool) {
 	closeS4Closers(closers)
 }
 
-func (s *RevocationSync) drainAllLocked() []io.Closer {
+func (s *RevocationSync) drainAllLocked() func() {
 	closers := s.drainFlowsLocked(nil)
 	for f := range s.active {
 		closers = append(closers, f)
 		delete(s.active, f)
 	}
-	return closers
+	chats := maps.Clone(s.chats)
+	return func() {
+		closeS4Closers(closers)
+		for chat := range chats {
+			chat.pauseReaders()
+		}
+	}
 }
 func (s *RevocationSync) FailClosed() {
 	s.mu.Lock()
-	closers := s.drainAllLocked()
+	drain := s.drainAllLocked()
 	s.proofUntil, s.lastProof = time.Time{}, time.Time{}
 	for _, c := range s.contents {
 		c.open = false
@@ -314,7 +329,7 @@ func (s *RevocationSync) FailClosed() {
 	s.stopProofTimerLocked()
 	s.signalLocked()
 	s.mu.Unlock()
-	closeS4Closers(closers)
+	drain()
 }
 
 func (s *RevocationSync) Close() error {
@@ -329,7 +344,7 @@ func (s *RevocationSync) Close() error {
 func (s *RevocationSync) shutdown() {
 	s.mu.Lock()
 	s.closed = true
-	closers := s.drainAllLocked()
+	drain := s.drainAllLocked()
 	s.stopProofTimerLocked()
 	if s.streamStop != nil {
 		s.streamStop()
@@ -337,7 +352,7 @@ func (s *RevocationSync) shutdown() {
 	}
 	s.signalLocked()
 	s.mu.Unlock()
-	closeS4Closers(closers)
+	drain()
 }
 
 func (s *RevocationSync) Restore(ctx context.Context, contentIDs []string) error {
@@ -496,11 +511,7 @@ func strconvFormatUint(value uint64) string {
 }
 
 func (s *RevocationSync) ApplyBatch(batch S4RevocationBatch) error {
-	return s.applyBatch(batch, s.now().Add(s.staleAfter))
-}
-
-func (s *RevocationSync) applyBatch(batch S4RevocationBatch, proofUntil time.Time) error {
-	return s.commit(context.Background(), batch, proofUntil, false)
+	return s.commit(context.Background(), batch, s.now().Add(s.staleAfter), false)
 }
 
 // Serialize durable transitions without holding the gate mutex across helper
@@ -533,11 +544,33 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 	for _, e := range b.Events {
 		next[eventKey(e)] = struct{}{}
 	}
+	if !s.proofUntil.IsZero() && !s.now().Before(s.proofUntil) {
+		s.proofUntil = time.Time{}
+		drain := s.drainAllLocked()
+		s.mu.Unlock()
+		drain()
+		s.mu.Lock()
+	}
 	if changed {
 		s.writing = true
+		// Fence admission and close affected sockets before any blocking RPC.
+		// The durable cursor moves only after every callback succeeds.
+		s.revoked = next
+		var closers []io.Closer
+		if len(b.Events) > 0 || snapshot {
+			for f := range s.active {
+				if s.deniedLocked(f.claims) {
+					closers = append(closers, f)
+					delete(s.active, f)
+				}
+			}
+			closers = append(closers, s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.isRevokedLocked(f, s.contents[f.ContentID]) })...)
+		}
+
 		chats := maps.Clone(s.chats)
 		wake, ref := s.onRoom, s.deviceRef
 		s.mu.Unlock()
+		closeS4Closers(closers)
 		if wake != nil {
 			for _, e := range b.Events {
 				if e.Domain == "chat" && e.SourceKind == "room" && (e.VisitorDeviceRef == "" || e.VisitorDeviceRef == ref) {
@@ -548,9 +581,12 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		}
 		var err error
 		for chat := range chats {
-			if err = s.notifyChat(chat, b.Events); err != nil {
+			if err = chat.applyRevocations(b.Events); err != nil {
 				break
 			}
+		}
+		if err == nil && s.keyRPC != nil {
+			err = s.revokeStoredKeys(ctx, ref, b.Events)
 		}
 		if err == nil && s.store != nil {
 			err = s.store.Put(ctx, makeS4State("global", b.ScannedThrough, b.ScannedThrough, b.Head, next))
@@ -558,24 +594,13 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		s.mu.Lock()
 		s.writing = false
 		if err != nil || s.closed {
+			s.proofUntil = time.Time{}
 			s.mu.Unlock()
 			s.FailClosed()
 			return errors.Join(err, errS4RevocationsUnavailable)
 		}
 	}
 	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next
-	var closers []io.Closer
-	if !s.now().Before(s.proofUntil) {
-		closers = s.drainAllLocked()
-	} else if len(b.Events) > 0 || snapshot {
-		for f := range s.active {
-			if s.deniedLocked(f.claims) {
-				closers = append(closers, f)
-				delete(s.active, f)
-			}
-		}
-		closers = append(closers, s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.isRevokedLocked(f, s.contents[f.ContentID]) })...)
-	}
 	if s.cursor == s.head && s.cursor >= s.wanted && s.now().Before(until) {
 		s.proofUntil = until
 		s.lastProof = s.now()
@@ -586,7 +611,6 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 	}
 	s.signalLocked()
 	s.mu.Unlock()
-	closeS4Closers(closers)
 	return nil
 }
 
@@ -604,11 +628,11 @@ func (s *RevocationSync) resetProofTimerLocked(until time.Time) {
 		case <-timer.C:
 			s.mu.Lock()
 			if s.proofDone == done && !s.now().Before(s.proofUntil) {
-				closers := s.drainAllLocked()
+				drain := s.drainAllLocked()
 				s.proofUntil = time.Time{}
 				s.signalLocked()
 				s.mu.Unlock()
-				closeS4Closers(closers)
+				drain()
 				return
 			}
 			s.mu.Unlock()
@@ -775,27 +799,29 @@ func (s *RevocationSync) reader(ref S4SourceRef, content string, access privateA
 	return &S4FileConnection{PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
 }
 
-func (s *RevocationSync) notifyChat(chat *S4Chat, events []S4RevocationEvent) error {
+// A chat may not have opened yet, or may have closed during delivery.
+// The Helper matches the encrypted key's grant and permit in SQLCipher.
+func (s *RevocationSync) revokeStoredKeys(ctx context.Context, device string, events []S4RevocationEvent) error {
 	for _, e := range events {
-		if e.Domain == "network" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != s.deviceRef {
+		if e.Domain == "network" || e.SourceKind == "room" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != device {
 			continue
 		}
-		if e.SourceKind == "room" {
-			continue
-		}
-		chat.mu.Lock()
-		var matches []S4SourceRef
-		for ref, content := range chat.contents {
-			if eventKey(e).matches(s.reader(ref, content, chat.access[ref])) {
-				matches = append(matches, ref)
-			}
-		}
-		chat.mu.Unlock()
-		for _, ref := range matches {
-			if err := chat.tombstone(chat.ctx, ref, e.ContentID); err != nil && chat.ctx.Err() == nil {
-				return err
-			}
+		event := S4FileState{"source_kind": e.SourceKind, "source_id": e.SourceID, "resource_ref": e.ResourceRef, "content_id": e.ContentID, "grant_id": e.GrantID, "permit_id": e.PermitID, "space_id": e.SpaceID}
+		call, cancel := context.WithTimeout(ctx, s3RPCTimeout)
+		err := s.keyRPC.Call(call, "file.revoke_key", event, &struct{}{})
+		cancel()
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {
+	if s == nil {
+		return true, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.now().Before(s.proofUntil) && s.cursor >= s.head && s.cursor >= s.wanted, s.changed
 }

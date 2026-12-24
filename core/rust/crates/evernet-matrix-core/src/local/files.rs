@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS file_keys (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS file_keys_live_content
     ON file_keys(mxid, device, content_id) WHERE revoked = 0;
+CREATE TABLE IF NOT EXISTS file_key_access (
+    mxid TEXT NOT NULL, device TEXT NOT NULL, source_id TEXT NOT NULL, resource_ref TEXT NOT NULL,
+    grant_id TEXT NOT NULL, permit_id TEXT NOT NULL, space_id TEXT NOT NULL,
+    PRIMARY KEY (mxid, device, source_id, resource_ref)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation_parts (
     mxid TEXT NOT NULL, device TEXT NOT NULL, stream TEXT NOT NULL,
     part INTEGER NOT NULL, version TEXT NOT NULL, payload TEXT NOT NULL,
@@ -189,6 +194,28 @@ struct FileKey<'a> {
     source_id: &'a str,
     content_id: &'a str,
     age_key: &'a str,
+    #[serde(borrow)]
+    access: Option<KeyAccess<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyAccess<'a> {
+    grant_id: &'a str,
+    permit_id: &'a str,
+    space_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyEvent<'a> {
+    source_kind: &'a str,
+    resource_ref: &'a str,
+    source_id: &'a str,
+    content_id: &'a str,
+    grant_id: &'a str,
+    permit_id: &'a str,
+    space_id: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -526,12 +553,76 @@ fn keys(
                     && hex_digest(row.content_id)
                     && canonical_file_key(row.age_key),
             )?;
-            changed(db.execute(
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = changed(tx.execute(
                 "INSERT INTO file_keys VALUES (?1,?2,?3,?4,?5,?6,0)
                  ON CONFLICT(mxid,device,resource_ref,source_id) DO UPDATE SET age_key=excluded.age_key
                  WHERE revoked=0 AND content_id=excluded.content_id AND age_key=excluded.age_key",
                 params![scope.mxid, scope.device, row.resource_ref, row.source_id, row.content_id, row.age_key]
-            )?)
+            )?)?;
+            if let Some(access) = row.access {
+                validate(
+                    [access.grant_id, access.permit_id, access.space_id]
+                        .iter()
+                        .all(|id| id.is_empty() || token(id)),
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO file_key_access VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        scope.mxid,
+                        scope.device,
+                        row.source_id,
+                        row.resource_ref,
+                        access.grant_id,
+                        access.permit_id,
+                        access.space_id
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(result)
+        }
+        "file.revoke_key" if value.get("source_kind").is_some() => {
+            // Resolve dormant keys under the same write lock as deletion. An
+            // event may arrive before the encrypted attachment index opens.
+            let event: KeyEvent<'_> = parse(value)?;
+            validate(
+                matches!(event.source_kind, "attachment" | "private_file")
+                    && token(event.source_id)
+                    && (event.content_id.is_empty() || hex_digest(event.content_id)),
+            )?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let affected = tx.execute(
+                "UPDATE file_keys AS k SET age_key=NULL, revoked=1
+                 WHERE mxid=?1 AND device=?2 AND source_id=?3 AND revoked=0
+                   AND ((?4='attachment' AND resource_ref='chat:'||source_id)
+                     OR (?4='private_file' AND resource_ref LIKE 'priv:%'))
+                   AND (?5='' OR resource_ref=?5) AND (?6='' OR content_id=?6)
+                   AND NOT EXISTS (SELECT 1 FROM file_key_access a
+                       WHERE a.mxid=k.mxid AND a.device=k.device AND a.source_id=k.source_id
+                         AND a.resource_ref=k.resource_ref
+                         AND ((?7<>'' AND a.grant_id<>?7) OR (?8<>'' AND a.permit_id<>?8)
+                           OR (?9<>'' AND a.space_id<>'' AND a.space_id<>?9)))",
+                params![
+                    scope.mxid,
+                    scope.device,
+                    event.source_id,
+                    event.source_kind,
+                    event.resource_ref,
+                    event.content_id,
+                    event.grant_id,
+                    event.permit_id,
+                    event.space_id
+                ],
+            )?;
+            if affected > 0 && event.source_kind == "attachment" {
+                tx.execute(
+                    SCRUB_ATTACHMENTS,
+                    params![scope.mxid, scope.device, event.source_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(json!({"revoked":affected>0}))
         }
         "file.revoke_key" => {
             let row: Revoke<'_> = parse(value)?;
@@ -871,6 +962,36 @@ mod tests {
         for invalid in ["18446744073709551616", "-1", "+1", "01"] {
             assert_eq!(put(&state(invalid)), Err(INVALID_PARAMS));
         }
+    }
+
+    #[test]
+    fn scoped_tombstone_precedes_chat_restart() {
+        let directory = crate::storage::rpc_profile_root();
+        let (path, _key) = crate::storage::test_local_database(directory.path());
+        let call = |method, value| {
+            LocalStore::open(&path)
+                .unwrap()
+                .file_state(method, &scope(), &value)
+        };
+        let lookup = json!({"resource_ref":"priv:v","source_id":"one"});
+        let mut key = lookup.clone();
+        key["content_id"] = json!("ab".repeat(32));
+        key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
+        key["access"] = json!({"grant_id":"G","permit_id":"P","space_id":"A"});
+        call("file.put_key", key.clone()).unwrap();
+        let mut event = json!({"source_kind":"private_file","resource_ref":"","source_id":"one","content_id":"ab".repeat(32),"grant_id":"other","permit_id":"","space_id":"A"});
+        call("file.revoke_key", event.clone()).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup.clone()).unwrap()["revoked"],
+            false
+        );
+        event["grant_id"] = json!("G");
+        call("file.revoke_key", event).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup).unwrap()["age_key"],
+            Value::Null
+        );
+        assert!(call("file.put_key", key).is_err());
     }
 
     #[test]

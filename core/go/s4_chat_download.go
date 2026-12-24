@@ -113,7 +113,7 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 			if index.HardExp == 0 || claims.HardExp < index.HardExp {
 				index.HardExp = claims.HardExp
 			}
-			if err := c.updateIndex(index, key); err != nil {
+			if err := c.updateIndex(ctx, index, key); err != nil {
 				return stageSave, err
 			}
 		}
@@ -141,14 +141,14 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 			return stageSave, err
 		}
 		index.CipherDigest = digest
-		if err := c.updateIndex(index, key); err != nil {
+		if err := c.updateIndex(ctx, index, key); err != nil {
 			return stageSave, err
 		}
 		return stageSave, os.RemoveAll(c.path(row.ID + ".partial"))
 	}
 }
 
-func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
+func (c *S4Chat) updateIndex(ctx context.Context, index chatIndex, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()].GrantID != index.Access.GrantID || c.cfg.Sync.fileAccessRevoked(index.ref(), index.Attachment.Content, index.Access) {
@@ -156,6 +156,11 @@ func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	}
 	if err := c.storeIndex(index, key); err != nil {
 		return err
+	}
+	if c.access[index.ref()].PermitID != index.Access.PermitID {
+		if err := c.putBoundKey(ctx, index, key); err != nil {
+			return err
+		}
 	}
 	c.access[index.ref()] = index.Access
 	return nil
