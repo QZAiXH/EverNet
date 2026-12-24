@@ -5,7 +5,9 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::{
     INVALID_PARAMS, RpcResult,
-    identity::files::{canonical_file_key, file_error, file_resource, hex_digest, token},
+    identity::files::{
+        canonical_file_key, file_error, file_resource, hex_digest, text_field, token,
+    },
 };
 use matrix_sdk::ruma::serde::{Base64, base64::UrlSafe};
 use serde_json::json;
@@ -35,6 +37,7 @@ CREATE INDEX IF NOT EXISTS file_keys_live_content
 CREATE TABLE IF NOT EXISTS file_key_access (
     mxid TEXT NOT NULL, device TEXT NOT NULL, source_id TEXT NOT NULL, resource_ref TEXT NOT NULL,
     grant_id TEXT NOT NULL, permit_id TEXT NOT NULL, space_id TEXT NOT NULL,
+    room_id TEXT NOT NULL, recorded_seq TEXT NOT NULL,
     PRIMARY KEY (mxid, device, source_id, resource_ref)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation_parts (
@@ -195,17 +198,17 @@ struct FileKey<'a> {
     content_id: &'a str,
     age_key: &'a str,
     #[serde(borrow)]
-    access: Option<KeyAccess<'a>>,
-    #[serde(default)]
-    backfill: bool,
+    access: KeyAccess<'a>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyAccess<'a> {
-    grant_id: &'a str,
+    grant_id: Option<&'a str>,
     permit_id: &'a str,
-    space_id: &'a str,
+    space_id: Option<&'a str>,
+    room_id: Option<&'a str>,
+    recorded_seq: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -217,7 +220,9 @@ struct KeyEvent<'a> {
     content_id: &'a str,
     grant_id: &'a str,
     permit_id: &'a str,
-    space_id: &'a str,
+    #[serde(rename = "space_id")]
+    _space_id: &'a str,
+    seq: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +545,122 @@ fn cache(
     }
 }
 
+fn cursor(value: &str) -> Result<u64, StateError> {
+    let parsed: u64 = value.parse().map_err(|_| StateError::Invalid)?;
+    validate(parsed.to_string() == value)?;
+    Ok(parsed)
+}
+
+// Fixed width keeps SQLite comparison exact across the full u64 cursor range.
+fn ordered_seq(value: Option<&str>) -> Result<String, StateError> {
+    Ok(format!(
+        "{:020}",
+        cursor(value.ok_or(StateError::Invalid)?)?
+    ))
+}
+
+fn revoke_event(
+    db: &mut Connection,
+    scope: &Scope<'_>,
+    event: KeyEvent<'_>,
+) -> Result<Value, StateError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let affected = match event.source_kind {
+        "private_file" => {
+            validate(
+                token(event.source_id)
+                    && (event.content_id.is_empty() || hex_digest(event.content_id)),
+            )?;
+            tx.execute(
+                "UPDATE file_keys AS k SET age_key=NULL, revoked=1
+                 WHERE mxid=?1 AND device=?2 AND source_id=?3 AND revoked=0
+                   AND resource_ref LIKE 'priv:%' AND (?4='' OR resource_ref=?4)
+                   AND (?5='' OR content_id=?5)
+                   AND (?6='' OR EXISTS (SELECT 1 FROM file_key_access a
+                       WHERE a.mxid=k.mxid AND a.device=k.device AND a.source_id=k.source_id
+                         AND a.resource_ref=k.resource_ref AND a.grant_id=?6))",
+                params![
+                    scope.mxid,
+                    scope.device,
+                    event.source_id,
+                    event.resource_ref,
+                    event.content_id,
+                    event.grant_id
+                ],
+            )?
+        }
+        "attachment" if event.permit_id.is_empty() => {
+            validate(
+                token(event.source_id)
+                    && (event.content_id.is_empty() || hex_digest(event.content_id)),
+            )?;
+            tx.execute(
+                SCRUB_ATTACHMENTS,
+                params![scope.mxid, scope.device, event.source_id],
+            )?;
+            tx.execute(
+                // A departure may already have deleted the key. The chat event
+                // precedes the file event carrying the content ID.
+                "INSERT INTO file_keys VALUES (?1,?2,'chat:'||?3,?3,?4,NULL,1)
+                 ON CONFLICT DO UPDATE SET age_key=NULL, revoked=1,
+                    content_id=CASE WHEN content_id='' THEN excluded.content_id ELSE content_id END",
+                params![scope.mxid, scope.device, event.source_id,event.content_id],
+            )?
+        }
+        "attachment" | "room" => {
+            let (predicate, first, second) = if event.source_kind == "room" {
+                validate(text_field(event.resource_ref))?;
+                (
+                    "a.room_id=?3 AND a.recorded_seq < ?4",
+                    event.resource_ref,
+                    ordered_seq(event.seq)?,
+                )
+            } else {
+                validate(token(event.source_id))?;
+                (
+                    "a.source_id=?3 AND a.permit_id=?4",
+                    event.source_id,
+                    event.permit_id.to_owned(),
+                )
+            };
+            let mut stmt = tx.prepare(&format!(
+                "SELECT a.source_id FROM file_key_access a JOIN file_keys k
+                   USING(mxid,device,source_id,resource_ref)
+                 WHERE a.mxid=?1 AND a.device=?2 AND a.resource_ref='chat:'||a.source_id
+                   AND k.revoked=0 AND {predicate}"
+            ))?;
+            let sources = stmt
+                .query_map(params![scope.mxid, scope.device, first, second], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for source in &sources {
+                let args = params![scope.mxid, scope.device, source];
+                tx.execute(SCRUB_ATTACHMENTS, args)?;
+                tx.execute(
+                    "DELETE FROM file_key_access WHERE mxid=?1 AND device=?2
+                     AND source_id=?3 AND resource_ref='chat:'||source_id",
+                    args,
+                )?;
+                tx.execute(
+                    "DELETE FROM file_keys WHERE mxid=?1 AND device=?2 AND revoked=0
+                     AND source_id=?3 AND resource_ref='chat:'||source_id",
+                    args,
+                )?;
+                tx.execute(
+                    "DELETE FROM file_transfers WHERE mxid=?1 AND device=?2
+                     AND source_id=?3 AND resource_ref='chat:'||source_id",
+                    args,
+                )?;
+            }
+            sources.len()
+        }
+        _ => return Err(StateError::Invalid),
+    };
+    tx.commit()?;
+    Ok(json!({"revoked":affected>0}))
+}
+
 fn keys(
     db: &mut Connection,
     method: &str,
@@ -562,91 +683,48 @@ fn keys(
                  WHERE revoked=0 AND content_id=excluded.content_id AND age_key=excluded.age_key",
                 params![scope.mxid, scope.device, row.resource_ref, row.source_id, row.content_id, row.age_key]
             )?)?;
-            if let Some(access) = row.access {
-                validate(
-                    [access.grant_id, access.permit_id, access.space_id]
-                        .iter()
-                        .all(|id| id.is_empty() || token(id)),
-                )?;
-                tx.execute(
-                    "INSERT INTO file_key_access VALUES (?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT DO UPDATE SET grant_id=excluded.grant_id,
-                       permit_id=excluded.permit_id,space_id=excluded.space_id WHERE NOT ?8",
-                    params![
-                        scope.mxid,
-                        scope.device,
-                        row.source_id,
-                        row.resource_ref,
-                        access.grant_id,
-                        access.permit_id,
-                        access.space_id,
-                        row.backfill
-                    ],
-                )?;
-            }
+            let access = row.access;
+            validate(access.permit_id.is_empty() || token(access.permit_id))?;
+            let (grant, space, room, seq) = match (
+                access.grant_id,
+                access.space_id,
+                access.room_id,
+                access.recorded_seq,
+            ) {
+                (Some(grant), Some(space), None, None) if row.resource_ref.starts_with("priv:") => {
+                    validate(token(grant) && (space.is_empty() || token(space)))?;
+                    (grant, space, "", String::new())
+                }
+                (None, None, Some(room), seq)
+                    if row.resource_ref.strip_prefix("chat:") == Some(row.source_id) =>
+                {
+                    validate(text_field(room))?;
+                    ("", "", room, ordered_seq(seq)?)
+                }
+                _ => return Err(StateError::Invalid),
+            };
+            changed(tx.execute(
+                "INSERT INTO file_key_access VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT DO UPDATE SET grant_id=excluded.grant_id,
+                   permit_id=excluded.permit_id,space_id=excluded.space_id
+                 WHERE room_id=excluded.room_id AND recorded_seq=excluded.recorded_seq",
+                params![
+                    scope.mxid,
+                    scope.device,
+                    row.source_id,
+                    row.resource_ref,
+                    grant,
+                    access.permit_id,
+                    space,
+                    room,
+                    seq
+                ],
+            )?)?;
             tx.commit()?;
             Ok(result)
         }
         "file.revoke_key" if value.get("source_kind").is_some() => {
-            // Resolve dormant keys under the same write lock as deletion. An
-            // event may arrive before the encrypted attachment index opens.
-            let event: KeyEvent<'_> = parse(value)?;
-            validate(
-                matches!(event.source_kind, "attachment" | "private_file")
-                    && token(event.source_id)
-                    && (event.content_id.is_empty() || hex_digest(event.content_id)),
-            )?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let candidates = "k.mxid=?1 AND k.device=?2 AND k.source_id=?3 AND k.revoked=0
-                   AND ((?4='attachment' AND k.resource_ref='chat:'||k.source_id)
-                     OR (?4='private_file' AND k.resource_ref LIKE 'priv:%'))
-                   AND (?5='' OR k.resource_ref=?5) AND (?6='' OR k.content_id=?6)";
-            let binding = "a.mxid=k.mxid AND a.device=k.device AND a.source_id=k.source_id
-                           AND a.resource_ref=k.resource_ref";
-            let args = params![
-                scope.mxid,
-                scope.device,
-                event.source_id,
-                event.source_kind,
-                event.resource_ref,
-                event.content_id,
-                event.grant_id,
-                event.permit_id,
-                event.space_id
-            ];
-            // Older keys keep their access scope only in the encrypted client index.
-            // Ask for a backfill before applying any scoped deletion.
-            if !event.grant_id.is_empty()
-                || !event.permit_id.is_empty()
-                || !event.space_id.is_empty()
-            {
-                let missing: Option<String> = tx.query_row(
-                    &format!("SELECT k.resource_ref FROM file_keys k WHERE {candidates}
-                              AND NOT EXISTS (SELECT 1 FROM file_key_access a WHERE {binding}) LIMIT 1"),
-                    &args[..6], |row| row.get(0),
-                ).optional()?;
-                if let Some(resource) = missing {
-                    return Ok(json!({"missing_access":resource}));
-                }
-            }
-            let affected = tx.execute(
-                &format!(
-                    "UPDATE file_keys AS k SET age_key=NULL, revoked=1 WHERE {candidates}
-                    AND ((?7='' AND ?8='' AND ?9='') OR EXISTS (
-                        SELECT 1 FROM file_key_access a WHERE {binding}
-                          AND (?7='' OR a.grant_id=?7) AND (?8='' OR a.permit_id=?8)
-                          AND (?9='' OR a.space_id=?9)))"
-                ),
-                args,
-            )?;
-            if affected > 0 && event.source_kind == "attachment" {
-                tx.execute(
-                    SCRUB_ATTACHMENTS,
-                    params![scope.mxid, scope.device, event.source_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok(json!({"revoked":affected>0}))
+            revoke_event(db, scope, parse(value)?)
         }
         "file.revoke_key" => {
             let row: Revoke<'_> = parse(value)?;
@@ -659,7 +737,7 @@ fn keys(
             changed(transaction.execute(
                 "INSERT INTO file_keys VALUES (?1,?2,?3,?4,?5,NULL,1)
                  ON CONFLICT(mxid,device,resource_ref,source_id) DO UPDATE SET age_key=NULL, revoked=1
-                 WHERE content_id=excluded.content_id",
+                 WHERE content_id='' OR content_id=excluded.content_id",
                 params![scope.mxid, scope.device, row.resource_ref, row.source_id, row.content_id],
             )?)?;
             if row.resource_ref.strip_prefix("chat:") == Some(row.source_id) {
@@ -695,11 +773,6 @@ fn revocation_state(
     scope: &Scope<'_>,
     value: &Value,
 ) -> Result<Value, StateError> {
-    fn cursor(value: &str) -> Result<u64, StateError> {
-        let parsed: u64 = value.parse().map_err(|_| StateError::Invalid)?;
-        validate(parsed.to_string() == value)?;
-        Ok(parsed)
-    }
     if method == "file.put_revocation_state" {
         let row: RevocationState<'_> = parse(value)?;
         let (cursor, snapshot_cursor, head_cursor) = (
@@ -1001,32 +1074,91 @@ mod tests {
         let mut key = lookup.clone();
         key["content_id"] = json!("ab".repeat(32));
         key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
+        assert_eq!(call("file.put_key", key.clone()), Err(INVALID_PARAMS));
+        key["access"] = json!({"grant_id":"","permit_id":"P","space_id":"A"});
+        assert_eq!(call("file.put_key", key.clone()), Err(INVALID_PARAMS));
+        assert_eq!(call("file.get_key", lookup.clone()), Ok(Value::Null));
+        key["access"]["grant_id"] = json!("G");
         call("file.put_key", key.clone()).unwrap();
-        let mut event = json!({"source_kind":"private_file","resource_ref":"","source_id":"one","content_id":"ab".repeat(32),"grant_id":"other","permit_id":"","space_id":"A"});
-        let unresolved = call("file.revoke_key", event.clone()).unwrap();
-        assert_eq!(
-            call("file.get_key", lookup.clone()).unwrap()["revoked"],
-            false
-        );
-        assert_eq!(unresolved["missing_access"], "priv:v");
-        key["access"] = json!({"grant_id":"G","permit_id":"P","space_id":"A"});
-        key["backfill"] = json!(true);
-        call("file.put_key", key.clone()).unwrap();
-        let mut stale = key.clone();
-        stale["access"]["grant_id"] = json!("other");
-        call("file.put_key", stale).unwrap();
+        let mut event = json!({"source_kind":"private_file","resource_ref":"priv:v","source_id":"one","content_id":"ab".repeat(32),"grant_id":"other","permit_id":"expired","space_id":"B"});
         call("file.revoke_key", event.clone()).unwrap();
         assert_eq!(
             call("file.get_key", lookup.clone()).unwrap()["revoked"],
             false
         );
+        let mut other = key.clone();
+        other["source_id"] = json!("two");
+        other["access"]["permit_id"] = json!("");
+        call("file.put_key", other.clone()).unwrap();
         event["grant_id"] = json!("G");
+        call("file.revoke_key", event.clone()).unwrap();
+        let other_lookup = json!({"resource_ref":"priv:v","source_id":"two"});
+        assert_eq!(
+            call("file.get_key", other_lookup.clone()).unwrap()["revoked"],
+            false
+        );
+        event["source_id"] = json!("two");
         call("file.revoke_key", event).unwrap();
+        assert_eq!(call("file.get_key", other_lookup).unwrap()["revoked"], true);
         assert_eq!(
             call("file.get_key", lookup).unwrap()["age_key"],
             Value::Null
         );
         assert!(call("file.put_key", key).is_err());
+    }
+
+    #[test]
+    fn attachment_departure_allows_rejoin_but_withdrawal_is_permanent() {
+        let local = LocalStore::open(Path::new(":memory:")).unwrap();
+        let call = |method, value| local.file_state(method, &scope(), &value);
+        let lookup = |id: &str| json!({"source_id":id,"resource_ref":format!("chat:{id}")});
+        let put = |id: &str, room: &str, seq: &str, permit: &str| {
+            let mut row = lookup(id);
+            row["content_id"] = json!("ab".repeat(32));
+            row["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
+            row["access"] = json!({"room_id":room,"recorded_seq":seq,"permit_id":permit});
+            call("file.put_key", row)
+        };
+        let room = "!room:test";
+        assert_eq!(put("one", "", "0", ""), Err(INVALID_PARAMS));
+        put("one", room, "0", "").unwrap();
+        put("two", room, "9", "old").unwrap();
+        put("other", "!other:test", "0", "").unwrap();
+        let leave = json!({"source_kind":"room","source_id":"$join","resource_ref":room,
+            "seq":"10","space_id":"space","permit_id":"","grant_id":"","content_id":""});
+        call("file.revoke_key", leave.clone()).unwrap();
+        for id in ["one", "two"] {
+            assert_eq!(call("file.get_key", lookup(id)), Ok(Value::Null));
+        }
+        assert_eq!(
+            call("file.get_key", lookup("other")).unwrap()["revoked"],
+            false
+        );
+        // The file-domain withdrawal may follow a departure that already erased the key.
+        let withdrawal = json!({"source_kind":"attachment","source_id":"one","resource_ref":"chat:one",
+            "space_id":"","permit_id":"","grant_id":"","content_id":"ab".repeat(32)});
+        call("file.revoke_key", withdrawal).unwrap();
+        assert!(put("one", room, "10", "").is_err());
+        put("two", room, "10", "new").unwrap();
+        call("file.revoke_key", leave).unwrap();
+        let mut event = json!({"source_kind":"attachment","source_id":"two","resource_ref":"",
+            "space_id":"space","permit_id":"old","grant_id":"","content_id":""});
+        call("file.revoke_key", event.clone()).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup("two")).unwrap()["revoked"],
+            false
+        );
+        event["permit_id"] = json!("new");
+        call("file.revoke_key", event.clone()).unwrap();
+        assert_eq!(call("file.get_key", lookup("two")), Ok(Value::Null));
+        put("two", room, "12", "latest").unwrap();
+        event["permit_id"] = json!("");
+        call("file.revoke_key", event).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup("two")).unwrap()["revoked"],
+            true
+        );
+        assert!(put("two", room, "13", "").is_err());
     }
 
     #[test]
@@ -1039,6 +1171,7 @@ mod tests {
             let mut key = lookup.clone();
             key["content_id"] = json!("ab".repeat(32));
             let revoke = key.clone();
+            key["access"] = json!({"room_id":"!room:test","recorded_seq":"0","permit_id":""});
             key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
             if length == 129 {
                 assert_eq!(call("file.put_key", key), Err(INVALID_PARAMS));
@@ -1233,11 +1366,13 @@ mod tests {
         let mut key = source.clone();
         key["content_id"] = json!(content);
         let revoke = key.clone();
+        key["access"] = json!({"room_id":"!room:test","recorded_seq":"0","permit_id":""});
         key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
         assert_eq!(call("file.get_key", source.clone()), Ok(Value::Null));
         call("file.put_key", key.clone()).unwrap();
         let mut second_key = key.clone();
         second_key["source_id"] = json!("source-2");
+        second_key["resource_ref"] = json!("chat:source-2");
         call("file.put_key", second_key.clone()).unwrap();
         assert_eq!(
             call("file.get_key", source.clone()).unwrap()["age_key"],
@@ -1257,6 +1392,7 @@ mod tests {
             Ok(Value::Null)
         );
         second_key.as_object_mut().unwrap().remove("age_key");
+        second_key.as_object_mut().unwrap().remove("access");
         assert_eq!(
             call("file.revoke_key", second_key).unwrap()["has_live_source"],
             false

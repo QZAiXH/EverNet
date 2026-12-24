@@ -156,9 +156,6 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		if cfg.Sync.deviceRef == "" {
 			cfg.Sync.deviceRef = ref
 		}
-		if cfg.Sync.cacheDir == "" {
-			cfg.Sync.cacheDir = cfg.CacheDir
-		}
 		cfg.Sync.chats[c] = struct{}{}
 		cfg.Sync.mu.Unlock()
 	}
@@ -352,23 +349,55 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	if !ok || !ref.isChat() || !validContentID(a.Content) {
 		return errS4Content
 	}
+	defer clear(key)
+	index.Access.RoomID = index.Room
+	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
+	if !acquireS3(ctx, c.session.serial) {
+		return ctx.Err()
+	}
+	defer func() { <-c.session.serial }()
+	room, err := c.session.findRoom(ctx, index.Room)
+	if errors.Is(err, errS3NotFound) || err == nil && room.Membership != "joined" {
+		return errS4PermitRevoked
+	}
+	if err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
 		return errS4PermitRevoked
 	}
-	if err := c.file(ctx, "put_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": a.Source, "content_id": a.Content, "age_key": a.Key}, nil); err != nil {
+	var row s4FileKeyRow
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return err
 	}
-	if old, _, err := c.load(ctx, ref); err == nil {
-		if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
+	if row.Revoked {
+		return errS4PermitRevoked
+	}
+	if row.Key != "" {
+		if row.Key != a.Key || row.Content != a.Content {
 			return errS4Content
 		}
-		index.Access = old.Access
-		index.OperationID = old.OperationID
-		index.HardExp = old.HardExp
-		index.CipherDigest = old.CipherDigest
-	} else if !os.IsNotExist(err) {
+		old, oldKey, err := readChatIndex(c.cfg.CacheDir, ref, row)
+		clear(oldKey)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil {
+			if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
+				return errS4Content
+			}
+			index.Access = old.Access
+			index.OperationID = old.OperationID
+			index.HardExp = old.HardExp
+			index.CipherDigest = old.CipherDigest
+		}
+	}
+	if c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
+		return errS4PermitRevoked
+	}
+	if err := c.putBoundKey(ctx, index, key); err != nil {
 		return err
 	}
 	if err := c.storeIndex(index, key); err != nil {
@@ -542,6 +571,9 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 		}
 		index, _, err := c.load(ctx, ref)
 		if errors.Is(err, errS4PermitRevoked) {
+			if err := os.Remove(c.path(name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			continue
 		}
 		if err != nil {

@@ -43,12 +43,6 @@ func (s *RevocationSync) deniedLocked(c v1.PermitClaims) bool {
 }
 
 func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*RevocationSync, error) {
-	return client.StartRevocationSyncWithCache(ctx, ref, "")
-}
-
-// StartRevocationSyncWithCache allows a session to reconcile pre-S5 key scopes
-// from its encrypted file indexes before the chat service opens.
-func (client *S2Client) StartRevocationSyncWithCache(ctx context.Context, ref, cacheDir string) (*RevocationSync, error) {
 	if !validS2Ref(ref) {
 		return nil, errInvalidS2Reference
 	}
@@ -64,7 +58,7 @@ func (client *S2Client) StartRevocationSyncWithCache(ctx context.Context, ref, c
 		}
 		current.Close()
 	}
-	cfg := S4RevocationConfig{CacheDir: cacheDir, Feed: NewS4RevocationFeed(client, ref)}
+	cfg := S4RevocationConfig{Feed: NewS4RevocationFeed(client, ref)}
 	if helper, ok := client.rpc.(S4RevocationStateRPC); ok {
 		store := NewHelperS4RevocationStore(helper)
 		store.prefix = "s5:" + s2Digest([]byte(client.plane.baseURL+"\x00"+device.Mxid+"\x00"+ref)) + ":"

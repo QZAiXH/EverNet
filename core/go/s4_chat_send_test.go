@@ -44,6 +44,7 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 			}
 			var uploaded, publishAttempted, enqueued atomic.Bool
 			var key any
+			var revision atomic.Uint64
 			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == s4FileContentsPath:
@@ -81,6 +82,8 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 				switch method {
 				case "file.get_policy", "file.list_cache", "file.list_transfers":
 					return emptyTransferReply(method, out)
+				case "rooms.list":
+					return chatRoomReply(out, revision.Add(1), "joined")
 				case "file.put_key":
 					key = input
 				case "file.get_key":
@@ -88,7 +91,7 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 				case "file.put_cache":
 				case "message.enqueue":
 					enqueued.Store(true)
-					return s3SessionTestReply(out, 1, map[string]any{
+					return s3SessionTestReply(out, revision.Add(1), map[string]any{
 						"operation_id": "send", "txn_id": "send", "room_id": "!chat:test",
 						"state": "sending", "action": map[string]string{"kind": "attachment"},
 					})
@@ -183,6 +186,8 @@ func TestS4SendPreviewSaveAndRevoke(t *testing.T) {
 		switch method {
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
 			return emptyTransferReply(method, result)
+		case "rooms.list":
+			return chatRoomReply(result, revision.Add(1), "joined")
 		case "file.put_key":
 			key = p
 		case "file.get_key":

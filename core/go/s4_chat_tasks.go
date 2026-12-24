@@ -66,14 +66,18 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 			return result, ErrHelperProtocol
 		}
 		access := "available"
-		if item.Revoked || c.sourceRevoked(ref, a.Content) {
+		if item.Revoked || c.permanentlyRevoked(ref, a.Content) {
 			if err := c.tombstone(ctx, ref, a.Content); err != nil {
 				return result, err
 			}
 			access = "revoked"
 			a.Thumbnail = ""
 		} else if err := c.rememberAttachment(ctx, chatIndex{Attachment: a, Room: room, Event: item.Event}); err != nil {
-			return result, err
+			if !IsS4PermitRevoked(err) {
+				return result, err
+			}
+			access = "revoked"
+			a.Thumbnail = ""
 		}
 		result.Items = append(result.Items, S4AttachmentCard{ref, item.Event, a.Filename, a.MIME, a.Size, access, a.Kind, a.Thumbnail, a.Duration})
 	}
@@ -156,6 +160,17 @@ func (c *S4Chat) confirmedEvent(ctx context.Context, ref S4SourceRef, send chatS
 		return "", ErrHelperProtocol
 	}
 	return status.Event, nil
+}
+
+// A room departure or a single permit loss must never become a source tombstone.
+func (c *S4Chat) permanentlyRevoked(ref S4SourceRef, content string) bool {
+	if ref.private() {
+		return c.sourceRevoked(ref, content)
+	}
+	c.mu.Lock()
+	revoked := c.revoked[ref]
+	c.mu.Unlock()
+	return revoked || c.cfg.Sync.fileAccessRevoked(ref, content, privateAccess{})
 }
 
 func (c *S4Chat) sourceRevoked(ref S4SourceRef, content string) bool {
@@ -667,7 +682,7 @@ func (c *S4Chat) watchRevocations() {
 			if c.ctx.Err() != nil {
 				return
 			}
-			if c.sourceRevoked(ref, content) {
+			if c.permanentlyRevoked(ref, content) {
 				if err := c.tombstone(c.ctx, ref, content); err != nil && retry == nil {
 					retry = time.After(250 * time.Millisecond)
 				}
@@ -701,22 +716,32 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 	c.notifyLocked()
 }
 
-func (chat *S4Chat) applyRevocations(events []S4RevocationEvent) error {
-	s := chat.cfg.Sync
+func (c *S4Chat) applyRevocations(events []S4RevocationEvent) error {
+	s := c.cfg.Sync
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, e := range events {
 		if !e.appliesToReader(s.deviceRef) {
 			continue
 		}
-		chat.mu.Lock()
-		var matches []S4SourceRef
-		for ref, content := range chat.contents {
-			if eventKey(e).matches(s.reader(ref, content, chat.access[ref])) {
-				matches = append(matches, ref)
+		clearOnly := e.SourceKind == "room" || e.SourceKind == "attachment" && e.PermitID != ""
+		for ref, content := range c.contents {
+			if !eventKey(e).matches(s.reader(ref, content, c.access[ref])) {
+				continue
 			}
-		}
-		chat.mu.Unlock()
-		for _, ref := range matches {
-			if err := chat.tombstone(chat.ctx, ref, e.ContentID); err != nil && chat.ctx.Err() == nil {
+			if clearOnly {
+				c.stopReadersLocked(ref)
+				if s.keyRPC == nil {
+					if err := c.file(c.ctx, "revoke_key", e.keyEvent(), nil); err != nil && c.ctx.Err() == nil {
+						return err
+					}
+				}
+				delete(c.tasks, ref.id())
+				c.notifyLocked()
+				if err := c.removeIndexLocked(ref); err != nil {
+					return err
+				}
+			} else if err := c.tombstoneLocked(c.ctx, ref, content); err != nil && c.ctx.Err() == nil {
 				return err
 			}
 		}

@@ -405,7 +405,7 @@ func TestUnifiedGrantScopeSurvivesRestart(t *testing.T) {
 	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42, Events: []S4RevocationEvent{{Cursor: 41, Domain: "file", SourceKind: "private_file", ContentID: id, SourceID: "A", GrantID: "G", VisitorDeviceRef: "D", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42, Events: []S4RevocationEvent{{Cursor: 41, Domain: "file", SourceKind: "private_file", ContentID: id, SourceID: "A", GrantID: "G", PermitID: "old", SpaceID: "space", VisitorDeviceRef: "D", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

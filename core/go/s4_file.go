@@ -220,6 +220,8 @@ type S4FileGateConfig struct {
 }
 
 type S4FileConnection struct {
+	roomID                                                                         string
+	recordedSeq                                                                    uint64
 	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID, ResourceRef, SpaceID string
 	StateVersion                                                                   uint64
 	HardExp                                                                        time.Time

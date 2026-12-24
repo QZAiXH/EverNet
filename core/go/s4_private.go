@@ -38,7 +38,11 @@ type S4PrivateFileCard struct {
 	PublishedAt     int64               `json:"published_at"`
 }
 
-type privateAccess struct{ GrantID, Visitor, Recipient, PermitID, SpaceID string }
+type privateAccess struct {
+	GrantID, Visitor, Recipient, PermitID, SpaceID string
+	RoomID                                         string
+	RecordedSeq                                    uint64
+}
 
 func privateResource(resource string) bool {
 	raw, ok := strings.CutPrefix(resource, "priv:")

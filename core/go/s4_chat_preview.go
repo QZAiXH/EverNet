@@ -243,6 +243,21 @@ func (c *S4Chat) RevokeChatAttachment(ctx context.Context, ref S4SourceRef, room
 func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.tombstoneLocked(ctx, ref, content)
+}
+
+func (c *S4Chat) stopReadersLocked(ref S4SourceRef) {
+	for p, r := range c.previews {
+		if r == ref {
+			p.closeLocked()
+		}
+	}
+	if task := c.tasks[ref.id()]; task != nil && task.stop != nil {
+		task.stop()
+	}
+}
+
+func (c *S4Chat) tombstoneLocked(ctx context.Context, ref S4SourceRef, content string) error {
 	if c.revoked[ref] {
 		if _, pending := c.pending[ref]; !pending {
 			return nil
@@ -255,11 +270,7 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 		content = c.contents[ref]
 	}
 	c.pending[ref] = content
-	for p, r := range c.previews {
-		if r == ref {
-			p.closeLocked()
-		}
-	}
+	c.stopReadersLocked(ref)
 	if content == "" {
 		var row struct {
 			Content string `json:"content_id"`
@@ -272,9 +283,6 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 	if !validContentID(content) {
 		return errS4Content
 	}
-	if task := c.tasks[ref.id()]; task != nil && task.stop != nil {
-		task.stop()
-	}
 	if err := c.file(ctx, "revoke_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": ref.SourceID, "content_id": content}, nil); err != nil {
 		return err
 	}
@@ -286,9 +294,14 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 			return err
 		}
 	}
+	return c.removeIndexLocked(ref)
+}
+
+func (c *S4Chat) removeIndexLocked(ref S4SourceRef) error {
 	if err := os.Remove(c.path(ref.metadataName())); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	delete(c.access, ref)
 	delete(c.awaiting, ref)
 	delete(c.pending, ref)
 	delete(c.pool.owners, ref)

@@ -348,7 +348,7 @@ func (session *s2Session) ensureRevocations(ref string) (*core.RevocationSync, e
 		}
 		session.stopNetworking()
 	}
-	state, err := session.client.StartRevocationSyncWithCache(session.ctx, ref, session.fileCacheDir)
+	state, err := session.client.StartRevocationSync(session.ctx, ref)
 	if err != nil {
 		return nil, err
 	}

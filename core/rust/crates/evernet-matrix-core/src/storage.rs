@@ -415,7 +415,7 @@ mod file_tests {
                 )
                 .unwrap();
             local.file_state("file.put_key",&scope,&json!({
-                "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+                "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,"access":{"grant_id":"G","permit_id":"","space_id":""},
             })).unwrap();
             std::process::exit(77);
         }
@@ -494,7 +494,7 @@ mod file_tests {
             true
         );
         assert!(reopened.file_state("file.put_key",&scope,&json!({
-            "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+            "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,"access":{"grant_id":"G","permit_id":"","space_id":""},
         })).is_err());
     }
 }

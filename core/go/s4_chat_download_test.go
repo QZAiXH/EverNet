@@ -60,7 +60,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
 	var requests, permits, stopFailures, stopped atomic.Int32
 	var partial atomic.Bool
-	var redacted, second atomic.Bool
+	var redacted, second, left, rejoined atomic.Bool
 	var mu sync.Mutex
 	var savedKey, task, policy, cached any
 	var revision atomic.Uint64
@@ -81,7 +81,11 @@ func runChatDownload(t *testing.T, scenario string) {
 				return
 			}
 			id := makeTestBusinessRPC("DEV-S3", 3).identity()
-			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: expiry, HardExp: time.Now().Unix() + 3600})
+			permit := "p"
+			if rejoined.Load() {
+				permit = "fresh"
+			}
+			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: permit, Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: expiry, HardExp: time.Now().Unix() + 3600})
 			if err != nil {
 				t.Error(err)
 				return
@@ -181,6 +185,12 @@ func runChatDownload(t *testing.T, scenario string) {
 		switch method {
 		case "file.sign_encryption_key_binding":
 			return testFileBinding(t, makeTestBusinessRPC("DEV-S3", 3).identity(), params, result)
+		case "rooms.list":
+			membership := "joined"
+			if left.Load() {
+				membership = "left"
+			}
+			return chatRoomReply(result, revision.Add(1), membership)
 		case "room.timeline":
 			item := map[string]any{"kind": "attachment", "event_id": "$msg", "attachment": a}
 			if redacted.Load() {
@@ -663,7 +673,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.SaveFileToPath(ctx, other, dst+"-unrelated"); err != nil {
 		t.Fatal(err)
 	}
-	event.Cursor, event.PermitID = 4, "p"
+	event.Cursor, event.PermitID, event.SpaceID = 4, "p", "space"
 	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 4, Head: 4, Events: []S4RevocationEvent{event}}); err != nil {
 		t.Fatal(err)
 	}
@@ -676,6 +686,41 @@ func runChatDownload(t *testing.T, scenario string) {
 	if got, err := os.ReadFile(dst + "-second"); err != nil || !bytes.Equal(got, plain) {
 		t.Fatal("second source", err)
 	}
+	left.Store(true)
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	missing := savedKey == nil
+	mu.Unlock()
+	if !missing {
+		t.Fatal("left timeline restored a key")
+	}
+	left.Store(false)
+	if cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil || len(cards.Items) != 1 || cards.Items[0].Access != "available" {
+		t.Fatal("rejoin did not restore timeline", cards, err)
+	}
+	leave := S4RevocationEvent{Cursor: 5, Domain: "chat", SourceKind: "room", ResourceRef: "!chat:test", SourceID: "binding", VisitorDeviceRef: "s3-device", SpaceID: "space", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{leave}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.StartFileDownload(ctx, other); !IsS4PermitRevoked(err) {
+		t.Fatal("unopened key survived leave", err)
+	}
+	rejoined.Store(true)
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.DownloadForRead(ctx, other); err != nil {
+		t.Fatal("fresh permit", err)
+	}
+	if err := syncer.commit(ctx, S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{event, leave}}, time.Now().Add(time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-rejoined"); err != nil {
+		t.Fatal("historical snapshot", err)
+	}
+
 }
 
 func TestS4ChatPeerFallback(t *testing.T) {
@@ -697,4 +742,8 @@ func TestS4ChatPeerFallback(t *testing.T) {
 			t.Errorf("%q failed to reach overlay: %v", direct, err)
 		}
 	}
+}
+
+func chatRoomReply(out any, revision uint64, membership string) error {
+	return s3SessionTestReply(out, revision, map[string]any{"items": []any{map[string]any{"room_id": "!chat:test", "membership": membership}}})
 }

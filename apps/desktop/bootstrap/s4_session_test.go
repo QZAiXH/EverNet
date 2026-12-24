@@ -240,7 +240,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			}
 			reply["items"] = page
 		case "rooms.list":
-			reply["items"] = []any{}
+			reply["items"] = []any{map[string]any{"room_id": "!room:test", "membership": "joined"}}
 		case "file.put_key":
 			keys[p["source_id"].(string)] = p
 		case "file.get_key":

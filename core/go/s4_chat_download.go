@@ -151,6 +151,9 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 func (c *S4Chat) updateIndex(ctx context.Context, index chatIndex, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()].GrantID != index.Access.GrantID || c.cfg.Sync.fileAccessRevoked(index.ref(), index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}

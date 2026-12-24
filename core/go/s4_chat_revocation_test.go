@@ -22,6 +22,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 	if a, err := describeAttachment("audio", "clip.mp3", audio); err != nil || a.Duration != 26 {
 		t.Fatal(a.Duration, err)
 	}
+	var revision uint64
 	var items []any
 	var mu sync.Mutex
 	keys := map[string]S4FileState{}
@@ -29,9 +30,12 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
 		mu.Lock()
 		defer mu.Unlock()
+		revision++
 		switch method {
+		case "rooms.list":
+			return chatRoomReply(out, revision, "joined")
 		case "room.timeline":
-			return s3SessionTestReply(out, 1, map[string]any{"items": items})
+			return s3SessionTestReply(out, revision, map[string]any{"items": items})
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
 			return emptyTransferReply(method, out)
 		case "file.put_key":
@@ -124,6 +128,7 @@ func testChatMP3(t *testing.T, async bool) {
 	if err := os.WriteFile(path, audio, 0600); err != nil {
 		t.Fatal(err)
 	}
+	var revision uint64
 	var key any
 	var confirmed, revoked bool
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +145,10 @@ func testChatMP3(t *testing.T, async bool) {
 			noS3Departures(t, w, r)
 		}
 	}, func(ctx context.Context, method string, input, out any) error {
+		revision++
 		switch method {
+		case "rooms.list":
+			return chatRoomReply(out, revision, "joined")
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
 			return emptyTransferReply(method, out)
 		case "file.put_key":
@@ -152,14 +160,14 @@ func testChatMP3(t *testing.T, async bool) {
 			revoked = true
 		case "message.enqueue":
 			if async {
-				return s3SessionTestReply(out, 1, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sending", "action": map[string]string{"kind": "attachment"}})
+				return s3SessionTestReply(out, revision, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sending", "action": map[string]string{"kind": "attachment"}})
 			}
 			fallthrough
 		case "message.status":
 			if method == "message.status" && (!confirmed || input.(map[string]any)["operation_id"] != "audio") {
 				return ErrHelperProtocol
 			}
-			return s3SessionTestReply(out, 2, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sent", "event_id": "$audio", "action": map[string]string{"kind": "attachment", "source_id": "clip"}})
+			return s3SessionTestReply(out, revision, map[string]any{"operation_id": "audio", "txn_id": "audio", "room_id": "!chat:test", "state": "sent", "event_id": "$audio", "action": map[string]string{"kind": "attachment", "source_id": "clip"}})
 		default:
 			return &HelperRPCError{Code: -32001}
 		}

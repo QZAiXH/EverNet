@@ -138,7 +138,13 @@ func (c *S4Chat) acceptGrant(ctx context.Context, g *v1.S4FileGrant, device stri
 			return S4FileGrant{}, err
 		}
 		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
-			if err := c.tombstone(ctx, ref, g.ContentId); err != nil {
+			// A listing can contain a revoked predecessor alongside the current grant.
+			c.mu.Lock()
+			if c.access[ref].GrantID == g.GrantId {
+				err = c.tombstoneLocked(ctx, ref, g.ContentId)
+			}
+			c.mu.Unlock()
+			if err != nil {
 				return S4FileGrant{}, err
 			}
 			view.Status = "revoked"
@@ -261,8 +267,21 @@ func (c *S4Chat) putBoundKey(ctx context.Context, index chatIndex, key []byte) e
 
 func (index chatIndex) boundKey(key []byte) S4FileState {
 	ref := index.ref()
+	access := S4FileState{"permit_id": index.Access.PermitID}
+	if ref.isChat() {
+		access["room_id"] = index.Room
+		access["recorded_seq"] = formatS4Cursor(index.Access.RecordedSeq)
+	} else {
+		grant, space := index.Access.GrantID, index.Access.SpaceID
+		if grant == "" && index.Target.valid() {
+			// Publisher keys predate visitor grants. Bind to the local publisher
+			// identity, which never represents a visitor authorization.
+			grant, space = publisherRef(ref.ResourceRef).SourceID, index.Target.SpaceID
+		}
+		access["grant_id"], access["space_id"] = grant, space
+	}
 	return S4FileState{
-		"access":       S4FileState{"grant_id": index.Access.GrantID, "permit_id": index.Access.PermitID, "space_id": index.Access.SpaceID},
+		"access":       access,
 		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
 		"content_id": index.Attachment.Content, "age_key": s2Base64(key),
 	}

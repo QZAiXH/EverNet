@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -49,16 +48,25 @@ func (key s4RevocationKey) matches(flow *S4FileConnection) bool {
 		// Independent deny lists occur only in a seeder's content snapshot.
 		return key.permit != "" && key.permit == flow.PermitID || key.source != "" && key.source == flow.SourceID || key.grant != "" && key.grant == flow.GrantID || key.device != "" && key.device == flow.VisitorDeviceRef
 	}
-	if e.Domain == "network" || e.SourceKind == "room" {
+	if e.SourceKind == "room" {
+		return e.VisitorDeviceRef != "" && e.VisitorDeviceRef == flow.VisitorDeviceRef &&
+			flow.roomID != "" && e.ResourceRef == flow.roomID && flow.recordedSeq < e.Cursor
+	}
+	if e.Domain == "network" {
 		return false
 	}
 	if flow.ResourceRef != "" && e.SourceKind != "" && (e.SourceKind == "attachment") != strings.HasPrefix(flow.ResourceRef, "chat:") {
 		return false
 	}
-	return e.SourceID == flow.SourceID && (e.ContentID == "" || e.ContentID == flow.ContentID) &&
-		(e.ResourceRef == "" || e.ResourceRef == flow.ResourceRef) && (e.SpaceID == "" || flow.SpaceID == "" || e.SpaceID == flow.SpaceID) &&
-		(e.PermitID == "" || e.PermitID == flow.PermitID) && (e.GrantID == "" || e.GrantID == flow.GrantID) &&
-		(e.VisitorDeviceRef == "" || e.VisitorDeviceRef == flow.VisitorDeviceRef)
+	if e.SourceID != flow.SourceID || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != flow.VisitorDeviceRef {
+		return false
+	}
+	if e.SourceKind == "attachment" {
+		return e.PermitID == "" || e.PermitID == flow.PermitID
+	}
+	return (e.ContentID == "" || e.ContentID == flow.ContentID) &&
+		(e.ResourceRef == "" || e.ResourceRef == flow.ResourceRef) &&
+		(e.GrantID == "" || e.GrantID == flow.GrantID)
 }
 
 type s4ContentState struct {
@@ -70,7 +78,6 @@ type s4ContentState struct {
 }
 
 type S4RevocationConfig struct {
-	CacheDir   string
 	Feed       S4RevocationFeed
 	Store      S4RevocationStore
 	StaleAfter time.Duration
@@ -92,7 +99,6 @@ type RevocationSync struct {
 	mu         sync.Mutex
 	feed       S4RevocationFeed
 	store      S4RevocationStore
-	cacheDir   string
 	keyRPC     BusinessRPC
 	staleAfter time.Duration
 	now        func() time.Time
@@ -131,7 +137,7 @@ func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer
 	if store, ok := c.Store.(*HelperS4RevocationStore); ok {
 		keys, _ = store.helper.(BusinessRPC)
 	}
-	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys, cacheDir: c.CacheDir,
+	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys,
 		update: make(chan struct{}, 1),
 		chats:  make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
 		changed: make(chan struct{}), revoked: make(map[s4RevocationKey]struct{}),
@@ -799,23 +805,32 @@ func (s *RevocationSync) reader(ref S4SourceRef, content string, access privateA
 	if device == "" {
 		device = s.deviceRef
 	}
-	return &S4FileConnection{PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
+	return &S4FileConnection{roomID: access.RoomID, recordedSeq: access.RecordedSeq, PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
 }
 
 func (e S4RevocationEvent) appliesToReader(device string) bool {
-	return e.Domain != "network" && e.SourceKind != "room" && (e.VisitorDeviceRef == "" || e.VisitorDeviceRef == device)
+	if e.SourceKind == "room" {
+		return device != "" && e.VisitorDeviceRef == device && e.ResourceRef != ""
+	}
+	return e.Domain != "network" && (e.VisitorDeviceRef == "" || e.VisitorDeviceRef == device)
 }
 
-// A chat may not have opened yet, or may have closed during delivery.
-// The Helper matches the encrypted key's grant and permit in SQLCipher.
+func (e S4RevocationEvent) keyEvent() S4FileState {
+	return S4FileState{
+		"source_kind": e.SourceKind, "source_id": e.SourceID, "resource_ref": e.ResourceRef,
+		"content_id": e.ContentID, "grant_id": e.GrantID, "permit_id": e.PermitID,
+		"space_id": e.SpaceID, "seq": formatS4Cursor(e.Cursor),
+	}
+}
+
+// Apply even when the chat is closed. SQLCipher owns the durable binding.
 func (s *RevocationSync) revokeStoredKeys(ctx context.Context, device string, events []S4RevocationEvent) error {
 	for _, e := range events {
 		if !e.appliesToReader(device) {
 			continue
 		}
-		event := S4FileState{"source_kind": e.SourceKind, "source_id": e.SourceID, "resource_ref": e.ResourceRef, "content_id": e.ContentID, "grant_id": e.GrantID, "permit_id": e.PermitID, "space_id": e.SpaceID}
 		call, cancel := context.WithTimeout(ctx, s3RPCTimeout)
-		err := s.revokeStoredKey(call, e.SourceID, event)
+		err := s.keyRPC.Call(call, "file.revoke_key", e.keyEvent(), &struct{}{})
 		cancel()
 		if err != nil {
 			return err
@@ -824,45 +839,13 @@ func (s *RevocationSync) revokeStoredKeys(ctx context.Context, device string, ev
 	return nil
 }
 
-func (s *RevocationSync) revokeStoredKey(ctx context.Context, source string, event S4FileState) error {
-	var previous string
-	for {
-		var result struct {
-			Missing string `json:"missing_access"`
-		}
-		if err := s.keyRPC.Call(ctx, "file.revoke_key", event, &result); err != nil {
-			return err
-		}
-		if result.Missing == "" {
-			return nil
-		}
-		ref := S4SourceRef{ResourceRef: result.Missing, SourceID: source}
-		s.mu.Lock()
-		dir := s.cacheDir
-		s.mu.Unlock()
-		if !ref.Valid() || !filepath.IsAbs(dir) || previous == result.Missing {
-			return errS4RevocationsUnavailable
-		}
-		previous = result.Missing
-		var row s4FileKeyRow
-		if err := s.keyRPC.Call(ctx, "file.get_key", ref, &row); err != nil {
-			return err
-		}
-		if row.Revoked {
-			continue
-		}
-		index, key, err := readChatIndex(dir, ref, row)
-		if err != nil {
-			return err
-		}
-		input := index.boundKey(key)
-		clear(key)
-		// A concurrent renewal may already have installed a newer binding.
-		input["backfill"] = true
-		if err := s.keyRPC.Call(ctx, "file.put_key", input, &struct{}{}); err != nil {
-			return err
-		}
+func (s *RevocationSync) attachmentCursor() uint64 {
+	if s == nil {
+		return 0
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cursor
 }
 
 func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {
