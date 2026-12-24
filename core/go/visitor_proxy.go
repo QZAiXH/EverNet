@@ -128,7 +128,7 @@ func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant st
 			return nil, errInvalidPermit
 		}
 	} else {
-		if !claims.Access.Allows(selection.protocol(), uint32(binary.BigEndian.Uint16(selection[1:]))) {
+		if !claims.Access.Allows(selection.protocol(), uint32(selection.port())) {
 			return nil, errInvalidPermit
 		}
 

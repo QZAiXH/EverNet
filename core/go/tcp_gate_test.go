@@ -199,7 +199,9 @@ func expectCursor(t *testing.T, events <-chan uint64, expected uint64) {
 func pipeGate(t *testing.T, gate *TCPGate, overlayKey ...[]byte) net.Conn {
 	t.Helper()
 	remote, server := net.Pipe()
-	remote.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := remote.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { remote.Close() })
 	go func() {
 		defer server.Close()
@@ -241,7 +243,9 @@ func expectEcho(t *testing.T, conn net.Conn) {
 
 func expectDisconnected(t *testing.T, conn net.Conn, within time.Duration) {
 	t.Helper()
-	conn.SetReadDeadline(time.Now().Add(within))
+	if err := conn.SetReadDeadline(time.Now().Add(within)); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
 	var buffer [1]byte
 	_, err := conn.Read(buffer[:])
 	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, syscall.ECONNRESET) {
@@ -646,7 +650,9 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		if valid {
 			expectEcho(t, conn)
 			feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Domain: "network", SourceKind: "direct_share", SourceId: "source", Reason: v1.Reason_REASON_PERMIT_REVOKED, Seq: "1", PermitId: "permit"})}

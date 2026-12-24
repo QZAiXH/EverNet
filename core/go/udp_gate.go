@@ -15,6 +15,8 @@ import (
 // big-endian destination port, followed by the standard Gate proof.
 type serviceSelection [3]byte
 
+func (s serviceSelection) port() uint16 { return binary.BigEndian.Uint16(s[1:]) }
+
 func (s serviceSelection) protocol() string {
 	switch s[0] {
 	case 6:

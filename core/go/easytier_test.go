@@ -224,7 +224,21 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 	visitorConfig := providerConfig
 	visitorConfig.VirtualIPv4 = "198.18.11.3/24"
 	visitorConfig.Gates = nil
-	visitor, err := StartEasyTier(t.Context(), visitorConfig)
+	// Hold one successful add before its acknowledgement reaches the caller.
+	visitorConfig.CLIPath = filepath.Join(t.TempDir(), "easytier-cli")
+	t.Setenv("EVERNET_TEST_EASYTIER_CLI", cliPath)
+	if err := os.WriteFile(visitorConfig.CLIPath, []byte(`#!/bin/sh
+if [ "$5 $6" = "port-forward add" ] && [ -f pause-add ]; then
+  "$EVERNET_TEST_EASYTIER_CLI" "$@" || exit $?
+  printf '%s\n' "$8" > pending-bind
+  while [ -f pause-add ]; do sleep 0.01; done
+  exit 0
+fi
+exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	visitor, err := startEasyTier(t.Context(), visitorConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +279,9 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		if err := proveToGate(t.Context(), conn, rpc, compact, "provider", "service", visitor.gateKey()); err != nil {
 			t.Fatal(err)
 		}
@@ -280,9 +296,45 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { udp.Close() })
-	udp.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := udp.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	expectEcho(t, udp)
 	original := check()
+	pause := filepath.Join(visitor.dir, "pause-add")
+	if err := os.WriteFile(pause, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		conn, err := client.DialVisitorService(ctx, "service", "grant", "UDP", uint16(issuer.port), visitor)
+		if conn != nil {
+			conn.Close()
+		}
+		result <- err
+	}()
+	var pending string
+	waitEasyTierTest(t, 5*time.Second, func() bool {
+		data, _ := os.ReadFile(filepath.Join(visitor.dir, "pending-bind"))
+		pending = strings.TrimSpace(string(data))
+		return pending != ""
+	})
+	cancel()
+	if err := os.Remove(pause); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled flow returned %v", err)
+	}
+	expectEcho(t, original)
+	expectEcho(t, udp)
+	freed, err := net.Listen("tcp4", pending)
+	if err != nil {
+		t.Fatalf("cancelled forward still bound: %v", err)
+	}
+	freed.Close()
 	if err := provider.SetRelay(second); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +361,9 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bypass.Close()
-	_ = bypass.SetDeadline(time.Now().Add(time.Second))
+	if err := bypass.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	_, _ = bypass.Write([]byte("blocked"))
 	var response [1]byte
 	if count, _ := bypass.Read(response[:]); count != 0 {
@@ -450,7 +504,9 @@ func TestEasyTierRemoteOnlyForwardRejectsHostTCP(t *testing.T) {
 			t.Fatalf("forward did not listen: %v", err)
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		_, _ = conn.Write([]byte("probe"))
 		number, readErr := conn.Read(make([]byte, 5))
 		var timeout net.Error

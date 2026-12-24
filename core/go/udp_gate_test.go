@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -37,12 +38,12 @@ func startUDPEcho(t *testing.T, port int) *net.UDPConn {
 	return conn
 }
 
-func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPGate, *testRevocationFeed, *S2Client) {
+func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPGate, *S2Client) {
 	t.Helper()
 	state, feed := startTestRevocations(t, 30*time.Second)
 	issuer := makeTestPermitIssuer(t)
 	issuer.protocol, issuer.port, issuer.extraPorts = access.Protocol, access.Ports[0], access.Ports[1:]
-	gate, err := NewServiceGate(state, issuer.keys, "service", "127.0.0.1:25565", access)
+	gate, err := NewServiceGate(state, issuer.keys, "service", "127.0.0.1:"+strconv.Itoa(int(access.Ports[0])), access)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,16 +68,17 @@ func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPG
 	client := testVisitorClient(t, rpc, issuer, compact, func() *v1.ServiceEndpoints {
 		return &v1.ServiceEndpoints{Direct: &v1.DirectServiceEndpoint{GateAddress: listener.Addr().String(), TlsSpkiSha256: pin}}
 	})
-	return gate, feed, client
+	return gate, client
 }
 
 func TestServiceGateRejectsRawUDP(t *testing.T) {
-	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 25565})
+	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	_, _, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{25565}}, time.Now().Unix()+60)
+	port := target.LocalAddr().(*net.UDPAddr).Port
+	_, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{uint32(port)}}, time.Now().Unix()+60)
 	discovery, err := client.DiscoverService(t.Context(), "service", "grant")
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +91,9 @@ func TestServiceGateRejectsRawUDP(t *testing.T) {
 	if _, err := raw.Write([]byte("untrusted")); err != nil {
 		t.Fatal(err)
 	}
-	target.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if err := target.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := target.Read(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("raw datagram reached target or read failed: %v", err)
 	}
@@ -97,40 +101,44 @@ func TestServiceGateRejectsRawUDP(t *testing.T) {
 
 func TestServiceGateDatagrams(t *testing.T) {
 	access := &v1.ServiceAccess{Protocol: "TCP+UDP", Ports: []uint32{25565, 25566}}
-	_, _, client := directService(t, access, time.Now().Unix()+60)
+	// Keep the shared contract example independent of local port availability.
+	_, client := directService(t, access, time.Now().Unix()+60)
 	for _, proto := range []string{"TCP", "UDP"} {
 		if denied, err := client.DialVisitorService(t.Context(), "service", "grant", proto, 25567, nil); err == nil {
 			denied.Close()
 			t.Fatal("admitted port 25567")
 		}
 	}
-	for _, port := range access.Ports {
-		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(int(port)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { listener.Close() })
-		go func() {
-			conn, err := listener.Accept()
-			if err == nil {
-				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
-			}
-		}()
+	var ports []uint32
+	for range 2 {
+		listener := startTestEcho(t)
+		port := listener.Addr().(*net.TCPAddr).Port
+		startUDPEcho(t, port)
+		ports = append(ports, uint32(port))
+	}
+	_, client = directService(t, &v1.ServiceAccess{Protocol: "TCP+UDP", Ports: ports}, time.Now().Unix()+60)
+	for _, port := range ports {
 		tcp, err := client.DialVisitorService(t.Context(), "service", "grant", "TCP", uint16(port), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tcp.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := tcp.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		expectEcho(t, tcp)
 		tcp.Close()
-		startUDPEcho(t, int(port))
+
 		conn, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", uint16(port), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(make([]byte, 65508)); err == nil {
+			t.Fatal("accepted oversize packet")
+		}
 		for _, size := range []int{0, 1, 16385, 65507, 7} {
 			packet := bytes.Repeat([]byte{byte(size)}, size)
 			if n, err := conn.Write(packet); err != nil || n != size {
@@ -161,17 +169,19 @@ func TestServiceGateCutoff(t *testing.T) {
 			if tc.name == "expired" {
 				hardExp = time.Now().Unix() + 2
 			}
-			startUDPEcho(t, 25565)
-			gate, _, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{25565}}, hardExp)
+			port := startUDPEcho(t, 0).LocalAddr().(*net.UDPAddr).Port
+			gate, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{uint32(port)}}, hardExp)
 			dial := func() (net.Conn, error) {
-				return client.DialVisitorService(t.Context(), "service", "grant", "UDP", 25565, nil)
+				return client.DialVisitorService(t.Context(), "service", "grant", "UDP", uint16(port), nil)
 			}
 			conn, err := dial()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(4 * time.Second))
+			if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			expectEcho(t, conn)
 			state := gate.state
 			if tc.name == "visitor" {
@@ -213,23 +223,25 @@ func TestServiceGateCutoff(t *testing.T) {
 }
 
 func TestServiceGateIndependentFlows(t *testing.T) {
-	startUDPEcho(t, 25565)
-	_, _, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{25565}}, time.Now().Unix()+60)
+	port := startUDPEcho(t, 0).LocalAddr().(*net.UDPAddr).Port
+	_, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{uint32(port)}}, time.Now().Unix()+60)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	first, err := client.DialVisitorService(ctx, "service", "grant", "UDP", 25565, nil)
+	first, err := client.DialVisitorService(ctx, "service", "grant", "UDP", uint16(port), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", 25565, nil)
+	second, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", uint16(port), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
 	cancel()
 	expectDisconnected(t, first, time.Second)
-	second.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := second.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	expectEcho(t, second)
 }
 
@@ -252,6 +264,19 @@ func TestServiceGateRejectsUnapprovedDatagrams(t *testing.T) {
 	visitor := makeTestBusinessRPC("DEV-A", 2)
 	sibling := makeTestBusinessRPC("DEV-B", 4)
 	now := time.Now().Unix()
+	// Exercise the common two-port grant without reserving those ports.
+	issuer.protocol, issuer.extraPorts = "TCP+UDP", []uint32{25566}
+	compact := issuer.issue(t, visitor.identity(), "permit", "source", "provider", "service", "0", now+60, now+60)
+	for _, protocol := range []byte{6, 17} {
+		for _, port := range []uint16{25565, 25566} {
+			wire := pipeGate(t, gate)
+			selection := serviceSelection{protocol, byte(port >> 8), byte(port)}
+			if err := proveService(t.Context(), wire, visitor, compact, "provider", "service", nil, selection); err != nil {
+				t.Fatalf("protocol %d port %d: %v", protocol, port, err)
+			}
+			wire.Close()
+		}
+	}
 	// A bare packet on the control stream must never reach the target.
 	raw := pipeGate(t, gate)
 	var nonce [32]byte
@@ -265,8 +290,6 @@ func TestServiceGateRejectsUnapprovedDatagrams(t *testing.T) {
 
 	// Both ports are allowed. Changing the selected port in transit must
 	// still invalidate the proof.
-	issuer.protocol, issuer.extraPorts = "TCP+UDP", []uint32{25566}
-	compact := issuer.issue(t, visitor.identity(), "permit", "source", "provider", "service", "0", now+60, now+60)
 	wire := pipeGate(t, gate)
 	if _, err := io.ReadFull(wire, nonce[:]); err != nil {
 		t.Fatal(err)
@@ -302,42 +325,96 @@ func TestServiceGateRejectsUnapprovedDatagrams(t *testing.T) {
 	}
 }
 
+// net.Pipe has no send buffer. Observe the provider entering its payload
+// write while the visitor reads only the frame length.
+type observedGateStream struct {
+	net.Conn
+	writing  chan struct{}
+	finished chan struct{}
+}
+
+func (c *observedGateStream) Write(p []byte) (int, error) {
+	if len(p) == 65507 {
+		close(c.writing)
+		defer close(c.finished)
+	}
+	return c.Conn.Write(p)
+}
+
 func TestServiceGateBackpressureCutoff(t *testing.T) {
-	startUDPEcho(t, 25565)
-	gate, _, client := directService(t, &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{25565}}, time.Now().Unix()+60)
-	conn, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", 25565, nil)
+	target := startUDPEcho(t, 0)
+	state, feed := startTestRevocations(t, 30*time.Second)
+	feed.pulls <- testRevocationReply{batch: revocationBatch("0", "0")}
+	expectCursor(t, feed.watching, 0)
+	issuer := makeTestPermitIssuer(t)
+	issuer.protocol = "UDP"
+	issuer.port = uint32(target.LocalAddr().(*net.UDPAddr).Port)
+	access := &v1.ServiceAccess{Protocol: "UDP", Ports: []uint32{issuer.port}}
+	gate, err := NewServiceGate(state, issuer.keys, "service", target.LocalAddr().String(), access)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(4 * time.Second))
-	if _, err := conn.Write(make([]byte, 65508)); err == nil {
-		t.Fatal("accepted oversize packet")
-	}
-	expectEcho(t, conn)
-	sent := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		packet := make([]byte, 65507)
-		for i := 0; ; i++ {
-			if _, err := conn.Write(packet); err != nil {
-				return
-			}
-			if i == 7 {
-				close(sent)
-			}
+	// One slot forces each subsequent admission to reuse the previous slot.
+	gate.slots = make(chan struct{}, 1)
+	rpc := makeTestBusinessRPC("DEV-A", 2)
+	now := time.Now().Unix()
+	compact := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", now+60, now+60)
+	selection := serviceSelection{17, byte(issuer.port >> 8), byte(issuer.port)}
+	for range 4 {
+		visitor, server := net.Pipe()
+		t.Cleanup(func() { visitor.Close() })
+		if err := visitor.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
 		}
-	}()
-	select {
-	case <-sent:
-	case <-time.After(3 * time.Second):
-		t.Fatal("writer stalled before burst")
-	}
-	gate.state.Enforce(time.Now().Add(30 * time.Second))
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("blocked writer survived cutoff")
+		stream := &observedGateStream{Conn: server, writing: make(chan struct{}), finished: make(chan struct{})}
+		stopped := make(chan struct{})
+		var localAddr string
+		go func() {
+			defer close(stopped)
+			defer server.Close()
+			gate.handle(t.Context(), stream, nil, nil, func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+				if err == nil {
+					localAddr = conn.LocalAddr().String()
+				}
+				return conn, err
+			})
+		}()
+		if err := proveService(t.Context(), visitor, rpc, compact, "provider", "service", nil, selection); err != nil {
+			t.Fatal(err)
+		}
+		framed := &datagramConn{Conn: visitor}
+		if _, err := framed.Write(make([]byte, 65507)); err != nil {
+			t.Fatal(err)
+		}
+		var header [2]byte
+		if _, err := io.ReadFull(visitor, header[:]); err != nil || binary.BigEndian.Uint16(header[:]) != 65507 {
+			t.Fatalf("missing echo header: %v", err)
+		}
+		select {
+		case <-stream.writing:
+		case <-time.After(time.Second):
+			t.Fatal("provider never attempted payload write")
+		}
+		select {
+		case <-stream.finished:
+			t.Fatal("unread payload did not backpressure provider")
+		case <-time.After(20 * time.Millisecond):
+		}
+		state.Enforce(time.Now().Add(30 * time.Second))
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			t.Fatal("blocked provider relay survived cutoff")
+		}
+		visitor.Close()
+		released, err := net.ListenPacket("udp4", localAddr)
+		if err != nil {
+			t.Fatalf("provider UDP socket still bound: %v", err)
+		}
+		released.Close()
+		if err := state.ApplyBatch(S4RevocationBatch{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

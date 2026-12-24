@@ -352,26 +352,38 @@ func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPor
 	if err != nil {
 		return "", nil, err
 	}
-	if _, err := tier.cliLocked(ctx, "port-forward", "add", "tcp", bind, destination.String()); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	// Once sent, the add must finish under the supervisor's bounded CLI
+	// timeout. Losing its acknowledgement would require restarting all flows.
+	if _, err := tier.cliLocked(tier.ctx, "port-forward", "add", "tcp", bind, destination.String()); err != nil {
 		return "", nil, errors.Join(err, tier.restartForwardsLocked())
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, errors.Join(err, tier.removeForwardLocked(bind, destination))
 	}
 	tier.forwards[bind] = destination
 	return bind, sync.OnceValue(func() error {
 		tier.mu.Lock()
 		defer tier.mu.Unlock()
 		delete(tier.forwards, bind)
-		if !tier.runningLocked() {
-			return nil
-		}
-		_, err := tier.cliLocked(tier.ctx, "port-forward", "remove", "tcp", bind, destination.String())
-		if err == nil {
-			return nil
-		}
-		if restartErr := tier.restartForwardsLocked(); restartErr != nil {
-			return errors.Join(err, restartErr)
-		}
-		return nil
+		return tier.removeForwardLocked(bind, destination)
 	}), nil
+}
+
+func (tier *EasyTier) removeForwardLocked(bind string, destination netip.AddrPort) error {
+	if !tier.runningLocked() {
+		return nil
+	}
+	_, err := tier.cliLocked(tier.ctx, "port-forward", "remove", "tcp", bind, destination.String())
+	if err == nil {
+		return nil
+	}
+	if restartErr := tier.restartForwardsLocked(); restartErr != nil {
+		return errors.Join(err, restartErr)
+	}
+	return nil
 }
 
 func (tier *EasyTier) restartForwardsLocked() error {

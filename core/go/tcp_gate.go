@@ -230,7 +230,7 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 		if _, err := io.ReadFull(conn, selection[:]); err != nil || gate.access == nil {
 			return
 		}
-		protocol, port = selection.protocol(), binary.BigEndian.Uint16(selection[1:])
+		protocol, port = selection.protocol(), selection.port()
 		nonce = selection.challenge(nonce)
 		if _, err := io.ReadFull(conn, length[:]); err != nil {
 			return
