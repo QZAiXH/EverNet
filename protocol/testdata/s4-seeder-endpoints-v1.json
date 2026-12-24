@@ -1,0 +1,829 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "missing",
+      "description": "Endpoints message is absent.",
+      "input": null,
+      "valid": false,
+      "reason_category": "missing_endpoint"
+    },
+    {
+      "id": "empty",
+      "description": "Both route fields are empty.",
+      "input": {},
+      "valid": false,
+      "reason_category": "missing_endpoint"
+    },
+    {
+      "id": "pin-only",
+      "description": "A pin alone supplies no route.",
+      "input": {
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "missing_endpoint"
+    },
+    {
+      "id": "direct-ipv4",
+      "description": "IPv4 with a port is accepted for direct dialing.",
+      "input": {
+        "direct_address": "192.0.2.1:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-loopback",
+      "description": "IPv4 loopback at the minimum port is accepted for direct dialing.",
+      "input": {
+        "direct_address": "127.0.0.1:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-ipv6",
+      "description": "Bracketed IPv6 is accepted for direct dialing.",
+      "input": {
+        "direct_address": "[2001:db8::1]:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-ipv6-loopback",
+      "description": "IPv6 loopback at the maximum port is accepted for direct dialing.",
+      "input": {
+        "direct_address": "[::1]:65535",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-hostname",
+      "description": "DNS name at the maximum port is accepted for direct dialing.",
+      "input": {
+        "direct_address": "seed.example:65535",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-mapped",
+      "description": "IPv4-mapped IPv6 is accepted for direct dialing.",
+      "input": {
+        "direct_address": "[::ffff:10.1.2.3]:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-link-local",
+      "description": "IPv4 link-local is accepted for direct dialing.",
+      "input": {
+        "direct_address": "169.254.1.1:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-ipv6-link-local",
+      "description": "Scoped link-local IPv6 is accepted for direct dialing.",
+      "input": {
+        "direct_address": "[fe80::1%eth0]:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-unspecified",
+      "description": "Unspecified IPv4 is accepted for direct dialing.",
+      "input": {
+        "direct_address": "0.0.0.0:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-ipv6-unspecified",
+      "description": "Unspecified IPv6 is accepted for direct dialing.",
+      "input": {
+        "direct_address": "[::]:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-leading-zero",
+      "description": "Decimal port with leading zeros is accepted for direct dialing.",
+      "input": {
+        "direct_address": "seed:00443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-max-length",
+      "description": "Exactly 512 bytes including the port is accepted for direct dialing.",
+      "input": {
+        "direct_address": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "direct-scheme",
+      "description": "URL scheme.",
+      "input": {
+        "direct_address": "https://seed.example:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-bare-host",
+      "description": "Hostname without port.",
+      "input": {
+        "direct_address": "seed.example",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-bare-ip",
+      "description": "IPv4 without port.",
+      "input": {
+        "direct_address": "192.0.2.1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-bare-ipv6",
+      "description": "IPv6 without port.",
+      "input": {
+        "direct_address": "[::1]",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-unbracketed",
+      "description": "Unbracketed IPv6.",
+      "input": {
+        "direct_address": "::1:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-empty-host",
+      "description": "Empty host.",
+      "input": {
+        "direct_address": ":1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-empty-port",
+      "description": "Empty port.",
+      "input": {
+        "direct_address": "seed:",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-zero",
+      "description": "Zero port.",
+      "input": {
+        "direct_address": "seed:0",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-overflow",
+      "description": "Port above 65535.",
+      "input": {
+        "direct_address": "seed:65536",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-negative",
+      "description": "Negative port.",
+      "input": {
+        "direct_address": "seed:-1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-nondecimal",
+      "description": "Nonnumeric port.",
+      "input": {
+        "direct_address": "host:abc",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-userinfo",
+      "description": "User information.",
+      "input": {
+        "direct_address": "user@host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-path",
+      "description": "Path in host.",
+      "input": {
+        "direct_address": "host/path:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-suffix",
+      "description": "Path after port.",
+      "input": {
+        "direct_address": "host:1/path",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-query",
+      "description": "Query in host.",
+      "input": {
+        "direct_address": "host?query:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-fragment",
+      "description": "Fragment in host.",
+      "input": {
+        "direct_address": "host#fragment:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-backslash",
+      "description": "Backslash in host.",
+      "input": {
+        "direct_address": "host\\path:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-space",
+      "description": "Embedded space.",
+      "input": {
+        "direct_address": "two hosts:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-leading-space",
+      "description": "Leading space.",
+      "input": {
+        "direct_address": " host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-trailing-space",
+      "description": "Trailing space.",
+      "input": {
+        "direct_address": "host:1 ",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-unicode-space",
+      "description": "Nonbreaking space.",
+      "input": {
+        "direct_address": "two hosts:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-control",
+      "description": "NUL in host.",
+      "input": {
+        "direct_address": "ho\u0000st:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-newline",
+      "description": "Newline after port.",
+      "input": {
+        "direct_address": "host:1\n",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-too-long",
+      "description": "513-byte address.",
+      "input": {
+        "direct_address": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "direct-utf8-length",
+      "description": "UTF-8 byte count exceeds 512 despite fewer characters.",
+      "input": {
+        "direct_address": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "overlay-private",
+      "description": "Private IPv4 is global unicast.",
+      "input": {
+        "overlay_address": "10.1.2.3:1234"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "overlay-min-port",
+      "description": "Minimum nonzero port.",
+      "input": {
+        "overlay_address": "10.0.0.2:1"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "overlay-max-port",
+      "description": "Four three-digit octets and the largest port.",
+      "input": {
+        "overlay_address": "123.123.123.123:65535"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "overlay-leading-zero",
+      "description": "Leading zeros in a decimal port are accepted.",
+      "input": {
+        "overlay_address": "10.0.0.2:000001"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "overlay-https",
+      "description": "HTTPS scheme in overlay address.",
+      "input": {
+        "overlay_address": "https://10.1.2.3:1234"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-easytier",
+      "description": "EasyTier scheme in overlay address.",
+      "input": {
+        "overlay_address": "easytier://10.1.2.3:1234"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-peer",
+      "description": "Peer identifier prefix in overlay address.",
+      "input": {
+        "overlay_address": "peer@10.1.2.3:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-network",
+      "description": "Network identifier prefix in overlay address.",
+      "input": {
+        "overlay_address": "network/10.1.2.3:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-hostname",
+      "description": "DNS name in overlay address.",
+      "input": {
+        "overlay_address": "host:1234"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-bare",
+      "description": "Missing port in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-zero",
+      "description": "Zero port in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3:0"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-overflow",
+      "description": "Port above 65535 in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3:65536"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-nondecimal",
+      "description": "Nonnumeric port in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3:abc"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-path",
+      "description": "Path after port in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3:1/path"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-ipv6",
+      "description": "Native IPv6 in overlay address.",
+      "input": {
+        "overlay_address": "[2001:db8::1]:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-mapped",
+      "description": "IPv4-mapped IPv6 in overlay address.",
+      "input": {
+        "overlay_address": "[::ffff:10.1.2.3]:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-loopback",
+      "description": "IPv4 loopback in overlay address.",
+      "input": {
+        "overlay_address": "127.0.0.2:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-unspecified",
+      "description": "Unspecified IPv4 in overlay address.",
+      "input": {
+        "overlay_address": "0.0.0.0:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-link-local",
+      "description": "Link-local IPv4 in overlay address.",
+      "input": {
+        "overlay_address": "169.254.1.1:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-multicast",
+      "description": "Multicast IPv4 in overlay address.",
+      "input": {
+        "overlay_address": "224.0.0.1:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-broadcast",
+      "description": "Limited broadcast in overlay address.",
+      "input": {
+        "overlay_address": "255.255.255.255:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-octet",
+      "description": "Octet above 255 in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.256:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-long-octet",
+      "description": "Overlong octet in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.0001:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-space",
+      "description": "Leading space in overlay address.",
+      "input": {
+        "overlay_address": " 10.1.2.3:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "overlay-control",
+      "description": "Trailing tab in overlay address.",
+      "input": {
+        "overlay_address": "10.1.2.3:1\t"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "spki-url",
+      "description": "Canonical 32-byte pin uses both URL-safe symbols.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "-__7__v_-__7__v_-__7__v_-__7__v_-__7__v_-_8"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "spki-missing",
+      "description": "Missing pin for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-short",
+      "description": "31 decoded bytes for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-long",
+      "description": "33 decoded bytes for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-padding",
+      "description": "Padded base64url for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-standard",
+      "description": "Standard base64 alphabet for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "+//7//v/+//7//v/+//7//v/+//7//v/+//7//v/+/8"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-invalid",
+      "description": "Invalid alphabet character for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-newline",
+      "description": "Trailing newline for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "spki-bits",
+      "description": "Nonzero unused trailing bits for a direct endpoint.",
+      "input": {
+        "direct_address": "host:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "mixed-ipv4",
+      "description": "Valid direct ipv4 and overlay routes.",
+      "input": {
+        "direct_address": "127.0.0.1:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "mixed-ipv6",
+      "description": "Valid direct ipv6 and overlay routes.",
+      "input": {
+        "direct_address": "[::1]:65535",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "mixed-host",
+      "description": "Valid direct host and overlay routes.",
+      "input": {
+        "direct_address": "seed.example:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "same-address",
+      "description": "Both transports may advertise the same address.",
+      "input": {
+        "direct_address": "10.0.0.2:4000",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "unused-pin",
+      "description": "Overlay-only validation ignores a malformed direct pin.",
+      "input": {
+        "direct_spki_sha256": "bad",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": true,
+      "reason_category": "accepted"
+    },
+    {
+      "id": "mixed-bad-pin",
+      "description": "An overlay cannot compensate for an invalid direct pin.",
+      "input": {
+        "direct_address": "seed:443",
+        "direct_spki_sha256": "bad",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": false,
+      "reason_category": "direct_spki"
+    },
+    {
+      "id": "mixed-bad-direct",
+      "description": "An overlay cannot compensate for a missing direct port.",
+      "input": {
+        "direct_address": "seed",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "mixed-bad-overlay",
+      "description": "A valid direct route cannot compensate for overlay loopback.",
+      "input": {
+        "direct_address": "seed:443",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "127.0.0.1:4"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "duplicate-direct",
+      "description": "Repeated direct addresses in one field fail port parsing.",
+      "input": {
+        "direct_address": "seed:1,seed:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "valid": false,
+      "reason_category": "direct_address"
+    },
+    {
+      "id": "duplicate-overlay",
+      "description": "Repeated overlay addresses in one field fail address parsing.",
+      "input": {
+        "overlay_address": "10.0.0.2:4000,10.0.0.2:4000"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    },
+    {
+      "id": "extra-route",
+      "description": "A third route appended to the overlay field fails address parsing.",
+      "input": {
+        "direct_address": "seed:1",
+        "direct_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "overlay_address": "10.0.0.2:4000,10.0.0.3:1"
+      },
+      "valid": false,
+      "reason_category": "overlay_address"
+    }
+  ]
+}
