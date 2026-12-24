@@ -333,6 +333,7 @@ function LiveTransferRow({ session, task, manualMetered, refresh, dismiss }: {
   const action = useMessagingAction()
   const [saveState, setSaveState] = useState<'saving' | 'saved' | 'failed'>()
   const [confirm, setConfirm] = useState(false)
+  const confirmCancel = useRef<HTMLButtonElement>(null)
   const cancel = useRef<HTMLButtonElement>(null)
   const keep = useRef<HTMLButtonElement>(null)
   const restoreCancel = useRef(false)
@@ -380,7 +381,8 @@ function LiveTransferRow({ session, task, manualMetered, refresh, dismiss }: {
       })
       if (!accept(result)) return
       if (name === 'cancel') {
-        dismiss.current?.focus()
+        const focused = document.activeElement
+        if (focused === keep.current || focused === confirmCancel.current) dismiss.current?.focus()
         setConfirm(false)
       }
     })
@@ -409,7 +411,7 @@ function LiveTransferRow({ session, task, manualMetered, refresh, dismiss }: {
           restoreCancel.current = true
           setConfirm(false)
         }}>保留</Button>
-        <Button variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
+        <Button ref={confirmCancel} variant="danger" aria-disabled={action.busy} onClick={() => submit('cancel')}>{commands.cancel}</Button>
       </> : <>
         {task.status !== 'queued' && <Button ref={trackControls} aria-disabled={action.busy} onClick={() => submit(command)}>
           {metered ? '手动暂停' : commands[command]}
