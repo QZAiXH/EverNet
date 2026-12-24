@@ -12,7 +12,7 @@ option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
 option (openapi.v3.document) = {
   info: {
     title: "ControlPlaneService API"
-    description: "EverNet bootstrap and S2 device authorization over REST, SSE and WebSocket."
+    description: "EverNet bootstrap, device authorization, unified revocation, recovery and diagnostics."
   }
   components: {
     security_schemes: {
@@ -57,7 +57,9 @@ service S2ControlPlaneService {
 
   // Uses the caller's authenticated account and target Matrix device ID to find the
   // current active business registration. Lookup, revocation of the registration and
-  // both sides of its authorizations, and recording revocation events are atomic.
+  // both sides of its authorizations, seeding and revocation events are atomic.
+  // Only after commit may the caller delete the Matrix device. Retry Matrix
+  // failure separately. The committed business revocations are irreversible.
   rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse) {
     option (google.api.http) = {delete: "/v1/s2/devices/{device_id_b64}"};
   }
@@ -150,21 +152,6 @@ service S2ControlPlaneService {
     option (google.api.http) = {get: "/v1/s2/services/{resource_ref}:discover"};
   }
 
-  rpc ListRevocations(ListRevocationsRequest) returns (ListRevocationsResponse) {
-    option (google.api.http) = {get: "/v1/s2/revocations"};
-  }
-}
-
-// Both streams deliver the same batches and cursor semantics as ListRevocations.
-service S2RevocationService {
-  // SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
-  rpc WatchRevocations(WatchRevocationsRequest) returns (stream WatchRevocationsResponse) {
-    option (google.api.http) = {get: "/v1/s2/revocations/sse"};
-  }
-
-  // GET /v1/s2/revocations/ws authenticates before upgrade. The signed afterCursor
-  // query is the sole subscription input. The server sends ProtoJSON text frames.
-  rpc WatchRevocationsWebSocket(WatchRevocationsWebSocketRequest) returns (stream WatchRevocationsWebSocketResponse);
 }
 
 message GetPermitSigningKeysRequest {}
@@ -306,11 +293,21 @@ message JoinSpaceResponse {
   Space space = 1;
 }
 
+// Each protocol applies to every listed port. No implicit defaults or ranges.
+message ServiceAccess {
+  option (openapi.v3.schema) = {required: ["protocol", "ports"]};
+  string protocol = 1 [(openapi.v3.property) = {type: "string" enum: [{yaml: "TCP"}, {yaml: "UDP"}, {yaml: "TCP+UDP"}]}];
+  // 1 to 16 distinct integers in [1,65535].
+  repeated uint32 ports = 2 [(openapi.v3.property) = {min_items: 1 max_items: 16 unique_items: true}];
+}
+
 message Service {
   string resource_ref = 1;
   string name = 2;
   // The registered Provider device reference, expected as aud when connecting.
   string provider_device_ref = 3;
+  ServiceAccess access = 4;
+  optional string alias = 5;
 }
 
 message DirectServiceEndpoint {
@@ -327,6 +324,10 @@ message ServiceEndpoints {
 }
 
 message PublishServiceRequest {
+  option (openapi.v3.schema) = {required: ["access"]};
+  ServiceAccess access = 3;
+  // Optional lowercase DNS label. The server allocates a unique label per source.
+  optional string alias = 4 [(openapi.v3.property) = {pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}];
   string name = 1;
   // At least one Gate route is required.
   ServiceEndpoints endpoints = 2;
@@ -388,6 +389,10 @@ message Source {
     ]
   }];
   SourceScope scope = 4;
+  // Immutable copy of the published access.
+  ServiceAccess access = 5;
+  // Unique stable DNS label under .evernet.internal, keyed by source_id.
+  string mesh_label = 6;
 }
 
 message CreateSourceRequest {
@@ -431,9 +436,13 @@ message Grant {
   }];
   // Present after approval and immutable for the lifetime of this grant.
   google.protobuf.Timestamp hard_exp = 6;
+  // Requested access while pending, immutable approved subset thereafter.
+  ServiceAccess access = 7;
 }
 
 message RequestGrantRequest {
+  option (openapi.v3.schema) = {required: ["access", "sourceId"]};
+  ServiceAccess access = 2;
   string source_id = 1;
 }
 
@@ -455,6 +464,8 @@ message ApproveGrantRequest {
 }
 
 message GrantApproval {
+  option (openapi.v3.schema) = {required: ["access", "hardExp"]};
+  ServiceAccess access = 2;
   // Absolute deadline selected by the Provider, at whole Unix-second precision.
   google.protobuf.Timestamp hard_exp = 1;
 }
@@ -488,42 +499,13 @@ message DiscoverServiceResponse {
   ServiceEndpoints endpoints = 2;
 }
 
-message ListRevocationsRequest {
-  // Exclusive cursor, a canonical unsigned decimal string. Start at "0".
-  string after_cursor = 1 [json_name = "afterCursor"];
-  // Maximum number of global log entries to scan, subject to the server bound.
-  optional uint32 limit = 2;
-}
-
+// Transitional message types for core/go until ticket 03. No RPC bindings.
 message ListRevocationsResponse {
   RevocationBatch batch = 1;
 }
 
-message WatchRevocationsRequest {
-  string after_cursor = 1 [json_name = "afterCursor"];
-}
-
 message WatchRevocationsResponse {
   RevocationBatch batch = 1;
-}
-
-message WatchRevocationsWebSocketRequest {
-  // Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
-  string after_cursor = 1 [json_name = "afterCursor"];
-}
-
-message WatchRevocationsWebSocketResponse {
-  option (openapi.v3.schema) = {
-    one_of: [
-      {schema: {required: "batch"}},
-      {schema: {required: "error"}}
-    ]
-  };
-  oneof outcome {
-    RevocationBatch batch = 1;
-    // Terminal structured error when the connection has already been upgraded.
-    ErrorResponse error = 2;
-  }
 }
 
 message RevocationEvent {

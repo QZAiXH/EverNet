@@ -45,11 +45,6 @@ func encodeS2HTTPJSON(writer http.ResponseWriter, request *http.Request, value a
 	if !ok || !hasDeviceJSONPrefix(request.URL.Path) {
 		return khttp.DefaultResponseEncoder(writer, request, value)
 	}
-	if legacy, ok := message.(*ListRevocationsResponse); ok {
-		if batch := projectLegacyBatch(legacy.GetBatch()); batch != legacy.GetBatch() {
-			message = &ListRevocationsResponse{Batch: batch}
-		}
-	}
 	mediaType := "application/json"
 	if codec, _ := khttp.CodecForRequest(request, "Accept"); codec.Name() == "protojson" {
 		mediaType = "application/protojson"
@@ -64,7 +59,7 @@ func encodeS2HTTPJSON(writer http.ResponseWriter, request *http.Request, value a
 }
 
 func hasDeviceJSONPrefix(path string) bool {
-	return strings.HasPrefix(path, "/v1/s2/") || strings.HasPrefix(path, "/v1/s4/")
+	return strings.HasPrefix(path, "/v1/s5/") || strings.HasPrefix(path, "/v1/s2/") || strings.HasPrefix(path, "/v1/s4/")
 }
 
 func encodeLegacyHTTPError(writer http.ResponseWriter, request *http.Request, err error) {

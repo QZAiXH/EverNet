@@ -28,7 +28,6 @@ const OperationS2ControlPlaneServiceGetPermitSigningKeys = "/evernet.v1.S2Contro
 const OperationS2ControlPlaneServiceIssuePermit = "/evernet.v1.S2ControlPlaneService/IssuePermit"
 const OperationS2ControlPlaneServiceJoinSpace = "/evernet.v1.S2ControlPlaneService/JoinSpace"
 const OperationS2ControlPlaneServiceListGrants = "/evernet.v1.S2ControlPlaneService/ListGrants"
-const OperationS2ControlPlaneServiceListRevocations = "/evernet.v1.S2ControlPlaneService/ListRevocations"
 const OperationS2ControlPlaneServiceListServices = "/evernet.v1.S2ControlPlaneService/ListServices"
 const OperationS2ControlPlaneServiceListSpaces = "/evernet.v1.S2ControlPlaneService/ListSpaces"
 const OperationS2ControlPlaneServicePublishService = "/evernet.v1.S2ControlPlaneService/PublishService"
@@ -54,7 +53,6 @@ type S2ControlPlaneServiceHTTPServer interface {
 	IssuePermit(context.Context, *IssuePermitRequest) (*IssuePermitResponse, error)
 	JoinSpace(context.Context, *JoinSpaceRequest) (*JoinSpaceResponse, error)
 	ListGrants(context.Context, *ListGrantsRequest) (*ListGrantsResponse, error)
-	ListRevocations(context.Context, *ListRevocationsRequest) (*ListRevocationsResponse, error)
 	ListServices(context.Context, *ListServicesRequest) (*ListServicesResponse, error)
 	ListSpaces(context.Context, *ListSpacesRequest) (*ListSpacesResponse, error)
 	// PublishService Publishes addresses for the authenticated Provider's Gate.
@@ -64,7 +62,9 @@ type S2ControlPlaneServiceHTTPServer interface {
 	RequestGrant(context.Context, *RequestGrantRequest) (*RequestGrantResponse, error)
 	// RevokeDevice Uses the caller's authenticated account and target Matrix device ID to find the
 	// current active business registration. Lookup, revocation of the registration and
-	// both sides of its authorizations, and recording revocation events are atomic.
+	// both sides of its authorizations, seeding and revocation events are atomic.
+	// Only after commit may the caller delete the Matrix device. Retry Matrix
+	// failure separately. The committed business revocations are irreversible.
 	RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error)
 	// RevokeGrant Revokes a grant for one Visitor device and one source.
 	RevokeGrant(context.Context, *RevokeGrantRequest) (*RevokeGrantResponse, error)
@@ -92,7 +92,6 @@ func RegisterS2ControlPlaneServiceHTTPServer(s *http.Server, srv S2ControlPlaneS
 	r.Handle("DELETE", "/v1/s2/grants/{grant_id}", _S2ControlPlaneService_RevokeGrant0_HTTP_Handler(srv))
 	r.Handle("POST", "/v1/s2/permits", _S2ControlPlaneService_IssuePermit0_HTTP_Handler(srv))
 	r.Handle("GET", "/v1/s2/services/{resource_ref}:discover", _S2ControlPlaneService_DiscoverService0_HTTP_Handler(srv))
-	r.Handle("GET", "/v1/s2/revocations", _S2ControlPlaneService_ListRevocations0_HTTP_Handler(srv))
 }
 
 func _S2ControlPlaneService_GetPermitSigningKeys0_HTTP_Handler(srv S2ControlPlaneServiceHTTPServer) func(ctx http.Context) error {
@@ -262,6 +261,9 @@ func _S2ControlPlaneService_PublishService0_HTTP_Handler(srv S2ControlPlaneServi
 		if err := ctx.Bind(&in); err != nil {
 			return err
 		}
+		if err := in.Validate(); err != nil {
+			return err
+		}
 		http.SetOperation(ctx, OperationS2ControlPlaneServicePublishService)
 		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
 			return srv.PublishService(ctx, req.(*PublishServiceRequest))
@@ -369,6 +371,9 @@ func _S2ControlPlaneService_RequestGrant0_HTTP_Handler(srv S2ControlPlaneService
 		if err := ctx.Bind(&in); err != nil {
 			return err
 		}
+		if err := in.GetAccess().Validate(); err != nil {
+			return err
+		}
 		http.SetOperation(ctx, OperationS2ControlPlaneServiceRequestGrant)
 		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
 			return srv.RequestGrant(ctx, req.(*RequestGrantRequest))
@@ -411,6 +416,9 @@ func _S2ControlPlaneService_ApproveGrant0_HTTP_Handler(srv S2ControlPlaneService
 			return err
 		}
 		if err := ctx.BindVars(&in); err != nil {
+			return err
+		}
+		if err := in.GetApproval().GetAccess().Validate(); err != nil {
 			return err
 		}
 		http.SetOperation(ctx, OperationS2ControlPlaneServiceApproveGrant)
@@ -489,25 +497,6 @@ func _S2ControlPlaneService_DiscoverService0_HTTP_Handler(srv S2ControlPlaneServ
 	}
 }
 
-func _S2ControlPlaneService_ListRevocations0_HTTP_Handler(srv S2ControlPlaneServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in ListRevocationsRequest
-		if err := ctx.BindQuery(&in); err != nil {
-			return err
-		}
-		http.SetOperation(ctx, OperationS2ControlPlaneServiceListRevocations)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			return srv.ListRevocations(ctx, req.(*ListRevocationsRequest))
-		})
-		out, err := h(ctx, &in)
-		if err != nil {
-			return err
-		}
-		reply := out.(*ListRevocationsResponse)
-		return ctx.Result(200, reply)
-	}
-}
-
 type S2ControlPlaneServiceHTTPClient interface {
 	ApproveGrant(ctx context.Context, req *ApproveGrantRequest, opts ...http.CallOption) (rsp *ApproveGrantResponse, err error)
 	CloseService(ctx context.Context, req *CloseServiceRequest, opts ...http.CallOption) (rsp *CloseServiceResponse, err error)
@@ -524,7 +513,6 @@ type S2ControlPlaneServiceHTTPClient interface {
 	IssuePermit(ctx context.Context, req *IssuePermitRequest, opts ...http.CallOption) (rsp *IssuePermitResponse, err error)
 	JoinSpace(ctx context.Context, req *JoinSpaceRequest, opts ...http.CallOption) (rsp *JoinSpaceResponse, err error)
 	ListGrants(ctx context.Context, req *ListGrantsRequest, opts ...http.CallOption) (rsp *ListGrantsResponse, err error)
-	ListRevocations(ctx context.Context, req *ListRevocationsRequest, opts ...http.CallOption) (rsp *ListRevocationsResponse, err error)
 	ListServices(ctx context.Context, req *ListServicesRequest, opts ...http.CallOption) (rsp *ListServicesResponse, err error)
 	ListSpaces(ctx context.Context, req *ListSpacesRequest, opts ...http.CallOption) (rsp *ListSpacesResponse, err error)
 	// PublishService Publishes addresses for the authenticated Provider's Gate.
@@ -534,7 +522,9 @@ type S2ControlPlaneServiceHTTPClient interface {
 	RequestGrant(ctx context.Context, req *RequestGrantRequest, opts ...http.CallOption) (rsp *RequestGrantResponse, err error)
 	// RevokeDevice Uses the caller's authenticated account and target Matrix device ID to find the
 	// current active business registration. Lookup, revocation of the registration and
-	// both sides of its authorizations, and recording revocation events are atomic.
+	// both sides of its authorizations, seeding and revocation events are atomic.
+	// Only after commit may the caller delete the Matrix device. Retry Matrix
+	// failure separately. The committed business revocations are irreversible.
 	RevokeDevice(ctx context.Context, req *RevokeDeviceRequest, opts ...http.CallOption) (rsp *RevokeDeviceResponse, err error)
 	// RevokeGrant Revokes a grant for one Visitor device and one source.
 	RevokeGrant(ctx context.Context, req *RevokeGrantRequest, opts ...http.CallOption) (rsp *RevokeGrantResponse, err error)
@@ -736,22 +726,6 @@ func (c *S2ControlPlaneServiceHTTPClientImpl) ListGrants(ctx context.Context, in
 	return &out, nil
 }
 
-func (c *S2ControlPlaneServiceHTTPClientImpl) ListRevocations(ctx context.Context, in *ListRevocationsRequest, opts ...http.CallOption) (*ListRevocationsResponse, error) {
-	var out ListRevocationsResponse
-	pattern := "/v1/s2/revocations"
-	path := http.BuildPath(pattern, in, http.WithQueryParams())
-	opts = append([]http.CallOption{
-		http.Accept("application/protojson"),
-		http.Operation(OperationS2ControlPlaneServiceListRevocations),
-		http.PathTemplate(pattern),
-	}, opts...)
-	err := c.cc.Invoke(ctx, "GET", path, nil, &out, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
 func (c *S2ControlPlaneServiceHTTPClientImpl) ListServices(ctx context.Context, in *ListServicesRequest, opts ...http.CallOption) (*ListServicesResponse, error) {
 	var out ListServicesResponse
 	pattern := "/v1/s2/services"
@@ -839,7 +813,9 @@ func (c *S2ControlPlaneServiceHTTPClientImpl) RequestGrant(ctx context.Context, 
 
 // RevokeDevice Uses the caller's authenticated account and target Matrix device ID to find the
 // current active business registration. Lookup, revocation of the registration and
-// both sides of its authorizations, and recording revocation events are atomic.
+// both sides of its authorizations, seeding and revocation events are atomic.
+// Only after commit may the caller delete the Matrix device. Retry Matrix
+// failure separately. The committed business revocations are irreversible.
 func (c *S2ControlPlaneServiceHTTPClientImpl) RevokeDevice(ctx context.Context, in *RevokeDeviceRequest, opts ...http.CallOption) (*RevokeDeviceResponse, error) {
 	var out RevokeDeviceResponse
 	pattern := "/v1/s2/devices/{device_id_b64}"
@@ -887,83 +863,4 @@ func (c *S2ControlPlaneServiceHTTPClientImpl) RevokeSource(ctx context.Context, 
 		return nil, err
 	}
 	return &out, nil
-}
-
-const OperationS2RevocationServiceWatchRevocations = "/evernet.v1.S2RevocationService/WatchRevocations"
-
-type S2RevocationServiceHTTPServer interface {
-	// WatchRevocations SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
-	WatchRevocations(*WatchRevocationsRequest, S2RevocationService_WatchRevocationsServer) error
-}
-
-func RegisterS2RevocationServiceHTTPServer(s *http.Server, srv S2RevocationServiceHTTPServer) {
-	r := s.Route("/")
-	r.Handle("GET", "/v1/s2/revocations/sse", _S2RevocationService_WatchRevocations0_HTTP_Handler(srv))
-}
-
-type S2RevocationService_WatchRevocationsHTTPServer struct {
-	http.ServerStream
-}
-
-func (x *S2RevocationService_WatchRevocationsHTTPServer) Send(m *WatchRevocationsResponse) error {
-	return x.ServerStream.Send(projectLegacySSE(m))
-}
-
-func _S2RevocationService_WatchRevocations0_HTTP_Handler(srv S2RevocationServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in WatchRevocationsRequest
-		if err := ctx.BindQuery(&in); err != nil {
-			return err
-		}
-		stream := newS2RevocationSSEStream(ctx)
-		http.SetOperation(ctx, OperationS2RevocationServiceWatchRevocations)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			stream.SetContext(ctx)
-			return nil, srv.WatchRevocations(req.(*WatchRevocationsRequest), &S2RevocationService_WatchRevocationsHTTPServer{ServerStream: stream})
-		})
-		_, err := h(ctx, &in)
-		return stream.Close(legacyHTTPError(err, false))
-	}
-}
-
-type S2RevocationServiceHTTPClient interface {
-	// WatchRevocations SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
-	WatchRevocations(ctx context.Context, req *WatchRevocationsRequest, opts ...http.CallOption) (S2RevocationService_WatchRevocationsClient, error)
-}
-
-type S2RevocationServiceHTTPClientImpl struct {
-	cc *http.Client
-}
-
-func NewS2RevocationServiceHTTPClient(client *http.Client) S2RevocationServiceHTTPClient {
-	return &S2RevocationServiceHTTPClientImpl{client}
-}
-
-type S2RevocationService_WatchRevocationsHTTPClient struct {
-	http.ClientStream
-}
-
-func (x *S2RevocationService_WatchRevocationsHTTPClient) Recv() (*WatchRevocationsResponse, error) {
-	m := new(WatchRevocationsResponse)
-	if err := x.ClientStream.Recv(m); err != nil {
-		return nil, err
-	}
-	return m, nil
-}
-
-// WatchRevocations SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
-func (c *S2RevocationServiceHTTPClientImpl) WatchRevocations(ctx context.Context, in *WatchRevocationsRequest, opts ...http.CallOption) (S2RevocationService_WatchRevocationsClient, error) {
-	pattern := "/v1/s2/revocations/sse"
-	path := http.BuildPath(pattern, in, http.WithQueryParams())
-	opts = append([]http.CallOption{
-		http.ContentType("application/protojson"),
-		http.Operation(OperationS2RevocationServiceWatchRevocations),
-		http.PathTemplate(pattern),
-	}, opts...)
-	opts = append(opts, http.Accept("text/event-stream, application/protojson"))
-	stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &S2RevocationService_WatchRevocationsHTTPClient{ClientStream: stream}, nil
 }

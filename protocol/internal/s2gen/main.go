@@ -11,16 +11,16 @@ import (
 	"google.golang.org/protobuf/types/pluginpb"
 )
 
-const generatedWSResponse = `export interface WatchRevocationsWebSocketResponse {
+const generatedWSResponse = `export interface S5WatchRevocationsWebSocketResponse {
   batch?:
-    | RevocationBatch
+    | S5RevocationBatch
     | undefined;
   /** Terminal structured error when the connection has already been upgraded. */
   error?: ErrorResponse | undefined;
 }`
 
-const wireWSResponse = `export type WatchRevocationsWebSocketResponse =
-  | { batch: RevocationBatch; error?: never }
+const wireWSResponse = `export type S5WatchRevocationsWebSocketResponse =
+  | { batch: S5RevocationBatch; error?: never }
   | { batch?: never; error: ErrorResponse };`
 
 var s3ClientPath = regexp.MustCompile(`pattern := ("/v1/s2/[^"\n]*\{[^"\n]*")\n\tpath := http\.BuildPath\(pattern, in, http\.WithQueryParams\(\)`)
@@ -63,17 +63,33 @@ func generate(args []string) error {
 func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 	var substitutions [][2]string
 	switch file.GetName() {
-	case "evernet/v1/s2_control_plane_http.pb.go":
+	case "evernet/v1/s5_http.pb.go":
+		content := strings.ReplaceAll(file.GetContent(), "ctx.BindQuery(&in)", "bindS5Query(ctx, &in)")
+		const get = `c.cc.Invoke(ctx, "GET", path, nil, &out, opts...)`
+		if strings.Count(content, get) != 2 || len(pageClient.FindAllString(content, -1)) != 1 {
+			return fmt.Errorf("unexpected S5 GET client layout")
+		}
+		file.Content = proto.String(withPageRetry(strings.ReplaceAll(content, get, "invokeRevocations(ctx, c.cc, path, &out, opts...)")))
 		substitutions = [][2]string{
-			{"http.NewServerSentEventServerStream(ctx)", "newS2RevocationSSEStream(ctx)"},
-			{"return stream.Close(err)", "return stream.Close(legacyHTTPError(err, false))"},
-			{"return x.ServerStream.Send(m)", "return x.ServerStream.Send(projectLegacySSE(m))"},
+			{"ctx.Bind(&in)", "bindLoginReset(ctx, &in)"},
+			{"m := new(S5WatchRevocationsResponse)\n\tif err := x.ClientStream.Recv(m); err != nil {\n\t\treturn nil, err\n\t}\n\treturn m, nil", "return receiveRevocations(x.ClientStream)"},
+			{"http.NewServerSentEventServerStream(ctx)", "newRevocationSSEStream(ctx)"},
 			{"\t\thttp.Accept(\"text/event-stream\"),\n", ""},
 			{
 				`stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)`,
 				`opts = append(opts, http.Accept("text/event-stream, application/protojson"))` +
 					"\n\t" + `stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)`,
 			},
+		}
+	case "evernet/v1/s2_control_plane_http.pb.go":
+		for method, validate := range map[string]string{
+			"PublishService": "in.Validate()",
+			"RequestGrant":   "in.GetAccess().Validate()",
+			"ApproveGrant":   "in.GetApproval().GetAccess().Validate()",
+		} {
+			operation := "http.SetOperation(ctx, OperationS2ControlPlaneService" + method + ")"
+			substitutions = append(substitutions, [2]string{operation,
+				"if err := " + validate + "; err != nil {\n\t\t\treturn err\n\t\t}\n\t\t" + operation})
 		}
 		for _, paths := range [][2]string{
 			{"/v1/s2/devices/{device_id_b64}", "/v1/s2/devices/{deviceIdB64}"},
@@ -92,7 +108,16 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 			})
 		}
 	case "evernet/v1/s2_control_plane.ts":
-		substitutions = [][2]string{{generatedWSResponse, wireWSResponse}}
+		substitutions = [][2]string{
+			{"protocol?:\n    | string\n    | undefined;", `protocol: "TCP" | "UDP" | "TCP+UDP";`},
+			{"ports?: number[] | undefined;", "ports: number[];"},
+		}
+	case "evernet/v1/s5.ts":
+		substitutions = [][2]string{
+			{generatedWSResponse, wireWSResponse},
+			{"domain?:\n    | string\n    | undefined;", `domain: "chat" | "file" | "network";`},
+			{"export interface UploadDiagnosticBundleRequest {\n}", "export type UploadDiagnosticBundleRequest = Uint8Array;"},
+		}
 	case "evernet/v1/s3_space_http.pb.go":
 		return amendS3SpaceHTTP(file)
 	case "evernet/v1/s4_file_http.pb.go":

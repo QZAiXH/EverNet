@@ -162,8 +162,8 @@ func TestOpenAPIControlPlaneResponses(t *testing.T) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		t.Fatal(err)
 	}
-	if document.Info.Version != "0.2.0" {
-		t.Errorf("OpenAPI version = %q, want 0.2.0", document.Info.Version)
+	if document.Info.Version != "0.6.0" {
+		t.Errorf("OpenAPI version = %q, want 0.6.0", document.Info.Version)
 	}
 	if _, exists := document.Paths["/v1/capabilities"]; exists {
 		t.Error("OpenAPI still includes the removed capabilities route")

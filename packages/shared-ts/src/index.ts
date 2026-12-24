@@ -1,5 +1,7 @@
 import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
 
+export * from './s5-contract'
+
 export type ConnectionState = 'online' | 'connecting' | 'offline' | 'core-error'
 export type ProbeStatus = 'healthy' | 'degraded' | 'error' | 'unconfigured'
 
@@ -108,8 +110,9 @@ export interface BootstrapBridge {
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 
+export type S5Reason = Extract<`${Reason}`, 'REASON_LOGIN_RECOVERY_INVALID' | 'REASON_RATE_LIMITED' | 'REASON_DIAGNOSTIC_TOO_LARGE'>
 export type S4Reason = Extract<`${Reason}`, `REASON_FILE_${string}`>
-export type S2Reason = Exclude<`${Reason}`, 'REASON_UNSPECIFIED' | 'UNRECOGNIZED' | 'REASON_SPACE_MEMBERSHIP_REVOKED' | S4Reason>
+export type S2Reason = Exclude<`${Reason}`, 'REASON_UNSPECIFIED' | 'UNRECOGNIZED' | 'REASON_SPACE_MEMBERSHIP_REVOKED' | S4Reason | S5Reason>
 
 export type S2Result<Value> =
   | { ok: true; value: Value }

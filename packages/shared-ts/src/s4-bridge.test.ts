@@ -3,11 +3,11 @@ import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
 import type {
   CreateChatAttachmentSourceResponse, CreateFileSourceRequest, CreateFileSourceResponse,
   CreateSeederChallengeResponse, RenewSeederResponse, S4FileContent, S4FileEncryptionKeyBinding,
-  S4FileGrant, S4FileGrantApproval, S4PrivateFileManifest, S4Seeder, WatchFileRevocationsWebSocketResponse,
+  S4FileGrant, S4FileGrantApproval, S4PrivateFileManifest, S4Seeder,
 } from '../../../protocol/gen/ts/evernet/v1/s4_file'
 import {
   s4AudioChunkMaxBytes, s4DefaultCacheQuotaBytes, s4DesktopCSP, s4PreviewBaseURL,
-  type S2Reason, type S3Bridge, type S3Reason, type S4Bridge, type S4Reason,
+  type S2Reason, type S3Bridge, type S3Reason, type S4Bridge, type S4Reason, type S5Reason, type S5WatchRevocationsWebSocketResponse,
   type S4AttachmentCard, type S4PrivateFileTarget, type S4TransferSnapshot,
 } from './index'
 
@@ -26,7 +26,7 @@ describe('S4 desktop contract', () => {
       | 'REASON_REVOCATION_CURSOR_INVALID' | 'REASON_REVOCATION_NOT_CAUGHT_UP'
     expectTypeOf<S2Reason>().toEqualTypeOf<LegacyReason>()
     expectTypeOf<S3Reason>().toEqualTypeOf<LegacyReason | 'REASON_SPACE_MEMBERSHIP_REVOKED'>()
-    expectTypeOf<S4Reason>().toEqualTypeOf<Exclude<`${Reason}`, S3Reason | 'REASON_UNSPECIFIED' | 'UNRECOGNIZED'>>()
+    expectTypeOf<S4Reason>().toEqualTypeOf<Exclude<`${Reason}`, S3Reason | S5Reason | 'REASON_UNSPECIFIED' | 'UNRECOGNIZED'>>()
   })
 
   it('exposes private file and local transfer operations', () => {
@@ -50,8 +50,8 @@ describe('S4 desktop contract', () => {
   })
 
   it('types WebSocket frames as exactly one outcome', () => {
-    expectTypeOf<{}>().not.toExtend<WatchFileRevocationsWebSocketResponse>()
-    expectTypeOf<{ batch: {}; error: {} }>().not.toExtend<WatchFileRevocationsWebSocketResponse>()
+    expectTypeOf<{}>().not.toExtend<S5WatchRevocationsWebSocketResponse>()
+    expectTypeOf<{ batch: {}; error: {} }>().not.toExtend<S5WatchRevocationsWebSocketResponse>()
   })
 
   it('preserves every 64-bit S4 ProtoJSON field as a decimal string', () => {

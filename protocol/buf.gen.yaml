@@ -11,7 +11,7 @@ plugins:
     opt: paths=source_relative
   - local: [go, run, ./internal/openapi]
     out: gen/openapi
-    opt: [version=0.2.0, default_response=false]
+    opt: [version=0.6.0, default_response=false]
     strategy: all
   - local: [go, run, ./internal/s2gen, npx, --yes, --package=ts-proto@2.11.6, protoc-gen-ts_proto]
     out: gen/ts

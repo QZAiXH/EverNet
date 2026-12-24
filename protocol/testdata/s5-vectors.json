@@ -1,0 +1,49 @@
+{
+  "publish": [
+    {"valid":true,"body":{"alias":"game-1","access":{"protocol":"TCP+UDP","ports":[443,7777]}}},
+    {"valid":true,"body":{"access":{"protocol":"TCP","ports":[1]}}},
+    {"valid":true,"body":{"access":{"protocol":"UDP","ports":[65535]}}},
+    {"valid":false,"body":{"access":{"ports":[443]}}},
+    {"valid":false,"body":{"access":{"protocol":"*","ports":[443]}}},
+    {"valid":false,"body":{"access":{"protocol":"TCP","ports":[]}}},
+    {"valid":false,"body":{"access":{"protocol":"UDP","ports":[0]}}},
+    {"valid":false,"body":{"access":{"protocol":"UDP","ports":[65536]}}},
+    {"valid":false,"body":{"access":{"protocol":"TCP","ports":[-1]}}},
+    {"valid":false,"body":{"access":{"protocol":"TCP","ports":[443,443]}}},
+    {"valid":false,"body":{"access":{"protocol":"TCP","ports":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}},
+    {"valid":false,"body":{"alias":"Bad.host","access":{"protocol":"TCP","ports":[443]}}}
+  ],
+  "reset": [
+    {"valid":true,"body":{"mxid":"@a:test","recoveryToken":"fixture","newPassword":"fixture-passphrase"}},
+    {"valid":true,"body":{"mxid":"@a:test","recoveryToken":"fixture","newPassword":"fixture-passphrase","signOutOtherDevices":true}},
+    {"valid":false,"body":{"mxid":"@a:test","recoveryToken":"","newPassword":"fixture-passphrase"}},
+    {"valid":false,"body":{"mxid":"a","recoveryToken":"fixture","newPassword":"fixture-passphrase"}},
+    {"valid":false,"body":{"mxid":"@a:test","recoveryToken":"fixture","newPassword":" "}},
+    {"valid":false,"body":{"mxid":"@a:test","recoveryToken":"fixture","newPassword":"fixture-passphrase","signOutOtherDevices":"false"}}
+  ],
+  "upload": [
+    {"valid":true,"body":{"contentType":"application/zip","contentLength":5242880}},
+    {"valid":false,"body":{"contentType":"application/json","contentLength":500}},
+    {"valid":false,"body":{"contentType":"application/zip","contentLength":5242881}},
+    {"valid":false,"body":{"contentType":"application/zip","contentLength":0}}
+  ],
+  "receipt": [
+    {"valid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-01-08T00:00:00Z"}},
+    {"valid":false,"body":{"reportId":"../x","retentionDays":7,"expiresAt":"2027-01-08T00:00:00Z"}},
+    {"valid":false,"body":{"reportId":"ABC123xy","retentionDays":0,"expiresAt":"2027-01-08T00:00:00Z"}},
+    {"valid":false,"body":{"reportId":"ABC123xy","retentionDays":7}}
+  ],
+  "snapshot": [
+    {"valid":true,"body":{"snapshotCursor":"9007199254740995","batch":{"scannedThroughCursor":"9007199254740995","headCursor":"9007199254740995","events":[
+      {"seq":"9007199254740993","domain":"chat","sourceKind":"room","sourceId":"room-binding-a","spaceId":"a","deviceRef":"d1","reason":"REASON_SPACE_MEMBERSHIP_REVOKED"},
+      {"seq":"9007199254740994","domain":"file","sourceKind":"private_file","sourceId":"f1","grantId":"g1","contentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","deviceRef":"d1","reason":"REASON_DEVICE_REVOKED"},
+      {"seq":"9007199254740995","domain":"network","sourceKind":"direct_share","sourceId":"s1","deviceRef":"d1","reason":"REASON_ACCOUNT_KEY_FROZEN"}
+    ]}}},
+    {"valid":true,"body":{"snapshotCursor":"4","batch":{"scannedThroughCursor":"4","headCursor":"4","events":[]}}},
+    {"valid":false,"body":{"snapshotCursor":"3","batch":{"scannedThroughCursor":"4","headCursor":"4","events":[]}}},
+    {"valid":false,"body":{"snapshotCursor":"3","batch":{"scannedThroughCursor":"3","headCursor":"4","events":[]}}},
+    {"valid":false,"body":{"snapshotCursor":"4","batch":{"scannedThroughCursor":"4","headCursor":"4","events":[
+      {"seq":"4","domain":"network","sourceKind":"direct_share","sourceId":"s1","grantId":"g1","reason":"REASON_GRANT_REVOKED"}
+    ]}}}
+  ]
+}

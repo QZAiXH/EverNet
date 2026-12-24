@@ -47,6 +47,9 @@ enum Reason {
   REASON_FILE_UPLOAD_TICKET_INVALID = 35 [(errors.code) = 403];
   REASON_FILE_OFFLINE_CACHE_MISS = 36 [(errors.code) = 404];
   REASON_FILE_SEEDER_PROOF_INVALID = 37 [(errors.code) = 403];
+  REASON_LOGIN_RECOVERY_INVALID = 38 [(errors.code) = 400];
+  REASON_RATE_LIMITED = 39 [(errors.code) = 429];
+  REASON_DIAGNOSTIC_TOO_LARGE = 40 [(errors.code) = 413];
 }
 
 // ErrorResponse describes the JSON payload emitted by the Kratos HTTP error encoder.

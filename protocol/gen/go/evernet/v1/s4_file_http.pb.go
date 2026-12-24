@@ -70,8 +70,9 @@ type S4FileServiceHTTPServer interface {
 	// all metadata to match on an idempotent repeat of the same content_id.
 	RegisterFileContent(context.Context, *RegisterFileContentRequest) (*RegisterFileContentResponse, error)
 	// RegisterSeeder Registers after proof verification, idempotent for the same device and content.
-	// Registration and snapshot share one atomic cut; the File Gate stays closed
-	// until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+	// Registration and content snapshot share the unified committed head.
+	// Keep this File Gate closed until persisted and the global feed catches up.
+	// A content snapshot alone never advances the global cursor.
 	RegisterSeeder(context.Context, *RegisterSeederRequest) (*RegisterSeederResponse, error)
 	RenewSeeder(context.Context, *RenewSeederRequest) (*RenewSeederResponse, error)
 	// RequestFileGrant Creates or reads the caller's grant for this source. An approved grant
@@ -692,8 +693,9 @@ type S4FileServiceHTTPClient interface {
 	// all metadata to match on an idempotent repeat of the same content_id.
 	RegisterFileContent(ctx context.Context, req *RegisterFileContentRequest, opts ...http.CallOption) (rsp *RegisterFileContentResponse, err error)
 	// RegisterSeeder Registers after proof verification, idempotent for the same device and content.
-	// Registration and snapshot share one atomic cut; the File Gate stays closed
-	// until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+	// Registration and content snapshot share the unified committed head.
+	// Keep this File Gate closed until persisted and the global feed catches up.
+	// A content snapshot alone never advances the global cursor.
 	RegisterSeeder(ctx context.Context, req *RegisterSeederRequest, opts ...http.CallOption) (rsp *RegisterSeederResponse, err error)
 	RenewSeeder(ctx context.Context, req *RenewSeederRequest, opts ...http.CallOption) (rsp *RenewSeederResponse, err error)
 	// RequestFileGrant Creates or reads the caller's grant for this source. An approved grant
@@ -1030,8 +1032,9 @@ func (c *S4FileServiceHTTPClientImpl) RegisterFileContent(ctx context.Context, i
 }
 
 // RegisterSeeder Registers after proof verification, idempotent for the same device and content.
-// Registration and snapshot share one atomic cut; the File Gate stays closed
-// until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+// Registration and content snapshot share the unified committed head.
+// Keep this File Gate closed until persisted and the global feed catches up.
+// A content snapshot alone never advances the global cursor.
 func (c *S4FileServiceHTTPClientImpl) RegisterSeeder(ctx context.Context, in *RegisterSeederRequest, opts ...http.CallOption) (*RegisterSeederResponse, error) {
 	var out RegisterSeederResponse
 	pattern := "/v1/s4/seeders"
@@ -1170,182 +1173,6 @@ func (c *S4FileServiceHTTPClientImpl) UnregisterSeeder(ctx context.Context, in *
 	return &out, nil
 }
 
-const OperationS4FileRevocationServiceGetContentRevocationSnapshot = "/evernet.v1.S4FileRevocationService/GetContentRevocationSnapshot"
-const OperationS4FileRevocationServiceListFileRevocations = "/evernet.v1.S4FileRevocationService/ListFileRevocations"
-const OperationS4FileRevocationServiceWatchFileRevocations = "/evernet.v1.S4FileRevocationService/WatchFileRevocations"
-
-type S4FileRevocationServiceHTTPServer interface {
-	GetContentRevocationSnapshot(context.Context, *GetContentRevocationSnapshotRequest) (*GetContentRevocationSnapshotResponse, error)
-	ListFileRevocations(context.Context, *ListFileRevocationsRequest) (*ListFileRevocationsResponse, error)
-	// WatchFileRevocations SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
-	WatchFileRevocations(*WatchFileRevocationsRequest, S4FileRevocationService_WatchFileRevocationsServer) error
-}
-
-func RegisterS4FileRevocationServiceHTTPServer(s *http.Server, srv S4FileRevocationServiceHTTPServer) {
-	r := s.Route("/")
-	r.Handle("GET", "/v1/s4/fileContents/{content_id}/revocationSnapshot", _S4FileRevocationService_GetContentRevocationSnapshot0_HTTP_Handler(srv))
-	r.Handle("GET", "/v1/s4/fileRevocations", _S4FileRevocationService_ListFileRevocations0_HTTP_Handler(srv))
-	r.Handle("GET", "/v1/s4/fileRevocations/sse", _S4FileRevocationService_WatchFileRevocations0_HTTP_Handler(srv))
-}
-
-type S4FileRevocationService_WatchFileRevocationsHTTPServer struct {
-	http.ServerStream
-}
-
-func (x *S4FileRevocationService_WatchFileRevocationsHTTPServer) Send(m *WatchFileRevocationsResponse) error {
-	return x.ServerStream.Send(m)
-}
-
-func _S4FileRevocationService_GetContentRevocationSnapshot0_HTTP_Handler(srv S4FileRevocationServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in GetContentRevocationSnapshotRequest
-		if err := bindS4URL(ctx, &in); err != nil {
-			return err
-		}
-		if err := ctx.BindVars(&in); err != nil {
-			return err
-		}
-		if err := validateS4HTTPInput(&in); err != nil {
-			return err
-		}
-		http.SetOperation(ctx, OperationS4FileRevocationServiceGetContentRevocationSnapshot)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			return srv.GetContentRevocationSnapshot(ctx, req.(*GetContentRevocationSnapshotRequest))
-		})
-		out, err := h(ctx, &in)
-		if err != nil {
-			return err
-		}
-		reply := out.(*GetContentRevocationSnapshotResponse)
-		return ctx.Result(200, reply)
-	}
-}
-
-func _S4FileRevocationService_ListFileRevocations0_HTTP_Handler(srv S4FileRevocationServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in ListFileRevocationsRequest
-		if err := bindS4URL(ctx, &in); err != nil {
-			return err
-		}
-		if err := validateS4HTTPInput(&in); err != nil {
-			return err
-		}
-		http.SetOperation(ctx, OperationS4FileRevocationServiceListFileRevocations)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			return srv.ListFileRevocations(ctx, req.(*ListFileRevocationsRequest))
-		})
-		out, err := h(ctx, &in)
-		if err != nil {
-			return err
-		}
-		reply := out.(*ListFileRevocationsResponse)
-		return ctx.Result(200, reply)
-	}
-}
-
-func _S4FileRevocationService_WatchFileRevocations0_HTTP_Handler(srv S4FileRevocationServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in WatchFileRevocationsRequest
-		if err := bindS4URL(ctx, &in); err != nil {
-			return err
-		}
-		stream := newS2RevocationSSEStream(ctx)
-		if err := validateS4HTTPInput(&in); err != nil {
-			return err
-		}
-		http.SetOperation(ctx, OperationS4FileRevocationServiceWatchFileRevocations)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			stream.SetContext(ctx)
-			return nil, srv.WatchFileRevocations(req.(*WatchFileRevocationsRequest), &S4FileRevocationService_WatchFileRevocationsHTTPServer{ServerStream: stream})
-		})
-		_, err := h(ctx, &in)
-		return stream.Close(err)
-	}
-}
-
-type S4FileRevocationServiceHTTPClient interface {
-	GetContentRevocationSnapshot(ctx context.Context, req *GetContentRevocationSnapshotRequest, opts ...http.CallOption) (rsp *GetContentRevocationSnapshotResponse, err error)
-	ListFileRevocations(ctx context.Context, req *ListFileRevocationsRequest, opts ...http.CallOption) (rsp *ListFileRevocationsResponse, err error)
-	// WatchFileRevocations SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
-	WatchFileRevocations(ctx context.Context, req *WatchFileRevocationsRequest, opts ...http.CallOption) (S4FileRevocationService_WatchFileRevocationsClient, error)
-}
-
-type S4FileRevocationServiceHTTPClientImpl struct {
-	cc *http.Client
-}
-
-func NewS4FileRevocationServiceHTTPClient(client *http.Client) S4FileRevocationServiceHTTPClient {
-	return &S4FileRevocationServiceHTTPClientImpl{client}
-}
-
-type S4FileRevocationService_WatchFileRevocationsHTTPClient struct {
-	http.ClientStream
-}
-
-func (x *S4FileRevocationService_WatchFileRevocationsHTTPClient) Recv() (*WatchFileRevocationsResponse, error) {
-	return recvS4Revocations(x.ClientStream)
-}
-
-func (c *S4FileRevocationServiceHTTPClientImpl) GetContentRevocationSnapshot(ctx context.Context, in *GetContentRevocationSnapshotRequest, opts ...http.CallOption) (*GetContentRevocationSnapshotResponse, error) {
-	var out GetContentRevocationSnapshotResponse
-	pattern := "/v1/s4/fileContents/{content_id}/revocationSnapshot"
-	path, err := buildS4HTTPPath(pattern, in)
-	if err != nil {
-		return nil, err
-	}
-	opts = append([]http.CallOption{
-		http.Accept("application/protojson"),
-		http.Operation(OperationS4FileRevocationServiceGetContentRevocationSnapshot),
-		http.PathTemplate(pattern),
-	}, opts...)
-	err = c.cc.Invoke(ctx, "GET", path, nil, &out, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *S4FileRevocationServiceHTTPClientImpl) ListFileRevocations(ctx context.Context, in *ListFileRevocationsRequest, opts ...http.CallOption) (*ListFileRevocationsResponse, error) {
-	var out ListFileRevocationsResponse
-	err := RetryS4Page(ctx, in, func(in *ListFileRevocationsRequest) error {
-		pattern := "/v1/s4/fileRevocations"
-		path, err := buildS4HTTPPath(pattern, in)
-		if err != nil {
-			return err
-		}
-		callOpts := append([]http.CallOption{
-			http.Accept("application/protojson"),
-			http.Operation(OperationS4FileRevocationServiceListFileRevocations),
-			http.PathTemplate(pattern),
-		}, opts...)
-		return invokeS4RevocationsPage(ctx, c.cc, path, &out, callOpts...)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// WatchFileRevocations SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
-func (c *S4FileRevocationServiceHTTPClientImpl) WatchFileRevocations(ctx context.Context, in *WatchFileRevocationsRequest, opts ...http.CallOption) (S4FileRevocationService_WatchFileRevocationsClient, error) {
-	pattern := "/v1/s4/fileRevocations/sse"
-	path, err := buildS4HTTPPath(pattern, in)
-	if err != nil {
-		return nil, err
-	}
-	opts = append([]http.CallOption{
-		http.ContentType("application/protojson"),
-		http.Operation(OperationS4FileRevocationServiceWatchFileRevocations),
-		http.PathTemplate(pattern),
-	}, opts...)
-	opts = append(opts, http.Accept("text/event-stream, application/protojson"))
-	stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &S4FileRevocationService_WatchFileRevocationsHTTPClient{ClientStream: stream}, nil
-}
-
 func (m *ApproveFileGrantResponse) UnmarshalJSON(data []byte) error {
 	return unmarshalHTTPJSON.Unmarshal(data, m)
 }
@@ -1431,9 +1258,5 @@ func (m *RevokeFileSourceResponse) UnmarshalJSON(data []byte) error {
 }
 
 func (m *UnregisterSeederResponse) UnmarshalJSON(data []byte) error {
-	return unmarshalHTTPJSON.Unmarshal(data, m)
-}
-
-func (m *GetContentRevocationSnapshotResponse) UnmarshalJSON(data []byte) error {
 	return unmarshalHTTPJSON.Unmarshal(data, m)
 }

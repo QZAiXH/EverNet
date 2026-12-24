@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
@@ -24,7 +23,6 @@ const (
 	S4OfflineCachePath            = "/v1/s4/offlineCache/{content_id}"
 	S4UploadTicketHeader          = "EverNet-Upload-Ticket"
 	S4FilePermitHeader            = "EverNet-File-Permit"
-	S4RevocationsWebSocketPath    = "/v1/s4/fileRevocations/ws"
 	S4ContentRegistrationMaxBytes = 2047
 	S4PageMaxBytes                = 64 * 1024
 	S4DefaultPageLimit            = 50
@@ -132,27 +130,6 @@ func validateS4RevocationBatch(data []byte, batch *S4FileRevocationBatch) error 
 	return nil
 }
 
-func recvS4Revocations(stream khttp.ClientStream) (*WatchFileRevocationsResponse, error) {
-	var frame httpbody.HttpBody
-	if err := stream.Recv(&frame); err != nil {
-		return nil, err
-	}
-	var message WatchFileRevocationsResponse
-	if err := decodeS4Page(frame.GetData(), &message); err != nil {
-		_ = stream.CloseSend()
-		return nil, err
-	}
-	return &message, nil
-}
-
-func invokeS4RevocationsPage(ctx context.Context, client *khttp.Client, path string, response *ListFileRevocationsResponse, opts ...khttp.CallOption) error {
-	var raw httpbody.HttpBody
-	if err := client.Invoke(ctx, http.MethodGet, path, nil, &raw, opts...); err != nil {
-		return err
-	}
-	return decodeS4Page(raw.GetData(), response)
-}
-
 // S4HTTPPageClientOptions install the bounded reader used by generated S4
 // HTTP clients. Configure it on the signed Kratos client before creating the stub.
 func S4HTTPPageClientOptions() []khttp.ClientOption {
@@ -160,7 +137,7 @@ func S4HTTPPageClientOptions() []khttp.ClientOption {
 		khttp.WithResponseDecoder(func(ctx context.Context, response *http.Response, value any) error {
 			switch result := value.(type) {
 			case *ListSpaceFilesResponse, *ListDirectFilesResponse, *ListFileGrantsResponse,
-				*DiscoverFileSeedersResponse, *ListFileRevocationsResponse:
+				*DiscoverFileSeedersResponse:
 				return ReadS4Page(response.Body, result.(proto.Message))
 			case *httpbody.HttpBody:
 				data, err := readS4PageBytes(response.Body)
@@ -206,10 +183,6 @@ func bindS4URL(ctx khttp.Context, input proto.Message) error {
 	switch input.(type) {
 	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest:
 		allowed = []string{"cursor", "limit"}
-	case *ListFileRevocationsRequest:
-		allowed = []string{"afterCursor", "limit"}
-	case *WatchFileRevocationsRequest:
-		allowed = []string{"afterCursor"}
 	}
 	for name, values := range query {
 		if !slices.Contains(allowed, name) || len(values) != 1 || values[0] == "" {
@@ -225,9 +198,6 @@ func bindS4URL(ctx khttp.Context, input proto.Message) error {
 func validateS4HTTPInput(input proto.Message) error {
 	if !input.ProtoReflect().IsValid() {
 		return ErrorReasonInvalidRequest("missing S4 request")
-	}
-	if cursor, ok := input.(interface{ GetAfterCursor() string }); ok && !validWebSocketCursor(cursor.GetAfterCursor()) {
-		return ErrorReasonRevocationCursorInvalid("invalid afterCursor")
 	}
 	if page, ok := input.(s4PageRequest); ok {
 		_, err := s4PageLimit(page)
@@ -249,8 +219,7 @@ func buildS4HTTPPath(pattern string, input proto.Message) (string, error) {
 		pattern = strings.Replace(pattern, variable[0], "{"+field.JSONName()+"}", 1)
 	}
 	switch input.(type) {
-	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest,
-		*ListFileRevocationsRequest, *WatchFileRevocationsRequest:
+	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest:
 		return khttp.BuildPath(pattern, input, khttp.WithQueryParams()), nil
 	default:
 		return khttp.BuildPath(pattern, input), nil
@@ -266,15 +235,4 @@ func validS4PathValue(name, value string) bool {
 	default:
 		return s4OpaqueID.MatchString(value)
 	}
-}
-
-type S4FileRevocationService_WatchFileRevocationsServer interface {
-	Context() context.Context
-	Send(*WatchFileRevocationsResponse) error
-	SetWriteDeadline(time.Time) error
-}
-
-type S4FileRevocationService_WatchFileRevocationsClient interface {
-	Recv() (*WatchFileRevocationsResponse, error)
-	CloseSend() error
 }

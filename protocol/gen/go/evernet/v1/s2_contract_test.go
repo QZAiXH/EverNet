@@ -144,7 +144,7 @@ func TestS2PermitWireVector(t *testing.T) {
 
 type s2ContractService struct {
 	v1.S2ControlPlaneServiceHTTPServer
-	v1.S2RevocationServiceHTTPServer
+	v1.UnifiedRevocationServiceHTTPServer
 }
 
 func (s2ContractService) RegisterDevice(_ context.Context, req *v1.RegisterDeviceRequest) (*v1.RegisterDeviceResponse, error) {
@@ -167,25 +167,25 @@ func (s2ContractService) CreateSpaceInvite(_ context.Context, req *v1.CreateSpac
 
 const contractCursor = "9007199254740993"
 
-func (s2ContractService) ListRevocations(_ context.Context, req *v1.ListRevocationsRequest) (*v1.ListRevocationsResponse, error) {
+func (s2ContractService) S5ListRevocations(_ context.Context, req *v1.S5ListRevocationsRequest) (*v1.S5ListRevocationsResponse, error) {
 	if req.GetAfterCursor() != contractCursor {
 		return nil, v1.ErrorReasonRevocationCursorInvalid("invalid test cursor").WithMetadata(map[string]string{"field": "afterCursor"})
 	}
-	return &v1.ListRevocationsResponse{Batch: contractBatch()}, nil
+	return &v1.S5ListRevocationsResponse{Batch: contractBatch()}, nil
 }
 
-func (s2ContractService) WatchRevocations(req *v1.WatchRevocationsRequest, stream v1.S2RevocationService_WatchRevocationsServer) error {
+func (s2ContractService) S5WatchRevocations(req *v1.S5WatchRevocationsRequest, stream v1.UnifiedRevocationService_S5WatchRevocationsServer) error {
 	if req.GetAfterCursor() != contractCursor {
 		return v1.ErrorReasonRevocationCursorInvalid("invalid test cursor")
 	}
-	if err := stream.Send(&v1.WatchRevocationsResponse{Batch: contractBatch()}); err != nil {
+	if err := stream.Send(&v1.S5WatchRevocationsResponse{Batch: contractBatch()}); err != nil {
 		return err
 	}
 	return v1.ErrorReasonDeviceRevoked("test device revoked").WithMetadata(map[string]string{"deviceRef": "provider-device-1"})
 }
 
-func contractBatch() *v1.RevocationBatch {
-	return &v1.RevocationBatch{ScannedThroughCursor: "9007199254740994", HeadCursor: "9007199254740995"}
+func contractBatch() *v1.S5RevocationBatch {
+	return &v1.S5RevocationBatch{ScannedThroughCursor: "9007199254740994", HeadCursor: "9007199254740995"}
 }
 
 type testAccountKey struct{}
@@ -234,7 +234,7 @@ func TestS2HTTPContract(t *testing.T) {
 	server := khttp.NewServer(v1.S2HTTPJSONOptions()...)
 	v1.RegisterControlPlaneServiceHTTPServer(server, controlPlane{})
 	v1.RegisterS2ControlPlaneServiceHTTPServer(server, s2ContractService{})
-	v1.RegisterS2RevocationServiceHTTPServer(server, s2ContractService{})
+	v1.RegisterUnifiedRevocationServiceHTTPServer(server, s2ContractService{})
 
 	const batch = `{"events":[],"scannedThroughCursor":"9007199254740994","headCursor":"9007199254740995"}`
 	for _, media := range []string{"application/json", "application/protojson"} {
@@ -249,9 +249,9 @@ func TestS2HTTPContract(t *testing.T) {
 					`{"code":"test-code","expiresAt":"2027-01-15T08:01:00Z","maxUses":2}`, 200},
 				{http.MethodGet, "/v1/s2/services/service-1:discover?grantId=grant-1", "",
 					`{"service":{"resourceRef":"service-1","name":"Example","providerDeviceRef":"provider-device-1"},"endpoints":{"direct":{"gateAddress":"gate.example.test:443","tlsSpkiSha256":"0BbfPYM3NhfAa14dY1nKoG7rqLOvLHB3I08QnyGUUWw"}}}`, 200},
-				{http.MethodGet, "/v1/s2/revocations?afterCursor=" + contractCursor, "", `{"batch":` + batch + `}`, 200},
-				{http.MethodGet, "/v1/s2/revocations?afterCursor=invalid", "",
-					`{"code":400,"reason":"REASON_REVOCATION_CURSOR_INVALID","message":"invalid test cursor","metadata":{"field":"afterCursor"}}`, 400},
+				{http.MethodGet, "/v1/s5/revocations?afterCursor=" + contractCursor, "", `{"batch":` + batch + `}`, 200},
+				{http.MethodGet, "/v1/s5/revocations?afterCursor=invalid", "",
+					`{"code":400,"reason":"REASON_REVOCATION_CURSOR_INVALID","message":"invalid afterCursor","metadata":{"field":"afterCursor"}}`, 400},
 				{http.MethodGet, "/v1/bootstrap", "",
 					`{"transport":"http","push":["ws","sse"],"capabilities":["health"],"defaultHomeserverUrl":"","serverDisplayName":"EverNet","accountRecoveryGuidance":"Contact your administrator"}`, 200},
 			} {
@@ -269,7 +269,7 @@ func TestS2HTTPContract(t *testing.T) {
 	}
 	for _, accept := range []string{"text/event-stream", "text/event-stream, application/json"} {
 		t.Run(accept, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, "/v1/s2/revocations/sse?afterCursor="+contractCursor, nil)
+			request := httptest.NewRequest(http.MethodGet, "/v1/s5/revocations/sse?afterCursor="+contractCursor, nil)
 			request.Header.Set("Accept", accept)
 			response := httptest.NewRecorder()
 			server.ServeHTTP(response, request)
@@ -277,8 +277,8 @@ func TestS2HTTPContract(t *testing.T) {
 		})
 	}
 
-	path := khttp.BuildPath("/v1/s2/revocations/ws", &v1.WatchRevocationsWebSocketRequest{AfterCursor: contractCursor}, khttp.WithQueryParams())
-	if path != "/v1/s2/revocations/ws?afterCursor="+contractCursor {
+	path := khttp.BuildPath("/v1/s5/revocations/ws", &v1.S5WatchRevocationsWebSocketRequest{AfterCursor: contractCursor}, khttp.WithQueryParams())
+	if path != "/v1/s5/revocations/ws?afterCursor="+contractCursor {
 		t.Fatalf("generated WebSocket subscription path = %s", path)
 	}
 }
@@ -303,11 +303,11 @@ func assertS2RevocationSSE(t *testing.T, status int, headers http.Header, body s
 }
 
 func TestS2RevocationSSERoundTrip(t *testing.T) {
-	const clientTarget = "/v1/s2/revocations/sse?afterCursor=" + contractCursor
+	const clientTarget = "/v1/s5/revocations/sse?afterCursor=" + contractCursor
 	const clientAccept = "text/event-stream, application/protojson"
-	rawTarget := "/v1/s2/revocations/sse?afterCursor=%39" + contractCursor[1:]
+	rawTarget := "/v1/s5/revocations/sse?afterCursor=%39" + contractCursor[1:]
 	server := khttp.NewServer()
-	server.Use(v1.OperationS2RevocationServiceWatchRevocations, func(next middleware.Handler) middleware.Handler {
+	server.Use(v1.OperationUnifiedRevocationServiceS5WatchRevocations, func(next middleware.Handler) middleware.Handler {
 		return func(ctx context.Context, request any) (any, error) {
 			raw, _ := khttp.RequestFromServerContext(ctx)
 			if raw.RequestURI != raw.Header.Get("Authorization") || raw.Header.Get("Accept") != raw.Header.Get("X-Test-Accept") {
@@ -316,7 +316,7 @@ func TestS2RevocationSSERoundTrip(t *testing.T) {
 			return next(ctx, request)
 		}
 	})
-	v1.RegisterS2RevocationServiceHTTPServer(server, s2ContractService{})
+	v1.RegisterUnifiedRevocationServiceHTTPServer(server, s2ContractService{})
 	loopback := httptest.NewServer(server)
 	defer loopback.Close()
 
@@ -353,8 +353,8 @@ func TestS2RevocationSSERoundTrip(t *testing.T) {
 			headers := http.Header{}
 			headers.Set("Authorization", clientTarget)
 			headers.Set("X-Test-Accept", clientAccept)
-			stream, err := v1.NewS2RevocationServiceHTTPClient(client).WatchRevocations(t.Context(),
-				&v1.WatchRevocationsRequest{AfterCursor: contractCursor}, khttp.Header(&headers), khttp.Accept(accept))
+			stream, err := v1.NewUnifiedRevocationServiceHTTPClient(client).S5WatchRevocations(t.Context(),
+				&v1.S5WatchRevocationsRequest{AfterCursor: contractCursor}, khttp.Header(&headers), khttp.Accept(accept))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -465,10 +465,10 @@ func TestS2GeneratedClientPathBindings(t *testing.T) {
 	tests := []bindingTest{
 		{
 			name: "approve grant", method: http.MethodPost, target: "/v1/s2/grants/grant-1:approve",
-			body: `{"hardExp":"2027-01-15T08:00:00Z"}`,
+			body: `{"access":{"protocol":"TCP","ports":[443]},"hardExp":"2027-01-15T08:00:00Z"}`,
 			call: func(client v1.S2ControlPlaneServiceHTTPClient) error {
 				_, err := client.ApproveGrant(ctx, &v1.ApproveGrantRequest{
-					GrantId: "grant-1", Approval: &v1.GrantApproval{HardExp: timestamppb.New(time.Unix(1800000000, 0))},
+					GrantId: "grant-1", Approval: &v1.GrantApproval{Access: &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{443}}, HardExp: timestamppb.New(time.Unix(1800000000, 0))},
 				})
 				return err
 			},
@@ -663,15 +663,23 @@ func TestS2OpenAPIContract(t *testing.T) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		t.Fatal(err)
 	}
+	for path := range document.Paths {
+		if strings.HasPrefix(path, "/v1/s2/revocations") || strings.HasPrefix(path, "/v1/s4/fileRevocations") || strings.HasSuffix(path, "/revocationSnapshot") {
+			t.Errorf("obsolete path %s", path)
+		}
+	}
+	if len(document.Paths["/v1/s5/revocations/snapshot"]["get"].Security) != 1 {
+		t.Error("missing signed snapshot")
+	}
 	const schemas = "#/components/schemas/"
-	sse := document.Paths["/v1/s2/revocations/sse"]["get"]
-	ws := document.Paths["/v1/s2/revocations/ws"]["get"]
+	sse := document.Paths["/v1/s5/revocations/sse"]["get"]
+	ws := document.Paths["/v1/s5/revocations/ws"]["get"]
 	deviceRevoke := document.Paths["/v1/s2/devices/{deviceIdB64}"]["delete"]
 	media := sse.Responses["200"].Content["text/event-stream"]
-	if media.Message.Ref != schemas+"WatchRevocationsResponse" || media.ErrorMessage.Ref != schemas+"ErrorResponse" {
+	if media.Message.Ref != schemas+"S5WatchRevocationsResponse" || media.ErrorMessage.Ref != schemas+"ErrorResponse" {
 		t.Fatalf("SSE media contract: %+v", media)
 	}
-	if upgrade := ws.Responses["101"]; len(ws.Responses) != 2 || upgrade.Message.Ref != schemas+"WatchRevocationsWebSocketResponse" || len(upgrade.Content) != 0 {
+	if upgrade := ws.Responses["101"]; len(ws.Responses) != 2 || upgrade.Message.Ref != schemas+"S5WatchRevocationsWebSocketResponse" || len(upgrade.Content) != 0 {
 		t.Fatalf("WebSocket contract: %+v", ws.Responses)
 	}
 	if ws.Client != nil || len(ws.Parameters) != 1 ||
@@ -695,12 +703,12 @@ func TestS2OpenAPIContract(t *testing.T) {
 			t.Fatalf("device auth and HTTP error contract: %+v", signed)
 		}
 	}
-	outcomes := document.Components.Schemas["WatchRevocationsWebSocketResponse"].OneOf
+	outcomes := document.Components.Schemas["S5WatchRevocationsWebSocketResponse"].OneOf
 	if len(outcomes) != 2 || !reflect.DeepEqual(outcomes[0].Required, []string{"batch"}) ||
 		!reflect.DeepEqual(outcomes[1].Required, []string{"error"}) {
 		t.Fatalf("WebSocket frame outcomes: %+v", outcomes)
 	}
-	properties := document.Components.Schemas["RevocationBatch"].Properties
+	properties := document.Components.Schemas["S5RevocationBatch"].Properties
 	for _, field := range []string{"scannedThroughCursor", "headCursor"} {
 		if properties[field].Type != "string" {
 			t.Errorf("%s must be a decimal string", field)
