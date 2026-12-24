@@ -1,56 +1,7 @@
 JUNIT_XML ?= junit.xml
 chromium_applications_dir := /Applications
 
-.PHONY: test
-# At two jobs, the first finished worker claims the TS lane with atomic mkdir.
-# Rust and Go root share a lane so the helper is copied under the Cargo lock.
-# On interruption, include descendants (evernet-cache starts a separate session).
-# Keep live PIDs as roots across scans when exiting workers orphan their children.
-test:
-	@set -eu; \
-	if [ -d "$(JUNIT_XML)" ]; then \
-		printf '%s\n' "JUnit output path is a directory: $(JUNIT_XML)" >&2; exit 1; \
-	fi; \
-	jobs=$${EVERNET_TEST_JOBS-}; \
-	if [ "$${EVERNET_TEST_JOBS+x}" != x ]; then \
-		cpus=$$(nproc 2>/dev/null || printf 1); \
-		if [ "$$cpus" -ge 8 ]; then jobs=3; else jobs=2; fi; \
-	fi; \
-	case "$$jobs" in \
-		''|*[!0-9]*|0*) printf '%s\n' 'EVERNET_TEST_JOBS must be a positive integer (e.g. 1, 2 or 3)' >&2; exit 2 ;; \
-	esac; \
-	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/evernet-test.XXXXXXXX"); \
-	trap 'rm -rf "$$tmp"' 0; \
-	stop_tests() { \
-		trap '' HUP INT TERM; \
-		children=; \
-		for round in 1 2 3 4 5 kill; do \
-			ps -eo pid=,ppid=,stat= > "$$tmp/processes" & \
-			scanner=$$!; wait "$$scanner" || break; \
-			children=$$(awk -v root=$$$$ -v scanner="$$scanner" -v known="$$children" ' \
-				BEGIN { \
-					tracked[root] = 1; \
-					n = split(known, ids); \
-					for (i = 1; i <= n; i++) tracked[ids[i]] = 1; \
-				} \
-				$$1 != scanner && $$3 !~ /^Z/ { parent[$$1] = $$2 } \
-				END { for (pid in parent) { \
-					for (p = pid; p in parent && !(p in tracked) && p != parent[p]; p = parent[p]) {} \
-					if (p in tracked && pid != root) printf "%s ", pid; \
-				} }' "$$tmp/processes"); \
-			[ -n "$$children" ] || break; \
-			if [ "$$round" = kill ]; then \
-				kill -KILL $$children 2>/dev/null || :; \
-			else \
-				kill -TERM $$children 2>/dev/null || :; \
-				sleep 0.1; \
-			fi; \
-		done; \
-		wait; \
-		exit 1; \
-	}; \
-	trap stop_tests HUP INT TERM; \
-	export NODE_COMPILE_CACHE="$$tmp/node-compile-cache"; \
+define runner_paths
 	runner_paths() { \
 		case "$$1" in \
 			go/*) kind=go; log="$$tmp/$${1#go/}.json"; path=$$log ;; \
@@ -58,7 +9,12 @@ test:
 			*) kind=junit; name=$$(printf '%s' "$$1" | tr / -); \
 				path="$$tmp/$$name"; log="$$path.log" ;; \
 		esac; \
-	}; \
+	};
+endef
+
+# Each worker runs in a fresh shell so its launcher can create a process group.
+define test_worker
+	tmp=$$1; jobs=$$2; $(runner_paths) \
 	protocol_lane() { \
 		runner_paths go/protocol; \
 		code=0; \
@@ -164,18 +120,102 @@ test:
 			printf '%s\n' "$$code" > "$$log.status"; \
 		done; \
 	}; \
-	worker() { \
-		"$$1"; \
-		if [ "$$jobs" = 2 ] && mkdir "$$tmp/ts-claimed" 2>/dev/null; then ts_lane; fi; \
+	case "$$3" in \
+		serial) protocol_lane; (rust_go_lane); ts_lane ;; \
+		*) "$$3"; \
+			if [ "$$jobs" = 2 ] && mkdir "$$tmp/ts-claimed" 2>/dev/null; then ts_lane; fi ;; \
+	esac
+endef
+
+.PHONY: test
+# At two jobs, the first finished worker claims the TS lane with atomic mkdir.
+# Rust and Go root share a lane so the helper is copied under the Cargo lock.
+# On interruption, include descendants (evernet-cache starts a separate session).
+# Group signals reach orphans even after their lane leader exits. Dash's kill
+# accepts negative PGIDs directly after the signal but rejects "--".
+test:
+	@set -eu; \
+	if [ -d "$(JUNIT_XML)" ]; then \
+		printf '%s\n' "JUnit output path is a directory: $(JUNIT_XML)" >&2; exit 1; \
+	fi; \
+	jobs=$${EVERNET_TEST_JOBS-}; \
+	if [ "$${EVERNET_TEST_JOBS+x}" != x ]; then \
+		cpus=$$(nproc 2>/dev/null || printf 1); \
+		if [ "$$cpus" -ge 8 ]; then jobs=3; else jobs=2; fi; \
+	fi; \
+	case "$$jobs" in \
+		''|*[!0-9]*|0*) printf '%s\n' 'EVERNET_TEST_JOBS must be a positive integer (e.g. 1, 2 or 3)' >&2; exit 2 ;; \
+	esac; \
+	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/evernet-test.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' 0; \
+	pids=; \
+	stop_tests() { \
+		trap '' HUP INT TERM; \
+		children=; \
+		for round in 1 2 3 4 5 kill; do \
+			ps -eo pid=,ppid=,stat=,pgid= > "$$tmp/processes" & \
+			scanner=$$!; wait "$$scanner" || :; \
+			children=$$(awk -v root=$$$$ -v scanner="$$scanner" -v groups="$$pids" -v known="$$children" ' \
+				BEGIN { \
+					tracked[root] = 1; \
+					n = split(groups, ids); \
+					for (i = 1; i <= n; i++) lane[ids[i]] = 1; \
+					n = split(known, ids); \
+					for (i = 1; i <= n; i++) tracked[ids[i]] = 1; \
+				} \
+				$$1 != scanner && $$3 !~ /^Z/ { parent[$$1] = $$2; group[$$1] = $$4 } \
+				END { for (pid in parent) { \
+					for (p = pid; p in parent && !(p in tracked) && p != parent[p]; p = parent[p]) {} \
+					if (p in tracked && pid != root && !(group[pid] in lane)) printf "%s ", pid; \
+				} }' "$$tmp/processes"); \
+			active=; \
+			for pid in $$pids; do \
+				if kill -0 "-$$pid" 2>/dev/null; then \
+					active=yes; \
+					case "$$round" in \
+						1) kill -TERM "-$$pid" 2>/dev/null || : ;; \
+						kill) kill -KILL "-$$pid" 2>/dev/null || : ;; \
+					esac; \
+				fi; \
+			done; \
+			[ -n "$$children$$active" ] || break; \
+			if [ -n "$$children" ]; then \
+				signal=TERM; \
+				if [ "$$round" = kill ]; then signal=KILL; fi; \
+				kill -"$$signal" $$children 2>/dev/null || :; \
+			fi; \
+			if [ "$$round" != kill ]; then sleep 0.1; fi; \
+		done; \
+		wait; \
+		for pid in $$pids; do \
+			for retry in 1 2 3 4 5; do \
+				kill -0 "-$$pid" 2>/dev/null || break; \
+				sleep 0.02; \
+			done; \
+		done; \
+		exit 1; \
+	}; \
+	trap stop_tests HUP INT TERM; \
+	export NODE_COMPILE_CACHE="$$tmp/node-compile-cache"; \
+	$(runner_paths) \
+	start_lane() { \
+		set -- "$(SHELL)" -ec '$(subst ','"'"',$(test_worker))' lane "$$tmp" "$$jobs" "$$1"; \
+		if command -v setsid >/dev/null 2>&1; then \
+			set -- setsid "$$@"; \
+		elif command -v perl >/dev/null 2>&1; then \
+			set -- perl -e 'setpgrp(0, 0) or die $$!; exec @ARGV or die $$!' "$$@"; \
+		fi; \
+		"$$@" & pids="$$pids $$!"; \
 	}; \
 	status=0; \
 	case "$$jobs" in \
-		1) (protocol_lane; (rust_go_lane); ts_lane) & pids=$$! ;; \
-		*) worker rust_go_lane & pids=$$!; \
-			worker protocol_lane & pids="$$pids $$!"; \
-			if [ "$$jobs" != 2 ]; then ts_lane & pids="$$pids $$!"; fi ;; \
+		1) start_lane serial ;; \
+		*) start_lane rust_go_lane; \
+			start_lane protocol_lane; \
+			if [ "$$jobs" != 2 ]; then start_lane ts_lane; fi ;; \
 	esac; \
 	for pid in $$pids; do wait "$$pid" || status=1; done; \
+	pids=; \
 	set --; \
 	for runner in go/protocol go/root rust packages/shared-ts apps/desktop/web; do \
 		case "$$runner" in \

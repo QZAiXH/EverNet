@@ -666,16 +666,15 @@ func TestMakefileInterruptStopsDescendants(t *testing.T) {
 	const runner = `#!/bin/sh
 start_child() {
   sh -c 'trap "" TERM; echo "$$" > "$TMPDIR/child"; exec sleep 60' &
-  wait
 }
 if [ "$LATE" = yes ]; then
   (trap '' TERM; exec sleep 60) &
-  trap 'trap "" TERM; start_child' TERM
+  trap 'trap "" TERM; start_child; exit 0' TERM
   touch "$TMPDIR/ready"
-  wait
 else
   start_child
 fi
+wait
 `
 	for _, tc := range []struct {
 		signal      syscall.Signal
@@ -690,6 +689,15 @@ fi
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(dir, "go"), []byte(runner), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const remove = `#!/bin/sh
+if read -r pid < "$TMPDIR/child"; then
+  ps -o stat= -p "$pid" > "$TMPDIR/state-at-removal"
+fi
+exec /bin/rm "$@"
+`
+			if err := os.WriteFile(filepath.Join(dir, "rm"), []byte(remove), 0700); err != nil {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("make", "-f", makefile, "test", "EVERNET_TEST_JOBS=1")
@@ -738,6 +746,11 @@ fi
 			var childPID int
 			if _, err := fmt.Sscan(string(child), &childPID); err != nil {
 				t.Fatal(err)
+			}
+			state, err := os.ReadFile(filepath.Join(dir, "state-at-removal"))
+			if status := strings.TrimSpace(string(state)); err != nil || (status != "" && !strings.HasPrefix(status, "Z")) {
+				syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("descendant %d at temporary directory removal: %q (%v)", childPID, status, err)
 			}
 			// An orphan may take a moment to be reaped after make exits.
 			deadline := time.Now().Add(time.Second)
