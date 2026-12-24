@@ -251,6 +251,8 @@ struct Stream<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevocationState<'a> {
+    #[serde(default)]
+    authoritative_reset: bool,
     stream: &'a str,
     cursor: &'a str,
     snapshot_cursor: &'a str,
@@ -758,9 +760,24 @@ fn keys(
             let row: Source<'_> = parse(value)?;
             validate(file_resource(row.resource_ref) && token(row.source_id))?;
             Ok(db.query_row(
-                "SELECT content_id,age_key,revoked FROM file_keys WHERE mxid=?1 AND device=?2 AND resource_ref=?3 AND source_id=?4",
+                 "SELECT content_id,age_key,revoked,grant_id,permit_id,space_id,room_id,recorded_seq
+                 FROM file_keys LEFT JOIN file_key_access USING(mxid,device,resource_ref,source_id)
+                 WHERE mxid=?1 AND device=?2 AND resource_ref=?3 AND source_id=?4",
                 params![scope.mxid, scope.device, row.resource_ref, row.source_id], |row| {
-                    Ok(json!({"content_id":row.get::<_, String>(0)?, "age_key":row.get::<_, Option<String>>(1)?, "revoked":row.get::<_, bool>(2)?}))
+                    let revoked = row.get::<_, bool>(2)?;
+                    let mut result = json!({"content_id":row.get::<_, String>(0)?, "age_key":row.get::<_, Option<String>>(1)?, "revoked":revoked});
+                    if !revoked {
+                        let permit = row.get::<_, String>(4)?;
+                        let room = row.get::<_, String>(6)?;
+                        result["access"] = if room.is_empty() {
+                            json!({"grant_id":row.get::<_,String>(3)?, "permit_id":permit,"space_id":row.get::<_,String>(5)?})
+                        } else {
+                            let padded = row.get::<_,String>(7)?;
+                            let seq = padded.trim_start_matches('0');
+                            json!({"room_id":room,"permit_id":permit,"recorded_seq":if seq.is_empty() {"0"} else {seq}})
+                        };
+                    }
+                    Ok(result)
                 },
             ).optional()?.unwrap_or(Value::Null))
         }
@@ -788,6 +805,11 @@ fn revocation_state(
                 && row.snapshot.is_object()
                 && snapshot.len() <= MAX_SNAPSHOT,
         )?;
+        if row.authoritative_reset {
+            let global = row.stream == "global"
+                || (row.stream.starts_with("s5:") && row.stream.ends_with(":global"));
+            validate(global && cursor == snapshot_cursor && cursor == head_cursor)?;
+        }
         // Keep the last committed cut readable while receiving a snapshot
         // larger than one helper frame. A retry starts a new staging set.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -815,8 +837,8 @@ fn revocation_state(
                 )?;
             }
             let version = format!(
-                "{cursor}:{snapshot_cursor}:{head_cursor}:{}:{}",
-                piece.version, piece.count
+                "{cursor}:{snapshot_cursor}:{head_cursor}:{}:{}:{}",
+                row.authoritative_reset, piece.version, piece.count
             );
             tx.execute(
                 "INSERT OR REPLACE INTO revocation_parts VALUES (?1,?2,?3,?4,?5,?6)",
@@ -848,11 +870,11 @@ fn revocation_state(
             "INSERT INTO file_revocation_events VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(mxid,device,stream) DO UPDATE SET cursor=excluded.cursor,
                  snapshot_cursor=excluded.snapshot_cursor, head_cursor=excluded.head_cursor, snapshot=excluded.snapshot
-             WHERE (cursor<0,cursor)<=(excluded.cursor<0,excluded.cursor)
+             WHERE ?8 OR ((cursor<0,cursor)<=(excluded.cursor<0,excluded.cursor)
                AND (snapshot_cursor<0,snapshot_cursor)<=(excluded.snapshot_cursor<0,excluded.snapshot_cursor)
                AND (head_cursor<0,head_cursor)<=(excluded.head_cursor<0,excluded.head_cursor)
-               AND (cursor<>excluded.cursor OR snapshot_cursor<>excluded.snapshot_cursor OR snapshot=excluded.snapshot)",
-            params![scope.mxid, scope.device, row.stream, cursor as i64, snapshot_cursor as i64, head_cursor as i64, snapshot],
+               AND (cursor<>excluded.cursor OR snapshot_cursor<>excluded.snapshot_cursor OR snapshot=excluded.snapshot))",
+            params![scope.mxid, scope.device, row.stream, cursor as i64, snapshot_cursor as i64, head_cursor as i64, snapshot,row.authoritative_reset],
         )?)?;
         tx.commit()?;
         return Ok(result);
@@ -1023,6 +1045,36 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_global_snapshot_can_replace_a_higher_cursor() {
+        let directory = crate::storage::rpc_profile_root();
+        let (path, _key) = crate::storage::test_local_database(directory.path());
+        let call = |method, value| {
+            LocalStore::open(&path)
+                .unwrap()
+                .file_state(method, &scope(), &value)
+        };
+        let stream = "s5:device:global";
+        let state = |n: &str| {
+            json!({"stream":stream,"cursor":n,"snapshot_cursor":n,"head_cursor":n,
+            "snapshot":{"active_revoked_source_ids":["gone"]}})
+        };
+        call("file.put_revocation_state", state("42")).unwrap();
+        assert!(call("file.put_revocation_state", state("40")).is_err());
+        let mut reset = state("40");
+        reset["authoritative_reset"] = json!(true);
+        call("file.put_revocation_state", reset.clone()).unwrap();
+        reset["head_cursor"] = json!("41");
+        assert_eq!(
+            call("file.put_revocation_state", reset),
+            Err(INVALID_PARAMS)
+        );
+        assert!(call("file.put_revocation_state", state("39")).is_err());
+        let stored = call("file.get_revocation_state", json!({"stream":stream})).unwrap();
+        assert_eq!(stored["cursor"], "40");
+        assert_eq!(stored["snapshot"], state("40")["snapshot"]);
+    }
+
+    #[test]
     fn file_revocation_cursors_compare_full_decimal_uint64_after_restart() {
         let directory = crate::storage::rpc_profile_root();
         let (path, _key) = crate::storage::test_local_database(directory.path());
@@ -1080,6 +1132,10 @@ mod tests {
         assert_eq!(call("file.get_key", lookup.clone()), Ok(Value::Null));
         key["access"]["grant_id"] = json!("G");
         call("file.put_key", key.clone()).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup.clone()).unwrap()["access"],
+            key["access"]
+        );
         let mut event = json!({"source_kind":"private_file","resource_ref":"priv:v","source_id":"one","content_id":"ab".repeat(32),"grant_id":"other","permit_id":"expired","space_id":"B"});
         call("file.revoke_key", event.clone()).unwrap();
         assert_eq!(
@@ -1123,6 +1179,10 @@ mod tests {
         assert_eq!(put("one", "", "0", ""), Err(INVALID_PARAMS));
         put("one", room, "0", "").unwrap();
         put("two", room, "9", "old").unwrap();
+        assert_eq!(
+            call("file.get_key", lookup("two")).unwrap()["access"],
+            json!({"room_id":room,"recorded_seq":"9","permit_id":"old"})
+        );
         put("other", "!other:test", "0", "").unwrap();
         let leave = json!({"source_kind":"room","source_id":"$join","resource_ref":room,
             "seq":"10","space_id":"space","permit_id":"","grant_id":"","content_id":""});
@@ -1153,6 +1213,8 @@ mod tests {
         assert_eq!(call("file.get_key", lookup("two")), Ok(Value::Null));
         put("two", room, "12", "latest").unwrap();
         event["permit_id"] = json!("");
+        call("file.revoke_key", event.clone()).unwrap();
+        event["permit_id"] = json!("latest");
         call("file.revoke_key", event).unwrap();
         assert_eq!(
             call("file.get_key", lookup("two")).unwrap()["revoked"],

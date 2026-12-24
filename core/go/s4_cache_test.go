@@ -107,7 +107,7 @@ func checkCacheRecovery(t *testing.T, indexState string) {
 		if err := fixture.storeIndex(index, key); err != nil {
 			t.Fatal(err)
 		}
-		keys[ref] = S4FileState{"content_id": id, "age_key": s2Base64(key)}
+		keys[ref] = index.boundKey(key)
 		row := chatRow{S4SourceRef: ref, ID: ref.id(), Content: id, Completed: size, Total: size, Status: "completed"}
 		if source == "incomplete" {
 			row.Status = "queued"

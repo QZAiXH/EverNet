@@ -349,7 +349,7 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 				case "file.get_policy", "file.list_cache", "file.list_transfers":
 					return emptyTransferReply(method, out)
 				case "file.get_key":
-					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID})
+					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID, "access": map[string]string{"room_id": "!chat:test", "recorded_seq": "0", "permit_id": ""}})
 				}
 				return &HelperRPCError{Code: -32001}
 			})
@@ -362,7 +362,7 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 			defer chat.Close()
 			ref := chatRef("sample")
 			a := chatAttachment{Source: ref.SourceID, Kind: tc.kind, MIME: tc.mime, Size: int64(tc.size), Digest: s2Digest(plain), Content: obj.ContentID, CipherSize: int64(len(data))}
-			if err := chat.storeIndex(chatIndex{Attachment: a, CipherDigest: s2Digest(data)}, key); err != nil {
+			if err := chat.storeIndex(chatIndex{Attachment: a, Room: "!chat:test", CipherDigest: s2Digest(data)}, key); err != nil {
 				t.Fatal(err)
 			}
 			if tc.size > limit {

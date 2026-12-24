@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -247,6 +248,8 @@ func (index chatIndex) ref() S4SourceRef {
 // Only the helper persists the key. The encrypted index lets a restarted
 // transfer recover its Matrix metadata or signed manifest and grant deadline.
 type chatIndex struct {
+	// During a binding change SQLCipher selects the committed version.
+	Previous                               *chatIndex `json:",omitempty"`
 	Manifest                               *v1.S4PrivateFileManifest
 	Access                                 privateAccess
 	Target                                 S4PrivateFileTarget
@@ -300,8 +303,9 @@ func (c *S4Chat) storeIndex(index chatIndex, key []byte) error {
 }
 
 type s4FileKeyRow struct {
-	Key     string `json:"age_key"`
-	Content string `json:"content_id"`
+	Access  map[string]string `json:"access"`
+	Key     string            `json:"age_key"`
+	Content string            `json:"content_id"`
 	Revoked bool
 }
 
@@ -329,7 +333,16 @@ func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []
 	}
 	data, err := DecryptS4Content(encrypted, key)
 	defer clear(data)
-	if err != nil || json.Unmarshal(data, &index) != nil || index.Attachment.Content != row.Content || index.ref() != ref {
+	if err != nil || json.Unmarshal(data, &index) != nil {
+		clear(key)
+		return chatIndex{}, nil, errS4Content
+	}
+	if index.Previous != nil && !maps.Equal(index.boundAccess(), row.Access) {
+		index = *index.Previous
+	}
+	index.Previous = nil
+	if !maps.Equal(index.boundAccess(), row.Access) || index.Attachment.Content != row.Content || index.ref() != ref {
+		clear(key)
 		return index, nil, errS4Content
 	}
 	if index.Manifest != nil {
@@ -338,6 +351,9 @@ func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []
 			clear(key)
 			return chatIndex{}, nil, fileDenial(v1.Reason_REASON_FILE_MANIFEST_INVALID)
 		}
+	}
+	if ref.isChat() {
+		index.Access.RoomID = index.Room
 	}
 	return index, key, nil
 }
@@ -379,6 +395,14 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 		if row.Key != a.Key || row.Content != a.Content {
 			return errS4Content
 		}
+		// A crash can leave only the committed key. Timeline replay must
+		// retain the original sequence even after the feed has advanced.
+		seq, ok := parseS2Cursor(row.Access["recorded_seq"])
+		if !ok || row.Access["room_id"] != index.Room {
+			return errS4Content
+		}
+		index.Access.RecordedSeq = seq
+		index.Access.PermitID = row.Access["permit_id"]
 		old, oldKey, err := readChatIndex(c.cfg.CacheDir, ref, row)
 		clear(oldKey)
 		if err != nil && !os.IsNotExist(err) {
@@ -388,7 +412,6 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 			if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
 				return errS4Content
 			}
-			index.Access = old.Access
 			index.OperationID = old.OperationID
 			index.HardExp = old.HardExp
 			index.CipherDigest = old.CipherDigest

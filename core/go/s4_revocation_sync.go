@@ -537,7 +537,7 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 	if snapshot {
 		previous = 0
 	}
-	invalid := b.Head < s.head || b.ScannedThrough < s.cursor || b.validate(previous, snapshot) != nil
+	invalid := !snapshot && b.Head < s.head || b.validate(previous, snapshot) != nil
 	if invalid || s.closed {
 		s.mu.Unlock()
 		s.FailClosed()
@@ -598,7 +598,11 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 			err = s.revokeStoredKeys(ctx, ref, b.Events)
 		}
 		if err == nil && s.store != nil {
-			err = s.store.Put(ctx, makeS4State("global", b.ScannedThrough, b.ScannedThrough, b.Head, next))
+			state := makeS4State("global", b.ScannedThrough, b.ScannedThrough, b.Head, next)
+			if snapshot {
+				state["authoritative_reset"] = true
+			}
+			err = s.store.Put(ctx, state)
 		}
 		s.mu.Lock()
 		s.writing = false
@@ -607,6 +611,14 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 			s.mu.Unlock()
 			s.FailClosed()
 			return errors.Join(err, errS4RevocationsUnavailable)
+		}
+	}
+	if snapshot && b.Head < s.head {
+		// Drop the invalid global target. Each permit still checks its own
+		// state version, and seeding must still reach its content cut.
+		s.wanted = 0
+		for _, c := range s.contents {
+			c.targetCursor = maxS4(c.snapshotCursor, b.Head)
 		}
 	}
 	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next

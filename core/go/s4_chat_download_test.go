@@ -720,6 +720,17 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.SaveFileToPath(ctx, other, dst+"-rejoined"); err != nil {
 		t.Fatal("historical snapshot", err)
 	}
+	withdrawal := S4RevocationEvent{Cursor: 6, Domain: "file", SourceKind: "attachment", SourceID: other.SourceID, ResourceRef: other.ResourceRef, ContentID: a.Content, Reason: v1.Reason_REASON_SOURCE_REVOKED}
+	event.Cursor, event.PermitID = 7, "fresh"
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 7, ScannedThrough: 7, Events: []S4RevocationEvent{withdrawal, event}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.StartFileDownload(ctx, other); !IsS4PermitRevoked(err) {
+		t.Fatal("permit event or replay undid withdrawal", err)
+	}
 
 }
 

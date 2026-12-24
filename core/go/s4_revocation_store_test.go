@@ -23,6 +23,11 @@ type strictS4RevocationRPC struct {
 
 func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4FileState) error {
 	f.putCalls++
+	reset := value["authoritative_reset"] == true
+	if reset {
+		value = cloneTestS4State(value)
+		delete(value, "authoritative_reset")
+	}
 	stream, cursor, snapshotCursor, headCursor, snapshotJSON, err := validateStrictRustS4State(value)
 	if err != nil {
 		return err
@@ -33,7 +38,7 @@ func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4
 	if f.rawSnapshots == nil {
 		f.rawSnapshots = make(map[string][]byte)
 	}
-	if previous := f.stored[stream]; previous != nil {
+	if previous := f.stored[stream]; previous != nil && !reset {
 		oldCursor, _ := strconv.ParseUint(previous["cursor"].(string), 10, 64)
 		oldSnapshotCursor, _ := strconv.ParseUint(previous["snapshot_cursor"].(string), 10, 64)
 		oldHeadCursor, _ := strconv.ParseUint(previous["head_cursor"].(string), 10, 64)

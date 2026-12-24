@@ -221,7 +221,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	index.CipherDigest = old.CipherDigest
 	index.Access = access
 	index.HardExp = g.HardExp
-	return c.savePrivateLocked(ctx, index, key)
+	return c.publishBoundIndexLocked(ctx, index, key)
 }
 
 func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
@@ -236,7 +236,7 @@ func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
 	return chatIndex{Manifest: m, Attachment: a}
 }
 
-func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []byte) error {
+func (c *S4Chat) publishBoundIndexLocked(ctx context.Context, index chatIndex, key []byte) error {
 	ref := index.ref()
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
@@ -252,22 +252,38 @@ func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []b
 	if row.Key != "" && (row.Key != encoded || row.Content != index.Attachment.Content) {
 		return ErrHelperProtocol
 	}
-	// The encrypted index must be discoverable before SQLCipher can commit.
-	// Keep watching even on RPC failure: the reply may have been lost.
+	// Stage both versions in one atomic rename before committing the key.
+	// Readers select by the SQL binding, including after a crash or lost reply.
+	if row.Key != "" {
+		previous, k, err := readChatIndex(c.cfg.CacheDir, ref, row)
+		clear(k)
+		if err != nil {
+			return err
+		}
+		index.Previous = &previous
+	}
 	if err := c.storeIndex(index, key); err != nil {
 		return err
 	}
+	if err := c.putBoundKey(ctx, index, key); err != nil {
+		committed, k, readErr := c.load(context.WithoutCancel(ctx), ref)
+		clear(k)
+		if readErr == nil {
+			c.track(committed)
+		}
+		return errors.Join(err, readErr)
+	}
 	c.track(index)
-	return c.putBoundKey(ctx, index, key)
+	return nil
 }
 
 func (c *S4Chat) putBoundKey(ctx context.Context, index chatIndex, key []byte) error {
 	return c.file(ctx, "put_key", index.boundKey(key), nil)
 }
 
-func (index chatIndex) boundKey(key []byte) S4FileState {
+func (index chatIndex) boundAccess() map[string]string {
 	ref := index.ref()
-	access := S4FileState{"permit_id": index.Access.PermitID}
+	access := map[string]string{"permit_id": index.Access.PermitID}
 	if ref.isChat() {
 		access["room_id"] = index.Room
 		access["recorded_seq"] = formatS4Cursor(index.Access.RecordedSeq)
@@ -280,8 +296,13 @@ func (index chatIndex) boundKey(key []byte) S4FileState {
 		}
 		access["grant_id"], access["space_id"] = grant, space
 	}
+	return access
+}
+
+func (index chatIndex) boundKey(key []byte) S4FileState {
+	ref := index.ref()
 	return S4FileState{
-		"access":       access,
+		"access":       index.boundAccess(),
 		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
 		"content_id": index.Attachment.Content, "age_key": s2Base64(key),
 	}

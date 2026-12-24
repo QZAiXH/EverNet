@@ -48,12 +48,16 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 	if err != nil {
 		return err
 	}
+	reset := value["authoritative_reset"] == true
+	if reset && (canonical["stream"] != "global" || canonical["cursor"] != canonical["snapshot_cursor"] || canonical["cursor"] != canonical["head_cursor"]) {
+		return errInvalidS4RevocationState
+	}
 	stream := s.prefix + canonical["stream"].(string)
 	canonical["stream"] = stream
 
 	s.mu.Lock()
 	previous := cloneS4State(s.cache[stream])
-	if previous != nil {
+	if previous != nil && !reset {
 		cmp, err := compareS4RevocationState(previous, canonical)
 		if err != nil {
 			s.mu.Unlock()
@@ -77,7 +81,12 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 	if s.helper == nil {
 		return ErrHelperProtocol
 	}
-	if err := s.helper.PutS4RevocationState(ctx, canonical); err != nil {
+	wire := canonical
+	if reset {
+		wire = maps.Clone(canonical)
+		wire["authoritative_reset"] = true
+	}
+	if err := s.helper.PutS4RevocationState(ctx, wire); err != nil {
 		return err
 	}
 	s.mu.Lock()

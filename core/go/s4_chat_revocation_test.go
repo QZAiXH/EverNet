@@ -268,3 +268,90 @@ func testChatMP3(t *testing.T, async bool) {
 		t.Fatal("no preview revocation")
 	}
 }
+
+func TestAttachmentBindingRecovery(t *testing.T) {
+	ctx := t.Context()
+	_, key, obj := encryptedChatObject(t, []byte("test"))
+	ref := chatRef("crash")
+	index := chatIndex{Room: "!chat:test", Event: "$one", Attachment: chatAttachment{Source: ref.SourceID, Content: obj.ContentID, Key: s2Base64(key)}}
+	var mu sync.Mutex
+	var stored S4FileState
+	var revision uint64
+	fault := "lost"
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		revision++
+		switch method {
+		case "rooms.list":
+			return chatRoomReply(out, revision, "joined")
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, out)
+		case "file.get_key":
+			return s3TestReply(out, stored)
+		case "file.put_key":
+			if fault == "reject" {
+				return io.ErrUnexpectedEOF
+			}
+			stored = input.(S4FileState)
+			if fault == "lost" {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		return &HelperRPCError{Code: -32001}
+	})
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
+	defer syncer.Close()
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: syncer}
+	open := func() *S4Chat {
+		core := new(S3Core)
+		chat, err := core.OpenS4Chat(ctx, startS3TestSession(t, core, client, identity), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(chat.Close)
+		return chat
+	}
+	chat := open()
+	if err := chat.rememberAttachment(ctx, index); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(err)
+	}
+	chat.Close()
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 7, ScannedThrough: 7}); err != nil {
+		t.Fatal(err)
+	}
+	fault = ""
+	chat = open()
+	if err := chat.rememberAttachment(ctx, index); err != nil {
+		t.Fatal(err)
+	}
+	got, k, err := chat.load(ctx, ref)
+	clear(k)
+	if err != nil || got.Access.RecordedSeq != 0 {
+		t.Errorf("replayed at %d: %v", got.Access.RecordedSeq, err)
+	}
+	got.Access.PermitID = "new"
+	for _, mode := range []string{"reject", "lost"} {
+		mu.Lock()
+		fault = mode
+		mu.Unlock()
+		if err := chat.updateIndex(ctx, got, key); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(err)
+		}
+		want := ""
+		if mode == "lost" {
+			want = "new"
+		}
+		chat.mu.Lock()
+		tracked := chat.access[ref].PermitID
+		chat.mu.Unlock()
+		chat.Close()
+		chat = open()
+		loaded, k, err := chat.load(ctx, ref)
+		clear(k)
+		if err != nil || loaded.Access.PermitID != want || tracked != want {
+			t.Errorf("%s: tracked=%q restarted=%q want %q: %v", mode, tracked, loaded.Access.PermitID, want, err)
+		}
+	}
+}

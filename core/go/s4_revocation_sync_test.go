@@ -326,6 +326,65 @@ func TestS4SynchronizerCursorInvalidRebuildsOneAtomicSnapshot(t *testing.T) {
 	}
 }
 
+type lowerHeadFeed struct {
+	s4RebuildFeed
+	after []uint64
+}
+
+func (f *lowerHeadFeed) List(ctx context.Context, after uint64) (S4RevocationBatch, error) {
+	f.after = append(f.after, after)
+	if len(f.after) == 1 {
+		return S4RevocationBatch{}, &HTTPError{Reason: "REASON_REVOCATION_CURSOR_INVALID"}
+	}
+	f.cancel()
+	return S4RevocationBatch{}, ctx.Err()
+}
+
+func (f *lowerHeadFeed) Snapshot(context.Context, string) (S4RevocationSnapshot, error) {
+	return S4RevocationSnapshot{SnapshotCursor: 40, HeadCursor: 40, Events: []S4RevocationEvent{{
+		Cursor: 39, Domain: "chat", SourceKind: "attachment", SourceID: "gone", Reason: v1.Reason_REASON_SOURCE_REVOKED,
+	}}}, nil
+}
+
+func TestInvalidCursorResetsPersistedHeadAndRestarts(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	feed := new(lowerHeadFeed)
+	feed.cancel = cancel
+	open := func() *RevocationSync {
+		store := NewHelperS4RevocationStore(rpc)
+		store.prefix = "s5:device:"
+		syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, Store: store})
+		t.Cleanup(func() { syncer.Close() })
+		if err := syncer.Restore(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		return syncer
+	}
+	first := open()
+	if err := first.ApplyBatch(S4RevocationBatch{ScannedThrough: 42, Head: 42}); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if err := open().Run(ctx); !errors.Is(err, context.Canceled) || len(feed.after) != 2 || feed.after[0] != 42 || feed.after[1] != 40 {
+		t.Fatal("expected pulls at 42 then 40", feed.after, err)
+	}
+	restarted := open()
+	if ready, _ := restarted.readerReady(); ready {
+		t.Fatal("restart trusted stale proof")
+	}
+	if err := restarted.ApplyBatch(S4RevocationBatch{ScannedThrough: 40, Head: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if !restarted.fileAccessRevoked(chatRef("gone"), "", privateAccess{}) {
+		t.Fatal("snapshot tombstone lost")
+	}
+	if err := restarted.ApplyBatch(S4RevocationBatch{ScannedThrough: 39, Head: 39}); err == nil {
+		t.Fatal("incremental rollback")
+	}
+}
+
 type batchWrites struct {
 	s4MapStore
 	count int

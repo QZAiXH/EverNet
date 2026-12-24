@@ -157,16 +157,10 @@ func (c *S4Chat) updateIndex(ctx context.Context, index chatIndex, key []byte) e
 	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()].GrantID != index.Access.GrantID || c.cfg.Sync.fileAccessRevoked(index.ref(), index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
-	if err := c.storeIndex(index, key); err != nil {
-		return err
-	}
 	if c.access[index.ref()].PermitID != index.Access.PermitID {
-		if err := c.putBoundKey(ctx, index, key); err != nil {
-			return err
-		}
+		return c.publishBoundIndexLocked(ctx, index, key)
 	}
-	c.access[index.ref()] = index.Access
-	return nil
+	return c.storeIndex(index, key)
 }
 
 func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string, cache *bytes.Buffer) ([]byte, string, transferStage, error) {
