@@ -1,69 +1,69 @@
-# EverNet 桌面设计
+# EverNet Desktop Design
 
-## 高山等高线图志（Alpine Trail Atlas）
+## Alpine Trail Atlas
 
-v3.1 原型确定了夜间的深玄武松绿、日间的温润矿纸和陶橙操作色。**Operate** 长会话界面使用系统无衬线字体，正文基准 `13.5px`，标题使用 `14px`、`16px` 和 `20px`。数值使用 `tabular-nums`。相邻面板以 `1px` 轮廓区分，选中空间用刻痕与表面变化标识。
+The v3.1 prototype establishes deep basalt pine green for dark mode, warm mineral paper for light mode, and terracotta orange for primary actions. The **Operate** long-session workspace uses system sans-serif typography with a `13.5px` body baseline and `14px`, `16px`, and `20px` headings. Numeric values use `tabular-nums`. Adjacent panels are separated by `1px` borders, and the selected space is indicated by an inset notch and surface shift.
 
-| 令牌 | 深色 | 浅色 |
+| Token | Dark | Light |
 | --- | --- | --- |
-| 空间轨 | `#0E1715` | `#162421` |
-| 登录画布 | `#131A19` | `#F4F3EE` |
-| 会话栏 | `#111918` | `#ECEAE2` |
-| 聊天舞台 | `#131A19` | `#F4F3EE` |
-| 聊天标题栏 | `#1A2321` | `#FCFBF8` |
-| 次级底色 | `#162320` | `#ECEAE2` |
-| 轮廓 | `#293532` | `#D9D5CA` |
-| 凭据输入边框 | `#8B9E98` | `#50615C` |
-| 主操作 | `#E07846` | `#B34D1E` |
+| Space rail | `#0E1715` | `#162421` |
+| Sign-in canvas | `#131A19` | `#F4F3EE` |
+| Conversation sidebar | `#111918` | `#ECEAE2` |
+| Chat stage | `#131A19` | `#F4F3EE` |
+| Chat header | `#1A2321` | `#FCFBF8` |
+| Secondary surface | `#162320` | `#ECEAE2` |
+| Border | `#293532` | `#D9D5CA` |
+| Credential input border | `#8B9E98` | `#50615C` |
+| Primary action | `#E07846` | `#B34D1E` |
 
-### ISOM 状态语义
+### ISOM Status Semantics
 
-| 状态 | 深色 | 浅色 | 用途 |
+| Status | Dark | Light | Purpose |
 | --- | --- | --- | --- |
-| `online` | `#43B581` | `#1F7A52` | 服务就绪、成员在线 |
-| `degraded` | `#DFAD4B` | `#8C5E0B` | 连接中、暂时不可用 |
-| `offline` | `#8B9E98` | `#50615C` | 成员离线 |
-| `core-error` | `#DF5A4F` | `#B83228` | 本地组件异常、字段校验、危险操作 |
+| `online` | `#43B581` | `#1F7A52` | Service ready, member online |
+| `degraded` | `#DFAD4B` | `#8C5E0B` | Connecting, temporarily unavailable |
+| `offline` | `#8B9E98` | `#50615C` | Member offline |
+| `core-error` | `#DF5A4F` | `#B83228` | Local component error, field validation, destructive action |
 
-空间轨胶囊的状态点使用 `#34D399`、`#FBBF24` 和 `#F87171`，在深色 `#162320` 和浅色 `#20332F` 胶囊底色及悬停态均达到至少 3:1。连接断开属于服务异常，横幅沿用琥珀警示并显示文字。`#4CB5C3` / `#1B7080` 保留给未来的联机路径状态。状态色与主操作色各自独立，图形与文本共同表达状态。
+Status dots on space-rail pills use `#34D399`, `#FBBF24`, and `#F87171`, meeting at least a 3:1 contrast ratio against both dark (`#162320`) and light (`#20332F`) pill backgrounds in default and hover states. Disconnection is treated as a service fault with an amber alert banner and explanatory text. `#4CB5C3` / `#1B7080` are reserved for future connectivity path states. Status colors remain distinct from primary action colors, and every status pairs iconography with text.
 
-## 桌面布局与焦点
+## Desktop Layout and Focus
 
-- 登录、创建账号、会话恢复和设备验证沿用居中卡片，采用横排山形标识和顶部角落主题切换。登录卡底部显示服务就绪状态。
-- 登录卡底部折叠「高级服务设置」，打开后展示当前目标及保存、探测和恢复推荐服务的操作。注册区域按当前目标展示开放、令牌、关闭或未知状态，服务探测结果以文字播报。
-- 恢复时只显示等待状态。未验证时在居中门禁中提供设备比对、恢复密钥、重置加密身份、退出与脱敏诊断。已验证设备在聊天标题栏下处理来自另一台设备的验证请求和首设备恢复提示。SAS 两端用同样的顺序排列可换行的表情与数字，状态文字播报等待、取消或失败。宿主确认设备可用后才挂载工作区，会话失效时一并移除弹层。
-- 工作区由 `60px` 空间轨、可折叠 `236px` 会话栏、聊天舞台和 `304px` 上下文抽屉组成。宽度在 `420px` 及以下时，空间轨为 `48px`，会话栏默认收起，可从聊天标题栏临时展开。扩窗取消覆盖布局时，若焦点在窄窗的收起按钮上，则归还给聊天标题栏的会话栏按钮。
-- 底部前两枚胶囊各有锚定浮层。联机状态显示当前状态和已测得的服务响应耗时，并提供「允许游戏客户端联机」开关。「传输任务」浮层汇总进行中、已暂停和失败的数量，按任务状态提供操作，空态显示「暂无传输任务」。浮层可用 Escape 或点击外部关闭。第三枚胶囊打开设置对话框。
-- 连接正常时聊天舞台保留完整空间。连接中、断开或组件异常时在顶部显示横幅，提供重试与复制脱敏诊断。复制结果通过状态气泡播报。
-- 抽屉默认收起。工作区容器宽度小于 `1080px` 时覆盖工作区并隔离背景交互，从 `1080px` 起停靠。私聊只显示联机服务与文件。使用方向键浏览标签，关闭时将焦点还给触发按钮。
-- 设置、快速跳转和创建或加入空间采用原生模态对话框。设置最大宽度为 `660px`，左侧提供通用、账号、安全与设备、联机与传输四个分类。使用方向键切换，抽屉与设置的活动标签都有明确下划线。退出登录须确认，焦点先移到「取消」。退出等待状态在关闭和重开设置后保留。退出失败时，设置弹窗显示并播报错误，切到「账号」并将焦点移到「确认退出」。快速跳转支持 `⌘K` / `Ctrl+K` 和方向键。
-- 安全与设备分组显示备份五态与设备清单，状态均以文字表示。注销其他设备先显示要注销的名称和 ID，重置身份先说明历史恢复风险，两个流程的首次焦点均为「取消」，继续后聚焦 Matrix 密码。恢复密钥的生成、轮换和领取在独立原生弹窗完成。密钥显示时聚焦只读文本框并选中完整内容，由用户决定是否复制。离开或会话失效时清理密钥显示及输入，关闭后回到触发动作或相应设备分组。
-- 显式切换登录与注册时聚焦用户名，表单还未出现时聚焦标题。注册探测移除有焦点的重试按钮时，焦点随表单回到用户名。高级服务探测等待时保留重试按钮的焦点。对端 SAS 更新移除有焦点的按钮时，焦点转至当前验证状态。关闭工作区验证提示后，焦点回到聊天标题。
-- 异步更新移除当前焦点控件时，将焦点移至同一操作区域内稳定且有语义的控件或容器；用户已主动移焦时保留其当前位置；提交过程中需要维持输入焦点的字段使用只读状态，并播报操作结果。
-- 使用 `color-scheme`、`light-dark()` 与媒体查询回退，容器查询响应可用宽度。深浅主题的未聚焦凭据边框与面板背景至少达到 3:1。凭据校验及宿主异步错误通过字段描述关联到输入框，并归还焦点。聊天输入随内容增高，`Shift+Enter` 换行，中文输入法确认候选词时保留草稿。
+- Sign-in, account creation, session recovery, and device verification use centered cards with a horizontal mountain-contour mark and a top-corner theme switcher. The bottom of the sign-in card shows service readiness.
+- The bottom of the sign-in card collapses "Advanced Service Settings", which reveals the current target and actions to save, probe, or restore the recommended server. The registration area shows open, token-gated, closed, or unknown status for the active target, announcing probe results as text.
+- Session restoration shows only a waiting state. Unverified sessions present a centered gate with device comparison, recovery key entry, encrypted identity reset, sign-out, and redacted diagnostics. Verified devices handle incoming verification requests from another device and first-device recovery prompts below the chat header. SAS verification renders wrappable emojis and decimal numbers in identical order on both sides, announcing waiting, canceled, or failed states as text. The workspace mounts only after the host confirms device readiness, and session loss tears down all overlays.
+- The workspace comprises a `60px` space rail, a collapsible `236px` conversation sidebar, the chat stage, and a `304px` context drawer. At `420px` and below, the space rail narrows to `48px` and the sidebar collapses by default, opening temporarily from the chat header. When widening the window exits the overlay sidebar while focus sits on the narrow collapse button, focus returns to the chat header's sidebar toggle.
+- The first two bottom-left pills each anchor a popover. The connectivity pill shows current status, measured service latency, and an "Allow game client connections" toggle. The "Transfer Tasks" popover summarizes active, paused, and failed counts, provides state-appropriate actions, and shows an empty state when no tasks exist. Popovers dismiss with `Escape` or outside click. The third pill opens the Settings dialog.
+- When connected, the chat stage preserves its full area. While connecting, disconnected, or encountering component faults, a top banner appears with Retry and Copy Redacted Diagnostics actions; copy feedback is announced via a status toast.
+- The context drawer starts collapsed. Below `1080px` workspace width it overlays the stage and isolates background interaction; at `1080px` and above it docks beside the stage. Direct messages show only Connectivity Services and Files. Arrow keys navigate tabs, and closing returns focus to the trigger button.
+- Settings, Quick Jump, and Create/Join Space use native modal dialogs. Settings has a `660px` max width with four left-hand sections: General, Account, Security & Devices, and Connectivity & Transfers. Arrow keys switch tabs, and active tabs in both the drawer and Settings show a clear underline. Sign-out requires confirmation with initial focus on Cancel. Pending sign-out state persists across closing and reopening Settings. On sign-out failure, Settings displays and announces the error, switches to Account, and moves focus to Confirm Sign-Out. Quick Jump supports `⌘K` / `Ctrl+K` and arrow keys.
+- Security & Devices displays the five backup states and device list using explicit text labels. Signing out another device displays its name and ID first; resetting encrypted identity explains history-recovery risks first. Both flows put initial focus on Cancel and advance focus to the Matrix password field upon confirmation. Recovery key generation, rotation, and claiming run in a dedicated native dialog. When displayed, the recovery key focuses and selects the entire read-only text field so the user decides whether to copy it. Leaving the flow or losing the session clears displayed keys and inputs, returning focus to the trigger action or relevant device group.
+- Explicitly switching between Sign-In and Register focuses the username field, or the heading before the form appears. When a registration probe removes a focused Retry button, focus moves with the form back to the username field. While an Advanced Service Settings probe is pending, focus stays on the Retry button. When peer SAS updates remove a focused action button, focus moves to the current verification status. Dismissing a workspace verification prompt returns focus to the chat header.
+- When an asynchronous update removes the currently focused control, move focus to a stable, semantic control or container within the same operating region; preserve the user's current position if they have already moved focus intentionally; keep inputs that must retain focus during submission in a `readOnly` state and announce the outcome.
+- Styling uses `color-scheme`, `light-dark()` with media-query fallbacks, and container queries for available width. Unfocused credential input borders meet at least 3:1 contrast against panel surfaces in both light and dark themes. Validation and async host errors link to inputs via field descriptions and return focus. The chat composer grows with content, inserts newlines on `Shift+Enter`, and preserves drafts when confirming IME candidates.
 
-## S2 桌面宿主与联机路径
+## S2 Desktop Host and Connectivity Paths
 
-- `BootstrapBridge` 以当前已验证的 Matrix 会话调用 Go 联机核心。设备登记使用 Rust Helper 的双签 RPC。宿主校验控制面为 HTTPS，授权状态以服务端返回和撤销事件为准。WebView 接收登记、联机状态及回环连接地址，显示冻结指纹并提供重试登记入口。
-- 开放服务时，Provider Gate 代理本机回环上的 TCP 目标。直连使用 TLS 1.3 并核对发布的公钥指纹，中继使用带私有管理套接字的 EasyTier no-TUN。访客代理仅监听本机回环。自建中继的切换由 Go 宿主监管，联机胶囊显示核心返回的状态。
-- Go 宿主把 Gate、访客代理、撤销同步和 EasyTier 子进程绑定到当前已验证会话。退出、会话失效和宿主关闭时撤下本机入口。已认证的 TCP 流量由 Gate 执行固定截止与实时撤销，重新申请需要服务端重新授予访问权。
-- 宿主在登出前准备一次性服务关闭请求，收到明确的 Matrix 退出回执后发送。请求最多保留 25 秒。登出结果不明时，宿主回收本机资源并保留远端授权。确认登出时签名已过期或发送失败，宿主记录远端关闭未确认。
+- `BootstrapBridge` invokes the Go connectivity core under the active verified Matrix session. Device enrollment uses dual-signed RPC via the Rust Helper. The host requires HTTPS for the control plane, and authorization state follows server responses and revocation events. The WebView displays enrollment status, connectivity state, loopback bind addresses, frozen fingerprints, and a retry-enrollment action.
+- When exposing a service, the Provider Gate proxies local loopback TCP targets. Direct connections use TLS 1.3 with published SPKI pinning; relayed connections use EasyTier no-TUN with a private management socket. Visitor proxies bind strictly to loopback. Custom relay switching is supervised by the Go host, and the connectivity pill reflects core-reported status.
+- The Go host binds the Gate, visitor proxies, revocation sync, and EasyTier child processes to the active verified session, tearing down local entrypoints on sign-out, session loss, or host shutdown. Authenticated TCP streams enforce fixed deadlines and live revocation at the Gate; reconnecting after revocation requires fresh server authorization.
+- Before sign-out, the host prepares a one-shot service-teardown request and sends it after receiving an explicit Matrix logout acknowledgment, retaining the request for at most 25 seconds. On ambiguous logout outcomes, the host reclaims local resources while leaving remote grants intact. If the signature expires or transmission fails after confirmed logout, the host records remote teardown as unconfirmed.
 
-## S3 聊天与成员操作
+## S3 Chat and Membership Operations
 
-- 延续高山等高线图志的空间轨、会话栏、聊天舞台和上下文抽屉。私聊入口下列出私聊与临时群，所选空间下列出关联群。关联群创建完成以服务核验绑定、宿主同步到对应会话为准。聊天舞台显示邀请、消息和发送队列，群成员抽屉提供按权限可用的核验及成员操作。待处理区区分「退出待确认」与「空间授权已撤，退群待处理」，逐房显示确认状态。未读角标来自私密读标记，成员列表不展示在线或输入状态。
-- 名片弹窗起始焦点在对方链接输入框，检查后移到核验确认，完成后移到下一步操作。清理、撤回和成员移除等确认框起始焦点在「取消」。按 `Esc` 关闭后优先回到触发按钮，按钮失效时回到会话内可用焦点。快速重开时，前一次关闭只作用于原对话框。回复和编辑将焦点移入输入框，恢复结果分别播报密钥状态与密文状态。
-- 界面以已验证会话的 `session_generation` 和资源 `revision` 约束异步结果。接受、拒绝、撤邀使用所选 `invite_event_id`，退群和踢人使用所选 `join_event_id`。空间邀请使用独立 `invite_id`，退出与退群确认还核对 `membership_id` 和房间绑定。选择过期时重新核实并交由用户重选。群邀请界面省去历史选项，时间线和未读仅覆盖实际 JOIN 期间获准读取的消息。
-- 会话冻结、成员尚未同步或待核验时禁发并说明原因。重试沿用原操作，须仍属本人原 `join_event_id` 并核对目标，目标消息尚未加载时先分页确认。群状态为 `rotating_keys` 且当前成员和绑定仍有效时，可显式撰写待发消息或将同一次入群的操作排队重试，由 Helper 核验并换钥后发出。发送状态用图形和文字共同表达。原操作失效后，即使冷启动或清理后主动恢复，旧操作也只显示状态，提供「核对发送状态」和「取消发送」，取消须确定未发出。
-- 清理成功后废弃旧分页和当前房间草稿。备份自动导入密钥后仍保留清理水位。主动恢复按页读取，界面分别显示密钥与密文状态，并按仍可读取的时间线重新展示。
+- Continues the Alpine Trail Atlas space rail, conversation sidebar, chat stage, and context drawer. The Direct Messages entry lists direct chats and temporary groups; selecting a space lists its linked groups. Linked-group creation completes only after server-verified binding and host sync to the corresponding conversation. The chat stage displays invitations, messages, and the send queue; the group members drawer exposes permission-gated verification and membership actions. The pending area distinguishes "Leave Pending Confirmation" from "Space Access Revoked; Group Leave Pending", displaying confirmation status per room. Unread badges derive from private read markers; member lists never expose online or typing presence.
+- The contact-card dialog puts initial focus on the peer-link input, advances to verification confirmation after lookup, and then to the next action. Confirmation dialogs for history clearing, redaction, and member removal put initial focus on Cancel. Dismissing with `Esc` returns focus to the trigger button, or to an available focus target inside the conversation if the button is gone. Rapid reopen scopes the prior close strictly to the original dialog. Reply and edit focus the composer, and recovery announces key status and ciphertext status separately.
+- The UI gates asynchronous results by the verified session's `session_generation` and resource `revision`. Accepting, declining, and withdrawing invites bind to the selected `invite_event_id`; leaving and kicking bind to the selected `join_event_id`. Space invites use an independent `invite_id`, and leave/kick confirmations also verify `membership_id` and room binding. Stale selections trigger re-verification and require user re-selection. Group invites omit history-sharing options, and timelines/unreads cover only messages readable during the actual join window.
+- Sending is disabled with an explanation when the session is frozen, membership is unsynced, or verification is pending. Retries reuse the original operation only while still within the same `join_event_id` and authorized; if the target message is unloaded, paginate to confirm first. While room status is `rotating_keys` with valid membership and binding, users may compose queued messages or retry in-join sends once the Helper verifies and rotates keys. Send states pair graphics with text. After an original operation is invalidated (even after cold start or active recovery following clear), stale operations show status only and offer "Check Send Status" and "Cancel Send", where cancellation requires confirming the message was never sent.
+- Clearing local history discards prior pagination and the active room draft. Automatic key import from backup still respects the clear watermark. Active recovery paginates history, displays key and ciphertext status separately, and re-renders only messages that remain readable.
 
-## S4 附件、私有文件与传输
+## S4 Attachments, Private Files, and Transfers
 
-- 聊天输入区并列提供「发送图片」「发送文件」「语音」。录音时显示已录时长与 1:00 上限，提供「停止并发送」和「取消录音」。连接麦克风和发送期间用文字播报状态。时间线卡片显示文件名、类型和字节数，图片有缩略图时内联展示，语音另显时长。本人发送的附件可确认撤回，撤回后卡片收起为「附件已撤回」。
-- 聊天卡片对符合条件的图片和音频分别显示「查看原图」和「播放音频」，超过 30 MiB 时提示另存为查看或播放。私有文件在授权有效且格式和大小符合条件时显示「预览」。两处共用以文件名为标题的预览弹窗，载入时显示「正在打开附件…」，失败时播报错误。音频在内存中播放。关闭弹窗或收到相应撤权通知时停止播放并释放预览资源。
-- 「文件」抽屉标题显示空间名或「定向设备」，下方提供「选择文件」和「发布固定版本」。定向发布需填写单台「目标设备标识」。卡片列出文件名、大小、发布者、版本和来源标识，定向来源另列目标设备。核验通过后显示「发布者已核验」及可用操作，核验失败时在卡片内说明原因。
-- 访问者从「申请访问」开始，待审批时显示状态，获批后显示截止时间和「下载」「另存为」等可用操作，下载受理后播报「已加入下载任务」。到期后提供「重新申请」。撤权后显示「访问已撤销，此来源不可恢复。」关闭版本后显示「版本已关闭」。
-- 发布设备按申请设备标识分组审批。「固定截止时间」使用本地时间，须晚于当前时间，提交前提示批准后无法修改。添加来源沿用当前卡片的目标。「撤销授权」确认框列出设备标识，「撤销来源」列出文件名和来源标识，「关闭版本」说明所有来源和授权将失效。
-- 传输任务行显示文件名、进度条、百分比和文字状态。暂停时显示原因，失败时标明出错阶段。排队时可取消，进行中可暂停，手动暂停后可继续，失败后可重试。计费网络自动暂停时显示恢复条件，提供「手动暂停」和「取消」。设置了手动计费标记时，可取消标记或关闭计费限制。选择手动暂停后需主动继续。点「取消」后在行内先聚焦「保留」，选择保留后焦点回到「取消」，确认取消成功后移至浮层关闭按钮。下载完成后提供「校验并另存为」，操作期间播报「正在校验并另存…」。任务汇总和暂停原因变化时使用礼貌播报。重读成功后，若焦点仍在重读按钮上，设置页将焦点交回当前设置标签，任务浮层将焦点交回关闭按钮。失效任务只显示「已撤权」或「版本已关闭」。
-- 「联机与传输」提供「自愿贡献做种」、单个「上下行限速（KiB/s）」输入框和「密文缓存配额（GiB）」输入框。限速可留空，配额必填且可为 0。两项暂停偏好与「手动标记当前网络为计费网络」分别使用开关。字段错误就近提示，保存过程中显示进度，按 Enter 保存时保留输入焦点，保存结束后播报结果。
-- 「清理密文缓存」单独确认，先说明清理范围和保留项，再由用户点「确认清理」。清理期间显示「正在清理…」并阻止重复提交，完成后播报「已清理 N 项，跳过 M 项」，部分失败时保留已清理与跳过计数并提示重试。传输快照和操作结果绑定当前已验证会话，过期回执不得更新新会话的界面。
+- The chat composer provides side-by-side "Send Image", "Send File", and "Voice" actions. Voice recording shows elapsed duration against a 1:00 limit with "Stop & Send" and "Cancel Recording" controls, announcing microphone connection and send progress as text. Timeline cards show filename, MIME/type, and byte size, rendering inline image thumbnails and voice duration. Self-sent attachments can be recalled with confirmation, collapsing the card to an "Attachment recalled" state.
+- Eligible chat cards offer "View Original" for images and "Play Audio" for audio; files over 30 MiB prompt the user to save locally instead. Private files show "Preview" when authorized and within supported format and size limits. Both share a filename-titled preview dialog that shows a loading state and announces errors on failure. Audio plays strictly in memory. Closing the dialog or receiving a matching revocation immediately stops playback and releases preview resources.
+- The "Files" drawer header shows the active space name or "Directed Device", with "Choose File" and "Publish Fixed Version" actions below. Directed publishing requires a single "Target Device ID". Cards display filename, size, publisher, version, and source ID (plus target device for directed sources). Verified cards show publisher verification and available actions; failed verification explains the reason inline.
+- Visitors start from "Request Access", see pending approval status, and upon approval receive the deadline plus "Download" and "Save As" actions, announcing when a download is queued. Expired grants offer "Request Again". Revoked access states that the source cannot be restored; closed versions display "Version closed".
+- Publishing devices review requests grouped by requesting device ID. "Fixed Expiration Time" uses local time, must be in the future, and warns before submission that approved deadlines cannot be changed. Adding a source inherits the current card's target. Confirmation dialogs for "Revoke Grant" list the device ID, "Revoke Source" lists filename and source ID, and "Close Version" explains that all sources and grants will be invalidated.
+- Transfer task rows display filename, progress bar, percentage, and text status, showing pause reasons and failure stages. Queued tasks can be canceled, active tasks paused, manually paused tasks resumed, and failed tasks retried. Metered-network auto-pauses show resume conditions with "Pause Manually" and "Cancel" actions; when a manual metered flag is active, users can clear it or disable the metered restriction. Manual pause requires explicit resume. Clicking "Cancel" focuses "Keep" inline first; choosing Keep returns focus to "Cancel", while confirming cancellation moves focus to the popover Close button. Completed downloads offer "Verify & Save As", announcing verification/save progress. Summary and pause-reason changes use polite live announcements. After a successful reload while focus remains on the reload button, Settings returns focus to the active Settings tab and the task popover returns focus to its Close button. Invalidated tasks show only "Revoked" or "Version closed".
+- "Connectivity & Transfers" provides a "Voluntary Seeding" toggle, a single "Upload/Download Rate Limit (KiB/s)" input, and an "Encrypted Cache Quota (GiB)" input. Rate limit may be blank; quota is required and may be 0. The two pause preferences and "Manually Mark Current Network as Metered" use individual toggles. Field errors appear inline, saving shows progress, pressing Enter to save keeps input focus via `readOnly` submission state, and completion announces the result.
+- "Clear Encrypted Cache" uses a dedicated confirmation explaining what will be cleared and preserved before "Confirm Clear". Clearing shows progress and blocks duplicate submission, then announces cleared and skipped counts; partial failures retain both counts and prompt a retry. Transfer snapshots and operation results bind to the active verified session so stale responses never mutate a newer session's UI.
