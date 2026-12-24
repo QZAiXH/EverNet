@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { validServiceAccess } from '@evernet/shared-ts'
 import { MeshControl } from './workspace-popovers'
 import type { S2Grant, S2Service, S2Source, S2Space } from '@evernet/shared-ts'
-import { eligibleMeshAddress, approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback } from './s2'
+import { eligibleMeshAddress, approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback, visibleSource, visitorGrants } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Field, submitOnEnter } from './ui'
 import { S2Feedback } from './workspace-dialogs'
@@ -15,33 +15,14 @@ export function S2Services({ s2, space, openDetails }: {
 }) {
   const { registration, serviceView, grants, grantsError, busy } = s2
   const { feedback, act } = useS2Feedback()
+  const revokedNotice = s2Error('REASON_GRANT_REVOKED')
   const [targetError, setTargetError] = useState('')
-  const [lostSource, setLostSource] = useState('')
-  const previous = useRef<{ scope: string; approved: Set<string> } | undefined>(undefined)
   const [portError, setPortError] = useState('')
   const panel = useRef<HTMLElement>(null)
   const lastFocus = useRef<HTMLElement>(null)
   const deviceRef = registration?.state === 'registered' ? registration.deviceRef : undefined
   const services = serviceView?.items?.filter((service) => service.providerDeviceRef === deviceRef ||
     service.sources.some((source) => visibleSource(source, deviceRef, space?.spaceId)))
-
-  // A revoked share can disappear from both listings in the same poll.
-  useLayoutEffect(() => {
-    const scope = JSON.stringify([deviceRef, space?.spaceId])
-    if (previous.current?.scope !== scope) {
-      previous.current = undefined
-      setLostSource('')
-    }
-    if (!services || !grants || serviceView?.loading || serviceView?.error) return
-    const visible = new Set(services.flatMap((service) => service.sources.map((source) => source.sourceId)))
-    const approved = new Set(grants.filter((grant) => grant.visitorDeviceRef === deviceRef &&
-      grantState(grant) === 'approved' && visible.has(grant.sourceId)).map((grant) => grant.sourceId))
-    for (const source of previous.current?.approved ?? []) {
-      if (!approved.has(source) && !grants.some((g) => g.sourceId === source && grantState(g) === 'expired')) setLostSource(source)
-    }
-    if (approved.has(lostSource)) setLostSource('')
-    previous.current = { scope, approved }
-  }, [deviceRef, space?.spaceId, serviceView, grants, lostSource])
 
   useLayoutEffect(() => {
     if (lastFocus.current && !lastFocus.current.isConnected && document.activeElement === document.body) {
@@ -115,7 +96,7 @@ export function S2Services({ s2, space, openDetails }: {
         <h3>服务列表</h3>
         <Button aria-disabled={busy} onClick={() => { if (!busy) s2.refresh() }}>刷新</Button>
       </div>
-      {lostSource && <p role="status">{s2Error('REASON_GRANT_REVOKED')}</p>}
+      {s2.visitor.lostAccess && feedback?.text !== revokedNotice && <p role="status">{revokedNotice}</p>}
       {serviceView?.error && <p role="alert" className="field-error">读取服务失败。{serviceView.error}</p>}
       {grantsError && <p role="alert" className="field-error">读取授权失败。{grantsError}</p>}
       {(!serviceView || serviceView.loading) && <p role="status">正在加载联机服务…</p>}
@@ -129,10 +110,6 @@ export function S2Services({ s2, space, openDetails }: {
 }
 
 type Act = ReturnType<typeof useS2Feedback>['act']
-
-function visibleSource(source: S2Source, deviceRef?: string, spaceId?: string) {
-  return source.kind === 'space_service' ? source.spaceId === spaceId : source.visitorDeviceRef === deviceRef
-}
 
 function ServiceRow({ service, s2, space, grants, deviceRef, act }: {
   service: S2Service; s2: S2Workspace; space?: S2Space; grants?: S2Grant[]; deviceRef: string; act: Act
@@ -221,13 +198,14 @@ function ProviderGrant({ grant, s2, act }: { grant: S2Grant; s2: S2Workspace; ac
 }
 
 function VisitorAccess({ source, grants, s2, act }: { source: S2Source; grants: S2Grant[]; s2: S2Workspace; act: Act }) {
-  const active = grants.filter((grant) => ['pending', 'approved'].includes(grantState(grant)))
+  const displayed = visitorGrants(grants, s2.visitor.access.get(source.sourceId)?.grant.grantId)
+  const active = displayed.some((grant) => ['pending', 'approved'].includes(grantState(grant)))
   const busy = s2.busy
   return <>
-    {!active.length && <div><Button aria-disabled={busy} onClick={() => {
+    {!active && <div><Button aria-disabled={busy} onClick={() => {
       if (!busy) void act(() => s2.change((host) => host.requestGrant(source.sourceId), s2.rememberGrant), '访问申请已提交。')
     }}>申请访问</Button></div>}
-    {(active.length ? active : grants.slice(-1)).map((grant) => {
+    {displayed.map((grant) => {
       const mapped = eligibleMeshAddress(s2.mesh.status, grant)
       const connected = s2.connections.some((entry) => entry.grantId === grant.grantId)
       const usable = s2.usableConnections.find((entry) => entry.grantId === grant.grantId && entry.resourceRef === grant.resourceRef)

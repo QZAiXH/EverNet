@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { MeshStatus, S2Bridge, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Result, S2Service, S2ServiceConnection, S2Space, S2SpaceInvite } from '@evernet/shared-ts'
+import type { MeshStatus, S2Bridge, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Result, S2Service, S2ServiceConnection, S2Source, S2Space, S2SpaceInvite } from '@evernet/shared-ts'
 import { writeClipboard } from './connection-banner'
 
 const reasonCopy: Partial<Record<S2Reason, string>> = {
@@ -91,6 +91,69 @@ export function useS2Feedback() {
 type Registration = S2Registration | { state: 'frozen'; reason: 'REASON_ACCOUNT_KEY_FROZEN'; previousFingerprint?: undefined; currentFingerprint?: undefined }
 type RegistrationEvidence = { deviceRef?: string; failure?: string }
 type ServiceList = { spaceId?: string; items?: S2Service[]; error?: string; loading: boolean }
+
+export function visibleSource(source: S2Source, deviceRef?: string, spaceId?: string) {
+  return source.kind === 'space_service' ? source.spaceId === spaceId : source.visitorDeviceRef === deviceRef
+}
+
+type VisitorAccess = { spaceId?: string; grant: S2Grant; lost: boolean }
+
+function revokedAccess(grant: S2Grant) {
+  return grant.state === 'revoked' && (!grant.hardExp || Date.parse(grant.hardExp) > Date.now())
+}
+
+export function visitorGrants(grants: S2Grant[], previousId?: string) {
+  const active = grants.filter((grant) => ['pending', 'approved'].includes(grantState(grant)))
+  if (active.length) return active
+  // Grants arrive in opaque ID order. Prefer the actual approval over unrelated history.
+  const previous = grants.find((grant) => grant.grantId === previousId)
+  const revoked = grants.find(revokedAccess)
+  const terminal = previous ?? revoked ?? (previousId ? undefined : grants.at(-1))
+  return terminal ? [terminal] : []
+}
+
+function useVisitorAccess(deviceRef: string | undefined, spaceId: string | undefined,
+  services: ServiceList | undefined, grants: S2Grant[] | undefined, registrationVersion: number) {
+  const [access, setAccess] = useState(new Map<string, VisitorAccess>())
+  useLayoutEffect(() => {
+    setAccess(new Map())
+  }, [registrationVersion])
+
+  useLayoutEffect(() => {
+    if (!deviceRef || !grants || !services?.items || services.loading || services.error) return
+    const visible = new Map<string, { resourceRef: string; spaceId?: string }>()
+    for (const service of services.items) {
+      if (service.providerDeviceRef === deviceRef) continue
+      for (const source of service.sources) {
+        if (!visibleSource(source, deviceRef, spaceId)) continue
+        visible.set(source.sourceId, {
+          resourceRef: service.resourceRef, spaceId: source.kind === 'space_service' ? source.spaceId : undefined,
+        })
+      }
+    }
+    setAccess((previous) => {
+      const next = new Map(previous)
+      for (const sourceId of new Set([...previous.keys(), ...visible.keys()])) {
+        const source = visible.get(sourceId)
+        const prior = previous.get(sourceId)
+        const scope = source ?? prior
+        if (!scope || (scope.spaceId && scope.spaceId !== spaceId)) continue
+        const resource = source?.resourceRef ?? prior?.grant.resourceRef
+        const matching = grants.filter((grant) => grant.visitorDeviceRef === deviceRef &&
+          grant.sourceId === sourceId && grant.resourceRef === resource)
+        const [current] = visitorGrants(matching, prior?.grant.grantId)
+        const grant = current ?? prior?.grant
+        if (!grant) continue
+        const lost = revokedAccess(grant) || (grantState(grant) === 'approved' && (!source || !current))
+        next.set(sourceId, { spaceId: scope.spaceId, grant, lost })
+      }
+      return next
+    })
+  }, [deviceRef, spaceId, services, grants])
+  const lostAccess = [...access.values()].some((entry) => entry.lost && (!entry.spaceId || entry.spaceId === spaceId))
+  return { access, lostAccess }
+}
+
 type ReceiptCheck<Value> = 'device' | { registration(value: Value): S2Registration }
 
 async function read<Value>(operation: () => Promise<S2Result<Value>>) {
@@ -513,6 +576,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
   }
 
   const serviceView = serviceList?.spaceId === spaceId ? serviceList : undefined
+  const visitor = useVisitorAccess(deviceRef, spaceId, serviceView, grants, renderedRegistrationVersion)
   const usableConnections = registrationFailure ? [] : connections.filter((entry) => isUsableConnection(entry, grants, deviceRef) &&
     (entry.path === 'direct' || (!networkError && network?.state === 'online')))
 
@@ -595,7 +659,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     registrationEvidence: renderedEvidence,
     registrationCheckError: registrationFailure?.message,
     registrationError: registrationFailure?.readFailed && !registration ? '' : registrationFailure?.message ?? '',
-    network, networkError, spaces, spacesError, serviceView, grants, grantsError, busy, connections, usableConnections,
+    network, networkError, spaces, spacesError, serviceView, visitor, grants, grantsError, busy, connections, usableConnections,
     refresh: () => {
       setRegistrationRevision((value) => value + 1)
       setRevision((value) => value + 1)

@@ -7785,6 +7785,73 @@ describe('聊天工作区', () => {
     expect(bridge.setSystemMesh).toHaveBeenCalledWith({ session_generation: 42, enabled: true })
   })
 
+  describe('服务撤权提示', () => {
+    const notice = '访问权限已失效，如需继续请重新申请'
+    const source = { kind: 'direct_share', visitorDeviceRef: 'this-device', sourceId: 'game', resourceRef: 'service' } as const
+    const service = { name: '游戏', providerDeviceRef: 'other', resourceRef: 'service', sources: [source] }
+    const grant = { state: 'approved', visitorDeviceRef: 'this-device', grantId: 'current', sourceId: 'game',
+      resourceRef: 'service', hardExp: '2099-01-01T00:00:00Z' } as const
+    const expired = { ...grant, grantId: 'old', state: 'expired', hardExp: '2020-01-01T00:00:00Z' } as const
+    const revoked = { ...grant, state: 'revoked' } as const
+
+    async function open(grants: S2Grant[]) {
+      const bridge = mockS2Bridge()
+      bridge.listGrants.mockResolvedValue(ok(grants))
+      bridge.listServices.mockResolvedValue(ok([service]))
+      render(<App bridge={bridge} />)
+      fireEvent.click(await screen.findByRole('button', { name: '空间信息' }))
+      return bridge
+    }
+
+    it('首次读取已撤销授权仅提示一次，重新批准后清除历史提示', async () => {
+      const bridge = await open([revoked, expired])
+      await screen.findByText('已撤销')
+      expect(screen.getAllByText(notice)).toHaveLength(1)
+      bridge.listGrants.mockResolvedValue(ok([revoked, expired, { ...grant, grantId: 'replacement' }]))
+      click('刷新')
+      await screen.findByText('已批准')
+      expect(screen.queryByText(notice)).toBeNull()
+    })
+
+    it('重新打开抽屉显示已撤销授权，设备切换后清除提示', async () => {
+      const bridge = await open([expired, grant])
+      await screen.findByText('已批准')
+      click('关闭抽屉')
+      bridge.listGrants.mockResolvedValue(ok([revoked, expired]))
+      click('空间信息')
+      await screen.findByText('已撤销')
+      expect(screen.getAllByText(notice)).toHaveLength(1)
+      bridge.getS2Registration.mockResolvedValue(ok({ state: 'registered', deviceRef: 'other-device' }))
+      click('刷新')
+      await screen.findByText('暂无联机服务')
+      expect(screen.queryByText(notice)).toBeNull()
+    })
+
+    it.each(['授权', '来源'])('抽屉关闭期间%s消失，旧授权过期不掩盖撤权', async (loss) => {
+      const bridge = await open([expired, grant])
+      await screen.findByText('已批准')
+      if (loss === '授权') bridge.listGrants.mockResolvedValue(ok([expired]))
+      else bridge.listServices.mockResolvedValue(ok([]))
+      click('关闭抽屉')
+      expect(screen.queryByRole('region', { name: '联机服务操作' })).toBeNull()
+      click('空间信息')
+      if (loss === '来源') await screen.findByText('暂无联机服务')
+      else await screen.findByRole('button', { name: '申请访问' })
+      expect(screen.getAllByText(notice)).toHaveLength(1)
+    })
+
+    it('忽略其他设备和历史撤销，当前授权正常过期不提示撤权', async () => {
+      const history = [{ ...revoked, grantId: 'sibling', visitorDeviceRef: 'other' }, { ...revoked, grantId: 'past' }]
+      const bridge = await open([...history, grant])
+      await screen.findByText('已批准')
+      expect(screen.queryByText(notice)).toBeNull()
+      bridge.listGrants.mockResolvedValue(ok([...history, { ...grant, state: 'expired' }]))
+      click('刷新')
+      await screen.findByText('已过期')
+      expect(screen.queryByText(notice)).toBeNull()
+    })
+  })
+
   it('系统组网仅显示当前设备有效地址，域名不可用时保留虚拟 IP 和本地连接', async () => {
     const bridge = mockS2Bridge()
     bridge.getSnapshot.mockResolvedValue({ ...ready, account, sessionGeneration: 42 })
