@@ -289,6 +289,9 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 			return emptyTransferReply(method, out)
 		case "file.get_key":
 			return s3TestReply(out, stored)
+		case "file.revoke_key":
+			stored = nil
+			return nil
 		case "file.put_key":
 			if fault == "reject" {
 				return io.ErrUnexpectedEOF
@@ -313,12 +316,15 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		t.Cleanup(chat.Close)
 		return chat
 	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+		t.Fatal(err)
+	}
 	chat := open()
 	if err := chat.rememberAttachment(ctx, index); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
 	chat.Close()
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 7, ScannedThrough: 7}); err != nil {
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 43, ScannedThrough: 43}); err != nil {
 		t.Fatal(err)
 	}
 	fault = ""
@@ -328,7 +334,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 	}
 	got, k, err := chat.load(ctx, ref)
 	clear(k)
-	if err != nil || got.Access.RecordedSeq != 0 {
+	if err != nil || got.Access.RecordedSeq != 42 {
 		t.Errorf("replayed at %d: %v", got.Access.RecordedSeq, err)
 	}
 	got.Access.PermitID = "new"
@@ -353,5 +359,26 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		if err != nil || loaded.Access.PermitID != want || tracked != want {
 			t.Errorf("%s: tracked=%q restarted=%q want %q: %v", mode, tracked, loaded.Access.PermitID, want, err)
 		}
+	}
+
+	if err := syncer.commit(ctx, S4RevocationBatch{Head: 40, ScannedThrough: 40}, time.Now().Add(time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	// Model the helper's atomic reset while the encrypted metadata still says 42.
+	mu.Lock()
+	got.Access.RecordedSeq = 40
+	stored = got.boundKey(key)
+	mu.Unlock()
+	loaded, k, err := chat.load(ctx, ref)
+	clear(k)
+	if err != nil || loaded.Access.RecordedSeq != 40 {
+		t.Errorf("loaded reset sequence %d: %v", loaded.Access.RecordedSeq, err)
+	}
+	leave := S4RevocationEvent{Domain: "chat", SourceKind: "room", SourceID: "binding", SpaceID: "space", VisitorDeviceRef: "s3-device", ResourceRef: index.Room, Cursor: 41, Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 41, ScannedThrough: 41, Events: []S4RevocationEvent{leave}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(chat.path(ref.metadataName())); !os.IsNotExist(err) {
+		t.Fatal("departure missed tracked attachment", err)
 	}
 }

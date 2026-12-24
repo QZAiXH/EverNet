@@ -866,6 +866,26 @@ fn revocation_state(
             "DELETE FROM revocation_parts WHERE mxid=?1 AND device=?2 AND stream=?3",
             args,
         )?;
+        if row.authoritative_reset {
+            // Commit dependent watermarks with the final snapshot part. Only
+            // content checkpoints in this control-plane namespace are stale.
+            let prefix = format!("{}content:", row.stream.trim_end_matches("global"));
+            tx.execute(
+                "DELETE FROM file_revocation_events
+                 WHERE mxid=?1 AND device=?2 AND substr(stream,1,length(?3))=?3
+                   AND (head_cursor<0,head_cursor)>(?4<0,?4)",
+                params![scope.mxid, scope.device, prefix, head_cursor as i64],
+            )?;
+            tx.execute(
+                "UPDATE file_key_access SET recorded_seq=?3
+                 WHERE mxid=?1 AND device=?2 AND room_id<>'' AND recorded_seq>?3",
+                params![
+                    scope.mxid,
+                    scope.device,
+                    ordered_seq(Some(row.head_cursor))?
+                ],
+            )?;
+        }
         let result = changed(tx.execute(
             "INSERT INTO file_revocation_events VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(mxid,device,stream) DO UPDATE SET cursor=excluded.cursor,
@@ -1059,6 +1079,18 @@ mod tests {
             "snapshot":{"active_revoked_source_ids":["gone"]}})
         };
         call("file.put_revocation_state", state("42")).unwrap();
+        let content = "s5:device:content:abc";
+        let mut cut = state("42");
+        cut["stream"] = json!(content);
+        call("file.put_revocation_state", cut.clone()).unwrap();
+        cut["stream"] = json!("s5:other:content:abc");
+        call("file.put_revocation_state", cut).unwrap();
+        let lookup = json!({"source_id":"one","resource_ref":"chat:one"});
+        let mut key = lookup.clone();
+        key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
+        key["content_id"] = json!("ab".repeat(32));
+        key["access"] = json!({"room_id":"!room:test","recorded_seq":"42","permit_id":"p"});
+        call("file.put_key", key).unwrap();
         assert!(call("file.put_revocation_state", state("40")).is_err());
         let mut reset = state("40");
         reset["authoritative_reset"] = json!(true);
@@ -1072,6 +1104,32 @@ mod tests {
         let stored = call("file.get_revocation_state", json!({"stream":stream})).unwrap();
         assert_eq!(stored["cursor"], "40");
         assert_eq!(stored["snapshot"], state("40")["snapshot"]);
+        assert_eq!(
+            call("file.get_key", lookup.clone()).unwrap()["access"]["recorded_seq"],
+            "40"
+        );
+        call(
+            "file.revoke_key",
+            json!({"source_kind":"room","source_id":"binding","resource_ref":"!room:test",
+            "seq":"41","space_id":"space","permit_id":"","grant_id":"","content_id":""}),
+        )
+        .unwrap();
+        assert_eq!(call("file.get_key", lookup), Ok(Value::Null));
+        assert_eq!(
+            call("file.get_revocation_state", json!({"stream":content})),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            call(
+                "file.get_revocation_state",
+                json!({"stream":"s5:other:content:abc"})
+            )
+            .unwrap()["cursor"],
+            "42"
+        );
+        let mut fresh = state("40");
+        fresh["stream"] = json!(content);
+        call("file.put_revocation_state", fresh).unwrap();
     }
 
     #[test]

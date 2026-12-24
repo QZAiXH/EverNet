@@ -88,8 +88,13 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 				continue
 			}
 			var failure *HTTPError
-			if errors.As(err, &failure) && (failure.Reason == "REASON_SOURCE_REVOKED" || failure.Reason == "REASON_GRANT_REVOKED" || failure.Reason == "REASON_FILE_CLOSED") {
-				err = errors.Join(err, c.tombstone(c.ctx, row.S4SourceRef, a.Content))
+			if errors.As(err, &failure) {
+				switch failure.Reason {
+				case "REASON_GRANT_REVOKED":
+					err = errors.Join(err, c.revokeGrant(c.ctx, row.S4SourceRef, a.Content, index.Access.GrantID))
+				case "REASON_SOURCE_REVOKED", "REASON_FILE_CLOSED":
+					err = errors.Join(err, c.tombstone(c.ctx, row.S4SourceRef, a.Content))
+				}
 			}
 			return stageAuthorization, err
 		}
@@ -149,10 +154,24 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 }
 
 func (c *S4Chat) updateIndex(ctx context.Context, index chatIndex, key []byte) error {
+	if c.cfg.Sync != nil && index.ref().isChat() {
+		c.cfg.Sync.reset.RLock()
+		defer c.cfg.Sync.reset.RUnlock()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := c.reconcileBindingLocked(ctx, index.ref()); err != nil {
+		return err
+	}
+	if index.ref().isChat() {
+		access, ok := c.access[index.ref()]
+		if !ok {
+			return errS4PermitRevoked
+		}
+		index.Access.RecordedSeq = access.RecordedSeq
 	}
 	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()].GrantID != index.Access.GrantID || c.cfg.Sync.fileAccessRevoked(index.ref(), index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked

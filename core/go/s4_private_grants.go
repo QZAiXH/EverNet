@@ -139,12 +139,7 @@ func (c *S4Chat) acceptGrant(ctx context.Context, g *v1.S4FileGrant, device stri
 		}
 		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
 			// A listing can contain a revoked predecessor alongside the current grant.
-			c.mu.Lock()
-			if c.access[ref].GrantID == g.GrantId {
-				err = c.tombstoneLocked(ctx, ref, g.ContentId)
-			}
-			c.mu.Unlock()
-			if err != nil {
+			if err := c.revokeGrant(ctx, ref, g.ContentId, g.GrantId); err != nil {
 				return S4FileGrant{}, err
 			}
 			view.Status = "revoked"
@@ -183,6 +178,9 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	if err == nil {
 		if old.Manifest.GetSignature() != m.Signature || old.Access.Visitor != access.Visitor || old.Access.Recipient != access.Recipient {
 			return errS4PermitRevoked
+		}
+		if c.unresolved[ref] {
+			c.track(old)
 		}
 		if old.Access.GrantID == access.GrantID {
 			if old.HardExp != g.HardExp {
@@ -266,14 +264,45 @@ func (c *S4Chat) publishBoundIndexLocked(ctx context.Context, index chatIndex, k
 		return err
 	}
 	if err := c.putBoundKey(ctx, index, key); err != nil {
-		committed, k, readErr := c.load(context.WithoutCancel(ctx), ref)
-		clear(k)
-		if readErr == nil {
-			c.track(committed)
-		}
-		return errors.Join(err, readErr)
+		// Never use the predecessor to decide a grant-specific tombstone
+		// while the transaction outcome is unknown.
+		c.unresolved[ref] = true
+		delete(c.access, ref)
+		return errors.Join(err, c.reconcileBindingLocked(context.WithoutCancel(ctx), ref))
 	}
 	c.track(index)
+	return nil
+}
+
+func (c *S4Chat) revokeGrant(ctx context.Context, ref S4SourceRef, content, grant string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.reconcileBindingLocked(ctx, ref); err != nil {
+		return err
+	}
+	if grant == "" || c.access[ref].GrantID != grant {
+		return nil
+	}
+	return c.tombstoneLocked(ctx, ref, content)
+}
+
+func (c *S4Chat) reconcileBindingLocked(ctx context.Context, ref S4SourceRef) error {
+	if !c.unresolved[ref] {
+		return nil
+	}
+	var row s4FileKeyRow
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
+		return err
+	}
+	if row.Key == "" || row.Revoked {
+		return c.removeIndexLocked(ref)
+	}
+	committed, key, err := readChatIndex(c.cfg.CacheDir, ref, row)
+	clear(key)
+	if err != nil {
+		return err
+	}
+	c.track(committed)
 	return nil
 }
 

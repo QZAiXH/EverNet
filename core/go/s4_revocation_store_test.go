@@ -38,6 +38,13 @@ func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4
 	if f.rawSnapshots == nil {
 		f.rawSnapshots = make(map[string][]byte)
 	}
+	if reset {
+		for name, state := range f.stored {
+			if strings.HasPrefix(name, strings.TrimSuffix(stream, "global")+"content:") && stateCursor(state, "head_cursor") > headCursor {
+				delete(f.stored, name)
+			}
+		}
+	}
 	if previous := f.stored[stream]; previous != nil && !reset {
 		oldCursor, _ := strconv.ParseUint(previous["cursor"].(string), 10, 64)
 		oldSnapshotCursor, _ := strconv.ParseUint(previous["snapshot_cursor"].(string), 10, 64)

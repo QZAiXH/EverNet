@@ -554,3 +554,56 @@ func TestUnifiedDrainsBeforeBlockedPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResetInvalidatesFutureContentAndRebasesRoomFlows(t *testing.T) {
+	ctx := t.Context()
+	rpc := new(strictS4RevocationRPC)
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: NewHelperS4RevocationStore(rpc)})
+	defer s.Close()
+	s.deviceRef = "D"
+	for _, cut := range []S4RevocationSnapshot{{ContentID: "seed", SnapshotCursor: 42, HeadCursor: 42}, {ContentID: "target", SnapshotCursor: 39, HeadCursor: 42}, {ContentID: "reader", SnapshotCursor: 39, HeadCursor: 39}} {
+		if err := s.RegisterContentSnapshot(ctx, cut); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+		t.Fatal(err)
+	}
+	closer := new(s4SyncTestCloser)
+	flow := s.reader(chatRef("one"), "reader", privateAccess{RoomID: "!room:test", RecordedSeq: 42})
+	flow.HardExp = time.Now().Add(time.Minute)
+	flow.conn = closer
+	release, err := s.Admit(ctx, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	batch := S4RevocationBatch{Head: 40, ScannedThrough: 40}
+	if err := s.commit(ctx, batch, time.Now().Add(time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"seed", "target"} {
+		if ready, _, _ := s.seedingState(id, v1.S4FilePermitClaims{}); ready {
+			t.Errorf("%s reopened before fresh cut", id)
+		}
+		if err := s.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: id, SnapshotCursor: 40, HeadCursor: 40}); err != nil {
+			t.Errorf("fresh cut %s: %v", id, err)
+		}
+		if rpc.stored["content:"+id]["cursor"] != "40" {
+			t.Errorf("stale checkpoint %s", id)
+		}
+	}
+	if err := s.ApplyBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _, _ := s.seedingState("seed", v1.S4FilePermitClaims{}); !ready {
+		t.Error("fresh cut closed")
+	}
+	leave := S4RevocationEvent{Domain: "chat", SourceKind: "room", SourceID: "binding", VisitorDeviceRef: "D", SpaceID: "space", ResourceRef: "!room:test", Cursor: 41, Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 41, ScannedThrough: 41, Events: []S4RevocationEvent{leave}}); err != nil {
+		t.Fatal(err)
+	}
+	if !closer.isClosed() {
+		t.Error("room departure missed rebased flow")
+	}
+}

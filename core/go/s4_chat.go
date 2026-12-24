@@ -88,9 +88,10 @@ type S4Chat struct {
 	awaiting             map[S4SourceRef]chatSend
 	wake                 chan struct{}
 
-	listings map[S4SourceRef]*v1.S4FileListing
-	grants   map[string]*v1.S4FileGrant
-	access   map[S4SourceRef]privateAccess
+	listings   map[S4SourceRef]*v1.S4FileListing
+	grants     map[string]*v1.S4FileGrant
+	access     map[S4SourceRef]privateAccess
+	unresolved map[S4SourceRef]bool
 
 	pool     transferCache
 	policy   S4TransferPolicy
@@ -130,6 +131,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	c.listings = make(map[S4SourceRef]*v1.S4FileListing)
 	c.grants = make(map[string]*v1.S4FileGrant)
 	c.access = make(map[S4SourceRef]privateAccess)
+	c.unresolved = make(map[S4SourceRef]bool)
 	c.awaiting = make(map[S4SourceRef]chatSend)
 	c.contents = make(map[S4SourceRef]string)
 	c.pending = make(map[S4SourceRef]string)
@@ -137,6 +139,10 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	if err := c.restorePolicy(ctx); err != nil {
 		cancel()
 		return nil, err
+	}
+	if cfg.Sync != nil {
+		cfg.Sync.reset.RLock()
+		defer cfg.Sync.reset.RUnlock()
 	}
 	if err := c.restoreAttachments(ctx); err != nil {
 		cancel()
@@ -337,6 +343,18 @@ func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []
 		clear(key)
 		return chatIndex{}, nil, errS4Content
 	}
+	if ref.isChat() {
+		// A global reset clamps SQL sequences without rewriting encrypted metadata.
+		seq, ok := parseS2Cursor(row.Access["recorded_seq"])
+		if !ok {
+			clear(key)
+			return chatIndex{}, nil, errS4Content
+		}
+		index.Access.RecordedSeq = seq
+		if index.Previous != nil {
+			index.Previous.Access.RecordedSeq = seq
+		}
+	}
 	if index.Previous != nil && !maps.Equal(index.boundAccess(), row.Access) {
 		index = *index.Previous
 	}
@@ -367,7 +385,6 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	}
 	defer clear(key)
 	index.Access.RoomID = index.Room
-	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
 	if !acquireS3(ctx, c.session.serial) {
 		return ctx.Err()
 	}
@@ -379,6 +396,11 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	if err != nil {
 		return err
 	}
+	if c.cfg.Sync != nil {
+		c.cfg.Sync.reset.RLock()
+		defer c.cfg.Sync.reset.RUnlock()
+	}
+	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
@@ -609,6 +631,7 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 
 func (c *S4Chat) track(index chatIndex) {
 	ref := index.ref()
+	delete(c.unresolved, ref)
 	c.access[ref] = index.Access
 	id := index.Attachment.Content
 	if old := c.contents[ref]; old != "" && old != id {

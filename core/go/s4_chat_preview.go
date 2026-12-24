@@ -301,6 +301,7 @@ func (c *S4Chat) removeIndexLocked(ref S4SourceRef) error {
 	if err := os.Remove(c.path(ref.metadataName())); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	delete(c.unresolved, ref)
 	delete(c.access, ref)
 	delete(c.awaiting, ref)
 	delete(c.pending, ref)

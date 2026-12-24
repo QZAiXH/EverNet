@@ -44,15 +44,33 @@ func (s *S4Seeding) challenge(ctx context.Context, b *S4Blocks, index *uint64) (
 	return proof, nil
 }
 
+// A reset can invalidate the content cut even while the lease is live.
+// Wake for a new registration without extending the normal renewal deadline.
+func (s *RevocationSync) waitForRenewal(ctx context.Context, id string, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		state, changed := s.contents[id], s.changed
+		refresh := state != nil && state.refresh
+		s.mu.Unlock()
+		if refresh {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-changed:
+		}
+	}
+}
+
 func (s *S4Seeding) renew(ctx context.Context, b *S4Blocks, index *uint64, expiry time.Time) error {
 	for ctx.Err() == nil {
 		remaining := time.Until(expiry)
-		if remaining > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(remaining / 2):
-			}
+		if remaining > 0 && s.Sync.waitForRenewal(ctx, b.id, remaining/2) {
 			lease, cancel := context.WithDeadline(ctx, expiry)
 			proof, err := s.challenge(lease, b, index)
 			if err == nil {

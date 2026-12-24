@@ -658,11 +658,12 @@ func TestS4SlowSeed(t *testing.T) {
 }
 
 func TestExpiredSeederNeedsNewCut(t *testing.T) {
-	t.Run("local deadline", func(t *testing.T) { testExpiredLease(t, false) })
-	t.Run("server expiry", func(t *testing.T) { testExpiredLease(t, true) })
+	t.Run("cursor reset", func(t *testing.T) { testExpiredLease(t, false, true) })
+	t.Run("local deadline", func(t *testing.T) { testExpiredLease(t, false, false) })
+	t.Run("server expiry", func(t *testing.T) { testExpiredLease(t, true, false) })
 }
 
-func testExpiredLease(t *testing.T, serverExpired bool) {
+func testExpiredLease(t *testing.T, serverExpired, reset bool) {
 	b := mustS4Seed(t, []byte("seed"))
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
 	defer syncer.Close()
@@ -678,6 +679,18 @@ func testExpiredLease(t *testing.T, serverExpired bool) {
 	expiry := time.Now().Add(-time.Second)
 	if serverExpired {
 		expiry = time.Now().Add(300 * time.Millisecond)
+	}
+	if reset {
+		expiry = time.Now().Add(time.Hour)
+		if err := syncer.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: b.id, SnapshotCursor: 42, HeadCursor: 42}); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncer.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncer.commit(ctx, S4RevocationBatch{Head: 5, ScannedThrough: 5}, time.Now().Add(time.Minute), true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var rejected atomic.Bool
 	s.Client = s4HTTP(t, func(w http.ResponseWriter, r *http.Request) {

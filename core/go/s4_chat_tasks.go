@@ -682,11 +682,18 @@ func (c *S4Chat) watchRevocations() {
 			if c.ctx.Err() != nil {
 				return
 			}
-			if c.permanentlyRevoked(ref, content) {
-				if err := c.tombstone(c.ctx, ref, content); err != nil && retry == nil {
+			// Match and erase under the same lock as grant replacement.
+			c.mu.Lock()
+			access := c.access[ref]
+			if ref.isChat() {
+				access = privateAccess{}
+			}
+			if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, content, access) {
+				if err := c.tombstoneLocked(c.ctx, ref, content); err != nil && retry == nil {
 					retry = time.After(250 * time.Millisecond)
 				}
 			}
+			c.mu.Unlock()
 		}
 		select {
 		case <-c.ctx.Done():
@@ -716,11 +723,24 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 	c.notifyLocked()
 }
 
-func (c *S4Chat) applyRevocations(events []S4RevocationEvent) error {
+func (c *S4Chat) applyRevocations(batch S4RevocationBatch, snapshot bool) error {
 	s := c.cfg.Sync
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, e := range events {
+	for ref := range c.unresolved {
+		if err := c.reconcileBindingLocked(c.ctx, ref); err != nil && c.ctx.Err() == nil {
+			return err
+		}
+	}
+	if snapshot {
+		for ref, access := range c.access {
+			if ref.isChat() && access.RecordedSeq > batch.Head {
+				access.RecordedSeq = batch.Head
+				c.access[ref] = access
+			}
+		}
+	}
+	for _, e := range batch.Events {
 		if !e.appliesToReader(s.deviceRef) {
 			continue
 		}

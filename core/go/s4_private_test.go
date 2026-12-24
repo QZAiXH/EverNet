@@ -109,6 +109,7 @@ func TestS4PrivateGrantRestartAndRevocation(t *testing.T) {
 		{name: "binding expiry", failBinding: true, expireDuringBinding: true},
 		{name: "cached expiry", expireAfterCache: true},
 		{name: "cached rejected", expireAfterCache: true, replacementFault: "reject"},
+		{name: "cached double", expireAfterCache: true, replacementFault: "double"},
 		{name: "cached lost", expireAfterCache: true, replacementFault: "lost"},
 		{name: "index failure", failIndex: true},
 		{name: "lost reply", loseKeyReply: true},
@@ -255,12 +256,19 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 			}
 			return s3TestReply(out, S4FileState{"file_key": s2Base64(key)})
 		case "file.get_key":
+			if fault == "unreadable" {
+				return io.ErrUnexpectedEOF
+			}
 			return s3TestReply(out, stored)
 		case "file.put_key":
 			if fault == "reject" {
 				return io.ErrUnexpectedEOF
 			}
 			stored = input.(S4FileState)
+			if fault == "double" {
+				fault = "unreadable"
+				return io.ErrUnexpectedEOF
+			}
 			if fault == "lost" || tc.loseKeyReply {
 				return io.ErrUnexpectedEOF
 			}
@@ -391,6 +399,7 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 		fault = tc.replacementFault
 		grant.HardExp = time.Now().Unix() + 300
 		mu.Unlock()
+		late := S4RevocationEvent{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: "src", ResourceRef: ref.ResourceRef, VisitorDeviceRef: "s3-device", ContentID: m.ContentId, GrantID: "grant", PermitID: "stale", SpaceID: "space", Reason: v1.Reason_REASON_GRANT_REVOKED}
 		if tc.replacementFault != "" {
 			if _, err := c.ListFileGrants(ctx, ref.ResourceRef, S3PageRequest{}); err == nil {
 				t.Fatal("expected interrupted replacement")
@@ -398,6 +407,15 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 			mu.Lock()
 			fault = ""
 			mu.Unlock()
+			if tc.replacementFault == "double" {
+				if err := syncer.ApplyBatch(S4RevocationBatch{Head: 1, ScannedThrough: 1, Events: []S4RevocationEvent{late}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.SaveFileToPath(ctx, ref, filepath.Join(t.TempDir(), "replacement")); err != nil {
+					t.Fatal("ambiguous write let old grant revoke replacement", err)
+				}
+				return
+			}
 			c.Close()
 			c = open()
 			got, k, err := c.load(ctx, ref)
@@ -415,7 +433,6 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 		}
 		c.Close()
 		c = open()
-		late := S4RevocationEvent{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: "src", ResourceRef: ref.ResourceRef, VisitorDeviceRef: "s3-device", ContentID: m.ContentId, GrantID: "grant", PermitID: "stale", SpaceID: "space", Reason: v1.Reason_REASON_GRANT_REVOKED}
 		if err := syncer.ApplyBatch(S4RevocationBatch{Head: 1, ScannedThrough: 1, Events: []S4RevocationEvent{late}}); err != nil {
 			t.Fatal(err)
 		}

@@ -73,6 +73,7 @@ type s4ContentState struct {
 	snapshotCursor uint64
 	targetCursor   uint64
 	suspended      bool
+	refresh        bool
 	open           bool
 	revoked        map[s4RevocationKey]struct{}
 }
@@ -86,6 +87,8 @@ type S4RevocationConfig struct {
 }
 
 type RevocationSync struct {
+	// Keep attachment publication and restoration on one side of a snapshot reset.
+	reset      sync.RWMutex
 	deviceRef  string
 	chats      map[*S4Chat]struct{}
 	onRoom     func()
@@ -394,6 +397,7 @@ func (s *RevocationSync) Restore(ctx context.Context, contentIDs []string) error
 		s.mu.Lock()
 		c := s.ensureContentLocked(id)
 		c.open = false
+		c.suspended = !found
 		if found {
 			c.snapshotCursor = stateCursor(state, "snapshot_cursor")
 			persistedHead := stateCursor(state, "head_cursor")
@@ -433,6 +437,7 @@ func (s *RevocationSync) RegisterContentSnapshot(ctx context.Context, snapshot S
 		return errS4InvalidBatch
 	}
 	c.suspended = false
+	c.refresh = false
 	c.snapshotCursor = snapshot.SnapshotCursor
 	c.targetCursor = maxS4(snapshot.SnapshotCursor, snapshot.HeadCursor, s.head)
 	c.open = false
@@ -532,6 +537,10 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if snapshot {
+		s.reset.Lock()
+		defer s.reset.Unlock()
+	}
 	s.mu.Lock()
 	previous := s.cursor
 	if snapshot {
@@ -566,6 +575,22 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		// The durable cursor moves only after every callback succeeds.
 		s.revoked = next
 		var closers []io.Closer
+		if snapshot {
+			if b.Head < s.head {
+				s.wanted = 0
+			}
+			for flow := range s.flows {
+				if flow.roomID != "" {
+					flow.recordedSeq = min(flow.recordedSeq, b.Head)
+				}
+			}
+			for _, c := range s.contents {
+				if c.targetCursor > b.Head {
+					*c = s4ContentState{suspended: true, refresh: true}
+				}
+			}
+			closers = s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.contents[f.ContentID].refresh })
+		}
 		if len(b.Events) > 0 || snapshot {
 			for f := range s.active {
 				if s.deniedLocked(f.claims) {
@@ -590,7 +615,7 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		}
 		var err error
 		for chat := range chats {
-			if err = chat.applyRevocations(b.Events); err != nil {
+			if err = chat.applyRevocations(b, snapshot); err != nil {
 				break
 			}
 		}
@@ -611,14 +636,6 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 			s.mu.Unlock()
 			s.FailClosed()
 			return errors.Join(err, errS4RevocationsUnavailable)
-		}
-	}
-	if snapshot && b.Head < s.head {
-		// Drop the invalid global target. Each permit still checks its own
-		// state version, and seeding must still reach its content cut.
-		s.wanted = 0
-		for _, c := range s.contents {
-			c.targetCursor = maxS4(c.snapshotCursor, b.Head)
 		}
 	}
 	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next

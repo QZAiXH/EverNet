@@ -90,6 +90,14 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 		return err
 	}
 	s.mu.Lock()
+	if reset {
+		head := stateCursor(canonical, "head_cursor")
+		for name, state := range s.cache {
+			if strings.HasPrefix(name, s.prefix+"content:") && stateCursor(state, "head_cursor") > head {
+				delete(s.cache, name)
+			}
+		}
+	}
 	s.cache[stream] = cloneS4State(canonical)
 	s.mu.Unlock()
 	return nil
