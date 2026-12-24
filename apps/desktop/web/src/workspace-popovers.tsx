@@ -23,7 +23,7 @@ export function MeshControl({ mesh }: { mesh: S2Workspace['mesh'] }) {
   return <div ref={region}>
     <Switch label="系统组网" description="用原端口连接已获准的服务。" checked={checked}
       aria-disabled={disabled} onChange={toggle} />
-    <p role="status">{failed ? '未开启系统组网，聊天和文件仍可正常使用'
+    <p role="status">{mesh.unavailable ? '暂时无法读取系统组网状态' : failed ? '未开启系统组网，聊天和文件仍可正常使用'
       : checked && status.state === 'on' && !status.dns ? '本地域名暂不可用，可直接复制虚拟 IP 访问'
         : labels[status.state]}</p>
     {failed && <>

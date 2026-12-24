@@ -102,6 +102,11 @@ func TestDesktopMesh(t *testing.T) {
 	adapter := core.NewMemoryMeshAdapter()
 	b.s2.meshAdapter = adapter
 	enable := json.RawMessage(`{"session_generation":1,"enabled":true}`)
+	SetSystemMeshPaused(b, true)
+	if got := b.SetSystemMesh(enable); got.OK || got.Reason != "REASON_UNAVAILABLE" {
+		t.Fatal("activation while locked", got)
+	}
+	SetSystemMeshPaused(b, false)
 	if got := b.SetSystemMesh(enable); !got.OK || got.Value.State != "starting" {
 		t.Fatal(got)
 	}

@@ -37,7 +37,6 @@ type S2Registration struct {
 type s2Session struct {
 	meshAdapter  core.MeshSystemAdapter
 	mesh         *desktopMesh
-	meshPaused   bool
 	mu           sync.Mutex
 	ctx          context.Context
 	cancel       context.CancelFunc

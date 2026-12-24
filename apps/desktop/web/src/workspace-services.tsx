@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { validServiceAccess } from '@evernet/shared-ts'
 import { MeshControl } from './workspace-popovers'
 import type { S2Grant, S2Service, S2Source, S2Space } from '@evernet/shared-ts'
-import { approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback } from './s2'
+import { eligibleMeshAddress, approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Field, submitOnEnter } from './ui'
 import { S2Feedback } from './workspace-dialogs'
@@ -15,12 +15,33 @@ export function S2Services({ s2, space, openDetails }: {
 }) {
   const { registration, serviceView, grants, grantsError, busy } = s2
   const { feedback, act } = useS2Feedback()
+  const [targetError, setTargetError] = useState('')
+  const [lostSource, setLostSource] = useState('')
+  const previous = useRef<{ scope: string; approved: Set<string> } | undefined>(undefined)
   const [portError, setPortError] = useState('')
   const panel = useRef<HTMLElement>(null)
   const lastFocus = useRef<HTMLElement>(null)
   const deviceRef = registration?.state === 'registered' ? registration.deviceRef : undefined
   const services = serviceView?.items?.filter((service) => service.providerDeviceRef === deviceRef ||
     service.sources.some((source) => visibleSource(source, deviceRef, space?.spaceId)))
+
+  // A revoked share can disappear from both listings in the same poll.
+  useLayoutEffect(() => {
+    const scope = JSON.stringify([deviceRef, space?.spaceId])
+    if (previous.current?.scope !== scope) {
+      previous.current = undefined
+      setLostSource('')
+    }
+    if (!services || !grants || serviceView?.loading || serviceView?.error) return
+    const visible = new Set(services.flatMap((service) => service.sources.map((source) => source.sourceId)))
+    const approved = new Set(grants.filter((grant) => grant.visitorDeviceRef === deviceRef &&
+      grantState(grant) === 'approved' && visible.has(grant.sourceId)).map((grant) => grant.sourceId))
+    for (const source of previous.current?.approved ?? []) {
+      if (!approved.has(source) && !grants.some((g) => g.sourceId === source && grantState(g) === 'expired')) setLostSource(source)
+    }
+    if (approved.has(lostSource)) setLostSource('')
+    previous.current = { scope, approved }
+  }, [deviceRef, space?.spaceId, serviceView, grants, lostSource])
 
   useLayoutEffect(() => {
     if (lastFocus.current && !lastFocus.current.isConnected && document.activeElement === document.body) {
@@ -38,15 +59,24 @@ export function S2Services({ s2, space, openDetails }: {
     const localTarget = String(data.get('target') ?? '').trim()
     const protocol = String(data.get('protocol'))
     const targetPort = Number(localTarget.match(/:(\d+)$/)?.[1])
+    const host = localTarget.slice(0, localTarget.lastIndexOf(':'))
+    const loopback = /^127(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(host) &&
+      host.split('.').every((part) => Number(part) <= 255) && host !== '127.255.255.255'
+    setPortError('')
+    if ((!loopback && host !== '[::1]') || !(targetPort >= 1 && targetPort <= 65535)) {
+      setTargetError('请检查输入后重试。请输入本机地址和端口，例如 127.0.0.1:25565。')
+      form.querySelector<HTMLInputElement>('[name=target]')?.focus()
+      return
+    }
+    setTargetError('')
     const raw = String(data.get('ports') ?? '').trim()
     const ports = raw ? raw.split(/[,，]/).map((port) => /^\d+$/.test(port.trim()) ? Number(port) : 0) : [targetPort]
     const access = { protocol, ports }
     if (!validServiceAccess(access) || !ports.includes(targetPort)) {
       setPortError('请检查输入后重试。请填写 1 至 16 个不重复的端口（1–65535），包含本地目标端口。')
-      form.querySelector<HTMLInputElement>(Number.isNaN(targetPort) ? '[name=target]' : '[name=ports]')?.focus()
+      form.querySelector<HTMLInputElement>('[name=ports]')?.focus()
       return
     }
-    setPortError('')
     void act(async () => {
       if (!name || !localTarget) throw new Error('请输入服务名称和本地目标。')
       await s2.change((host) => host.publishService({ name, localTarget, access }),
@@ -71,7 +101,8 @@ export function S2Services({ s2, space, openDetails }: {
       <form className="s2-form" aria-label="开放本机服务" aria-busy={busy} onSubmit={publish} onKeyDown={submitOnEnter}>
         <h3>开放本机服务</h3>
         <Field label="服务名称" name="name" required maxLength={100} autoComplete="off" />
-        <Field label="本地目标" name="target" required placeholder="127.0.0.1:25565" autoComplete="off" />
+        <Field label="本地目标" name="target" required placeholder="127.0.0.1:25565" autoComplete="off"
+          error={targetError} announceError onChange={() => { setTargetError(''); setPortError('') }} />
         <label className="settings-row">协议<select name="protocol" defaultValue="TCP">
           <option>TCP</option><option>UDP</option><option>TCP+UDP</option>
         </select></label>
@@ -84,6 +115,7 @@ export function S2Services({ s2, space, openDetails }: {
         <h3>服务列表</h3>
         <Button aria-disabled={busy} onClick={() => { if (!busy) s2.refresh() }}>刷新</Button>
       </div>
+      {lostSource && <p role="status">{s2Error('REASON_GRANT_REVOKED')}</p>}
       {serviceView?.error && <p role="alert" className="field-error">读取服务失败。{serviceView.error}</p>}
       {grantsError && <p role="alert" className="field-error">读取授权失败。{grantsError}</p>}
       {(!serviceView || serviceView.loading) && <p role="status">正在加载联机服务…</p>}
@@ -196,19 +228,16 @@ function VisitorAccess({ source, grants, s2, act }: { source: S2Source; grants: 
       if (!busy) void act(() => s2.change((host) => host.requestGrant(source.sourceId), s2.rememberGrant), '访问申请已提交。')
     }}>申请访问</Button></div>}
     {(active.length ? active : grants.slice(-1)).map((grant) => {
-      const status = s2.mesh.status
-      const address = status.state === 'on' && grantState(grant) === 'approved' && status.addresses[grant.grantId]
-      const mapped = address && address.sourceId === source.sourceId && Date.parse(address.hardExp) > Date.now() ? address : undefined
+      const mapped = eligibleMeshAddress(s2.mesh.status, grant)
       const connected = s2.connections.some((entry) => entry.grantId === grant.grantId)
       const usable = s2.usableConnections.find((entry) => entry.grantId === grant.grantId && entry.resourceRef === grant.resourceRef)
       return <div className="s2-grant" key={grant.grantId}>
         <GrantSummary grant={grant} />
-        {grantState(grant) === 'revoked' && <p role="status">访问权限已失效，如需继续请重新申请</p>}
         {mapped && <>
           <p>{mapped.access.protocol} · {mapped.access.ports.join('、')}</p>
           {(['ip', 'hostname'] as const).map((field) => {
             const value = mapped[field]
-            if (!value || (field === 'hostname' && !status.dns)) return null
+            if (!value) return null
             return <div key={field} className="s2-address">
               <code>{value}</code>{' '}
               <Button onClick={(event) => {

@@ -617,3 +617,42 @@ func checkMeshFailureIsolation(t *testing.T, client *S2Client, syncer *Revocatio
 		expectEcho(t, conn)
 	}
 }
+
+func TestSystemMeshSwitchTransport(t *testing.T) {
+	src := meshSource("TCP")
+	src.Access.Ports = []uint32{meshEchoPort(t, 25565)}
+	_, client := directService(t, src.Access, time.Now().Unix()+60)
+	adapter := NewMemoryMeshAdapter()
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	mapping, err := mesh.Map(t.Context(), src, "grant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := meshHost(t, adapter.Host)
+	dial := func() net.Conn {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		stream, err := gonet.DialContextTCP(ctx, host, tcpip.FullAddress{Addr: mapping.IP, Port: uint16(src.Access.Ports[0])}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { stream.Close() })
+		if err := stream.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	direct := dial()
+	expectEcho(t, direct)
+	// A direct-only service cannot be reached over the newly selected overlay.
+	mesh.SetEasyTier(&EasyTier{})
+	expectDisconnected(t, dial(), time.Second)
+	expectEcho(t, direct)
+	mesh.SetEasyTier(nil)
+	expectEcho(t, dial())
+}

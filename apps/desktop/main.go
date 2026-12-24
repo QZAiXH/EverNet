@@ -63,6 +63,8 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 
 	bridge, stop := bootstrap.StartWithS2(context.Background(), findHelper(installDir), desktopS2Config())
 	defer stop()
+	defer mygo.Power.OnLockScreen(func() { bootstrap.SetSystemMeshPaused(bridge, true) })()
+	defer mygo.Power.OnUnlockScreen(func() { bootstrap.SetSystemMeshPaused(bridge, false) })()
 	mygo.App.SetName("EverNet")
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
 		return err

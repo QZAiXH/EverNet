@@ -63,7 +63,7 @@ type SystemMesh struct {
 	paused atomic.Bool
 	meshStack
 	client   *S2Client
-	tier     *EasyTier
+	tier     atomic.Pointer[EasyTier]
 	syncer   *RevocationSync
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -115,11 +115,12 @@ func (client *S2Client) OpenSystemMesh(ctx context.Context, adapter MeshSystemAd
 		return nil, errors.Join(err, tun.Close())
 	}
 	m := &SystemMesh{
-		client: client, tier: tier, store: store, syncer: state, ctx: lifetime, cancel: cancel,
+		client: client, store: store, syncer: state, ctx: lifetime, cancel: cancel,
 		tun: tun, dns: dns, done: make(chan struct{}),
 		services: make(map[netip.Addr]*meshService),
 		owners:   make(map[netip.Addr]string), addresses: make(map[string]netip.Addr),
 	}
+	m.SetEasyTier(tier)
 	if err = m.start(); err != nil {
 		cancel()
 		m.shutdown()
@@ -132,6 +133,10 @@ func (client *S2Client) OpenSystemMesh(ctx context.Context, adapter MeshSystemAd
 func (m *SystemMesh) DNSAvailable() bool    { return m.dns && m.ctx.Err() == nil }
 func (m *SystemMesh) Done() <-chan struct{} { return m.done }
 func (m *SystemMesh) Close() error          { m.cancel(); <-m.done; return m.err }
+
+// SetEasyTier switches the transport for new flows on the installed stack.
+// Existing flows remain bound to their authenticated connection.
+func (m *SystemMesh) SetEasyTier(tier *EasyTier) { m.tier.Store(tier) }
 
 // SetPaused blocks new mappings and service connections while locked.
 // Existing flows keep their original deadlines and revocation bindings.

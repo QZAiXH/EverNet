@@ -109,20 +109,29 @@ function sameRegistration(expected: Registration | undefined, observed: Registra
   return expected?.state === observed.state
 }
 
+export function eligibleMeshAddress(status: MeshStatus, grant: S2Grant) {
+  const entry = status.addresses[grant.grantId]
+  if (status.state !== 'on' || grantState(grant) !== 'approved' || entry?.sourceId !== grant.sourceId ||
+      !(Date.parse(entry.hardExp) > Date.now())) return
+  return status.dns ? entry : { ...entry, hostname: undefined }
+}
+
 const meshOff: MeshStatus = { state: 'off', dns: false, addresses: {} }
 
 function useMesh(host: S2Bridge | undefined, generation: number | undefined, device: string | undefined,
   online: boolean, revision: number) {
   const [status, setStatus] = useState(meshOff)
+  const [unavailable, setUnavailable] = useState(false)
   const [pending, setPending] = useState(false)
   const sequence = useRef(0)
   const scope = { session_generation: generation ?? 0 }
   const available = Boolean(host && generation && device)
-  const disabled = !available || pending || status.state === 'starting' || status.state === 'paused' ||
+  const disabled = !available || unavailable || pending || status.state === 'starting' || status.state === 'paused' ||
     (!online && status.state !== 'on')
 
   useLayoutEffect(() => {
     setStatus(meshOff)
+    setUnavailable(false)
     setPending(false)
     return () => { sequence.current++ }
   }, [host, generation, device])
@@ -138,7 +147,11 @@ function useMesh(host: S2Bridge | undefined, generation: number | undefined, dev
       const result = await host!.getSystemMesh(scope).catch(() => undefined)
       loading = false
       if (!disposed && started === sequence.current) {
-        setStatus(result?.ok ? result.value : meshOff)
+        const stale = result?.ok === false && result.reason === 'stale_session'
+        setUnavailable(!result?.ok && !stale)
+        if (result?.ok) setStatus(result.value)
+        else if (stale) setStatus(meshOff)
+        else setStatus((last) => ({ ...last, addresses: {} }))
       }
     }
     void poll()
@@ -156,6 +169,7 @@ function useMesh(host: S2Bridge | undefined, generation: number | undefined, dev
     setPending(false)
     if (result?.ok) setStatus(result.value)
     else if (result?.reason === 'stale_session') setStatus(meshOff)
+    else if (!enabled) setUnavailable(true)
     else setStatus({ ...meshOff, state: 'failed', detail: result?.reason ?? 'mesh_unavailable' })
   }
 
@@ -167,7 +181,7 @@ function useMesh(host: S2Bridge | undefined, generation: number | undefined, dev
     })
   }, [status])
 
-  return { status, disabled, toggle, sequence }
+  return { status, disabled, toggle, sequence, unavailable }
 }
 
 export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | undefined, servicesOpen: boolean,
@@ -596,10 +610,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
         return value
       }, renderedEvidence, async () => {
         const reply = await bridge?.getSystemMesh({ session_generation: generation! }).catch(() => undefined)
-        const status = reply?.ok && reply.value
-        const entry = status && status.addresses[grant.grantId]
-        if (!entry || !status || status.state !== 'on' || entry.sourceId !== grant.sourceId || entry[field] !== value ||
-          (field === 'hostname' && !status.dns) || !(Date.parse(entry.hardExp) > Date.now())) throw new Error(denied)
+        if (!reply?.ok || eligibleMeshAddress(reply.value, grant)?.[field] !== value) throw new Error(denied)
       })
     },
     rememberGrant, editServices,

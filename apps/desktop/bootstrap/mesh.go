@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"time"
@@ -36,9 +38,23 @@ type desktopMesh struct {
 	updates chan map[string]*v1.Grant
 	mu      sync.Mutex
 	engine  *core.SystemMesh
+	tier    *core.EasyTier
 	paused  bool
 	mapped  map[string]string // source -> grant
 	err     error
+}
+
+func (m *desktopMesh) setTier(tier *core.EasyTier) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Also remember changes while the privilege prompt is open.
+	m.tier = tier
+	if m.engine != nil {
+		m.engine.SetEasyTier(tier)
+	}
 }
 
 func (s *s2Session) stopMesh() error {
@@ -50,6 +66,11 @@ func (s *s2Session) stopMesh() error {
 	<-m.done
 	s.mesh = nil
 	return m.err
+}
+
+func reportMeshStop(err error) {
+	// Platform errors may contain private lease paths.
+	slog.Warn("系统组网停止时发生异常", "type", fmt.Sprintf("%T", err), "reason", s2Reason(err).String())
 }
 
 func (s *s2Session) syncMesh(grants []*v1.Grant) {
@@ -84,6 +105,7 @@ func (m *desktopMesh) run(client *core.S2Client, adapter core.MeshSystemAdapter,
 	}
 	m.mu.Lock()
 	m.engine = engine
+	engine.SetEasyTier(m.tier)
 	engine.SetPaused(m.paused)
 	m.mu.Unlock()
 	defer func() {
@@ -185,6 +207,7 @@ func (m *desktopMesh) status() MeshStatus {
 // SetSystemMeshPaused is native-only. A locked desktop cannot admit new flows.
 func SetSystemMeshPaused(b *BootstrapBridge, paused bool) {
 	b.mu.Lock()
+	b.meshPaused = paused
 	s := b.s2
 	b.mu.Unlock()
 	if s == nil {
@@ -192,7 +215,6 @@ func SetSystemMeshPaused(b *BootstrapBridge, paused bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.meshPaused = paused
 	if m := s.mesh; m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -248,10 +270,15 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 			if s.registration.State != "registered" {
 				return S2Result[MeshStatus]{Reason: s.registrationFailure().String()}
 			}
-			if s.meshPaused || s.fileCacheDir == "" {
+			b.mu.Lock()
+			paused := b.meshPaused
+			b.mu.Unlock()
+			if paused || s.fileCacheDir == "" {
 				return S2Result[MeshStatus]{Reason: "REASON_UNAVAILABLE"}
 			}
-			s.stopMesh()
+			if err := s.stopMesh(); err != nil {
+				reportMeshStop(err)
+			}
 			if s.meshAdapter == nil {
 				adapter, err := core.NewPlatformMeshAdapter()
 				if err != nil {
@@ -266,7 +293,7 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 				return S2Result[MeshStatus]{Reason: s2Reason(err).String()}
 			}
 			ctx, cancel := context.WithCancel(owner.ctx)
-			s.mesh = &desktopMesh{ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]string)}
+			s.mesh = &desktopMesh{tier: s.tier, ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]string)}
 			go s.mesh.run(s.client, s.meshAdapter, s.tier, filepath.Join(s.fileCacheDir, "mesh"))
 		}
 	}

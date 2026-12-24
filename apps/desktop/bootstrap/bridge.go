@@ -45,6 +45,7 @@ type BootstrapBridge struct {
 	promptDismissed bool
 	recheck         chan struct{}
 	s2Config        S2Config
+	meshPaused      bool
 	s2              *s2Session
 	s2Sessions      sync.WaitGroup
 	s2LogoutUnknown bool

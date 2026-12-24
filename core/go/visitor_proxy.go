@@ -204,7 +204,19 @@ func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant st
 }
 
 func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant string, easyTier *EasyTier) (*VisitorProxy, error) {
-	route, err := client.openVisitorRoute(ctx, resource, grant, easyTier, serviceSelection{})
+	return client.openVisitorProxy(ctx, resource, grant, easyTier, serviceSelection{})
+}
+
+// OpenVisitorProxyForPort binds the selected TCP port into each proof, including
+// when an approval excludes the publisher's default loopback target.
+func (client *S2Client) OpenVisitorProxyForPort(ctx context.Context, resource, grant string, easyTier *EasyTier, port uint16) (*VisitorProxy, error) {
+	selection := serviceSelection{6}
+	binary.BigEndian.PutUint16(selection[1:], port)
+	return client.openVisitorProxy(ctx, resource, grant, easyTier, selection)
+}
+
+func (client *S2Client) openVisitorProxy(ctx context.Context, resource, grant string, easyTier *EasyTier, selection serviceSelection) (*VisitorProxy, error) {
+	route, err := client.openVisitorRoute(ctx, resource, grant, easyTier, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -220,14 +232,14 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 		defer listener.Close()
 		defer func() { proxy.err = errors.Join(proxy.err, route.release()) }()
 		proxy.err = serveTCP(lifetime, listener, func() { listener.Close() }, func(ctx context.Context, local net.Conn) {
-			proxyVisitorConn(ctx, local, route.dial, route.overlayKey, route.permit)
+			proxyVisitorConn(ctx, local, route.dial, route.overlayKey, route.permit, selection)
 		})
 	}()
 	return proxy, nil
 }
 
 func proxyVisitorConn(ctx context.Context, local net.Conn, dial func(context.Context) (net.Conn, error),
-	overlayKey []byte, permit *visitorPermit) {
+	overlayKey []byte, permit *visitorPermit, selection serviceSelection) {
 	deadline := time.Now().Add(gateHandshakeTimeout)
 	handshake, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -248,7 +260,7 @@ func proxyVisitorConn(ctx context.Context, local net.Conn, dial func(context.Con
 	stopClosing := context.AfterFunc(ctx, func() { remote.SetDeadline(time.Now()); remote.Close() })
 	defer stopClosing()
 	remote.SetDeadline(deadline)
-	if err := proveToGate(handshake, remote, permit.client.rpc, compact, permit.audience, permit.resource, overlayKey); err != nil {
+	if err := proveService(handshake, remote, permit.client.rpc, compact, permit.audience, permit.resource, overlayKey, selection); err != nil {
 		return
 	}
 	remote.SetDeadline(time.Time{})

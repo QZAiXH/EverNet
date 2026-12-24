@@ -260,7 +260,7 @@ func (m *SystemMesh) forward(s *meshService, local net.Conn, protocol string, po
 		return
 	}
 	c := s.claims
-	remote, err := m.client.dialVisitorService(s.ctx, c.ResourceRef, c.GrantID, protocol, port, m.tier, &c)
+	remote, err := m.client.dialVisitorService(s.ctx, c.ResourceRef, c.GrantID, protocol, port, m.tier.Load(), &c)
 	if err != nil {
 		return
 	}

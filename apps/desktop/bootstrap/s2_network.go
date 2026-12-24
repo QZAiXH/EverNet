@@ -94,7 +94,9 @@ func (gate *publishedGate) closeOverlay() {
 }
 
 func (session *s2Session) stopNetworking() {
-	session.stopMesh()
+	if err := session.stopMesh(); err != nil {
+		reportMeshStop(err)
+	}
 	session.stopRelay()
 	for resource, gate := range session.gates {
 		gate.close()
@@ -181,7 +183,7 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	if err := session.approved(grant, time.Now()); err != nil {
 		return S2ServiceConnection{}, err
 	}
-	if grant.GetAccess().GetProtocol() == "UDP" {
+	if grant.Access.Validate() != nil || grant.Access.Protocol == "UDP" {
 		return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
 	}
 	if err := session.ensureRelay(); err != nil {
@@ -203,7 +205,7 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	}
 	if proxy == nil {
 		var err error
-		proxy, err = session.client.OpenVisitorProxy(session.ctx, resource, grantID, session.tier)
+		proxy, err = session.client.OpenVisitorProxyForPort(session.ctx, resource, grantID, session.tier, uint16(grant.Access.Ports[0]))
 		if err != nil {
 			return S2ServiceConnection{}, err
 		}
@@ -425,7 +427,7 @@ func (gate *publishedGate) serveOverlay() {
 
 func (session *s2Session) stopRelay() {
 	if session.tier != nil {
-		session.stopMesh()
+		session.mesh.setTier(nil)
 		_ = session.tier.Close()
 		session.tier = nil
 	}
@@ -468,6 +470,7 @@ func (session *s2Session) setRelay(relay string) error {
 			return err
 		}
 		session.tier = tier
+		session.mesh.setTier(tier)
 		for _, gate := range session.gates {
 			if gate.overlay == nil {
 				continue

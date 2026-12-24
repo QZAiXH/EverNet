@@ -718,3 +718,32 @@ func visitorHandler(t *testing.T, issuer testPermitIssuer, compact func() string
 		}
 	}
 }
+
+func TestS2VisitorProxyApprovedPort(t *testing.T) {
+	target := startTestEcho(t)
+	port := uint32(target.Addr().(*net.TCPAddr).Port)
+	_, issuer, endpoints := directGate(t, &v1.ServiceAccess{Protocol: "TCP+UDP", Ports: []uint32{25565, port}})
+	issuer.protocol, issuer.port, issuer.extraPorts = "TCP", port, nil
+	rpc := makeTestBusinessRPC("DEV-A", 2)
+	until := time.Now().Unix() + 60
+	permit := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", until, until)
+	client := testVisitorClient(t, rpc, issuer, permit, endpoints)
+	if denied, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", uint16(port), nil); err == nil {
+		denied.Close()
+		t.Fatal("TCP-only grant admitted UDP")
+	}
+	proxy, err := client.OpenVisitorProxyForPort(t.Context(), "service", "grant", nil, uint16(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	conn, err := net.DialTimeout("tcp", proxy.Address(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	expectEcho(t, conn)
+}
