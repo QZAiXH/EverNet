@@ -97,9 +97,13 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 		return err
 	})
 	next.waitKey(t, revoked.grant.S4SourceRef, "revoked")
-	if preview, err := next.files.OpenPreview(ctx, revoked.grant.S4SourceRef); err == nil {
+	preview, err := next.files.OpenPreview(ctx, revoked.grant.S4SourceRef)
+	if preview != nil {
 		preview.Close()
 		t.Fatal("revoked file reopened")
+	}
+	if !core.IsS4PermitRevoked(err) {
+		t.Fatalf("expected revoked permit after restart, got %v", err)
 	}
 	next.download(t, attachment.card.S4SourceRef, attachment.data)
 	next.stop()

@@ -15,10 +15,14 @@ import (
 )
 
 func (f *fixture) spaceRoom(t *testing.T, owner, guest *chatDevice) (string, string) {
-	ctx := t.Context()
 	owner.verify(t, guest)
 	guest.verify(t, owner)
 	space := privateSpace(t, owner, guest)
+	return bindRoom(t, owner, guest, space), space
+}
+
+func bindRoom(t *testing.T, owner, guest *chatDevice, space string) string {
+	ctx := t.Context()
 	bound := chatValue(t, "bind room", owner.chat.CreateSpaceRoom(ctx, owner.session, space, "S5 associated"))
 	if bound.BindingID == "" || bound.SpaceID != space {
 		t.Fatal("missing binding")
@@ -26,7 +30,7 @@ func (f *fixture) spaceRoom(t *testing.T, owner, guest *chatDevice) (string, str
 	room := bound.RoomID
 
 	joinRoom(t, owner, guest, room)
-	return room, space
+	return room
 }
 
 func joinRoom(t *testing.T, owner, guest *chatDevice, room string) {
@@ -175,11 +179,23 @@ func (owner *chatDevice) sendFile(t *testing.T, room string, guest *chatDevice) 
 	return chatFile{data, card, meta}
 }
 
-func (f *fixture) withdrawTwin(t *testing.T, owner, guest *chatDevice, room string) {
-	ctx := t.Context()
+func (f *fixture) sendWave(t *testing.T, owner, guest *chatDevice, room string) chatFile {
 	data := f.markedWave(40000)
 	event := owner.send(t, room, "file", ".wav", data)
-	file := chatFile{data, guest.card(t, room, event), guest.attachment(t, room, event)}
+	return chatFile{data, guest.card(t, room, event), guest.attachment(t, room, event)}
+}
+
+func (d *chatDevice) previewAttachment(t *testing.T, file chatFile) *core.S4Preview {
+	d.download(t, file.card.S4SourceRef, file.data)
+	preview, err := d.files.OpenPreview(t.Context(), file.card.S4SourceRef)
+	require(t, "open chat preview", err)
+	t.Cleanup(func() { _ = preview.Close() })
+	return preview
+}
+
+func (f *fixture) withdrawTwin(t *testing.T, owner, guest *chatDevice, room string) {
+	ctx := t.Context()
+	file := f.sendWave(t, owner, guest, room)
 	a := file.meta
 	ciphertext, err := os.ReadFile(filepath.Join(owner.cache, a.Content+".age"))
 	require(t, "read published ciphertext", err)

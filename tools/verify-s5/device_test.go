@@ -128,12 +128,16 @@ func (d *chatDevice) accept(t *testing.T, room, anchor string) string {
 	return chatValue(t, "accept", d.chat.AcceptRoomInvite(ctx, d.session, room, anchor)).JoinEventID
 }
 
+func admissionRequired(err error) bool {
+	var admission *core.HelperRPCError
+	return errors.As(err, &admission) && admission.Code == -32016
+}
+
 // Card and metadata reads each revalidate room admission. An earlier
 // successful read does not guarantee that the next lookup is ready.
 func timelineReady(t *testing.T, err error) bool {
 	t.Helper()
-	var admission *core.HelperRPCError
-	if errors.As(err, &admission) && admission.Code == -32016 {
+	if admissionRequired(err) {
 		return false
 	}
 	require(t, "read attachment timeline", err)
@@ -192,11 +196,7 @@ func (d *chatDevice) download(t *testing.T, ref core.S4SourceRef, want []byte) {
 }
 
 func startDirect(t *testing.T, g *core.S4FileGate) (addr, pin string, stop func()) {
-	l := mustListen(t)
-	cert, err := core.NewGateCertificate()
-	require(t, "certificate", err)
-	pin, err = core.GateTLSFingerprint(cert)
-	require(t, "pin", err)
+	l, cert, pin := directGate(t)
 	done := make(chan error, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() { done <- g.ServeDirect(ctx, l, cert) }()

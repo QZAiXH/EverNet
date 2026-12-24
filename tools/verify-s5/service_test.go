@@ -48,11 +48,7 @@ func publishService(t *testing.T, owner *chatDevice, overlay bool) *service {
 		tier = n.visitor
 		serve = func(g *core.TCPGate) error { return g.ServeOverlay(ctx, n.listener, n.node) }
 	} else {
-		l := mustListen(t)
-		cert, err := core.NewGateCertificate()
-		require(t, "certificate", err)
-		pin, err := core.GateTLSFingerprint(cert)
-		require(t, "pin", err)
+		l, cert, pin := directGate(t)
 		ep.Direct = &v1.DirectServiceEndpoint{GateAddress: l.Addr().String(), TlsSpkiSha256: pin}
 		serve = func(g *core.TCPGate) error { return g.ServeDirect(ctx, l, cert) }
 	}

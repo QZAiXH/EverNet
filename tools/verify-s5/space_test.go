@@ -2,6 +2,7 @@ package verifys5
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,19 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	owner, guest := f.device(t), f.device(t)
 	room, space := f.spaceRoom(t, owner, guest)
 	other := privateSpace(t, owner, guest)
+	otherRoom := bindRoom(t, owner, guest, other)
+	otherAttachment := f.sendWave(t, owner, guest, otherRoom)
+	preview := guest.previewAttachment(t, otherAttachment)
+	checkOtherAttachment := func() {
+		t.Helper()
+		binding := guest.waitKey(t, otherAttachment.card.S4SourceRef, "live")
+		if binding["room_id"] != otherRoom || binding["permit_id"] == "" {
+			t.Fatal("unaffected attachment missing room or permit binding")
+		}
+		checkPreview(t, preview, otherAttachment.data)
+		guest.permit(t, otherAttachment.meta)
+	}
+	checkOtherAttachment()
 	service := publishService(t, owner, false)
 	in := service.connect(t, guest, space)
 	out := publishService(t, guest, false).connect(t, owner, space)
@@ -68,6 +82,7 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 		_, err := guest.client.IssueChatAttachmentPermit(ctx, file.meta.Source, file.meta.Secret)
 		deniedChat(t, err, 403, "REASON_FORBIDDEN")
 	}
+	checkOtherAttachment()
 	unrelated.alive(t)
 	direct.alive(t)
 	otherFile.alive(t)
@@ -82,13 +97,9 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 		return false
 	})
 	// Reading history while left must never recreate the purged bindings.
-	page, err := guest.files.ListAttachmentCards(ctx, room, core.S3PageRequest{})
-	if err == nil {
-		for _, item := range page.Items {
-			if item.Access == "available" {
-				t.Fatal("attachment available while left")
-			}
-		}
+	_, err := guest.files.ListAttachmentCards(ctx, room, core.S3PageRequest{})
+	if !admissionRequired(err) {
+		t.Fatalf("expected room admission denial after departure, got %v", err)
 	}
 	for _, file := range []chatFile{downloaded, untouched} {
 		guest.waitKey(t, file.card.S4SourceRef, "missing")
@@ -120,20 +131,36 @@ func (d *chatDevice) assertCut(t *testing.T, room, space, permit string, want ma
 	snap, err := core.NewS4RevocationFeed(d.client, d.ref).Snapshot(t.Context(), "")
 	require(t, "atomic departure snapshot", err)
 	var roomSeq uint64
-	foundPermit := false
+	permitDomains := map[string]bool{}
+	found := map[string]bool{}
+	var seqs []string
 	for _, e := range snap.Events {
-		if e.SourceKind == "room" && e.ResourceRef == room && e.SpaceID == space && e.VisitorDeviceRef == d.ref {
+		switch {
+		case e.Domain == "chat" && e.SourceKind == "room" && e.ResourceRef == room && e.SpaceID == space && e.VisitorDeviceRef == d.ref:
 			roomSeq = e.Cursor
+		case e.SourceKind == "attachment" && e.PermitID == permit && e.SpaceID == space && e.VisitorDeviceRef == d.ref:
+			permitDomains[e.Domain] = true
+		case e.Domain != "" && e.Domain == want[e.SourceID]:
+			found[e.SourceID] = true
+		default:
+			continue
 		}
-		if e.SourceKind == "attachment" && e.PermitID == permit && e.VisitorDeviceRef == d.ref {
-			foundPermit = true
-		}
-		if e.Domain == want[e.SourceID] {
-			delete(want, e.SourceID)
-		}
+		seqs = append(seqs, strconv.FormatUint(e.Cursor, 10))
 	}
-	if roomSeq == 0 || !foundPermit || len(want) != 0 {
-		t.Fatalf("incomplete departure cut room=%t permit=%t missing sources=%d", roomSeq != 0, foundPermit, len(want))
+	if roomSeq == 0 || !permitDomains["chat"] || !permitDomains["file"] || len(found) != len(want) {
+		t.Fatalf("incomplete departure cut room=%t permit domains=%v missing sources=%d", roomSeq != 0, permitDomains, len(want)-len(found))
 	}
+	// The feed exposes revocation_events.id as seq. Check the inserting
+	// transaction of exactly those rows, including both directions of each grant.
+	query := `BEGIN READ ONLY;
+ SELECT count(*), count(DISTINCT xmin::text), count(DISTINCT domain)
+ FROM revocation_events WHERE id IN (` + strings.Join(seqs, ",") + `);
+ COMMIT;`
+	out, err := d.fixture.stack.compose(t.Context(), "exec", "-T", "postgres", "psql", "-X", "-U", "postgres", "-d", "evernet", "-v", "ON_ERROR_STOP=1", "-Atq", "-c", query)
+	require(t, "read departure transactions", err)
+	if got := strings.TrimSpace(string(out)); got != strconv.Itoa(len(seqs))+"|1|3" {
+		t.Fatalf("expected %d rows in one transaction across three domains, got rows|transactions|domains=%s", len(seqs), got)
+	}
+	t.Logf("verified shared xmin for %d chat/file/network revocations", len(seqs))
 	return roomSeq
 }

@@ -141,13 +141,21 @@ func (x *transfer) checkAccess(t *testing.T) {
 	x.file.active(t, x.src)
 }
 
-func (x *transfer) cut(t *testing.T, deadline time.Time) {
-	expectClose(t, x.peer, deadline)
+func expectPreviewClosed(t *testing.T, preview *core.S4Preview, deadline time.Time) {
+	t.Helper()
 	select {
-	case <-x.preview.Revoked():
+	case <-preview.Revoked():
+		if time.Now().After(deadline) {
+			t.Fatal("preview disconnect observed after deadline")
+		}
 	case <-time.After(time.Until(deadline)):
 		t.Fatal("preview survived")
 	}
+}
+
+func (x *transfer) cut(t *testing.T, deadline time.Time) {
+	expectClose(t, x.peer, deadline)
+	expectPreviewClosed(t, x.preview, deadline)
 	x.guest.waitKey(t, x.grant.S4SourceRef, "revoked")
 	reject(t, x.src, enfUnavailable)
 }

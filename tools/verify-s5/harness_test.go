@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,7 +116,16 @@ func mustListen(t *testing.T) net.Listener {
 	return listener
 }
 
-func serverCertificate() (tls.Certificate, error) {
+func directGate(t *testing.T) (net.Listener, tls.Certificate, string) {
+	t.Helper()
+	cert, err := core.NewGateCertificate()
+	require(t, "certificate", err)
+	pin, err := core.GateTLSFingerprint(cert)
+	require(t, "pin", err)
+	return mustListen(t), cert, pin
+}
+
+var serverCertificate = sync.OnceValues(func() (tls.Certificate, error) {
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -130,8 +140,11 @@ func serverCertificate() (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	x509.SetFallbackRoots(pool)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private, Leaf: leaf}, nil
-}
+})
 
 func scanPlaintext(root string, needles [][]byte) error {
 	// Profile::save_session serializes MatrixSession as compact JSON.

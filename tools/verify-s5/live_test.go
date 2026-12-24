@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -143,7 +142,7 @@ func TestS5a(t *testing.T) {
 	control := stack.endpoint(t, ctx, "control-plane", "8080")
 
 	outage := startProxy(t, listener, control)
-	f := &fixture{matrix: matrix, root: root, origin: origin, key: ed25519.NewKeyFromSeed(seed), outage: outage, samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY"))}
+	f := &fixture{stack: stack, matrix: matrix, root: root, origin: origin, key: ed25519.NewKeyFromSeed(seed), outage: outage, samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY"))}
 	t.Run("sources", f.sources)
 	t.Run("freeze", f.freeze)
 	t.Run("fail_closed_30s", f.failClosed)
@@ -155,6 +154,7 @@ func TestS5a(t *testing.T) {
 }
 
 type fixture struct {
+	stack                *liveStack
 	matrix, root, origin string
 	key                  ed25519.PrivateKey
 	outage               *feedOutage
@@ -206,14 +206,11 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 }
 
 func startProxy(t *testing.T, l net.Listener, upstream string) *feedOutage {
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
 	cert, err := serverCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
-	pool := x509.NewCertPool()
-	pool.AddCert(cert.Leaf)
-	x509.SetFallbackRoots(pool)
 	target, err := url.Parse(upstream)
 	require(t, "parse control URL", err)
 	proxy := httputil.NewSingleHostReverseProxy(target)

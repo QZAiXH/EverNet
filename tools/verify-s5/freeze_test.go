@@ -12,17 +12,19 @@ func (f *fixture) freeze(t *testing.T) {
 	ctx := t.Context()
 	owner, guest := f.device(t), f.device(t)
 	room, space := f.spaceRoom(t, owner, guest)
-	attachment := owner.sendFile(t, room, guest)
-	guest.download(t, attachment.card.S4SourceRef, attachment.data)
+	attachment := f.sendWave(t, owner, guest, room)
+	preview := guest.previewAttachment(t, attachment)
 	guest.permit(t, attachment.meta)
 	file := share(t, owner, guest, space)
 	tcp := publishService(t, owner, false).connect(t, guest, space)
+	checkPreview(t, preview, attachment.data)
 	// Wait for the active-holder refresh without prompting a control-plane
 	// revalidation from the rotated account.
 	require(t, "rotate Matrix master key", guest.helper.Call(ctx, "recovery.reset_identity", map[string]string{"password": guest.password}, &struct{}{}))
 	deadline := time.Now().Add(15 * time.Second)
 	expectClose(t, file.peer, deadline)
 	expectClose(t, tcp.conn, deadline)
+	expectPreviewClosed(t, preview, deadline)
 	cut, err := core.NewS4RevocationFeed(owner.client, owner.ref).Snapshot(ctx, "")
 	require(t, "publisher freeze snapshot", err)
 	want := map[string]bool{tcp.source: true, file.grant.SourceID: true, attachment.meta.Source: true}
