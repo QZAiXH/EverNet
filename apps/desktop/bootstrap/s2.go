@@ -39,6 +39,7 @@ type s2Session struct {
 	cancel       context.CancelFunc
 	config       S2Config
 	matrixID     string
+	fileCacheDir string
 	client       *core.S2Client
 	registration S2Registration
 	blocked      v1.Reason
@@ -92,6 +93,7 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 	ctx, cancel := context.WithCancel(b.ctx)
 	session := &s2Session{
 		ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
+		fileCacheDir: fileCacheDir(b.s2Config.origin, b.account.MXID, b.account.DeviceID),
 		registration: S2Registration{State: "unregistered"},
 		gates:        make(map[string]*publishedGate), closing: make(map[string]struct{}), visitors: make(map[string]*core.VisitorProxy),
 	}

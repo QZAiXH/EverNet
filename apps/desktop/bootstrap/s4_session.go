@@ -51,9 +51,17 @@ type fileService struct {
 	done chan struct{}
 }
 
-func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, caller matrixCaller, identity core.S3SessionIdentity, generation uint64) (*fileService, error) {
+func fileCacheDir(origin, mxid, device string) string {
 	profile := customHomeserverPath()
 	if !filepath.IsAbs(profile) {
+		return ""
+	}
+	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + origin + "\x00" + mxid + "\x00" + device))
+	return filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id))
+}
+
+func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, caller matrixCaller, identity core.S3SessionIdentity, generation uint64) (*fileService, error) {
+	if session.fileCacheDir == "" {
 		return nil, core.ErrHelperProtocol
 	}
 	registration, err := session.client.EnsureRegistered(ctx)
@@ -83,8 +91,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if err != nil {
 		return nil, err
 	}
-	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + config.origin + "\x00" + identity.MXID + "\x00" + identity.DeviceID))
-	cfg := core.S4ChatConfig{CacheDir: filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id)), PermitKey: key, Sync: syncer}
+	cfg := core.S4ChatConfig{CacheDir: session.fileCacheDir, PermitKey: key, Sync: syncer}
 	lifetime, stop := context.WithCancel(ctx)
 	gate := fileGate{stop: stop, ctx: lifetime}
 	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {

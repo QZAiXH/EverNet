@@ -196,6 +196,8 @@ struct FileKey<'a> {
     age_key: &'a str,
     #[serde(borrow)]
     access: Option<KeyAccess<'a>>,
+    #[serde(default)]
+    backfill: bool,
 }
 
 #[derive(Deserialize)]
@@ -567,7 +569,9 @@ fn keys(
                         .all(|id| id.is_empty() || token(id)),
                 )?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO file_key_access VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO file_key_access VALUES (?1,?2,?3,?4,?5,?6,?7)
+                     ON CONFLICT DO UPDATE SET grant_id=excluded.grant_id,
+                       permit_id=excluded.permit_id,space_id=excluded.space_id WHERE NOT ?8",
                     params![
                         scope.mxid,
                         scope.device,
@@ -575,7 +579,8 @@ fn keys(
                         row.resource_ref,
                         access.grant_id,
                         access.permit_id,
-                        access.space_id
+                        access.space_id,
+                        row.backfill
                     ],
                 )?;
             }
@@ -592,28 +597,47 @@ fn keys(
                     && (event.content_id.is_empty() || hex_digest(event.content_id)),
             )?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let candidates = "k.mxid=?1 AND k.device=?2 AND k.source_id=?3 AND k.revoked=0
+                   AND ((?4='attachment' AND k.resource_ref='chat:'||k.source_id)
+                     OR (?4='private_file' AND k.resource_ref LIKE 'priv:%'))
+                   AND (?5='' OR k.resource_ref=?5) AND (?6='' OR k.content_id=?6)";
+            let binding = "a.mxid=k.mxid AND a.device=k.device AND a.source_id=k.source_id
+                           AND a.resource_ref=k.resource_ref";
+            let args = params![
+                scope.mxid,
+                scope.device,
+                event.source_id,
+                event.source_kind,
+                event.resource_ref,
+                event.content_id,
+                event.grant_id,
+                event.permit_id,
+                event.space_id
+            ];
+            // Older keys keep their access scope only in the encrypted client index.
+            // Ask for a backfill before applying any scoped deletion.
+            if !event.grant_id.is_empty()
+                || !event.permit_id.is_empty()
+                || !event.space_id.is_empty()
+            {
+                let missing: Option<String> = tx.query_row(
+                    &format!("SELECT k.resource_ref FROM file_keys k WHERE {candidates}
+                              AND NOT EXISTS (SELECT 1 FROM file_key_access a WHERE {binding}) LIMIT 1"),
+                    &args[..6], |row| row.get(0),
+                ).optional()?;
+                if let Some(resource) = missing {
+                    return Ok(json!({"missing_access":resource}));
+                }
+            }
             let affected = tx.execute(
-                "UPDATE file_keys AS k SET age_key=NULL, revoked=1
-                 WHERE mxid=?1 AND device=?2 AND source_id=?3 AND revoked=0
-                   AND ((?4='attachment' AND resource_ref='chat:'||source_id)
-                     OR (?4='private_file' AND resource_ref LIKE 'priv:%'))
-                   AND (?5='' OR resource_ref=?5) AND (?6='' OR content_id=?6)
-                   AND NOT EXISTS (SELECT 1 FROM file_key_access a
-                       WHERE a.mxid=k.mxid AND a.device=k.device AND a.source_id=k.source_id
-                         AND a.resource_ref=k.resource_ref
-                         AND ((?7<>'' AND a.grant_id<>?7) OR (?8<>'' AND a.permit_id<>?8)
-                           OR (?9<>'' AND a.space_id<>'' AND a.space_id<>?9)))",
-                params![
-                    scope.mxid,
-                    scope.device,
-                    event.source_id,
-                    event.source_kind,
-                    event.resource_ref,
-                    event.content_id,
-                    event.grant_id,
-                    event.permit_id,
-                    event.space_id
-                ],
+                &format!(
+                    "UPDATE file_keys AS k SET age_key=NULL, revoked=1 WHERE {candidates}
+                    AND ((?7='' AND ?8='' AND ?9='') OR EXISTS (
+                        SELECT 1 FROM file_key_access a WHERE {binding}
+                          AND (?7='' OR a.grant_id=?7) AND (?8='' OR a.permit_id=?8)
+                          AND (?9='' OR a.space_id=?9)))"
+                ),
+                args,
             )?;
             if affected > 0 && event.source_kind == "attachment" {
                 tx.execute(
@@ -977,9 +1001,20 @@ mod tests {
         let mut key = lookup.clone();
         key["content_id"] = json!("ab".repeat(32));
         key["age_key"] = json!(Base64::<UrlSafe, _>::new([42; 32]).encode());
-        key["access"] = json!({"grant_id":"G","permit_id":"P","space_id":"A"});
         call("file.put_key", key.clone()).unwrap();
         let mut event = json!({"source_kind":"private_file","resource_ref":"","source_id":"one","content_id":"ab".repeat(32),"grant_id":"other","permit_id":"","space_id":"A"});
+        let unresolved = call("file.revoke_key", event.clone()).unwrap();
+        assert_eq!(
+            call("file.get_key", lookup.clone()).unwrap()["revoked"],
+            false
+        );
+        assert_eq!(unresolved["missing_access"], "priv:v");
+        key["access"] = json!({"grant_id":"G","permit_id":"P","space_id":"A"});
+        key["backfill"] = json!(true);
+        call("file.put_key", key.clone()).unwrap();
+        let mut stale = key.clone();
+        stale["access"]["grant_id"] = json!("other");
+        call("file.put_key", stale).unwrap();
         call("file.revoke_key", event.clone()).unwrap();
         assert_eq!(
             call("file.get_key", lookup.clone()).unwrap()["revoked"],

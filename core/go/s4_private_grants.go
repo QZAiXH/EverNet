@@ -256,10 +256,14 @@ func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []b
 }
 
 func (c *S4Chat) putBoundKey(ctx context.Context, index chatIndex, key []byte) error {
+	return c.file(ctx, "put_key", index.boundKey(key), nil)
+}
+
+func (index chatIndex) boundKey(key []byte) S4FileState {
 	ref := index.ref()
-	return c.file(ctx, "put_key", S4FileState{
+	return S4FileState{
 		"access":       S4FileState{"grant_id": index.Access.GrantID, "permit_id": index.Access.PermitID, "space_id": index.Access.SpaceID},
 		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
 		"content_id": index.Attachment.Content, "age_key": s2Base64(key),
-	}, nil)
+	}
 }

@@ -704,10 +704,7 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 func (chat *S4Chat) applyRevocations(events []S4RevocationEvent) error {
 	s := chat.cfg.Sync
 	for _, e := range events {
-		if e.Domain == "network" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != s.deviceRef {
-			continue
-		}
-		if e.SourceKind == "room" {
+		if !e.appliesToReader(s.deviceRef) {
 			continue
 		}
 		chat.mu.Lock()

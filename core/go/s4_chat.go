@@ -156,6 +156,9 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		if cfg.Sync.deviceRef == "" {
 			cfg.Sync.deviceRef = ref
 		}
+		if cfg.Sync.cacheDir == "" {
+			cfg.Sync.cacheDir = cfg.CacheDir
+		}
 		cfg.Sync.chats[c] = struct{}{}
 		cfg.Sync.mu.Unlock()
 	}
@@ -314,11 +317,16 @@ func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, 
 	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return index, nil, err
 	}
+	return readChatIndex(c.cfg.CacheDir, ref, row)
+}
+
+func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []byte, error) {
+	var index chatIndex
 	key, ok := decodeS2Bytes(row.Key, 32)
 	if row.Revoked || !ok || !validContentID(row.Content) {
 		return index, nil, errS4PermitRevoked
 	}
-	encrypted, err := os.ReadFile(c.path(ref.metadataName()))
+	encrypted, err := os.ReadFile(filepath.Join(dir, ref.metadataName()))
 	if err != nil {
 		return index, nil, err
 	}

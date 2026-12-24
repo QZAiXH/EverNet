@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -69,6 +70,7 @@ type s4ContentState struct {
 }
 
 type S4RevocationConfig struct {
+	CacheDir   string
 	Feed       S4RevocationFeed
 	Store      S4RevocationStore
 	StaleAfter time.Duration
@@ -90,6 +92,7 @@ type RevocationSync struct {
 	mu         sync.Mutex
 	feed       S4RevocationFeed
 	store      S4RevocationStore
+	cacheDir   string
 	keyRPC     BusinessRPC
 	staleAfter time.Duration
 	now        func() time.Time
@@ -128,7 +131,7 @@ func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer
 	if store, ok := c.Store.(*HelperS4RevocationStore); ok {
 		keys, _ = store.helper.(BusinessRPC)
 	}
-	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys,
+	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys, cacheDir: c.CacheDir,
 		update: make(chan struct{}, 1),
 		chats:  make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
 		changed: make(chan struct{}), revoked: make(map[s4RevocationKey]struct{}),
@@ -799,22 +802,67 @@ func (s *RevocationSync) reader(ref S4SourceRef, content string, access privateA
 	return &S4FileConnection{PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
 }
 
+func (e S4RevocationEvent) appliesToReader(device string) bool {
+	return e.Domain != "network" && e.SourceKind != "room" && (e.VisitorDeviceRef == "" || e.VisitorDeviceRef == device)
+}
+
 // A chat may not have opened yet, or may have closed during delivery.
 // The Helper matches the encrypted key's grant and permit in SQLCipher.
 func (s *RevocationSync) revokeStoredKeys(ctx context.Context, device string, events []S4RevocationEvent) error {
 	for _, e := range events {
-		if e.Domain == "network" || e.SourceKind == "room" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != device {
+		if !e.appliesToReader(device) {
 			continue
 		}
 		event := S4FileState{"source_kind": e.SourceKind, "source_id": e.SourceID, "resource_ref": e.ResourceRef, "content_id": e.ContentID, "grant_id": e.GrantID, "permit_id": e.PermitID, "space_id": e.SpaceID}
 		call, cancel := context.WithTimeout(ctx, s3RPCTimeout)
-		err := s.keyRPC.Call(call, "file.revoke_key", event, &struct{}{})
+		err := s.revokeStoredKey(call, e.SourceID, event)
 		cancel()
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *RevocationSync) revokeStoredKey(ctx context.Context, source string, event S4FileState) error {
+	var previous string
+	for {
+		var result struct {
+			Missing string `json:"missing_access"`
+		}
+		if err := s.keyRPC.Call(ctx, "file.revoke_key", event, &result); err != nil {
+			return err
+		}
+		if result.Missing == "" {
+			return nil
+		}
+		ref := S4SourceRef{ResourceRef: result.Missing, SourceID: source}
+		s.mu.Lock()
+		dir := s.cacheDir
+		s.mu.Unlock()
+		if !ref.Valid() || !filepath.IsAbs(dir) || previous == result.Missing {
+			return errS4RevocationsUnavailable
+		}
+		previous = result.Missing
+		var row s4FileKeyRow
+		if err := s.keyRPC.Call(ctx, "file.get_key", ref, &row); err != nil {
+			return err
+		}
+		if row.Revoked {
+			continue
+		}
+		index, key, err := readChatIndex(dir, ref, row)
+		if err != nil {
+			return err
+		}
+		input := index.boundKey(key)
+		clear(key)
+		// A concurrent renewal may already have installed a newer binding.
+		input["backfill"] = true
+		if err := s.keyRPC.Call(ctx, "file.put_key", input, &struct{}{}); err != nil {
+			return err
+		}
+	}
 }
 
 func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {
