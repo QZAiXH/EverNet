@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
+	"github.com/go-kratos/kratos/v3/transport"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/proto"
@@ -82,20 +83,20 @@ func RetryS4Page[Request s4PageRequest](ctx context.Context, input Request, read
 
 // ReadS4Page decodes either ProtoJSON media type after enforcing the byte cap.
 func ReadS4Page(body io.Reader, response proto.Message) error {
-	data, err := readS4PageBytes(body)
+	data, err := readBoundedBody(body, S4PageMaxBytes, ErrS4PageTooLarge)
 	if err != nil {
 		return err
 	}
 	return decodeS4Page(data, response)
 }
 
-func readS4PageBytes(body io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(body, S4PageMaxBytes+1))
+func readBoundedBody(body io.Reader, limit int, tooLarge error) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > S4PageMaxBytes {
-		return nil, ErrS4PageTooLarge
+	if len(data) > limit {
+		return nil, tooLarge
 	}
 	return data, nil
 }
@@ -124,7 +125,7 @@ func validateS4RevocationBatch(data []byte, batch *S4FileRevocationBatch) error 
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(envelope["batch"], &fields); err != nil || !bytes.HasPrefix(fields["events"], []byte("[")) ||
-		!validWebSocketCursor(batch.GetScannedThroughCursor()) || !validWebSocketCursor(batch.GetHeadCursor()) {
+		!validCursor(batch.GetScannedThroughCursor()) || !validCursor(batch.GetHeadCursor()) {
 		return ErrorReasonInvalidRequest("file revocation batch requires events and both cursors")
 	}
 	return nil
@@ -140,7 +141,11 @@ func S4HTTPPageClientOptions() []khttp.ClientOption {
 				*DiscoverFileSeedersResponse:
 				return ReadS4Page(response.Body, result.(proto.Message))
 			case *httpbody.HttpBody:
-				data, err := readS4PageBytes(response.Body)
+				limit, tooLarge := S4PageMaxBytes, ErrS4PageTooLarge
+				if tr, ok := transport.FromClientContext(ctx); ok && tr.Operation() == OperationUnifiedRevocationServiceGetRevocationSnapshot {
+					limit, tooLarge = S5SnapshotMaxBytes, ErrS5SnapshotTooLarge
+				}
+				data, err := readBoundedBody(response.Body, limit, tooLarge)
 				if err != nil {
 					return err
 				}

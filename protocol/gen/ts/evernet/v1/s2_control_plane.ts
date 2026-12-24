@@ -217,9 +217,7 @@ export interface ServiceEndpoints {
 }
 
 export interface PublishServiceRequest {
-  access?:
-    | ServiceAccess
-    | undefined;
+  access: ServiceAccess;
   /** Optional lowercase DNS label. The server allocates a unique label per source. */
   alias?: string | undefined;
   name?:
@@ -313,7 +311,7 @@ export interface Grant {
 }
 
 export interface RequestGrantRequest {
-  access?: ServiceAccess | undefined;
+  access: ServiceAccess;
   sourceId?: string | undefined;
 }
 
@@ -335,9 +333,7 @@ export interface ApproveGrantRequest {
 }
 
 export interface GrantApproval {
-  access?:
-    | ServiceAccess
-    | undefined;
+  access: ServiceAccess;
   /** Absolute deadline selected by the Provider, at whole Unix-second precision. */
   hardExp?: string | undefined;
 }

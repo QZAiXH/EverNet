@@ -1,5 +1,5 @@
 import type { ServiceAccess } from '../../../protocol/gen/ts/evernet/v1/s2_control_plane'
-import type { ResetLoginPasswordRequest, UploadDiagnosticBundleResponse } from '../../../protocol/gen/ts/evernet/v1/s5'
+import { diagnosticMaxBytes, type ResetLoginPasswordRequest, type UploadDiagnosticBundleResponse } from '../../../protocol/gen/ts/evernet/v1/s5'
 
 export type * from '../../../protocol/gen/ts/evernet/v1/s5'
 export type {
@@ -26,12 +26,24 @@ export function validLoginReset(value: Partial<Record<keyof ResetLoginPasswordRe
 }
 
 export function validDiagnosticHeaders(media: string, length: number): boolean {
-  return media === 'application/zip' && Number.isInteger(length) && length > 0 && length <= 5 * 1024 * 1024
+  return media === 'application/zip' && Number.isInteger(length) && length > 0 && length <= diagnosticMaxBytes
+}
+
+function validTimestamp(value: string): boolean {
+  const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
+  if (!match) return false
+
+  // JavaScript rolls dates like April 31 into May. Check the local calendar
+  // date before applying the offset, then enforce the protobuf UTC year range.
+  const date = new Date(match[1])
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== match[1]) return false
+  const utcYear = new Date(value).getUTCFullYear()
+  return utcYear >= 1 && utcYear <= 9999
 }
 
 export function validDiagnosticReceipt(value: UploadDiagnosticBundleResponse): boolean {
   const { reportId, retentionDays, expiresAt } = value
   return typeof reportId === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(reportId)
-    && typeof retentionDays === 'number' && Number.isInteger(retentionDays) && retentionDays > 0
-    && typeof expiresAt === 'string' && Number.isFinite(Date.parse(expiresAt))
+    && typeof retentionDays === 'number' && Number.isInteger(retentionDays) && retentionDays > 0 && retentionDays <= 0xffffffff
+    && typeof expiresAt === 'string' && validTimestamp(expiresAt)
 }

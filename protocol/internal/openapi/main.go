@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/QZAiXH/EverNet/protocol/internal/limits"
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -279,13 +280,13 @@ func lookup(node *yaml.Node, field string) *yaml.Node {
 func diagnosticUpload(operation *yaml.Node) error {
 	if err := appendField(operation, "parameters", []map[string]any{{
 		"name": "Content-Length", "in": "header", "required": true,
-		"schema": map[string]any{"type": "integer", "minimum": 1, "maximum": 5242880},
+		"schema": map[string]any{"type": "integer", "minimum": 1, "maximum": limits.DiagnosticMaxBytes},
 	}}); err != nil {
 		return err
 	}
 	return appendField(operation, "requestBody", map[string]any{
 		"required": true, "content": map[string]any{
-			"application/zip": map[string]any{"schema": map[string]any{"type": "string", "format": "binary", "maxLength": 5242880}},
+			"application/zip": map[string]any{"schema": map[string]any{"type": "string", "format": "binary", "maxLength": limits.DiagnosticMaxBytes}},
 		},
 	})
 }

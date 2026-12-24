@@ -136,7 +136,7 @@ func (c *UnifiedRevocationServiceHTTPClientImpl) GetRevocationSnapshot(ctx conte
 		http.Operation(OperationUnifiedRevocationServiceGetRevocationSnapshot),
 		http.PathTemplate(pattern),
 	}, opts...)
-	err := invokeRevocations(ctx, c.cc, path, &out, opts...)
+	err := invokeRevocations(ctx, c.cc, path, "0", &out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -153,10 +153,7 @@ func (c *UnifiedRevocationServiceHTTPClientImpl) S5ListRevocations(ctx context.C
 			http.Operation(OperationUnifiedRevocationServiceS5ListRevocations),
 			http.PathTemplate(pattern),
 		}, opts...)
-		if err := invokeRevocations(ctx, c.cc, path, &out, callOpts...); err != nil {
-			return err
-		}
-		return out.GetBatch().ValidateAfter(in.GetAfterCursor(), false)
+		return invokeRevocations(ctx, c.cc, path, in.GetAfterCursor(), &out, callOpts...)
 	})
 	if err != nil {
 		return nil, err

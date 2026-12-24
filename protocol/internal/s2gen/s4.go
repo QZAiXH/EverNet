@@ -92,8 +92,7 @@ func withPageRetry(content string) string {
 		body = strings.ReplaceAll(body, "\topts = append(", "\tcallOpts := append(")
 		body = strings.ReplaceAll(body, "&out, opts...)", "&out, callOpts...)")
 		if response == "S5ListRevocationsResponse" {
-			body = strings.Replace(body, "return invokeRevocations(", "if err := invokeRevocations(", 1)
-			body = strings.TrimSuffix(body, "\n") + "; err != nil {\n\t\treturn err\n\t}\n\treturn out.GetBatch().ValidateAfter(in.GetAfterCursor(), false)\n"
+			body = strings.Replace(body, `path, "0", &out`, "path, in.GetAfterCursor(), &out", 1)
 		}
 		body = strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n\t")
 		return parts[1] + "\tvar out " + response + "\n\terr := RetryS4Page(ctx, in, func(in *" +

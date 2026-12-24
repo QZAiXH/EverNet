@@ -1,9 +1,13 @@
 package v1
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/QZAiXH/EverNet/protocol/internal/limits"
+)
 
 const DiagnosticUploadPath = "/v1/s5/diagnostics"
-const DiagnosticMaxBytes = 5 * 1024 * 1024
+const DiagnosticMaxBytes = limits.DiagnosticMaxBytes
 
 var reportID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 

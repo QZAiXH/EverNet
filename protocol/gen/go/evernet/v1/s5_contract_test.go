@@ -3,6 +3,8 @@ package v1_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"github.com/QZAiXH/EverNet/protocol"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
+	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/encoding/protojson"
 	"gopkg.in/yaml.v3"
 )
@@ -108,8 +111,12 @@ func TestS5DiagnosticContract(t *testing.T) {
 	}
 	for i, v := range vectors(t, "receipt") {
 		var receipt v1.UploadDiagnosticBundleResponse
-		if err := protojson.Unmarshal(v.Body, &receipt); err != nil {
-			t.Fatal(err)
+		err := protojson.Unmarshal(v.Body, &receipt)
+		if (err != nil) != v.DecodeInvalid {
+			t.Errorf("receipt %d: decode error %v, expected rejection %t", i, err, v.DecodeInvalid)
+		}
+		if err != nil {
+			continue
 		}
 		if (receipt.Validate() == nil) != v.Valid {
 			t.Errorf("receipt %d", i)
@@ -190,5 +197,65 @@ func TestS5PageClientRejectsCursorRegression(t *testing.T) {
 	page, err := v1.NewUnifiedRevocationServiceHTTPClient(client).S5ListRevocations(t.Context(), &v1.S5ListRevocationsRequest{AfterCursor: "8"})
 	if err == nil || page != nil {
 		t.Fatal("accepted cursor regression")
+	}
+}
+
+func TestS5ConfiguredSnapshotSize(t *testing.T) {
+	const head = "1000"
+	var events []string
+	for seq := 1; seq <= 1000; seq++ {
+		events = append(events, fmt.Sprintf(`{"seq":"%d","domain":"chat","sourceKind":"room","sourceId":"r%d","reason":"REASON_SOURCE_REVOKED"}`, seq, seq))
+	}
+	body := `{"snapshotCursor":"` + head + `","batch":{"scannedThroughCursor":"` + head + `","headCursor":"` + head + `","events":[` + strings.Join(events, ",") + `]}}`
+	if len(body) <= v1.S4PageMaxBytes {
+		t.Fatal("fixture must exceed the page cap")
+	}
+	options := append(v1.S4HTTPPageClientOptions(), khttp.WithEndpoint("https://control.example.test"), khttp.WithTransport(s2RoundTripper(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/protojson")
+		rec.Body.WriteString(body)
+		return rec.Result(), nil
+	})))
+	client, err := khttp.NewClient(t.Context(), options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	api := v1.NewUnifiedRevocationServiceHTTPClient(client)
+	snapshot, err := api.GetRevocationSnapshot(t.Context(), &v1.GetRevocationSnapshotRequest{})
+	if err != nil || len(snapshot.GetBatch().GetEvents()) != 1000 {
+		t.Fatalf("complete snapshot: %v", err)
+	}
+	body = strings.Repeat(" ", v1.S5SnapshotMaxBytes+1)
+	if _, err := api.GetRevocationSnapshot(t.Context(), &v1.GetRevocationSnapshotRequest{}); !errors.Is(err, v1.ErrS5SnapshotTooLarge) {
+		t.Fatalf("oversized snapshot: %v", err)
+	}
+}
+
+type failingCloseStream struct {
+	khttp.ClientStream
+	data     []byte
+	closeErr error
+}
+
+func (s failingCloseStream) Recv(m any) error {
+	m.(*httpbody.HttpBody).Data = s.data
+	return nil
+}
+func (s failingCloseStream) CloseSend() error { return s.closeErr }
+
+func TestS5StreamReportsDecodeAndCloseErrors(t *testing.T) {
+	closeErr := errors.New("close failed")
+	for _, data := range [][]byte{[]byte("{}"), make([]byte, v1.S4PageMaxBytes+1)} {
+		client := &v1.UnifiedRevocationService_S5WatchRevocationsHTTPClient{
+			ClientStream: failingCloseStream{data: data, closeErr: closeErr},
+		}
+		frame, err := client.Recv()
+		if frame != nil || !errors.Is(err, closeErr) || err.Error() == closeErr.Error() {
+			t.Errorf("expected both errors, got %v", err)
+		}
+		if len(data) > v1.S4PageMaxBytes && !errors.Is(err, v1.ErrS4PageTooLarge) {
+			t.Errorf("lost size error: %v", err)
+		}
 	}
 }

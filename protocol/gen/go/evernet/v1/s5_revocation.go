@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strconv"
 	"strings"
@@ -11,7 +12,23 @@ import (
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
+
+// A snapshot is an atomic set and cannot use the incremental page retry policy.
+const S5SnapshotMaxBytes = 16 * 1024 * 1024
+
+var ErrS5SnapshotTooLarge = errors.New("revocation snapshot exceeds 16 MiB")
+
+func parseCursor(cursor string) (uint64, bool) {
+	value, err := strconv.ParseUint(cursor, 10, 64)
+	return value, err == nil && strconv.FormatUint(value, 10) == cursor
+}
+
+func validCursor(cursor string) bool {
+	_, ok := parseCursor(cursor)
+	return ok
+}
 
 func bindS5Query(ctx khttp.Context, input any) error {
 	q, err := url.ParseQuery(ctx.Request().URL.RawQuery)
@@ -38,7 +55,7 @@ func bindS5Query(ctx khttp.Context, input any) error {
 		}
 		return nil
 	}
-	if len(q) != 1 || len(q["afterCursor"]) != 1 || !validWebSocketCursor(q.Get("afterCursor")) {
+	if len(q) != 1 || len(q["afterCursor"]) != 1 || !validCursor(q.Get("afterCursor")) {
 		return ErrorReasonRevocationCursorInvalid("invalid afterCursor").WithMetadata(map[string]string{"field": "afterCursor"})
 	}
 	return nil
@@ -91,18 +108,18 @@ func validEventScope(e *S5RevocationEvent) bool {
 // ValidateAfter checks the exclusive persisted cursor before applying a page.
 // A snapshot starts at zero and must also cover the entire committed head.
 func (b *S5RevocationBatch) ValidateAfter(after string, snapshot bool) error {
-	if !validWebSocketCursor(after) || !validWebSocketCursor(b.GetScannedThroughCursor()) || !validWebSocketCursor(b.GetHeadCursor()) {
+	previous, validAfter := parseCursor(after)
+	scanned, validScan := parseCursor(b.GetScannedThroughCursor())
+	head, validHead := parseCursor(b.GetHeadCursor())
+	if !validAfter || !validScan || !validHead {
 		return ErrorReasonRevocationCursorInvalid("invalid cursor")
 	}
-	previous, _ := strconv.ParseUint(after, 10, 64)
-	scanned, _ := strconv.ParseUint(b.ScannedThroughCursor, 10, 64)
-	head, _ := strconv.ParseUint(b.HeadCursor, 10, 64)
 	if previous > scanned || scanned > head || snapshot && (previous != 0 || scanned != head) {
 		return ErrorReasonRevocationCursorInvalid("inconsistent watermarks")
 	}
 	for _, e := range b.Events {
-		seq, err := strconv.ParseUint(e.GetSeq(), 10, 64)
-		if err != nil || seq <= previous || seq > scanned || e.Seq[0] == '0' || !validEventScope(e) {
+		seq, ok := parseCursor(e.GetSeq())
+		if !ok || seq <= previous || seq > scanned || !validEventScope(e) {
 			return ErrorReasonInvalidRequest("invalid revocation event")
 		}
 		previous = seq
@@ -110,46 +127,58 @@ func (b *S5RevocationBatch) ValidateAfter(after string, snapshot bool) error {
 	return nil
 }
 
-func validateFrame(data []byte, b *S5RevocationBatch, snapshot bool) error {
+type revocationResponse interface {
+	proto.Message
+	GetBatch() *S5RevocationBatch
+}
+
+// Inspect the original JSON so an omitted event list cannot become an empty
+// heartbeat when the negotiated codec discards field presence.
+func decodeRevocations(data []byte, out revocationResponse, after string) error {
+	snapshot, isSnapshot := out.(*GetRevocationSnapshotResponse)
+	if isSnapshot && len(data) > S5SnapshotMaxBytes {
+		return ErrS5SnapshotTooLarge
+	}
+	if !isSnapshot && len(data) > S4PageMaxBytes {
+		return ErrS4PageTooLarge
+	}
+	if err := protojson.Unmarshal(data, out); err != nil {
+		return err
+	}
+	batch := out.GetBatch()
+	if isSnapshot && snapshot.SnapshotCursor != batch.GetHeadCursor() {
+		return ErrorReasonRevocationCursorInvalid("snapshot cursor differs from head")
+	}
+	if ws, ok := out.(*S5WatchRevocationsWebSocketResponse); ok && ws.GetError() != nil {
+		return nil
+	}
 	var frame struct {
 		Batch struct{ Events json.RawMessage }
 	}
 	if json.Unmarshal(data, &frame) != nil || !bytes.HasPrefix(frame.Batch.Events, []byte("[")) {
 		return ErrorReasonInvalidRequest("missing revocation events")
 	}
-	return b.ValidateAfter("0", snapshot)
+	return batch.ValidateAfter(after, isSnapshot)
 }
 
 func (m *S5ListRevocationsResponse) UnmarshalJSON(data []byte) error {
-	if err := protojson.Unmarshal(data, m); err != nil {
-		return err
-	}
-	return validateFrame(data, m.Batch, false)
-}
-func (m *GetRevocationSnapshotResponse) UnmarshalJSON(data []byte) error {
-	if err := protojson.Unmarshal(data, m); err != nil {
-		return err
-	}
-	if m.SnapshotCursor != m.Batch.GetHeadCursor() {
-		return ErrorReasonRevocationCursorInvalid("snapshot cursor differs from head")
-	}
-	return validateFrame(data, m.Batch, true)
-}
-func (m *S5WatchRevocationsResponse) UnmarshalJSON(data []byte) error {
-	if err := protojson.Unmarshal(data, m); err != nil {
-		return err
-	}
-	return validateFrame(data, m.Batch, false)
+	return decodeRevocations(data, m, "0")
 }
 
-// Use the original JSON so an omitted event list cannot become an empty
-// heartbeat when the negotiated codec discards field presence.
-func invokeRevocations(ctx context.Context, client *khttp.Client, path string, out json.Unmarshaler, opts ...khttp.CallOption) error {
+func (m *GetRevocationSnapshotResponse) UnmarshalJSON(data []byte) error {
+	return decodeRevocations(data, m, "0")
+}
+
+func (m *S5WatchRevocationsResponse) UnmarshalJSON(data []byte) error {
+	return decodeRevocations(data, m, "0")
+}
+
+func invokeRevocations(ctx context.Context, client *khttp.Client, path, after string, out revocationResponse, opts ...khttp.CallOption) error {
 	var raw httpbody.HttpBody
 	if err := client.Invoke(ctx, "GET", path, nil, &raw, opts...); err != nil {
 		return err
 	}
-	return out.UnmarshalJSON(raw.GetData())
+	return decodeRevocations(raw.GetData(), out, after)
 }
 
 func receiveRevocations(stream khttp.ClientStream) (*S5WatchRevocationsResponse, error) {
@@ -158,13 +187,8 @@ func receiveRevocations(stream khttp.ClientStream) (*S5WatchRevocationsResponse,
 		return nil, err
 	}
 	var frame S5WatchRevocationsResponse
-	if len(raw.GetData()) > S4PageMaxBytes {
-		_ = stream.CloseSend()
-		return nil, ErrS4PageTooLarge
-	}
 	if err := frame.UnmarshalJSON(raw.GetData()); err != nil {
-		_ = stream.CloseSend()
-		return nil, err
+		return nil, errors.Join(err, stream.CloseSend())
 	}
 	return &frame, nil
 }

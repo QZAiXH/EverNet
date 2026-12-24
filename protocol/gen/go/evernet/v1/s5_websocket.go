@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/gorilla/websocket"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 const UnifiedRevocationsWebSocketPath = "/v1/s5/revocations/ws"
@@ -37,7 +35,7 @@ func RegisterUnifiedRevocationsWebSocket(
 		request := ctx.Request()
 		query, err := url.ParseQuery(request.URL.RawQuery)
 		cursors := query["afterCursor"]
-		if err != nil || len(query) != 1 || len(cursors) != 1 || !validWebSocketCursor(cursors[0]) {
+		if err != nil || len(query) != 1 || len(cursors) != 1 || !validCursor(cursors[0]) {
 			return ErrorReasonRevocationCursorInvalid("invalid afterCursor")
 		}
 		authorized, err := authorize(request.Context(), request)
@@ -80,11 +78,6 @@ func RegisterUnifiedRevocationsWebSocket(
 			time.Now().Add(websocketWriteTimeout))
 		return nil
 	})
-}
-
-func validWebSocketCursor(cursor string) bool {
-	value, err := strconv.ParseUint(cursor, 10, 64)
-	return err == nil && strconv.FormatUint(value, 10) == cursor
 }
 
 func publicWebSocketError(err error) *kerrors.Error {
@@ -150,16 +143,8 @@ func DecodeS5WatchRevocationsWebSocketResponse(data []byte) (*S5WatchRevocations
 		return nil, fmt.Errorf("revocation WebSocket message must contain exactly one outcome")
 	}
 	var response S5WatchRevocationsWebSocketResponse
-	if err := protojson.Unmarshal(data, &response); err != nil {
+	if err := decodeRevocations(data, &response, "0"); err != nil {
 		return nil, err
-	}
-	if response.GetOutcome() == nil {
-		return nil, fmt.Errorf("revocation WebSocket message is missing its outcome")
-	}
-	if response.GetBatch() != nil {
-		if err := validateFrame(data, response.GetBatch(), false); err != nil {
-			return nil, err
-		}
 	}
 	return &response, nil
 }

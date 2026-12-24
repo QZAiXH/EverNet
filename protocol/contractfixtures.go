@@ -43,8 +43,9 @@ var s5Vectors []byte
 
 // S5Vector describes wire validation before account and device policy checks.
 type S5Vector struct {
-	Valid bool            `json:"valid"`
-	Body  json.RawMessage `json:"body"`
+	DecodeInvalid bool            `json:"decodeInvalid,omitempty"`
+	Valid         bool            `json:"valid"`
+	Body          json.RawMessage `json:"body"`
 }
 
 // LoadS5Vectors returns fresh cases for the control plane and client.

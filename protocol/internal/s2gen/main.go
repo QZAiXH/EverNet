@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/QZAiXH/EverNet/protocol/internal/limits"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/pluginpb"
 )
@@ -69,7 +70,7 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 		if strings.Count(content, get) != 2 || len(pageClient.FindAllString(content, -1)) != 1 {
 			return fmt.Errorf("unexpected S5 GET client layout")
 		}
-		file.Content = proto.String(withPageRetry(strings.ReplaceAll(content, get, "invokeRevocations(ctx, c.cc, path, &out, opts...)")))
+		file.Content = proto.String(withPageRetry(strings.ReplaceAll(content, get, `invokeRevocations(ctx, c.cc, path, "0", &out, opts...)`)))
 		substitutions = [][2]string{
 			{"ctx.Bind(&in)", "bindLoginReset(ctx, &in)"},
 			{"m := new(S5WatchRevocationsResponse)\n\tif err := x.ClientStream.Recv(m); err != nil {\n\t\treturn nil, err\n\t}\n\treturn m, nil", "return receiveRevocations(x.ClientStream)"},
@@ -108,6 +109,13 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 			})
 		}
 	case "evernet/v1/s2_control_plane.ts":
+		for _, name := range []string{"PublishServiceRequest", "RequestGrantRequest", "GrantApproval"} {
+			access := regexp.MustCompile(`(export interface ` + name + ` \{\s+)access\?:\s*\|?\s*ServiceAccess\s*\|\s*undefined;`)
+			if !access.MatchString(file.GetContent()) {
+				return fmt.Errorf("%s: missing access field on %s", file.GetName(), name)
+			}
+			file.Content = proto.String(access.ReplaceAllString(file.GetContent(), "${1}access: ServiceAccess;"))
+		}
 		substitutions = [][2]string{
 			{"protocol?:\n    | string\n    | undefined;", `protocol: "TCP" | "UDP" | "TCP+UDP";`},
 			{"ports?: number[] | undefined;", "ports: number[];"},
@@ -116,7 +124,7 @@ func amend(file *pluginpb.CodeGeneratorResponse_File) error {
 		substitutions = [][2]string{
 			{generatedWSResponse, wireWSResponse},
 			{"domain?:\n    | string\n    | undefined;", `domain: "chat" | "file" | "network";`},
-			{"export interface UploadDiagnosticBundleRequest {\n}", "export type UploadDiagnosticBundleRequest = Uint8Array;"},
+			{"export interface UploadDiagnosticBundleRequest {\n}", fmt.Sprintf("export type UploadDiagnosticBundleRequest = Uint8Array;\n\nexport const diagnosticMaxBytes = %d;", limits.DiagnosticMaxBytes)},
 		}
 	case "evernet/v1/s3_space_http.pb.go":
 		return amendS3SpaceHTTP(file)

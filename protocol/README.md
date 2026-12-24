@@ -117,7 +117,7 @@ B64(SHA-256(permit_ascii))
 使用 `S2HTTPJSONOptions`、`RegisterUnifiedRevocationServiceHTTPServer` 和 `RegisterUnifiedRevocationsWebSocket`。所有 GET 都校验原始请求设备签名，按登记身份过滤。控制面刷新活跃持有者的 Matrix 主密钥，向受影响的设备、服务提供方及对应内容做种端投递各自可见的事件。查询参数禁止指定其他身份、重复值或未知字段。游标均为规范 uint64 十进制字符串，事件 seq 从 1 起，禁止前导零、负数和溢出。未提交事务不能在已发布水位之前补写事件。
 
 - `GET /v1/s5/revocations?afterCursor=40&limit=2` 独占起点 40，按全局记录数扫描，limit 默认 50、范围 1–100。若 41、42 均不可见且已提交至 45，返回 `{"batch":{"events":[],"scannedThroughCursor":"42","headCursor":"45"}}`。持久化后从 42 继续。配置 `S4HTTPPageClientOptions` 的分页客户端遇到超过 64 KiB 的页，从相同起点减半并重新签名。起点超过已提交水位或失效返回 400 `REASON_REVOCATION_CURSOR_INVALID`，重新抓取快照。
-- `GET /v1/s5/revocations/snapshot` 无参数。一次原子读取所有可见有效墓碑与已提交 head。仅接受 `snapshotCursor == batch.scannedThroughCursor == batch.headCursor`，完整校验后原子替换并从该 head 继续。新登记做种返回的内容快照只初始化该内容，必须等统一流追平该 cut 才开闸。
+- `GET /v1/s5/revocations/snapshot` 无参数。一次原子读取所有可见有效墓碑与已提交 head。完整快照响应上限为 16 MiB，超限时拒绝整份快照并保持闭闸。仅接受 `snapshotCursor == batch.scannedThroughCursor == batch.headCursor`，完整校验后原子替换并从该 head 继续。新登记做种返回的内容快照只初始化该内容，必须等统一流追平该 cut 才开闸。
 - `GET /v1/s5/revocations/sse?afterCursor=42` 或 `GET /v1/s5/revocations/ws?afterCursor=42` 二选一，仅允许一个签名 afterCursor。SSE 的 `message` 携带 ProtoJSON `S5WatchRevocationsResponse`，终止时 `error` 携带 ErrorResponse。WS 升级前验签，升级后只接收服务端 ProtoJSON 文本帧，恰含 batch 或终止 error，拒绝客户端应用帧。
 - 票 03 将两个同步器切为单一协调器。旧消息类型仅供过渡期编译。启动、身份切换或游标失效时闭闸，按控制面 origin、账号和登记 deviceRef 隔离状态。每次先用 `ValidateAfter` 校验已持久化起点、严格递增的 seq 和 `afterCursor ≤ scannedThroughCursor ≤ headCursor`，再原子应用和持久化。允许可见序号跳跃。空心跳必含 `events: []` 和两项水位。仅追平后续期，30 秒未能证明追平则拒新并断开文件和服务流。重连不延长 hard_exp。
 

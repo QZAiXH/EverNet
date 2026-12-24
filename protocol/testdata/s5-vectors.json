@@ -31,7 +31,15 @@
     {"valid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-01-08T00:00:00Z"}},
     {"valid":false,"body":{"reportId":"../x","retentionDays":7,"expiresAt":"2027-01-08T00:00:00Z"}},
     {"valid":false,"body":{"reportId":"ABC123xy","retentionDays":0,"expiresAt":"2027-01-08T00:00:00Z"}},
-    {"valid":false,"body":{"reportId":"ABC123xy","retentionDays":7}}
+    {"valid":false,"body":{"reportId":"ABC123xy","retentionDays":7}},
+    {"valid":true,"body":{"reportId":"ABC123xy","retentionDays":4294967295,"expiresAt":"2028-02-29T01:02:03.123456789+01:30"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-01-08"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":4294967296,"expiresAt":"2027-01-08T00:00:00Z"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-02-29T00:00:00Z"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-04-31T00:00:00Z"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-01-08T24:00:00Z"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"2027-01-08T00:00:00.1234567890Z"}},
+    {"valid":false,"decodeInvalid":true,"body":{"reportId":"ABC123xy","retentionDays":7,"expiresAt":"0001-01-01T00:00:00+01:00"}}
   ],
   "snapshot": [
     {"valid":true,"body":{"snapshotCursor":"9007199254740995","batch":{"scannedThroughCursor":"9007199254740995","headCursor":"9007199254740995","events":[

@@ -110,6 +110,8 @@ export interface ResetLoginPasswordResponse {
 /** No JSON envelope. The HTTP request body is application/zip. */
 export type UploadDiagnosticBundleRequest = Uint8Array;
 
+export const diagnosticMaxBytes = 5242880;
+
 export interface UploadDiagnosticBundleResponse {
   reportId?: string | undefined;
   retentionDays?: number | undefined;
