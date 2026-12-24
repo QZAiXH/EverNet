@@ -587,3 +587,33 @@ func TestSystemMeshHalfClose(t *testing.T) {
 		t.Fatalf("reply after FIN = %q, %v", reply, err)
 	}
 }
+
+type failedMeshAdapter struct{ err error }
+
+func (a failedMeshAdapter) Open(context.Context) (TunDriver, bool, error) { return nil, false, a.err }
+
+func checkMeshFailureIsolation(t *testing.T) {
+	t.Helper()
+	target := startTestEcho(t)
+	port := uint32(target.Addr().(*net.TCPAddr).Port)
+	_, client := directService(t, &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{port}}, time.Now().Unix()+60)
+	proxy, err := client.OpenVisitorProxy(t.Context(), "service", "grant", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	conn, err := net.DialTimeout("tcp", proxy.Address(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(4 * time.Second))
+	expectEcho(t, conn)
+	for _, want := range []error{ErrMeshCancelled, ErrMeshDenied, ErrMeshDevice} {
+		mesh, err := client.OpenSystemMesh(t.Context(), failedMeshAdapter{want}, nil, MeshAddressDirectory(t.TempDir()))
+		if mesh != nil || err != want {
+			t.Fatal(mesh, err)
+		}
+		expectEcho(t, conn)
+	}
+}

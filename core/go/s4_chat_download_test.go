@@ -401,6 +401,19 @@ func runChatDownload(t *testing.T, scenario string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
+	// Exercise opt-in failures with the chat session and encrypted transfer live.
+	checkMeshFailureIsolation(t)
+	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
+		t.Fatal(snap)
+	}
+	if cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil || len(cards.Items) != 1 {
+		t.Fatal(cards, err)
+	}
+	select {
+	case <-interrupted:
+		t.Fatal("mesh failure interrupted encrypted download")
+	default:
+	}
 	syncer.Enforce(time.Now().Add(time.Minute))
 	select {
 	case <-interrupted:

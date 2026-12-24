@@ -1,0 +1,113 @@
+//go:build linux || darwin
+
+package meshtun
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestKillParent(t *testing.T) {
+	if path := os.Getenv("MESH_TEST_SOCKET"); path != "" {
+		listener, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout.WriteString("ready\n")
+		conn, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write([]byte{1})
+		var status [1]byte
+		if _, err = io.ReadFull(conn, status[:]); err != nil || status[0] != ipOnly {
+			t.Fatal(status, err)
+		}
+		dup, err := conn.(*net.UnixConn).File()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dup.Close()
+		if err := unix.Sendmsg(3, []byte{1}, unix.UnixRights(int(dup.Fd())), nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout.WriteString("active\n")
+		time.Sleep(time.Minute)
+		return
+	}
+	// Hold another reference so EOF alone cannot pass this test.
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pair[0])
+	sender := os.NewFile(uintptr(pair[1]), "sender")
+	defer sender.Close()
+	path := t.TempDir() + "/s"
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKillParent$")
+	cmd.ExtraFiles = []*os.File{sender}
+	cmd.Env = append(os.Environ(), "MESH_TEST_SOCKET="+path)
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	lines := bufio.NewScanner(output)
+	if !lines.Scan() || lines.Text() != "ready" {
+		t.Fatal(lines.Text())
+	}
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if authenticated(conn, os.Getuid(), os.Getpid()) {
+		t.Fatal("accepted wrong parent")
+	}
+	device, host := net.Pipe()
+	defer host.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(conn, os.Getuid(), cmd.Process.Pid, func() (io.ReadWriteCloser, bool, error) { return device, false, nil })
+	}()
+	if !lines.Scan() || lines.Text() != "active" {
+		t.Fatal(lines.Text())
+	}
+	oob := make([]byte, unix.CmsgSpace(4))
+	_, n, _, _, err := unix.Recvmsg(pair[0], make([]byte, 1), oob, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := unix.ParseSocketControlMessage(oob[:n])
+	if err != nil || len(messages) != 1 {
+		t.Fatal(err)
+	}
+	rights, err := unix.ParseUnixRights(&messages[0])
+	if err != nil || len(rights) != 1 {
+		t.Fatal(err)
+	}
+	defer unix.Close(rights[0])
+	cmd.Process.Kill()
+	cmd.Wait()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("orphan helper")
+	}
+	if _, err := host.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal(err)
+	}
+}

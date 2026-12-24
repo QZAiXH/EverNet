@@ -1,0 +1,183 @@
+//go:build linux || darwin
+
+package meshtun
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	ready byte = iota + 1
+	ipOnly
+	denied
+	missing
+	failed
+)
+
+// Installation is a package-manager operation. Never elevate a sibling of
+// the running desktop, a PATH lookup, or anything from a user-writable tree.
+func trusted(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
+		return false
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|0022) != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+		return false
+	}
+	return trustedDirectory(filepath.Dir(path))
+}
+
+func trustedDirectory(path string) bool {
+	for part := path; ; part = filepath.Dir(part) {
+		info, err := os.Lstat(part)
+		if err != nil || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm()&0022 != 0 {
+			return false
+		}
+		if !info.IsDir() {
+			return false
+		}
+		if part == "/" {
+			return true
+		}
+	}
+}
+
+func Recover() error {
+	if os.Geteuid() == 0 {
+		return ErrDenied
+	}
+	return recoverLease(directory(os.Getuid()))
+}
+
+func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if os.Geteuid() == 0 || os.Getuid() != os.Geteuid() {
+		return nil, false, ErrDenied
+	}
+	if !trusted(helperPath) {
+		return nil, false, ErrInstall
+	}
+	cmd := elevate(strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getpid()))
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
+	return launch(ctx, directory(os.Getuid()), cmd)
+}
+
+type driver struct {
+	packets
+	close func() error
+}
+
+func (d *driver) Close() error { return d.close() }
+
+func launch(ctx context.Context, dir string, cmd *exec.Cmd) (io.ReadWriteCloser, bool, error) {
+	l, err := acquire(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	if err = cmd.Start(); err != nil {
+		return nil, false, errors.Join(ErrDenied, l.Close())
+	}
+	done := make(chan struct{})
+	var result error
+	go func() {
+		result = cmd.Wait()
+		close(done)
+		l.listener.Close()
+	}()
+	startup, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	stop := context.AfterFunc(startup, func() { l.listener.Close() })
+	defer stop()
+	conn, err := l.listener.AcceptUnix()
+	l.listener.Close()
+	if err != nil {
+		defer l.Close()
+		if startup.Err() != nil {
+			cmd.Process.Kill()
+			return nil, false, startup.Err()
+		}
+		<-done
+		if cmd.ProcessState.ExitCode() == 126 || output.String() == "cancelled\n" {
+			return nil, false, ErrCancelled
+		}
+		return nil, false, ErrDenied
+	}
+	closeDriver := sync.OnceValue(func() error {
+		conn.Close()
+		defer l.Close()
+		select {
+		case <-done:
+			if result != nil {
+				return ErrSetup
+			}
+			return nil
+		case <-time.After(6 * time.Second):
+			return ErrSetup
+		}
+	})
+	status, err := handshake(startup, conn)
+	if err != nil {
+		closeDriver()
+		return nil, false, err
+	}
+	return &driver{packets{conn}, closeDriver}, status == ready, nil
+}
+
+func handshake(ctx context.Context, conn *net.UnixConn) (byte, error) {
+	if !authenticated(conn, 0, 0) {
+		return 0, ErrDenied
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := conn.Write([]byte{1}); err != nil {
+		return 0, ErrSetup
+	}
+	var status [1]byte
+	_, err := io.ReadFull(conn, status[:])
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err != nil {
+		return 0, ErrSetup
+	}
+	switch status[0] {
+	case ready, ipOnly:
+		return status[0], conn.SetDeadline(time.Time{})
+	case missing:
+		return 0, ErrDevice
+	case denied:
+		return 0, ErrDenied
+	default:
+		return 0, ErrSetup
+	}
+}
+
+func authenticated(conn *net.UnixConn, uid, pid int) bool {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var ok bool
+	err = raw.Control(func(fd uintptr) {
+		user, process, err := peer(int(fd))
+		ok = err == nil && user == uid && (pid == 0 || process == pid)
+	})
+	return err == nil && ok
+}

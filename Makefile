@@ -265,3 +265,15 @@ verify-s4:
 		-verify-s4-entry "$(VERIFY_S4_ENTRY)" \
 		-verify-s4-helper "$(VERIFY_S4_HELPER)" \
 		-verify-s4-easytier "$(VERIFY_S4_EASYTIER)"
+
+# Stage for the OS package. Install the staged file and its directories as
+# root-owned 0755, without setuid or polkit authorization overrides.
+.PHONY: mesh-helper
+mesh-helper:
+	@case "$$(go env GOOS)" in \
+		linux) dir=usr/libexec ;; \
+		darwin) dir=Library/PrivilegedHelperTools ;; \
+		*) exit 1 ;; \
+	esac; \
+	CGO_ENABLED=0 GOWORK=off go build -trimpath -buildvcs=false \
+		-o "build/mesh-helper/$$dir/evernet-tun-helper" ./core/go/cmd/evernet-tun-helper

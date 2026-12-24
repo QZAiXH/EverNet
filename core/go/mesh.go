@@ -12,15 +12,25 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/QZAiXH/EverNet/core/go/internal/meshtun"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 const (
-	MeshRoute  = "100.118.0.0/16"
-	MeshHost   = "100.118.0.1"
-	MeshDNS    = "100.118.0.2"
-	MeshDomain = "evernet.internal"
-	MeshMTU    = maxDatagram + 20 + 8 // Local TUN only. Keep IPv4 UDP datagrams intact.
+	MeshRoute  = meshtun.Route
+	MeshHost   = meshtun.Host
+	MeshDNS    = meshtun.DNS
+	MeshDomain = meshtun.Domain
+	MeshMTU    = meshtun.MTU // Local TUN only. Keep IPv4 UDP datagrams intact.
+)
+
+var (
+	ErrMeshCancelled = meshtun.ErrCancelled
+	ErrMeshDenied    = meshtun.ErrDenied
+	ErrMeshDevice    = meshtun.ErrDevice
+	ErrMeshInstall   = meshtun.ErrInstall
+	ErrMeshSetup     = meshtun.ErrSetup
+	ErrMeshBusy      = meshtun.ErrBusy
 )
 
 // TunDriver transfers one raw IPv4 packet per Read/Write. Close must
