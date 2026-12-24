@@ -22,6 +22,11 @@ func startUDPEcho(t *testing.T, port int) *net.UDPConn {
 	if err != nil {
 		t.Fatal(err)
 	}
+	serveUDPEcho(t, conn)
+	return conn
+}
+
+func serveUDPEcho(t *testing.T, conn *net.UDPConn) {
 	t.Cleanup(func() { conn.Close() })
 	go func() {
 		buf := make([]byte, 65535)
@@ -35,7 +40,7 @@ func startUDPEcho(t *testing.T, port int) *net.UDPConn {
 			}
 		}
 	}()
-	return conn
+
 }
 
 func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPGate, *S2Client) {

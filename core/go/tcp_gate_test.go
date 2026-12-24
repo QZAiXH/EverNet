@@ -597,12 +597,17 @@ func testListenLoopback(t *testing.T) net.Listener {
 func startTestEcho(t *testing.T) net.Listener {
 	t.Helper()
 	listener := testListenLoopback(t)
+	serveTestEcho(t, listener)
+	return listener
+}
+
+func serveTestEcho(t *testing.T, listener net.Listener) {
 	go func() {
 		_ = serveTCP(t.Context(), listener, func() { listener.Close() }, func(_ context.Context, conn net.Conn) {
 			_, _ = io.Copy(conn, conn)
 		})
 	}()
-	return listener
+
 }
 
 func TestS2VisitorProxyDirectLoopback(t *testing.T) {
@@ -672,6 +677,10 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 }
 
 func testVisitorClient(t *testing.T, rpc testBusinessRPC, issuer testPermitIssuer, compact string, endpoints func() *v1.ServiceEndpoints) *S2Client {
+	return testVisitorPermits(t, rpc, issuer, func() string { return compact }, endpoints)
+}
+
+func testVisitorPermits(t *testing.T, rpc testBusinessRPC, issuer testPermitIssuer, compact func() string, endpoints func() *v1.ServiceEndpoints) *S2Client {
 	t.Helper()
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
@@ -691,7 +700,7 @@ func testVisitorClient(t *testing.T, rpc testBusinessRPC, issuer testPermitIssue
 				Issuer: issuer.keys.issuer, Keys: []*v1.PermitSigningKey{{Kid: "key", Alg: "Ed25519", PublicKey: s2Base64(issuer.keys.keys["key"])}},
 			})
 		case "/v1/s2/permits":
-			testWriteProto(t, writer, &v1.IssuePermitResponse{Permit: compact})
+			testWriteProto(t, writer, &v1.IssuePermitResponse{Permit: compact()})
 		default:
 			t.Errorf("unexpected request %s", request.RequestURI)
 			writer.WriteHeader(http.StatusNotFound)

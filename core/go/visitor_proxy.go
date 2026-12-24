@@ -99,29 +99,37 @@ type visitorRoute struct {
 	release    func() error
 }
 
-func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant string, easyTier *EasyTier, selection serviceSelection) (*visitorRoute, error) {
+func (client *S2Client) visitorAccess(ctx context.Context, resource, grant string) (*visitorPermit, *v1.ServiceEndpoints, error) {
 	discovery, err := client.DiscoverService(ctx, resource, grant)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	audience := discovery.GetService().GetProviderDeviceRef()
 	if discovery.GetService().GetResourceRef() != resource || !validS2Ref(audience) {
-		return nil, &HTTPError{Kind: HTTPInvalidResponse}
+		return nil, nil, &HTTPError{Kind: HTTPInvalidResponse}
 	}
-	endpoints := discovery.GetEndpoints()
+	keys, err := client.PermitSigningKeys(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	permit := &visitorPermit{client: client, keys: keys, grant: grant, audience: audience, resource: resource}
+	_, _, err = permit.current(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return permit, discovery.GetEndpoints(), nil
+}
+
+func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant string, easyTier *EasyTier, selection serviceSelection) (*visitorRoute, error) {
+	permit, endpoints, err := client.visitorAccess(ctx, resource, grant)
+	if err != nil {
+		return nil, err
+	}
+	claims := permit.claims
 	var dial func(context.Context) (net.Conn, error)
 	var overlayKey []byte
 	var releaseForward func() error
 	path := "direct"
-	keys, err := client.PermitSigningKeys(ctx)
-	if err != nil {
-		return nil, err
-	}
-	permit := &visitorPermit{client: client, keys: keys, grant: grant, audience: audience, resource: resource}
-	_, claims, err := permit.current(ctx)
-	if err != nil {
-		return nil, err
-	}
 	subscriptionCtx := ctx
 	if selection == (serviceSelection{}) {
 		if claims.Access.Protocol == "UDP" {
@@ -333,6 +341,10 @@ func writeGateProof(writer io.Writer, compact string, signature []byte) error {
 // ctx governs the flow lifetime. Each UDP Read or Write carries one packet.
 // Close the connection when the local flow ends.
 func (client *S2Client) DialVisitorService(ctx context.Context, resource, grant, protocol string, port uint16, tier *EasyTier) (net.Conn, error) {
+	return client.dialVisitorService(ctx, resource, grant, protocol, port, tier, nil)
+}
+
+func (client *S2Client) dialVisitorService(ctx context.Context, resource, grant, protocol string, port uint16, tier *EasyTier, binding *v1.PermitClaims) (net.Conn, error) {
 	var selection serviceSelection
 	switch protocol {
 	case "TCP":
@@ -346,6 +358,12 @@ func (client *S2Client) DialVisitorService(ctx context.Context, resource, grant,
 	route, err := client.openVisitorRoute(ctx, resource, grant, tier, selection)
 	if err != nil {
 		return nil, err
+	}
+	if binding != nil {
+		claims := route.permit.claims
+		if claims.SourceID != binding.SourceID || claims.Aud != binding.Aud || claims.VisitorDeviceRef != binding.VisitorDeviceRef || claims.HardExp != binding.HardExp {
+			return nil, errors.Join(errInvalidPermit, route.release())
+		}
 	}
 	handshake, cancel := context.WithTimeout(route.lifetime, gateHandshakeTimeout)
 	defer cancel()
