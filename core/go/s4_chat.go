@@ -389,6 +389,13 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 		return ctx.Err()
 	}
 	defer func() { <-c.session.serial }()
+	// A joined reply may already be stale when it arrives. Bind it to the
+	// pre-query cursor so the checks under c.mu fence a concurrent departure.
+	if c.cfg.Sync != nil {
+		c.cfg.Sync.reset.RLock()
+		defer c.cfg.Sync.reset.RUnlock()
+	}
+	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
 	room, err := c.session.findRoom(ctx, index.Room)
 	if errors.Is(err, errS3NotFound) || err == nil && room.Membership != "joined" {
 		return errS4PermitRevoked
@@ -396,11 +403,6 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	if err != nil {
 		return err
 	}
-	if c.cfg.Sync != nil {
-		c.cfg.Sync.reset.RLock()
-		defer c.cfg.Sync.reset.RUnlock()
-	}
-	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {

@@ -112,7 +112,8 @@ type RevocationSync struct {
 	proofUntil time.Time
 	proofTimer *time.Timer
 	proofDone  chan struct{}
-	wanted     uint64
+	waiters    map[uint64]int
+	epoch      uint64
 	changed    chan struct{}
 	streamStop context.CancelFunc
 	closed     bool
@@ -141,8 +142,9 @@ func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer
 		keys, _ = store.helper.(BusinessRPC)
 	}
 	return &S4RevocationSynchronizer{deviceRef: ref, keyRPC: keys,
-		update: make(chan struct{}, 1),
-		chats:  make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
+		update:  make(chan struct{}, 1),
+		waiters: make(map[uint64]int),
+		chats:   make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
 		changed: make(chan struct{}), revoked: make(map[s4RevocationKey]struct{}),
 		contents: make(map[string]*s4ContentState), flows: make(map[*S4FileConnection]struct{}),
 	}
@@ -183,8 +185,8 @@ func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (fun
 	if flow == nil {
 		return nil, errS4RevocationsUnavailable
 	}
+	s.mu.Lock()
 	for {
-		s.mu.Lock()
 		c := s.contents[flow.ContentID]
 		if c == nil {
 			s.mu.Unlock()
@@ -203,22 +205,13 @@ func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (fun
 			return nil, errS4RevocationsUnavailable
 		}
 		if s.cursor < flow.StateVersion {
-			if flow.StateVersion > s.wanted {
-				s.wanted = flow.StateVersion
-				if s.streamStop != nil {
-					s.streamStop()
-				}
-			}
-			changed := s.changed
-			s.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-changed:
+			if err := s.waitVersionLocked(ctx, flow.StateVersion, flow.HardExp.Sub(now), errS4RevocationsUnavailable); err != nil {
+				s.mu.Unlock()
+				return nil, err
 			}
 			continue
 		}
-		if s.cursor < s.head || s.cursor < s.wanted {
+		if s.cursor < s.head || s.cursor < s.wantedLocked() {
 			s.mu.Unlock()
 			return nil, errS4RevocationsUnavailable
 		}
@@ -577,7 +570,8 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		var closers []io.Closer
 		if snapshot {
 			if b.Head < s.head {
-				s.wanted = 0
+				s.epoch++
+				clear(s.waiters)
 			}
 			for flow := range s.flows {
 				if flow.roomID != "" {
@@ -639,7 +633,7 @@ func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until 
 		}
 	}
 	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next
-	if s.cursor == s.head && s.cursor >= s.wanted && s.now().Before(until) {
+	if s.cursor == s.head && s.cursor >= s.wantedLocked() && s.now().Before(until) {
 		s.proofUntil = until
 		s.lastProof = s.now()
 		s.resetProofTimerLocked(until)
@@ -883,5 +877,5 @@ func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.closed && s.now().Before(s.proofUntil) && s.cursor >= s.head && s.cursor >= s.wanted, s.changed
+	return !s.closed && s.now().Before(s.proofUntil) && s.cursor >= s.head && s.cursor >= s.wantedLocked(), s.changed
 }

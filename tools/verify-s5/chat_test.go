@@ -196,27 +196,8 @@ func (d *chatDevice) previewAttachment(t *testing.T, file chatFile) *core.S4Prev
 func (f *fixture) withdrawTwin(t *testing.T, owner, guest *chatDevice, room string) {
 	ctx := t.Context()
 	file := f.sendWave(t, owner, guest, room)
+	other, twin, ciphertext := publishTwin(t, owner, guest, room, file)
 	a := file.meta
-	ciphertext, err := os.ReadFile(filepath.Join(owner.cache, a.Content+".age"))
-	require(t, "read published ciphertext", err)
-	source, err := owner.client.CreateChatAttachmentSource(ctx, room, a.Content, true)
-	require(t, "second source", err)
-	require(t, "link second source", owner.client.PutOfflineCache(ctx, a.Content, source.UploadTicket, ciphertext))
-	twin := a
-	twin.Source, twin.Secret = source.SourceId, source.SourceSecret
-	op := randomHex(16)
-	action := struct {
-		Kind string `json:"kind"`
-		attachment
-	}{"attachment", twin}
-	params := map[string]any{"session_generation": owner.Generation, "room_id": room, "operation_id": op, "action": action}
-	var result core.S3Operation
-	require(t, "enqueue second source", owner.helper.Call(ctx, "message.enqueue", params, &result))
-	second := owner.confirm(t, result)
-	other := guest.card(t, room, second)
-	if second == file.card.EventID || other.SourceID == file.card.SourceID || other.SourceID != twin.Source || guest.attachment(t, room, second).Content != a.Content {
-		t.Fatal("expected distinct sources bound to shared ciphertext")
-	}
 	for _, source := range []attachment{a, twin} {
 		var got bytes.Buffer
 		require(t, "read shared object", guest.client.GetOfflineCache(ctx, a.Content, guest.permit(t, source), a.Size, &got))
@@ -277,4 +258,31 @@ func (d *chatDevice) waitKey(t *testing.T, ref core.S4SourceRef, want string) ma
 		return errors.New("unexpected key state")
 	})
 	return access
+}
+
+func publishTwin(t *testing.T, owner, guest *chatDevice, room string, file chatFile) (core.S4AttachmentCard, attachment, []byte) {
+	t.Helper()
+	ctx := t.Context()
+	a := file.meta
+	ciphertext, err := os.ReadFile(filepath.Join(owner.cache, a.Content+".age"))
+	require(t, "read published ciphertext", err)
+	source, err := owner.client.CreateChatAttachmentSource(ctx, room, a.Content, true)
+	require(t, "second source", err)
+	require(t, "link second source", owner.client.PutOfflineCache(ctx, a.Content, source.UploadTicket, ciphertext))
+	twin := a
+	twin.Source, twin.Secret = source.SourceId, source.SourceSecret
+	op := randomHex(16)
+	action := struct {
+		Kind string `json:"kind"`
+		attachment
+	}{"attachment", twin}
+	params := map[string]any{"session_generation": owner.Generation, "room_id": room, "operation_id": op, "action": action}
+	var result core.S3Operation
+	require(t, "enqueue second source", owner.helper.Call(ctx, "message.enqueue", params, &result))
+	second := owner.confirm(t, result)
+	other := guest.card(t, room, second)
+	if second == file.card.EventID || other.SourceID == file.card.SourceID || other.SourceID != twin.Source || guest.attachment(t, room, second).Content != a.Content {
+		t.Fatal("expected distinct sources bound to shared ciphertext")
+	}
+	return other, twin, ciphertext
 }

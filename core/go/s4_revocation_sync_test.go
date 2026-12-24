@@ -607,3 +607,72 @@ func TestResetInvalidatesFutureContentAndRebasesRoomFlows(t *testing.T) {
 		t.Error("room departure missed rebased flow")
 	}
 }
+
+func TestResetReleasesStalePermitDemand(t *testing.T) {
+	for _, scenario := range []string{"pending-at-reset", "tcp-cancel", "file-expiry"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := s4ReadySynchronizer(t, "file")
+			defer s.Close()
+			if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+				t.Fatal(err)
+			}
+			reset := func() {
+				if err := s.commit(t.Context(), S4RevocationBatch{Head: 40, ScannedThrough: 40}, time.Now().Add(time.Minute), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "pending-at-reset" {
+				reset()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			started, wake := context.WithCancel(ctx)
+			defer wake()
+			s.mu.Lock()
+			s.streamStop = wake
+			s.mu.Unlock()
+			done := make(chan error, 1)
+			exp := time.Now().Add(time.Minute)
+			go func() {
+				if scenario == "file-expiry" {
+					_, err := s.Admit(ctx, &S4FileConnection{ContentID: "file", StateVersion: 42, HardExp: time.Now().Add(50 * time.Millisecond)})
+					done <- err
+					return
+				}
+				version := "42"
+				if scenario == "pending-at-reset" {
+					version = "43"
+				}
+				done <- s.admit(ctx, v1.PermitClaims{StateVersion: version, Exp: exp.Unix()}, &gateFlow{})
+			}()
+			<-started.Done()
+			if ctx.Err() != nil {
+				t.Fatal("permit never requested catch-up")
+			}
+			switch scenario {
+			case "pending-at-reset":
+				reset()
+			case "tcp-cancel":
+				cancel()
+			}
+			if err := <-done; err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Errorf("stale admission did not terminate at reset, cancellation or expiry: %v", err)
+			}
+			if err := s.ApplyBatch(S4RevocationBatch{Head: 40, ScannedThrough: 40}); err != nil {
+				t.Fatal(err)
+			}
+			current := &gateFlow{}
+			if err := s.admit(t.Context(), v1.PermitClaims{StateVersion: "40", Exp: exp.Unix()}, current); err != nil {
+				t.Errorf("current TCP blocked: %v", err)
+			} else {
+				s.remove(current)
+			}
+			release, err := s.Admit(t.Context(), &S4FileConnection{ContentID: "file", StateVersion: 40, HardExp: exp, conn: &s4SyncTestCloser{}})
+			if err != nil {
+				t.Errorf("current file blocked: %v", err)
+			} else {
+				release()
+			}
+		})
+	}
+}

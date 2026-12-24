@@ -114,7 +114,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 	rebuild := false
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		cursor, wanted, closed := s.cursor, s.wanted, s.closed
+		cursor, closed := s.cursor, s.closed
 		s.mu.Unlock()
 		if closed {
 			return context.Canceled
@@ -141,21 +141,18 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 					rebuild = false
 					continue
 				}
-				if b.ScannedThrough < b.Head || b.ScannedThrough < wanted {
-					if b.ScannedThrough == cursor && !waitForRevocationRetry(ctx) {
-						return ctx.Err()
-					}
-					continue
-				}
 				remaining := until.Sub(s.now())
 				if remaining <= 0 {
 					continue
 				}
 				stream, cancel := context.WithTimeout(ctx, remaining/2)
 				s.mu.Lock()
-				if s.wanted > wanted || s.closed {
+				if s.closed || b.ScannedThrough < b.Head || b.ScannedThrough < s.wantedLocked() {
 					s.mu.Unlock()
 					cancel()
+					if b.ScannedThrough == cursor && !waitForRevocationRetry(ctx) {
+						return ctx.Err()
+					}
 					continue
 				}
 				s.streamStop = cancel
@@ -223,10 +220,52 @@ func (s *RevocationSync) awaitProof(ctx context.Context) error {
 	}
 }
 
+func (s *RevocationSync) wantedLocked() uint64 {
+	var wanted uint64
+	for version := range s.waiters {
+		wanted = max(wanted, version)
+	}
+	return wanted
+}
+
+// Wait for one change with mu released. Recheck the permit under the same
+// lock on return, so a rollback cannot revive a pre-reset attempt.
+func (s *RevocationSync) waitVersionLocked(ctx context.Context, version uint64, remaining time.Duration, unavailable error) error {
+	epoch := s.epoch
+	if version > s.wantedLocked() && s.streamStop != nil {
+		s.streamStop()
+	}
+	s.waiters[version]++
+	changed := s.changed
+	s.mu.Unlock()
+	timer := time.NewTimer(remaining)
+	var err error
+	select {
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-timer.C:
+		err = unavailable
+	case <-changed:
+	}
+	timer.Stop()
+	s.mu.Lock()
+	if epoch != s.epoch {
+		return unavailable
+	}
+	s.waiters[version]--
+	if s.waiters[version] == 0 {
+		delete(s.waiters, version)
+		if err != nil {
+			s.signalLocked()
+		}
+	}
+	return err
+}
+
 func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, flow *gateFlow) error {
 	version, _ := parseS2Cursor(claims.StateVersion)
+	state.mu.Lock()
 	for {
-		state.mu.Lock()
 		revoked := state.deniedLocked(claims)
 		now := state.now()
 		if revoked {
@@ -238,7 +277,7 @@ func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, 
 			return errRevocationsUnavailable
 		}
 		if state.cursor >= version {
-			if state.cursor < state.head || state.cursor < state.wanted {
+			if state.cursor < state.head || state.cursor < state.wantedLocked() {
 				state.mu.Unlock()
 				return errRevocationsUnavailable
 			}
@@ -247,18 +286,9 @@ func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, 
 			state.mu.Unlock()
 			return nil
 		}
-		if version > state.wanted {
-			state.wanted = version
-			if state.streamStop != nil {
-				state.streamStop()
-			}
-		}
-		changed := state.changed
-		state.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
+		if err := state.waitVersionLocked(ctx, version, time.Unix(claims.Exp, 0).Sub(now), errRevocationsUnavailable); err != nil {
+			state.mu.Unlock()
+			return err
 		}
 	}
 }

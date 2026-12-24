@@ -382,3 +382,53 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		t.Fatal("departure missed tracked attachment", err)
 	}
 }
+
+func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
+	ctx := t.Context()
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
+	defer syncer.Close()
+	_, key, obj := encryptedChatObject(t, []byte("timeline"))
+	index := chatIndex{Room: "!chat:test", Event: "$one", Attachment: chatAttachment{Source: "one", Content: obj.ContentID, Key: s2Base64(key)}}
+	var mu sync.Mutex
+	var revision uint64
+	var writes int
+	type delayedObservation struct{}
+	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		revision++
+		switch method {
+		case "rooms.list":
+			if err := chatRoomReply(out, revision, "joined"); err != nil {
+				return err
+			}
+			if ctx.Value(delayedObservation{}) != nil {
+				// Deliver the departure after observing joined, before returning that observation.
+				leave := S4RevocationEvent{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "leave", SpaceID: "space", ResourceRef: index.Room, VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+				return syncer.ApplyBatch(S4RevocationBatch{Head: 1, ScannedThrough: 1, Events: []S4RevocationEvent{leave}})
+			}
+			return nil
+		case "file.get_policy", "file.list_cache", "file.list_transfers":
+			return emptyTransferReply(method, out)
+		case "file.get_key":
+			return s3TestReply(out, nil)
+		case "file.put_key":
+			writes++
+			return nil
+		}
+		return &HelperRPCError{Code: -32001}
+	})
+	core := new(S3Core)
+	chat, err := core.OpenS4Chat(ctx, startS3TestSession(t, core, client, identity), S4ChatConfig{CacheDir: t.TempDir(), Sync: syncer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chat.Close()
+	err = chat.rememberAttachment(context.WithValue(ctx, delayedObservation{}, true), index)
+	if !errors.Is(err, errS4PermitRevoked) || writes != 0 {
+		t.Fatalf("stale joined observation published %d keys: %v", writes, err)
+	}
+	if err := chat.rememberAttachment(ctx, index); err != nil || writes != 1 {
+		t.Fatalf("fresh join failed to restore key: writes=%d err=%v", writes, err)
+	}
+}

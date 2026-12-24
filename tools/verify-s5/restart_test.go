@@ -22,6 +22,13 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	f.samples = append(f.samples, []byte(marker))
 	owner.confirm(t, chatValue(t, "send audit text", owner.chat.SendChatOperation(ctx, owner.session, room, randomHex(16), core.S3ChatAction{Kind: "text", Text: &marker})))
 	attachment := owner.sendFile(t, room, guest)
+	twin, _, _ := publishTwin(t, owner, guest, room, attachment)
+	if guest.waitKey(t, twin.S4SourceRef, "live")["permit_id"] != "" {
+		t.Fatal("timeline-only source already has a permit")
+	}
+	// Withdraw directly, leaving the Matrix event intact for timeline replay.
+	require(t, "withdraw timeline-only twin", owner.client.RevokeChatAttachmentSource(ctx, twin.SourceID))
+	guest.waitKey(t, twin.S4SourceRef, "revoked")
 	guest.download(t, attachment.card.S4SourceRef, attachment.data)
 	revoked := share(t, owner, guest, space)
 	var key struct {
@@ -38,13 +45,16 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	revoked.cut(t, time.Now().Add(10*time.Second))
 	snapshot, err := core.NewS4RevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
 	require(t, "pre-restart cut", err)
-	var revokedAt uint64
+	var revokedAt, withdrawnAt uint64
 	for _, event := range snapshot.Events {
+		if event.SourceID == twin.SourceID && event.Domain == "file" && event.PermitID == "" {
+			withdrawnAt = event.Cursor
+		}
 		if event.GrantID == revoked.grant.GrantID {
 			revokedAt = event.Cursor
 		}
 	}
-	if revokedAt == 0 {
+	if revokedAt == 0 || withdrawnAt == 0 {
 		t.Fatal("missing revocation at checkpoint")
 	}
 	profile := filepath.Base(filepath.Dir(guest.cache))
@@ -69,6 +79,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	}
 	// Check durable state before connecting to the control plane.
 	next.waitKey(t, revoked.grant.S4SourceRef, "revoked")
+	next.waitKey(t, twin.S4SourceRef, "revoked")
 	next.waitKey(t, attachment.card.S4SourceRef, "live")
 	stream := "s5:" + digest([]byte(f.origin+"\x00"+guest.MXID+"\x00"+guest.ref)) + ":global"
 	row, err := next.helper.GetS4RevocationState(ctx, core.S4FileState{"stream": stream})
@@ -76,7 +87,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	cursor, _ := row["cursor"].(string)
 	seq, err := strconv.ParseUint(cursor, 10, 64)
 	require(t, "parse restored cursor", err)
-	if seq < revokedAt {
+	if seq < max(revokedAt, withdrawnAt) {
 		t.Fatal("restored cursor predates observed grant revocation")
 	}
 	f.outage.arm(t, next, nil)
@@ -106,6 +117,8 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 		t.Fatalf("expected revoked permit after restart, got %v", err)
 	}
 	next.download(t, attachment.card.S4SourceRef, attachment.data)
+	next.card(t, room, attachment.card.EventID)
+	next.waitKey(t, twin.S4SourceRef, "revoked")
 	next.stop()
 	owner.stop()
 	require(t, "scan after checkpoint", scanPlaintext(f.root, f.samples))
