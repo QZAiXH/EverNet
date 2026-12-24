@@ -322,7 +322,9 @@ func TestMakefileCargoTarget(t *testing.T) {
 	for name, content := range map[string]string{
 		"core/rust/Cargo.toml": "",
 		"core/rust/Cargo.lock": "",
-		"go":                   "#!/bin/sh\nexit 0\n",
+		"go": `#!/bin/sh
+[ -z "$EVERNET_TEST_HELPER_BIN" ]
+`,
 		"cargo": `#!/bin/sh
 set -eu
 [ "$1" = test ]
@@ -337,8 +339,19 @@ exit "$TEST_STATUS"
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Exercise the temporary fallback even on hosts with evernet-cache installed.
+	for _, name := range []string{"make", "sh", "mkdir", "mktemp", "cat", "rm"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
 	t.Setenv("FIXTURE", dir)
+	t.Setenv("EVERNET_TEST_HELPER_BIN", "")
 	t.Setenv("MAKEFLAGS", "")
 	t.Setenv("CARGO_TARGET_DIR", "")
 	run := func(status string, args ...string) string {
@@ -375,6 +388,122 @@ exit "$TEST_STATUS"
 		}
 		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("temporary target %q was not cleaned up: %v", target, err)
+		}
+	}
+}
+
+func TestMakefileCargoSlotAndHelper(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                           string
+		externalTarget, externalHelper bool
+	}{
+		{"cache slot", false, false},
+		{"caller target", true, false},
+		{"caller helper", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"protocol/.keep":                       "",
+				"core/rust/Cargo.toml":                 "",
+				"core/rust/Cargo.lock":                 "",
+				"packages/shared-ts/package.json":      "{}",
+				"packages/shared-ts/package-lock.json": "{}",
+				"apps/desktop/web/package.json":        "{}",
+				"apps/desktop/web/package-lock.json":   "{}",
+				"caller helper":                        "#!/bin/sh\necho caller\n",
+				"evernet-cache": `#!/bin/sh
+set -eu
+[ -z "$CARGO_TARGET_DIR" ]
+mkdir "$FIXTURE/acquired"
+mkdir "$FIXTURE/locked"
+export CARGO_TARGET_DIR="$FIXTURE/cache slot"
+"$@"
+rm -rf "$CARGO_TARGET_DIR"
+rmdir "$FIXTURE/locked"
+`,
+				"cargo": `#!/bin/sh
+set -eu
+[ "$*" = "test --workspace --no-fail-fast --locked" ]
+if [ "$CARGO_TARGET_DIR" = "$FIXTURE/cache slot" ]; then
+  [ -d "$FIXTURE/locked" ]
+else
+  [ "$CARGO_TARGET_DIR" = "$FIXTURE/external target" ]
+fi
+mkdir -p "$CARGO_TARGET_DIR/debug"
+printf '#!/bin/sh\necho built\n' > "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
+chmod +x "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
+`,
+				"go": `#!/bin/sh
+set -eu
+[ ! -d "$FIXTURE/locked" ]
+if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ]; then
+  if [ "$EXPECTED" = caller ]; then
+    [ "$EVERNET_TEST_HELPER_BIN" = "$FIXTURE/caller helper" ]
+  else
+    [ "$EVERNET_TEST_HELPER_BIN" = "${NODE_COMPILE_CACHE%/*}/evernet-matrix-helper" ]
+  fi
+  "$EVERNET_TEST_HELPER_BIN" > "$FIXTURE/result"
+fi
+`,
+				"npm": `#!/bin/sh
+set -eu
+[ ! -d "$FIXTURE/locked" ]
+if [ "$1" = ci ]; then
+  mkdir -p node_modules/.bin
+  cp "$FIXTURE/npm" node_modules/.bin/vitest
+fi
+`,
+			} {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target, helper, want := "", "", "built"
+			if tc.externalTarget {
+				target = filepath.Join(dir, "external target")
+			}
+			if tc.externalHelper {
+				helper, want = filepath.Join(dir, "caller helper"), "caller"
+			}
+			cmd := exec.Command("make", "-f", makefile, "test")
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FIXTURE=" + dir, "EXPECTED=" + want, "CARGO_TARGET_DIR=" + target, "EVERNET_TEST_HELPER_BIN=" + helper}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("make test: %v\n%s", err, out)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "result")); err != nil || string(got) != want+"\n" {
+				t.Fatalf("root helper output = %q (%v), want %q", got, err, want)
+			}
+		})
+	}
+}
+
+func TestMakefileVerifyS4Run(t *testing.T) {
+	for _, tc := range []struct{ filter, want string }{
+		{"", "^TestS4Live$"},
+		{"chat_kick", "^TestS4Live$/^(chat_kick)$"},
+		{"chat_.*|private_files", "^TestS4Live$/^(chat_.*|private_files)$"},
+	} {
+		args := []string{"-n", "verify-s4"}
+		if tc.filter != "" {
+			args = append(args, "VERIFY_S4_RUN="+tc.filter)
+		}
+		cmd := exec.Command("make", args...)
+		cmd.Dir = "../.."
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "-run '"+tc.want+"' -args") {
+			t.Errorf("filter %q: expected %q, got %s (%v)", tc.filter, tc.want, out, err)
 		}
 	}
 }

@@ -2,6 +2,7 @@ JUNIT_XML ?= junit.xml
 chromium_applications_dir := /Applications
 
 .PHONY: test
+# Rust's stdio integration tests build the helper. Copy it before releasing the slot.
 test:
 	@set -eu; \
 	if [ -d "$(JUNIT_XML)" ]; then \
@@ -16,10 +17,6 @@ test:
 	(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$tmp/protocol.json" 2>&1 || code=$$?; \
 	if [ "$$code" -ne 0 ]; then cat "$$tmp/protocol.json" >&2; status=1; fi; \
 	set -- -runner "go=$$code=go/protocol=$$tmp/protocol.json"; \
-	code=0; \
-	GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
-	if [ "$$code" -ne 0 ]; then cat "$$tmp/root.json" >&2; status=1; fi; \
-	set -- "$$@" -runner "go=$$code=go/root=$$tmp/root.json"; \
 	if [ -f core/rust/Cargo.toml ]; then \
 		if [ -f core/rust/Cargo.lock ]; then \
 			rust=core/rust; locked=--locked; \
@@ -28,13 +25,30 @@ test:
 			mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
 		fi; \
 		code=0; \
-		target="$${CARGO_TARGET_DIR:-$$tmp/target}"; \
-		case "$$target" in /*) ;; *) target="$$PWD/$$target" ;; esac; \
-		(cd "$$rust" && CARGO_TARGET_DIR="$$target" CARGO_TERM_COLOR=never \
-			cargo test --workspace --no-fail-fast $$locked) > "$$tmp/cargo.log" 2>&1 || code=$$?; \
+		cache=; \
+		if [ -z "$${CARGO_TARGET_DIR:-}" ] && command -v evernet-cache >/dev/null 2>&1; then \
+			cache=evernet-cache; \
+		fi; \
+		$$cache sh -ec '\
+			rust=$$1; tmp=$$2; shift 2; \
+			export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$tmp/target}" CARGO_TERM_COLOR=never; \
+			case "$$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$$PWD/$$CARGO_TARGET_DIR" ;; esac; \
+			cd "$$rust"; \
+			cargo test --workspace --no-fail-fast "$$@"; \
+			helper="$$CARGO_TARGET_DIR/debug/evernet-matrix-helper"; \
+			if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -x "$$helper" ]; then \
+				cp "$$helper" "$$tmp/evernet-matrix-helper"; \
+			fi' sh "$$rust" "$$tmp" $$locked > "$$tmp/cargo.log" 2>&1 || code=$$?; \
 		if [ "$$code" -ne 0 ]; then cat "$$tmp/cargo.log" >&2; status=1; fi; \
 		set -- "$$@" -runner "rust=$$code=rust=$$tmp/cargo.log"; \
+		if [ "$$code" -eq 0 ] && [ -x "$$tmp/evernet-matrix-helper" ]; then \
+			export EVERNET_TEST_HELPER_BIN="$$tmp/evernet-matrix-helper"; \
+		fi; \
 	fi; \
+	code=0; \
+	GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
+	if [ "$$code" -ne 0 ]; then cat "$$tmp/root.json" >&2; status=1; fi; \
+	set -- "$$@" -runner "go=$$code=go/root=$$tmp/root.json"; \
 	find_chromium() { \
 		set -- "$${CHROMIUM_PATH:-}"; \
 		browsers_path=$${PLAYWRIGHT_BROWSERS_PATH:-}; \
@@ -110,6 +124,12 @@ verify-s1:
 verify-s1-desktop:
 	@python3 -B tools/verify-s1/desktop.py
 
+# Quote the scenario regex as part of a single shell argument.
+s4_run := ^TestS4Live$$
+ifneq ($(strip $(value VERIFY_S4_RUN)),)
+s4_run := $(s4_run)/^($(subst ','"'"',$(value VERIFY_S4_RUN)))$$
+endif
+
 .PHONY: verify-s4
 verify-s4:
 	@test -n "$(VERIFY_S4_SERVER)" || { printf '%s\n' 'VERIFY_S4_SERVER is required' >&2; exit 2; }
@@ -117,7 +137,7 @@ verify-s4:
 	@test -n "$(VERIFY_S4_ENTRY)" || { printf '%s\n' 'VERIFY_S4_ENTRY is required' >&2; exit 2; }
 	@test -n "$(VERIFY_S4_HELPER)" || { printf '%s\n' 'VERIFY_S4_HELPER is required' >&2; exit 2; }
 	@test -n "$(VERIFY_S4_EASYTIER)" || { printf '%s\n' 'VERIFY_S4_EASYTIER is required' >&2; exit 2; }
-	@GOWORK=off go test -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 -run '^TestS4Live$$' -args \
+	@GOWORK=off go test -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 -run '$(s4_run)' -args \
 		-verify-s4 \
 		-verify-s4-server "$(VERIFY_S4_SERVER)" \
 		-verify-s4-image "$(VERIFY_S4_IMAGE)" \

@@ -34,15 +34,10 @@ echo "82324c8f9715743e82a63cac9947191d4bdd7936c0c3dd2485e9767f62d7c44f  $VERIFY_
 GOWORK=off evernet-cache go test -count=1 -v ./core/go -run '^TestEasyTierInstalledBinaryAcceptsS2Flags$'
 ```
 
-同版旧包的访客 TCP 端口预留会监听通配地址。先确认上述 04l 清单和生产宿主测试通过且未跳过，再在同一 shell 定向复跑。更换 scenario 可单跑其他场景。
+同版旧包的访客 TCP 端口预留会监听通配地址。先确认上述 04l 清单和生产宿主测试通过且未跳过，再在同一 shell 定向复跑。省略或留空 `VERIFY_S4_RUN` 时运行全部场景。指定场景名（如 `chat_kick`）或 Go 正则表达式（如 `'chat_.*'`）时，按完整子场景名匹配。
 
 ```sh
-scenario=direct_and_overlay_transfer
-GOWORK=off evernet-cache go test -v -mod=readonly -count=1 -timeout=20m ./tools/verify-s4 \
-  -run "^TestS4Live\$/^${scenario}\$" -args -verify-s4 \
-  -verify-s4-server "$VERIFY_S4_SERVER" -verify-s4-image "$VERIFY_S4_IMAGE" \
-  -verify-s4-entry "$VERIFY_S4_ENTRY" -verify-s4-helper "$VERIFY_S4_HELPER" \
-  -verify-s4-easytier "$VERIFY_S4_EASYTIER"
+GOFLAGS=-v evernet-cache make verify-s4 VERIFY_S4_RUN=direct_and_overlay_transfer
 ```
 
 确认 first-block-paused 和 complete 各有 relay、seeder、visitor 三条记录。每个进程逐一核查 tcp、tcp6、udp、udp6，拒绝 0.0.0.0 和 :: 绑定，至少一条已建立的回环连接才算通过。保持同一套产物和默认网络运行全套。
