@@ -329,15 +329,27 @@ func TestServiceGateRejectsUnapprovedDatagrams(t *testing.T) {
 // write while the visitor reads only the frame length.
 type observedGateStream struct {
 	net.Conn
-	writing  chan struct{}
-	finished chan struct{}
+	authenticated chan struct{}
+	offered       int
+	writing       chan struct{}
+	finished      chan struct{}
 }
 
 func (c *observedGateStream) Write(p []byte) (int, error) {
-	if len(p) == 65507 {
-		close(c.writing)
-		defer close(c.finished)
+	select {
+	case <-c.authenticated:
+		// The reader consumes only the two length bytes. The first write
+		// crossing that boundary must block, regardless of stream segmentation.
+		const headerSize = 2
+		before := c.offered
+		c.offered += len(p)
+		if before <= headerSize && c.offered > headerSize {
+			close(c.writing)
+			defer close(c.finished)
+		}
+	default:
 	}
+
 	return c.Conn.Write(p)
 }
 
@@ -366,7 +378,12 @@ func TestServiceGateBackpressureCutoff(t *testing.T) {
 		if err := visitor.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		stream := &observedGateStream{Conn: server, writing: make(chan struct{}), finished: make(chan struct{})}
+		stream := &observedGateStream{
+			Conn:          server,
+			authenticated: make(chan struct{}),
+			writing:       make(chan struct{}),
+			finished:      make(chan struct{}),
+		}
 		stopped := make(chan struct{})
 		var localAddr string
 		go func() {
@@ -383,6 +400,7 @@ func TestServiceGateBackpressureCutoff(t *testing.T) {
 		if err := proveService(t.Context(), visitor, rpc, compact, "provider", "service", nil, selection); err != nil {
 			t.Fatal(err)
 		}
+		close(stream.authenticated)
 		framed := &datagramConn{Conn: visitor}
 		if _, err := framed.Write(make([]byte, 65507)); err != nil {
 			t.Fatal(err)
