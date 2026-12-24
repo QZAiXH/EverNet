@@ -47,8 +47,8 @@ func (m *SystemMesh) start() error {
 			return err
 		}
 	}
-	m.workers.Go(func() { m.pump(m.readFrames) })
-	m.workers.Go(func() { m.pump(m.writeFrames) })
+	m.run(m.ctx, m.readFrames)
+	m.run(m.ctx, m.writeFrames)
 	return nil
 }
 
@@ -60,14 +60,38 @@ func (m *SystemMesh) addIP(ip netip.Addr) error {
 	return nil
 }
 
-func (m *SystemMesh) pump(run func() error) {
-	err := run()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.ctx.Err() == nil {
-		m.err = err
-		m.cancel()
-	}
+// A listener exit is expected only after its owner has been cancelled.
+// Otherwise tear down the mesh and surface the failure through Close.
+func (m *SystemMesh) run(owner context.Context, serve func() error) {
+	m.workers.Go(func() {
+		err := serve()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if owner.Err() == nil && m.ctx.Err() == nil {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			m.err = err
+			m.cancel()
+		}
+	})
+}
+
+func (m *SystemMesh) accept(owner context.Context, listener net.Listener, handle func(net.Conn)) {
+	m.run(owner, func() error {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			select {
+			case m.slots <- struct{}{}:
+				m.workers.Go(func() { handle(conn) })
+			default:
+				conn.Close()
+			}
+		}
+	})
 }
 
 func (m *SystemMesh) shutdown() {
@@ -119,13 +143,16 @@ func (m *SystemMesh) allowed(frame []byte, out bool) bool {
 	if out && protocol == "TCP" && m.owners[ip] != "" && len(frame) >= 40 && frame[33]&0x05 != 0 {
 		return 20+int(frame[32]>>4)*4 == len(frame)
 	}
+	if !out && protocol == "TCP" && m.paused.Load() && len(frame) >= 40 && frame[33]&0x02 != 0 {
+		return false
+	}
 	s := m.services[ip]
 	return s.live() && s.claims.Access.Allows(protocol, uint32(port))
 }
 
 func (m *SystemMesh) readFrames() error {
+	frame := make([]byte, MeshMTU+1)
 	for m.ctx.Err() == nil {
-		frame := make([]byte, MeshMTU+1)
 		n, err := m.tun.Read(frame)
 		if err != nil {
 			return err
@@ -195,20 +222,7 @@ func (m *SystemMesh) listen(s *meshService) error {
 		}
 		listener := gonet.NewTCPListener(m.network, &queue, ep)
 		s.listeners = append(s.listeners, listener)
-		m.workers.Go(func() {
-			for {
-				local, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				select {
-				case m.slots <- struct{}{}:
-					m.workers.Go(func() { m.forward(s, local, "TCP", addr.Port) })
-				default:
-					local.Close()
-				}
-			}
-		})
+		m.accept(s.ctx, listener, func(local net.Conn) { m.forward(s, local, "TCP", addr.Port) })
 	}
 	return nil
 }
@@ -218,7 +232,7 @@ func (m *SystemMesh) forwardUDP(request *udp.ForwarderRequest) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.services[local.Addr()]
-	if !s.live() || !s.claims.Access.Allows("UDP", uint32(local.Port())) {
+	if m.paused.Load() || !s.live() || !s.claims.Access.Allows("UDP", uint32(local.Port())) {
 		return false
 	}
 	select {
@@ -242,7 +256,7 @@ func (m *SystemMesh) forward(s *meshService, local net.Conn, protocol string, po
 	defer local.Close()
 	stop := context.AfterFunc(s.ctx, func() { local.Close() })
 	defer stop()
-	if !s.live() {
+	if m.paused.Load() || !s.live() {
 		return
 	}
 	c := s.claims
@@ -251,6 +265,9 @@ func (m *SystemMesh) forward(s *meshService, local net.Conn, protocol string, po
 		return
 	}
 	defer remote.Close()
+	if m.paused.Load() {
+		return
+	}
 	if protocol == "TCP" {
 		relayTCP(local, remote)
 		return

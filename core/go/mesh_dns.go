@@ -29,12 +29,12 @@ func (m *SystemMesh) startDNS() error {
 		return err
 	}
 	context.AfterFunc(m.ctx, func() { packets.Close(); listener.Close() })
-	m.workers.Go(func() {
+	m.run(m.ctx, func() error {
 		buf := make([]byte, MeshMTU)
 		for {
 			n, peer, err := packets.ReadFrom(buf)
 			if err != nil {
-				return
+				return err
 			}
 			if answer := m.answer(buf[:n]); answer != nil {
 				// A failed datagram has no session to tear down.
@@ -42,20 +42,7 @@ func (m *SystemMesh) startDNS() error {
 			}
 		}
 	})
-	m.workers.Go(func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			select {
-			case m.slots <- struct{}{}:
-				m.workers.Go(func() { m.serveDNS(conn) })
-			default:
-				conn.Close()
-			}
-		}
-	})
+	m.accept(m.ctx, listener, m.serveDNS)
 	return nil
 }
 

@@ -422,3 +422,16 @@ func (c *visitorConn) Write(p []byte) (int, error) {
 	}
 	return c.Conn.Write(p)
 }
+
+// CloseWrite propagates TCP EOF through TLS or the overlay while keeping
+// the authenticated read side alive for a final response.
+func (c *visitorConn) CloseWrite() error {
+	if c.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	writer, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return writer.CloseWrite()
+}

@@ -2,14 +2,14 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
+
 	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -20,7 +20,7 @@ const (
 	MeshHost   = "100.118.0.1"
 	MeshDNS    = "100.118.0.2"
 	MeshDomain = "evernet.internal"
-	MeshMTU    = 1500
+	MeshMTU    = maxDatagram + 20 + 8 // Local TUN only. Keep IPv4 UDP datagrams intact.
 )
 
 // TunDriver transfers one raw IPv4 packet per Read/Write. Close must
@@ -50,6 +50,7 @@ type meshService struct {
 }
 
 type SystemMesh struct {
+	paused atomic.Bool
 	meshStack
 	client   *S2Client
 	tier     *EasyTier
@@ -62,13 +63,17 @@ type SystemMesh struct {
 	err      error
 	mu       sync.Mutex
 	services map[netip.Addr]*meshService
-	// Keep assignments for the session, including withdrawn addresses.
+	store    MeshAddressStore
+	// Track addresses installed on this stack, including withdrawn addresses.
 	owners    map[netip.Addr]string
 	addresses map[string]netip.Addr
 }
 
 // OpenSystemMesh is opt-in. ctx must span the verified session.
-func (client *S2Client) OpenSystemMesh(ctx context.Context, adapter MeshSystemAdapter, tier *EasyTier) (*SystemMesh, error) {
+func (client *S2Client) OpenSystemMesh(ctx context.Context, adapter MeshSystemAdapter, tier *EasyTier, store MeshAddressStore) (*SystemMesh, error) {
+	if store == nil {
+		return nil, errors.New("mesh address store required")
+	}
 	device, err := client.registeredDevice(ctx, "")
 	if err != nil {
 		return nil, err
@@ -100,7 +105,7 @@ func (client *S2Client) OpenSystemMesh(ctx context.Context, adapter MeshSystemAd
 		return nil, errors.Join(err, tun.Close())
 	}
 	m := &SystemMesh{
-		client: client, tier: tier, syncer: state, ctx: lifetime, cancel: cancel,
+		client: client, tier: tier, store: store, syncer: state, ctx: lifetime, cancel: cancel,
 		tun: tun, dns: dns, done: make(chan struct{}),
 		services: make(map[netip.Addr]*meshService),
 		owners:   make(map[netip.Addr]string), addresses: make(map[string]netip.Addr),
@@ -118,29 +123,16 @@ func (m *SystemMesh) DNSAvailable() bool    { return m.dns && m.ctx.Err() == nil
 func (m *SystemMesh) Done() <-chan struct{} { return m.done }
 func (m *SystemMesh) Close() error          { m.cancel(); <-m.done; return m.err }
 
-func (m *SystemMesh) allocate(source string) (netip.Addr, error) {
-	if ip, ok := m.addresses[source]; ok {
-		return ip, nil
-	}
-	digest := sha256.Sum256([]byte(source))
-	const count = 65535 - 3
-	start := int(binary.BigEndian.Uint16(digest[:]))
-	for offset := 0; offset < count; offset++ {
-		id := 3 + (start+offset)%count
-		ip := netip.AddrFrom4([4]byte{100, 118, byte(id >> 8), byte(id)})
-		if m.owners[ip] == "" {
-			if err := m.addIP(ip); err != nil {
-				return netip.Addr{}, err
-			}
-			m.owners[ip] = source
-			m.addresses[source] = ip
-			return ip, nil
-		}
-	}
-	return netip.Addr{}, errors.New("mesh address pool exhausted")
-}
+// SetPaused blocks new mappings and service connections while locked.
+// Existing flows keep their original deadlines and revocation bindings.
+func (m *SystemMesh) SetPaused(paused bool) { m.paused.Store(paused) }
+
+var ErrMeshPaused = errors.New("system mesh paused")
 
 func (m *SystemMesh) Map(ctx context.Context, source *v1.Source, grant string) (MeshMapping, error) {
+	if m.paused.Load() {
+		return MeshMapping{}, ErrMeshPaused
+	}
 	label := source.GetMeshLabel()
 	if !validS2Ref(source.GetSourceId()) || label != "svc-"+source.SourceId || len(label) > 63 || strings.Contains(label, "_") || strings.HasSuffix(label, "-") || strings.ToLower(label) != label {
 		return MeshMapping{}, errInvalidS2Reference
@@ -172,14 +164,27 @@ func (m *SystemMesh) Map(ctx context.Context, source *v1.Source, grant string) (
 			m.syncer.remove(flow)
 		}
 	}()
+	ip, err := reserveMeshIP(request, m.store, c.SourceID)
+	if err != nil {
+		return MeshMapping{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := errors.Join(lifetime.Err(), request.Err()); err != nil {
 		return MeshMapping{}, err
 	}
-	ip, err := m.allocate(c.SourceID)
-	if err != nil {
-		return MeshMapping{}, err
+	if m.paused.Load() {
+		return MeshMapping{}, ErrMeshPaused
+	}
+	if prior, ok := m.addresses[c.SourceID]; ok && prior != ip || m.owners[ip] != "" && m.owners[ip] != c.SourceID {
+		return MeshMapping{}, errors.New("inconsistent mesh address reservation")
+	}
+	if m.owners[ip] == "" {
+		if err := m.addIP(ip); err != nil {
+			return MeshMapping{}, err
+		}
+		m.owners[ip] = c.SourceID
+		m.addresses[c.SourceID] = ip
 	}
 	if old := m.services[ip]; old != nil {
 		if old.live() && old.claims.GrantID == c.GrantID {

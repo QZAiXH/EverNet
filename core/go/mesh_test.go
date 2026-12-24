@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -33,7 +34,7 @@ func TestSystemMeshAdmission(t *testing.T) {
 	src := meshSource("TCP+UDP")
 	_, client := directService(t, src.Access, time.Now().Unix()+60)
 	adapter := NewMemoryMeshAdapter()
-	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil)
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +66,7 @@ func TestSystemMeshAdmission(t *testing.T) {
 func meshHost(t *testing.T, host TunDriver) *stack.Stack {
 	t.Helper()
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
-	link := channel.New(128, 1500, "")
+	link := channel.New(128, MeshMTU, "")
 	if err := s.CreateNIC(1, link); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +144,7 @@ func testMeshPackets(t *testing.T, cut string) {
 	src.Access.Ports = []uint32{meshEchoPort(t, 25565), meshEchoPort(t, 25566)}
 	_, client := directService(t, src.Access, until)
 	adapter := NewMemoryMeshAdapter()
-	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil)
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,14 +164,18 @@ func testMeshPackets(t *testing.T, cut string) {
 			t.Fatal(err)
 		}
 		defer stream.Close()
-		stream.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := stream.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		expectEcho(t, stream)
 		packet, err = gonet.DialUDP(host, nil, &addr, ipv4.ProtocolNumber)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer packet.Close()
-		packet.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := packet.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		expectEcho(t, packet)
 	}
 	if again, err := mesh.Map(t.Context(), src, "grant"); err != nil || again.IP != mapping.IP {
@@ -178,6 +183,53 @@ func testMeshPackets(t *testing.T, cut string) {
 	}
 	expectEcho(t, stream)
 	expectEcho(t, packet)
+	if cut == "revoked" {
+		for _, size := range []int{1473, 4096, 65507} {
+			payload := bytes.Repeat([]byte{byte(size)}, size)
+			if _, err := packet.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			reply := make([]byte, 65535)
+			n, err := packet.Read(reply)
+			if err != nil || !bytes.Equal(reply[:n], payload) {
+				t.Fatalf("UDP size %d: got %d, %v", size, n, err)
+			}
+		}
+	}
+	if cut == "stale" {
+		mesh.SetPaused(true)
+		expectEcho(t, stream)
+		expectEcho(t, packet)
+		if _, err := mesh.Map(t.Context(), src, "grant"); err == nil {
+			t.Fatal("mapped while locked")
+		}
+		addr := tcpip.FullAddress{Addr: mapping.IP, Port: uint16(src.Access.Ports[0])}
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		if c, err := gonet.DialContextTCP(ctx, host, addr, ipv4.ProtocolNumber); err == nil {
+			c.Close()
+			t.Fatal("new TCP connection while locked")
+		}
+		fresh, err := gonet.DialUDP(host, nil, &addr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Close()
+		if err = fresh.SetDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = fresh.Write([]byte("locked")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = fresh.Read(make([]byte, 64)); err == nil {
+			t.Fatal("new UDP flow while locked")
+		}
+		mesh.SetPaused(false)
+		if err = fresh.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		expectEcho(t, fresh)
+	}
 	switch cut {
 	case "revoked":
 		revokeMeshSource(t, client, "source")
@@ -193,7 +245,9 @@ func testMeshPackets(t *testing.T, cut string) {
 		t.Fatal("DNS survived", cut)
 	}
 	expectDisconnected(t, stream, time.Second)
-	packet.SetDeadline(time.Now().Add(150 * time.Millisecond))
+	if err := packet.SetDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := packet.Write([]byte("after")); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +283,9 @@ func meshQuery(t *testing.T, host *stack.Stack, stream bool, name string, kind d
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(time.Second))
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	query := dns.Message{Header: dns.Header{ID: 123, RecursionDesired: true}, Questions: []dns.Question{{Name: dns.MustNewName(name + "."), Type: kind, Class: dns.ClassINET}}}
 	data, err := query.Pack()
 	if err != nil {
@@ -265,7 +321,7 @@ func TestSystemMeshDNS(t *testing.T) {
 	src := meshSource("TCP+UDP")
 	_, client := directService(t, src.Access, time.Now().Unix()+60)
 	adapter := NewMemoryMeshAdapter()
-	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil)
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,10 +359,12 @@ func TestSystemMeshSourceCollision(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-A", 2)
 	var current atomic.Value
 	client := testVisitorPermits(t, rpc, issuer, func() string { return current.Load().(string) }, func() *v1.ServiceEndpoints { return nil })
+	profile := t.TempDir()
+
 	adapter := NewMemoryMeshAdapter()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	mesh, err := client.OpenSystemMesh(ctx, adapter, nil)
+	mesh, err := client.OpenSystemMesh(ctx, adapter, nil, MeshAddressDirectory(profile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,6 +387,24 @@ func TestSystemMeshSourceCollision(t *testing.T) {
 	second := mapSource("source-606")
 	if first.IP.String() != "100.118.245.123" || first.IP == second.IP {
 		t.Fatal(first, second)
+	}
+	if err := mesh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	client = testVisitorPermits(t, rpc, issuer, func() string { return current.Load().(string) }, func() *v1.ServiceEndpoints { return nil })
+	adapter = NewMemoryMeshAdapter()
+	mesh, err = client.OpenSystemMesh(ctx, adapter, nil, MeshAddressDirectory(profile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	host = meshHost(t, adapter.Host)
+	if _, ok := mesh.Lookup("source-592"); ok {
+		t.Fatal("restored authorization from address store")
+	}
+	if mapSource("source-606").IP != second.IP || mapSource("source-592").IP != first.IP {
+		t.Fatal("VIP changed after reverse-order restart")
 	}
 	revokeMeshSource(t, client, "source-592")
 	if meshQuery(t, host, false, first.Hostname, dns.TypeA).RCode != dns.RCodeNameError {
@@ -355,7 +431,7 @@ func TestSystemMeshSiblingDevice(t *testing.T) {
 	until := time.Now().Unix() + 60
 	compact := issuer.issue(t, makeTestBusinessRPC("DEV-B", 3).identity(), "permit", "source", "provider", "service", "0", until, until)
 	client := testVisitorClient(t, makeTestBusinessRPC("DEV-A", 2), issuer, compact, func() *v1.ServiceEndpoints { return nil })
-	mesh, err := client.OpenSystemMesh(t.Context(), NewMemoryMeshAdapter(), nil)
+	mesh, err := client.OpenSystemMesh(t.Context(), NewMemoryMeshAdapter(), nil, MeshAddressDirectory(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +452,7 @@ func TestSystemMeshDenyPackets(t *testing.T) {
 			var calls atomic.Int32
 			client := testVisitorClient(t, rpc, issuer, compact, func() *v1.ServiceEndpoints { calls.Add(1); return nil })
 			adapter := NewMemoryMeshAdapter()
-			mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil)
+			mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -435,7 +511,7 @@ func TestSystemMeshDriverLifetime(t *testing.T) {
 	src := meshSource("TCP")
 	_, client := directService(t, src.Access, time.Now().Unix()+60)
 	adapter := meshIPOnly{NewMemoryMeshAdapter()}
-	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil)
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,5 +535,55 @@ func TestSystemMeshDriverLifetime(t *testing.T) {
 	}
 	if !client.subscription.ActiveFor("visitor") {
 		t.Fatal("driver failure interrupted shared feed")
+	}
+}
+
+func TestSystemMeshHalfClose(t *testing.T) {
+	target := testListenLoopback(t)
+	go func() {
+		c, err := target.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		request, err := io.ReadAll(c)
+		if err == nil && string(request) == "request" {
+			_, _ = c.Write([]byte("reply"))
+		}
+	}()
+	src := meshSource("TCP")
+	port := target.Addr().(*net.TCPAddr).Port
+	src.Access.Ports = []uint32{uint32(port)}
+	_, client := directService(t, src.Access, time.Now().Unix()+60)
+	adapter := NewMemoryMeshAdapter()
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, nil, MeshAddressDirectory(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	mapping, err := mesh.Map(t.Context(), src, "grant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := meshHost(t, adapter.Host)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stream, err := gonet.DialContextTCP(ctx, host, tcpip.FullAddress{Addr: mapping.IP, Port: uint16(port)}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if err = stream.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stream.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err = stream.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(stream)
+	if err != nil || string(reply) != "reply" {
+		t.Fatalf("reply after FIN = %q, %v", reply, err)
 	}
 }
