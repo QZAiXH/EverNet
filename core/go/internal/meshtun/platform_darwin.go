@@ -77,7 +77,18 @@ func lockResolver() (*os.File, error) {
 	return f, nil
 }
 
+func recoveryInstalled() bool {
+	return trusted("/Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist", 0400)
+}
+
+// launchd runs this one-shot at boot. Skip a clean machine entirely and
+// take the same exclusive lock as setup before touching an owned resolver.
 func cleanup() error {
+	if _, err := os.Lstat(split.marker); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	lock, err := lockResolver()
 	if err != nil {
 		return err

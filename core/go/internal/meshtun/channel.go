@@ -35,7 +35,11 @@ func (p packets) Read(buf []byte) (int, error) {
 	if size < 20 || size > len(buf) {
 		return 0, ErrSetup
 	}
-	return io.ReadFull(p.ReadWriteCloser, buf[:size])
+	n, err := io.ReadFull(p.ReadWriteCloser, buf[:size])
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (p packets) Write(buf []byte) (int, error) {

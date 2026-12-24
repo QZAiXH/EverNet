@@ -54,6 +54,18 @@ func runChatDownload(t *testing.T, scenario string) {
 	}
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}, Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
+	// Drive one device coordinator manually for chat, transfer, loopback and mesh.
+	syncer.deviceRef = "s3-device"
+	visit := http.HandlerFunc(http.NotFound)
+	if scenario == "" {
+		target := startTestEcho(t)
+		port := uint32(target.Addr().(*net.TCPAddr).Port)
+		_, issuer, endpoints := directGate(t, &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{port}})
+		issuer.visitor = syncer.deviceRef
+		until := time.Now().Unix() + 120
+		compact := issuer.issue(t, makeTestBusinessRPC("DEV-S3", 3).identity(), "permit", "source", "provider", "service", "0", until, until)
+		visit = visitorHandler(t, issuer, func() string { return compact }, endpoints)
+	}
 	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +80,8 @@ func runChatDownload(t *testing.T, scenario string) {
 	interrupted := make(chan struct{})
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/s2/services/service:discover", "/v1/s2/permitSigningKeys", "/v1/s2/permits":
+			visit(w, r)
 		case "/v1/s4/chatAttachmentPermits":
 			expiry := time.Now().Unix() + 120
 			if permits.Add(1) == 1 && scenario != "" {
@@ -240,6 +254,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		}
 		return s3TestReply(result, map[string]any{"ok": true})
 	})
+	client.subscription = syncer
 	baseRPC := client.rpc
 	client.rpc = s3TestRPC(func(ctx context.Context, method string, params, result any) error {
 		if proof, ok := params.(map[string]string); ok && proof["purpose"] == "file_pop" {
@@ -402,7 +417,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
 	// Exercise opt-in failures with the chat session and encrypted transfer live.
-	checkMeshFailureIsolation(t)
+	checkMeshFailureIsolation(t, client, chat.cfg.Sync)
 	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
 		t.Fatal(snap)
 	}

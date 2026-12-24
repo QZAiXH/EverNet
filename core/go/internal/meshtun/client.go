@@ -27,9 +27,9 @@ const (
 
 // Installation is a package-manager operation. Never elevate a sibling of
 // the running desktop, a PATH lookup, or anything from a user-writable tree.
-func trusted(path string) bool {
+func trusted(path string, required os.FileMode) bool {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&required != required {
 		return false
 	}
 	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|0022) != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
@@ -67,7 +67,7 @@ func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {
 	if os.Geteuid() == 0 || os.Getuid() != os.Geteuid() {
 		return nil, false, ErrDenied
 	}
-	if !trusted(helperPath) {
+	if !trusted(helperPath, 0100) || !recoveryInstalled() {
 		return nil, false, ErrInstall
 	}
 	cmd := elevate(strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getpid()))
@@ -107,34 +107,32 @@ func launch(ctx context.Context, dir string, cmd *exec.Cmd) (io.ReadWriteCloser,
 	conn, err := l.listener.AcceptUnix()
 	l.listener.Close()
 	if err != nil {
-		defer l.Close()
 		if startup.Err() != nil {
 			cmd.Process.Kill()
-			return nil, false, startup.Err()
+			return nil, false, errors.Join(startup.Err(), l.Close())
 		}
 		<-done
 		if cmd.ProcessState.ExitCode() == 126 || output.String() == "cancelled\n" {
-			return nil, false, ErrCancelled
+			return nil, false, errors.Join(ErrCancelled, l.Close())
 		}
-		return nil, false, ErrDenied
+		return nil, false, errors.Join(ErrDenied, l.Close())
 	}
 	closeDriver := sync.OnceValue(func() error {
 		conn.Close()
-		defer l.Close()
+		var failure error
 		select {
 		case <-done:
 			if result != nil {
-				return ErrSetup
+				failure = ErrSetup
 			}
-			return nil
 		case <-time.After(6 * time.Second):
-			return ErrSetup
+			failure = ErrSetup
 		}
+		return errors.Join(failure, l.Close())
 	})
 	status, err := handshake(startup, conn)
 	if err != nil {
-		closeDriver()
-		return nil, false, err
+		return nil, false, errors.Join(err, closeDriver())
 	}
 	return &driver{packets{conn}, closeDriver}, status == ready, nil
 }

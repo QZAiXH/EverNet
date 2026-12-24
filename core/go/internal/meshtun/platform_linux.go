@@ -45,6 +45,10 @@ func configureLinux(run func(string, ...string) error, name string) (bool, error
 			return false, err
 		}
 	}
+	// An unavailable resolver is safe to skip before any per-link mutation.
+	if err := run(resolver, "status"); err != nil {
+		return false, nil
+	}
 	// Install the server last so even a partial setup cannot become default DNS.
 	for _, args := range [][]string{
 		{"default-route", name, "no"},
@@ -52,7 +56,9 @@ func configureLinux(run func(string, ...string) error, name string) (bool, error
 		{"dns", name, DNS},
 	} {
 		if err := run(resolver, args...); err != nil {
-			run(resolver, "revert", name)
+			if rollback := run(resolver, "revert", name); rollback != nil {
+				return false, errors.Join(err, rollback)
+			}
 			return false, nil
 		}
 	}
@@ -101,3 +107,6 @@ func configure(uid int) (io.ReadWriteCloser, bool, error) {
 }
 
 func cleanup() error { return ErrDenied }
+
+// Nonpersistent interfaces and link-scoped DNS expire with the kernel.
+func recoveryInstalled() bool { return true }

@@ -3,10 +3,11 @@
 package meshtun
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -71,42 +72,68 @@ func serve(conn *net.UnixConn, uid, pid int, configure func() (io.ReadWriteClose
 	}
 	conn.SetDeadline(time.Time{})
 	channel := packets{conn}
-	done := make(chan struct{}, 2)
-	forward := func(dst io.Writer, src io.Reader, toHost bool) {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, MTU)
-		for {
-			n, err := src.Read(buf)
-			if err != nil {
-				return
-			}
-			if !localPacket(buf[:n], toHost) {
-				continue
-			}
-			if count, err := dst.Write(buf[:n]); err != nil || count != n {
-				return
+	done := make(chan error, 2)
+	go func() { done <- forward(tun, channel, true) }()
+	go func() { done <- forward(channel, tun, false) }()
+	var failure error
+	select {
+	case <-dead:
+	case failure = <-done:
+		if errors.Is(failure, net.ErrClosed) {
+			select {
+			case <-dead:
+				failure = nil
+			default:
 			}
 		}
 	}
-	go forward(tun, channel, true)
-	go forward(channel, tun, false)
-	select {
-	case <-dead:
-	case <-done:
-	}
 	conn.Close()
-	return tun.Close()
+	return errors.Join(failure, tun.Close())
 }
+
+func forward(dst io.Writer, src io.Reader, toHost bool) error {
+	buf := make([]byte, MTU)
+	for {
+		n, err := src.Read(buf)
+		if toHost && err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !localPacket(buf[:n], toHost) {
+			continue
+		}
+		count, err := dst.Write(buf[:n])
+		if err != nil {
+			return err
+		}
+		if count != n {
+			return io.ErrShortWrite
+		}
+	}
+}
+
+var (
+	localHost = netip.MustParseAddr(Host)
+	subnet    = netip.MustParsePrefix(Route)
+	broadcast = func() netip.Addr {
+		addr := subnet.Masked().Addr().As4()
+		mask := uint32(0xffffffff) >> subnet.Bits()
+		binary.BigEndian.PutUint32(addr[:], binary.BigEndian.Uint32(addr[:])|mask)
+		return netip.AddrFrom4(addr)
+	}()
+)
 
 // Even the authenticated desktop may only inject local TCP/UDP replies.
 func localPacket(b []byte, toHost bool) bool {
 	if len(b) < 20 || b[0] != 0x45 || int(b[2])<<8|int(b[3]) != len(b) || b[6]&0x3f != 0 || b[7] != 0 || b[9] != 6 && b[9] != 17 {
 		return false
 	}
-	host, service := b[12:16], b[16:20]
+	host := netip.AddrFrom4([4]byte(b[12:16]))
+	service := netip.AddrFrom4([4]byte(b[16:20]))
 	if toHost {
 		host, service = service, host
 	}
-	return bytes.Equal(host, []byte{100, 118, 0, 1}) && service[0] == 100 && service[1] == 118 &&
-		(service[2] != 0 || service[3] > 1) && (service[2] != 255 || service[3] != 255)
+	return host == localHost && subnet.Contains(service) && service != localHost && service != subnet.Addr() && service != broadcast
 }

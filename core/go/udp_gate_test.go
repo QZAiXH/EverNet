@@ -45,6 +45,14 @@ func serveUDPEcho(t *testing.T, conn *net.UDPConn) {
 
 func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPGate, *S2Client) {
 	t.Helper()
+	gate, issuer, endpoints := directGate(t, access)
+	rpc := makeTestBusinessRPC("DEV-A", 2)
+	compact := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", hardExp, hardExp)
+	return gate, testVisitorClient(t, rpc, issuer, compact, endpoints)
+}
+
+func directGate(t *testing.T, access *v1.ServiceAccess) (*TCPGate, testPermitIssuer, func() *v1.ServiceEndpoints) {
+	t.Helper()
 	state, feed := startTestRevocations(t, 30*time.Second)
 	issuer := makeTestPermitIssuer(t)
 	issuer.protocol, issuer.port, issuer.extraPorts = access.Protocol, access.Ports[0], access.Ports[1:]
@@ -68,12 +76,9 @@ func directService(t *testing.T, access *v1.ServiceAccess, hardExp int64) (*TCPG
 	}()
 	feed.pulls <- testRevocationReply{batch: revocationBatch("0", "0")}
 	expectCursor(t, feed.watching, 0)
-	rpc := makeTestBusinessRPC("DEV-A", 2)
-	compact := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", hardExp, hardExp)
-	client := testVisitorClient(t, rpc, issuer, compact, func() *v1.ServiceEndpoints {
+	return gate, issuer, func() *v1.ServiceEndpoints {
 		return &v1.ServiceEndpoints{Direct: &v1.DirectServiceEndpoint{GateAddress: listener.Addr().String(), TlsSpkiSha256: pin}}
-	})
-	return gate, client
+	}
 }
 
 func TestServiceGateRejectsRawUDP(t *testing.T) {

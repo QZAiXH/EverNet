@@ -4,6 +4,7 @@ package meshtun
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -109,5 +110,66 @@ func TestKillParent(t *testing.T) {
 	}
 	if _, err := host.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal(err)
+	}
+}
+
+type shortDevice struct{ net.Conn }
+
+func (d shortDevice) Write(b []byte) (int, error) { return len(b) - 1, nil }
+
+func TestRelayFailures(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want error
+	}{{"short", io.ErrShortWrite}, {"device EOF", io.EOF}, {"desktop EOF", nil}} {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := acquire(t.TempDir() + "/d")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: l.marker, Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := l.listener.AcceptUnix()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer parent.Close()
+			tun, host := net.Pipe()
+			defer host.Close()
+			result := make(chan error, 1)
+			go func() {
+				result <- serve(helper, os.Getuid(), os.Getpid(), func() (io.ReadWriteCloser, bool, error) { return shortDevice{tun}, true, nil })
+			}()
+			parent.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := parent.Write([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			var code [1]byte
+			if _, err := io.ReadFull(parent, code[:]); err != nil || code[0] != ready {
+				t.Fatal(err, code)
+			}
+			switch test.name {
+			case "short":
+				frame := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 100, 118, 1, 5, 100, 118, 0, 1, 0, 53, 0, 53, 0, 8, 0, 0}
+				if _, err := (packets{parent}).Write(frame); err != nil {
+					t.Fatal(err)
+				}
+			case "device EOF":
+				host.Close()
+			case "desktop EOF":
+				parent.Close()
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, test.want) {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("relay hung")
+			}
+		})
 	}
 }

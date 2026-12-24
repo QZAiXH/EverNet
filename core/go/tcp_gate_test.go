@@ -74,6 +74,7 @@ func (rpc testBusinessRPC) Call(_ context.Context, method string, params, result
 }
 
 type testPermitIssuer struct {
+	visitor    string
 	protocol   string
 	port       uint32
 	extraPorts []uint32
@@ -90,7 +91,7 @@ func makeTestPermitIssuer(t *testing.T) testPermitIssuer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return testPermitIssuer{protocol: "TCP", port: 44999, key: key, keys: keys}
+	return testPermitIssuer{visitor: "visitor", protocol: "TCP", port: 44999, key: key, keys: keys}
 }
 
 func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id, source, audience, resource, version string, exp, hardExp int64) string {
@@ -100,7 +101,7 @@ func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id
 		t.Fatal(err)
 	}
 	payload, err := json.Marshal(v1.PermitClaims{
-		GrantID: "grant", VisitorDeviceRef: "visitor", Access: &v1.ServiceAccess{Protocol: issuer.protocol, Ports: append([]uint32{issuer.port}, issuer.extraPorts...)}, PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
+		GrantID: "grant", VisitorDeviceRef: issuer.visitor, Access: &v1.ServiceAccess{Protocol: issuer.protocol, Ports: append([]uint32{issuer.port}, issuer.extraPorts...)}, PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
 		Issuer: issuer.keys.issuer, Aud: audience, ResourceRef: resource, StateVersion: version, Exp: exp, HardExp: hardExp,
 	})
 	if err != nil {
@@ -682,7 +683,17 @@ func testVisitorClient(t *testing.T, rpc testBusinessRPC, issuer testPermitIssue
 
 func testVisitorPermits(t *testing.T, rpc testBusinessRPC, issuer testPermitIssuer, compact func() string, endpoints func() *v1.ServiceEndpoints) *S2Client {
 	t.Helper()
-	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+	client := newTestS2Client(t, rpc, visitorHandler(t, issuer, compact, endpoints))
+	client.identity = rpc.identity()
+	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
+		Device: &v1.RegisteredDevice{DeviceRef: "visitor", Mxid: rpc.identity().MXID, DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub},
+	}}
+
+	return client
+}
+
+func visitorHandler(t *testing.T, issuer testPermitIssuer, compact func() string, endpoints func() *v1.ServiceEndpoints) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/v1/s5/revocations":
 			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch("0", "0")})
@@ -705,11 +716,5 @@ func testVisitorPermits(t *testing.T, rpc testBusinessRPC, issuer testPermitIssu
 			t.Errorf("unexpected request %s", request.RequestURI)
 			writer.WriteHeader(http.StatusNotFound)
 		}
-	})
-	client.identity = rpc.identity()
-	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
-		Device: &v1.RegisteredDevice{DeviceRef: "visitor", Mxid: rpc.identity().MXID, DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub},
-	}}
-
-	return client
+	}
 }

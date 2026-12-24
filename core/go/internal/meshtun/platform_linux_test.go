@@ -24,16 +24,16 @@ func TestLinuxSplitDNS(t *testing.T) {
 			t.Fatal(dns, err)
 		}
 		got := strings.Join(calls, "\n")
-		for _, want := range []string{"100.118.0.1/32", "mtu 65535", "100.118.0.0/16", "default-route evernet0 no"} {
+		for _, want := range []string{"100.118.0.1/32", "mtu 65535", "100.118.0.0/16"} {
 			if !strings.Contains(got, want) {
 				t.Fatal(got)
 			}
 		}
 		if offline {
-			if strings.Contains(got, "resolv.conf") || strings.Contains(got, " dns ") {
+			if strings.Contains(got, "default-route") || strings.Contains(got, "resolv.conf") || strings.Contains(got, " dns ") {
 				t.Fatal(got)
 			}
-		} else if !strings.Contains(got, "domain evernet0 ~evernet.internal") || !strings.Contains(got, "dns evernet0 100.118.0.2") {
+		} else if !strings.Contains(got, "default-route evernet0 no") || !strings.Contains(got, "domain evernet0 ~evernet.internal") || !strings.Contains(got, "dns evernet0 100.118.0.2") {
 			t.Fatal(got)
 		}
 	}
@@ -57,5 +57,21 @@ func TestRelayDropsRoot(t *testing.T) {
 	cmd.Env = append(os.Environ(), "MESH_DROP_CHILD=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatal(string(output), err)
+	}
+}
+
+func TestDNSRollbackFailureAbortsSetup(t *testing.T) {
+	setup, rollback := errors.New("dns failed"), errors.New("revert failed")
+	dns, err := configureLinux(func(_ string, args ...string) error {
+		switch args[0] {
+		case "dns":
+			return setup
+		case "revert":
+			return rollback
+		}
+		return nil
+	}, "evernet0")
+	if dns || !errors.Is(err, setup) || !errors.Is(err, rollback) {
+		t.Fatal(dns, err)
 	}
 }

@@ -268,11 +268,15 @@ verify-s4:
 
 # Stage for the OS package. Install the staged file and its directories as
 # root-owned 0755, without setuid or polkit authorization overrides.
+# On macOS also install the cleanup LaunchDaemon as root:wheel 0644.
 .PHONY: mesh-helper
 mesh-helper:
 	@case "$$(go env GOOS)" in \
 		linux) dir=usr/libexec ;; \
-		darwin) dir=Library/PrivilegedHelperTools ;; \
+		darwin) dir=Library/PrivilegedHelperTools; \
+			mkdir -p build/mesh-helper/Library/LaunchDaemons && \
+			install -m 0644 core/go/cmd/evernet-tun-helper/internal.evernet.mesh-cleanup.plist \
+				build/mesh-helper/Library/LaunchDaemons/ || exit 1 ;; \
 		*) exit 1 ;; \
 	esac; \
 	CGO_ENABLED=0 GOWORK=off go build -trimpath -buildvcs=false \

@@ -4,6 +4,7 @@ package meshtun
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,7 +53,35 @@ func TestOpenFailuresReleaseLease(t *testing.T) {
 			t.Fatal(driver, dns, err)
 		}
 	}
-	if trusted(filepath.Join(dir, "helper")) {
+	if trusted(filepath.Join(dir, "helper"), 0100) {
 		t.Fatal("accepted user install")
+	}
+}
+
+func TestHandshakeReportsLeaseCleanup(t *testing.T) {
+	if marker := os.Getenv("MESH_TEST_LEASE"); marker != "" {
+		c, err := net.Dial("unix", marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err = os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Mkdir(marker, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(marker, "foreign"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(1)
+	}
+	dir := t.TempDir() + "/d"
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHandshakeReportsLeaseCleanup$")
+	cmd.Env = append(os.Environ(), "MESH_TEST_LEASE="+dir+"/lease")
+	_, _, err := launch(t.Context(), dir, cmd)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || !errors.Is(err, ErrSetup) {
+		t.Fatal(err)
 	}
 }

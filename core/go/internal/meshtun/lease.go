@@ -28,7 +28,7 @@ func (l *lease) Close() error {
 
 // Lock the directory, so unlinking an abandoned socket cannot split the lock.
 // The socket itself is the lease. Never follow a path supplied by a stale file.
-func clearLease(dir string) (*lease, error) {
+func lockAndClearLease(dir string) (*lease, error) {
 	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func clearLease(dir string) (*lease, error) {
 }
 
 func recoverLease(dir string) error {
-	l, err := clearLease(dir)
+	l, err := lockAndClearLease(dir)
 	if errors.Is(err, ErrBusy) {
 		return nil
 	}
@@ -69,7 +69,7 @@ func recoverLease(dir string) error {
 }
 
 func acquire(dir string) (*lease, error) {
-	l, err := clearLease(dir)
+	l, err := lockAndClearLease(dir)
 	if err != nil {
 		return nil, err
 	}
