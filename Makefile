@@ -22,6 +22,7 @@ define test_worker
 		printf '%s\n' "$$code" > "$$log.status"; \
 	}; \
 	rust_go_lane() { \
+		cache=; \
 		if [ -f core/rust/Cargo.toml ]; then \
 			if [ -f core/rust/Cargo.lock ]; then \
 				rust=core/rust; locked=--locked; \
@@ -31,7 +32,6 @@ define test_worker
 			fi; \
 			runner_paths rust; \
 			code=0; \
-			cache=; \
 			if [ -z "$${CARGO_TARGET_DIR:-}" ] && command -v evernet-cache >/dev/null 2>&1; then \
 				cache=evernet-cache; \
 			fi; \
@@ -40,19 +40,25 @@ define test_worker
 				export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$tmp/target}" CARGO_TERM_COLOR=never; \
 				case "$$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$$PWD/$$CARGO_TARGET_DIR" ;; esac; \
 				cd "$$rust"; \
-				cargo test --workspace --no-fail-fast "$$@"; \
+				status=0; \
+				cargo test --workspace --no-fail-fast "$$@" || status=$$?; \
 				helper="$$CARGO_TARGET_DIR/debug/evernet-matrix-helper"; \
-				if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -x "$$helper" ]; then \
-					cp "$$helper" "$$tmp/evernet-matrix-helper"; \
-				fi' sh "$$rust" "$$tmp" $$locked > "$$log" 2>&1 || code=$$?; \
+				if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -f "$$helper" ] && [ -x "$$helper" ]; then \
+					cp "$$helper" "$$tmp/evernet-matrix-helper" || { \
+						copy_status=$$?; rm -f "$$tmp/evernet-matrix-helper"; \
+						if [ "$$status" -eq 0 ]; then status=$$copy_status; fi; \
+					}; \
+				fi; \
+				exit "$$status"' sh "$$rust" "$$tmp" $$locked > "$$log" 2>&1 || code=$$?; \
 			printf '%s\n' "$$code" > "$$log.status"; \
-			if [ "$$code" -eq 0 ] && [ -x "$$tmp/evernet-matrix-helper" ]; then \
+			if [ -x "$$tmp/evernet-matrix-helper" ]; then \
 				export EVERNET_TEST_HELPER_BIN="$$tmp/evernet-matrix-helper"; \
 			fi; \
 		fi; \
 		runner_paths go/root; \
 		code=0; \
-		GOWORK=off go test -count=1 -json ./... > "$$log" 2>&1 || code=$$?; \
+		if [ -n "$${EVERNET_TEST_HELPER_BIN:-}" ]; then cache=; fi; \
+		GOWORK=off $$cache go test -count=1 -json ./... > "$$log" 2>&1 || code=$$?; \
 		printf '%s\n' "$$code" > "$$log.status"; \
 	}; \
 	find_chromium() { \

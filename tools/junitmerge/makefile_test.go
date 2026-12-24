@@ -400,12 +400,15 @@ func TestMakefileCargoSlotAndHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name                           string
-		externalTarget, externalHelper bool
+		name, want     string
+		status         int
+		externalTarget bool
 	}{
-		{"cache slot", false, false},
-		{"caller target", true, false},
-		{"caller helper", false, true},
+		{"cache slot", "built", 0, false},
+		{"caller target", "built", 0, true},
+		{"caller helper", "caller", 0, false},
+		{"failure after helper", "built", 101, false},
+		{"failure before helper", "fallback", 101, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -420,13 +423,14 @@ func TestMakefileCargoSlotAndHelper(t *testing.T) {
 				"caller helper":                        "#!/bin/sh\necho caller\n",
 				"evernet-cache": `#!/bin/sh
 set -eu
-[ -z "$CARGO_TARGET_DIR" ]
-mkdir "$FIXTURE/acquired"
+[ -z "${CARGO_TARGET_DIR:-}" ]
 mkdir "$FIXTURE/locked"
 export CARGO_TARGET_DIR="$FIXTURE/cache slot" INSIDE_CACHE=1
-"$@"
+status=0
+"$@" || status=$?
 rm -rf "$CARGO_TARGET_DIR"
 rmdir "$FIXTURE/locked"
+exit "$status"
 `,
 				"cargo": `#!/bin/sh
 set -eu
@@ -436,14 +440,25 @@ if [ "$CARGO_TARGET_DIR" = "$FIXTURE/cache slot" ]; then
 else
   [ "$CARGO_TARGET_DIR" = "$FIXTURE/external target" ]
 fi
+if [ "$EXPECTED" = fallback ]; then exit "$TEST_STATUS"; fi
 mkdir -p "$CARGO_TARGET_DIR/debug"
 printf '#!/bin/sh\necho built\n' > "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
 chmod +x "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
+exit "$TEST_STATUS"
 `,
 				"go": `#!/bin/sh
 set -eu
+if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ] && [ "$EXPECTED" = fallback ]; then
+  [ -z "${EVERNET_TEST_HELPER_BIN:-}" ]
+  [ "$INSIDE_CACHE" = 1 ]
+  [ -d "$FIXTURE/locked" ]
+  [ "$CARGO_TARGET_DIR" = "$FIXTURE/cache slot" ]
+  echo fallback > "$FIXTURE/result"
+  exit 0
+fi
 [ -z "${INSIDE_CACHE:-}" ]
 if [ "$PWD" = "$FIXTURE" ]; then [ ! -d "$FIXTURE/locked" ]; fi
+if [ "$1" = run ]; then printf '%s\n' "$@" > "$FIXTURE/merge-args"; fi
 if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ]; then
   if [ "$EXPECTED" = caller ]; then
     [ "$EVERNET_TEST_HELPER_BIN" = "$FIXTURE/caller helper" ]
@@ -470,22 +485,27 @@ fi
 					t.Fatal(err)
 				}
 			}
-			target, helper, want := "", "", "built"
-			if tc.externalTarget {
-				target = filepath.Join(dir, "external target")
-			}
-			if tc.externalHelper {
-				helper, want = filepath.Join(dir, "caller helper"), "caller"
-			}
 			cmd := exec.Command("make", "-f", makefile, "test")
 			cmd.Dir = dir
 			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
-				"FIXTURE=" + dir, "EXPECTED=" + want, "CARGO_TARGET_DIR=" + target, "EVERNET_TEST_HELPER_BIN=" + helper}
-			if out, err := cmd.CombinedOutput(); err != nil {
+				"FIXTURE=" + dir, "EXPECTED=" + tc.want, fmt.Sprintf("TEST_STATUS=%d", tc.status)}
+			if tc.externalTarget {
+				cmd.Env = append(cmd.Env, "CARGO_TARGET_DIR="+filepath.Join(dir, "external target"))
+			}
+			if tc.want == "caller" {
+				cmd.Env = append(cmd.Env, "EVERNET_TEST_HELPER_BIN="+filepath.Join(dir, "caller helper"))
+			}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tc.status != 0) {
 				t.Fatalf("make test: %v\n%s", err, out)
 			}
-			if got, err := os.ReadFile(filepath.Join(dir, "result")); err != nil || string(got) != want+"\n" {
-				t.Fatalf("root helper output = %q (%v), want %q", got, err, want)
+			args, err := os.ReadFile(filepath.Join(dir, "merge-args"))
+			if err != nil || !strings.Contains(string(args), fmt.Sprintf("rust=%d=rust=", tc.status)) ||
+				!strings.Contains(string(args), "go=0=go/root=") {
+				t.Fatalf("unexpected runner statuses: %s (%v)\n%s", args, err, out)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "result")); err != nil || string(got) != tc.want+"\n" {
+				t.Fatalf("root helper output = %q (%v), want %q", got, err, tc.want)
 			}
 		})
 	}
