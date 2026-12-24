@@ -95,7 +95,7 @@ func forward(dst io.Writer, src io.Reader, toHost bool) error {
 	buf := make([]byte, MTU)
 	for {
 		n, err := src.Read(buf)
-		if toHost && err == io.EOF {
+		if toHost && (err == io.EOF || errors.Is(err, unix.ECONNRESET)) {
 			return nil
 		}
 		if err != nil {
@@ -105,6 +105,12 @@ func forward(dst io.Writer, src io.Reader, toHost bool) error {
 			continue
 		}
 		count, err := dst.Write(buf[:n])
+		// The desktop closes both halves together. Its socket writer may
+		// observe the peer shutdown before the reader sees EOF. The same
+		// errno from the device is a relay failure.
+		if !toHost && (errors.Is(err, unix.EPIPE) || errors.Is(err, unix.ECONNRESET)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

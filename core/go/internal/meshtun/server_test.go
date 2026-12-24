@@ -113,15 +113,30 @@ func TestKillParent(t *testing.T) {
 	}
 }
 
-type shortDevice struct{ net.Conn }
+type failingDevice struct {
+	net.Conn
+	writeErr error
+}
 
-func (d shortDevice) Write(b []byte) (int, error) { return len(b) - 1, nil }
+func (d failingDevice) Write(b []byte) (int, error) {
+	if d.writeErr != nil {
+		return 0, d.writeErr
+	}
+	return len(b) - 1, nil
+}
 
 func TestRelayFailures(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		want error
-	}{{"short", io.ErrShortWrite}, {"device EOF", io.EOF}, {"desktop EOF", nil}} {
+		name      string
+		deviceErr error
+		want      error
+	}{
+		{name: "short", want: io.ErrShortWrite},
+		{name: "device EOF", want: io.EOF},
+		{name: "desktop EOF"},
+		{name: "desktop EPIPE"},
+		{name: "device EPIPE", deviceErr: unix.EPIPE, want: unix.EPIPE},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			l, err := acquire(t.TempDir() + "/d")
 			if err != nil {
@@ -141,7 +156,7 @@ func TestRelayFailures(t *testing.T) {
 			defer host.Close()
 			result := make(chan error, 1)
 			go func() {
-				result <- serve(helper, os.Getuid(), os.Getpid(), func() (io.ReadWriteCloser, bool, error) { return shortDevice{tun}, true, nil })
+				result <- serve(helper, os.Getuid(), os.Getpid(), func() (io.ReadWriteCloser, bool, error) { return failingDevice{tun, test.deviceErr}, true, nil })
 			}()
 			parent.SetDeadline(time.Now().Add(2 * time.Second))
 			if _, err := parent.Write([]byte{1}); err != nil {
@@ -152,7 +167,17 @@ func TestRelayFailures(t *testing.T) {
 				t.Fatal(err, code)
 			}
 			switch test.name {
-			case "short":
+			case "desktop EPIPE":
+				// Close the receiving half first to force the socket write to fail
+				// before the helper can observe desktop EOF in its other goroutine.
+				if err := parent.CloseRead(); err != nil {
+					t.Fatal(err)
+				}
+				frame := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 100, 118, 0, 1, 100, 118, 1, 5, 0, 53, 0, 53, 0, 8, 0, 0}
+				if _, err := host.Write(frame); err != nil {
+					t.Fatal(err)
+				}
+			case "short", "device EPIPE":
 				frame := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 100, 118, 1, 5, 100, 118, 0, 1, 0, 53, 0, 53, 0, 8, 0, 0}
 				if _, err := (packets{parent}).Write(frame); err != nil {
 					t.Fatal(err)
