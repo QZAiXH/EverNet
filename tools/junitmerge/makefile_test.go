@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMakefileUsesProjectVitest(t *testing.T) {
@@ -651,6 +653,102 @@ fi
 						t.Fatalf("missing or misordered failure for %s:\n%s", name, out)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestMakefileInterruptStopsDescendants(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const runner = `#!/bin/sh
+start_child() {
+  sh -c 'trap "" TERM; echo "$$" > "$TMPDIR/child"; exec sleep 60' &
+  wait
+}
+if [ "$LATE" = yes ]; then
+  (trap '' TERM; exec sleep 60) &
+  trap 'trap "" TERM; start_child' TERM
+  touch "$TMPDIR/ready"
+  wait
+else
+  start_child
+fi
+`
+	for _, tc := range []struct {
+		signal      syscall.Signal
+		late, ready string
+	}{
+		{syscall.SIGINT, "no", "child"},
+		{syscall.SIGTERM, "yes", "ready"},
+	} {
+		t.Run(tc.signal.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "protocol"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go"), []byte(runner), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("make", "-f", makefile, "test", "EVERNET_TEST_JOBS=1")
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "TMPDIR=" + dir, "LATE=" + tc.late}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			timeout := time.After(5 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(dir, tc.ready)); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("make exited before runner started: %v", err)
+				case <-timeout:
+					t.Fatal("runner did not start")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			// Ctrl-C reaches the entire foreground group. Make forwards TERM itself.
+			pid := cmd.Process.Pid
+			if tc.signal == syscall.SIGINT {
+				pid = -pid
+			}
+			if err := syscall.Kill(pid, tc.signal); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("interrupted make succeeded")
+				}
+			case <-timeout:
+				t.Fatal("make hung during cleanup")
+			}
+			child, err := os.ReadFile(filepath.Join(dir, "child"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var childPID int
+			if _, err := fmt.Sscan(string(child), &childPID); err != nil {
+				t.Fatal(err)
+			}
+			// An orphan may take a moment to be reaped after make exits.
+			deadline := time.Now().Add(time.Second)
+			for !errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH) {
+				if time.Now().After(deadline) {
+					t.Fatalf("descendant %d survived cleanup", childPID)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if dirs, err := filepath.Glob(filepath.Join(dir, "evernet-test.*")); err != nil || len(dirs) != 0 {
+				t.Errorf("temporary directories after cleanup: %v (%v)", dirs, err)
 			}
 		})
 	}

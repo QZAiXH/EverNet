@@ -5,6 +5,7 @@ chromium_applications_dir := /Applications
 # At two jobs, the first finished worker claims the TS lane with atomic mkdir.
 # Rust and Go root share a lane so the helper is copied under the Cargo lock.
 # On interruption, include descendants (evernet-cache starts a separate session).
+# Keep live PIDs as roots across scans when exiting workers orphan their children.
 test:
 	@set -eu; \
 	if [ -d "$(JUNIT_XML)" ]; then \
@@ -22,22 +23,47 @@ test:
 	trap 'rm -rf "$$tmp"' 0; \
 	stop_tests() { \
 		trap '' HUP INT TERM; \
-		children=$$(ps -eo pid=,ppid= | awk -v root=$$$$ ' \
-			{ parent[$$1] = $$2 } \
-			END { for (pid in parent) { \
-				for (p = pid; p in parent && p != root && p != parent[p]; p = parent[p]) {} \
-				if (p == root && pid != root) print pid; \
-			} }') || children=; \
-		kill -TERM $$children 2>/dev/null || :; \
+		children=; \
+		for round in 1 2 3 4 5 kill; do \
+			ps -eo pid=,ppid=,stat= > "$$tmp/processes" & \
+			scanner=$$!; wait "$$scanner" || break; \
+			children=$$(awk -v root=$$$$ -v scanner="$$scanner" -v known="$$children" ' \
+				BEGIN { \
+					tracked[root] = 1; \
+					n = split(known, ids); \
+					for (i = 1; i <= n; i++) tracked[ids[i]] = 1; \
+				} \
+				$$1 != scanner && $$3 !~ /^Z/ { parent[$$1] = $$2 } \
+				END { for (pid in parent) { \
+					for (p = pid; p in parent && !(p in tracked) && p != parent[p]; p = parent[p]) {} \
+					if (p in tracked && pid != root) printf "%s ", pid; \
+				} }' "$$tmp/processes"); \
+			[ -n "$$children" ] || break; \
+			if [ "$$round" = kill ]; then \
+				kill -KILL $$children 2>/dev/null || :; \
+			else \
+				kill -TERM $$children 2>/dev/null || :; \
+				sleep 0.1; \
+			fi; \
+		done; \
 		wait; \
 		exit 1; \
 	}; \
 	trap stop_tests HUP INT TERM; \
 	export NODE_COMPILE_CACHE="$$tmp/node-compile-cache"; \
+	runner_paths() { \
+		case "$$1" in \
+			go/*) kind=go; log="$$tmp/$${1#go/}.json"; path=$$log ;; \
+			rust) kind=rust; log="$$tmp/cargo.log"; path=$$log ;; \
+			*) kind=junit; name=$$(printf '%s' "$$1" | tr / -); \
+				path="$$tmp/$$name"; log="$$path.log" ;; \
+		esac; \
+	}; \
 	protocol_lane() { \
+		runner_paths go/protocol; \
 		code=0; \
-		(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$tmp/protocol.json" 2>&1 || code=$$?; \
-		printf '%s\n' "$$code" > "$$tmp/protocol.json.status"; \
+		(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$log" 2>&1 || code=$$?; \
+		printf '%s\n' "$$code" > "$$log.status"; \
 	}; \
 	rust_go_lane() { \
 		if [ -f core/rust/Cargo.toml ]; then \
@@ -47,6 +73,7 @@ test:
 				rust="$$tmp/core/rust"; locked=; \
 				mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
 			fi; \
+			runner_paths rust; \
 			code=0; \
 			cache=; \
 			if [ -z "$${CARGO_TARGET_DIR:-}" ] && command -v evernet-cache >/dev/null 2>&1; then \
@@ -61,15 +88,16 @@ test:
 				helper="$$CARGO_TARGET_DIR/debug/evernet-matrix-helper"; \
 				if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -x "$$helper" ]; then \
 					cp "$$helper" "$$tmp/evernet-matrix-helper"; \
-				fi' sh "$$rust" "$$tmp" $$locked > "$$tmp/cargo.log" 2>&1 || code=$$?; \
-			printf '%s\n' "$$code" > "$$tmp/cargo.log.status"; \
+				fi' sh "$$rust" "$$tmp" $$locked > "$$log" 2>&1 || code=$$?; \
+			printf '%s\n' "$$code" > "$$log.status"; \
 			if [ "$$code" -eq 0 ] && [ -x "$$tmp/evernet-matrix-helper" ]; then \
 				export EVERNET_TEST_HELPER_BIN="$$tmp/evernet-matrix-helper"; \
 			fi; \
 		fi; \
+		runner_paths go/root; \
 		code=0; \
-		GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
-		printf '%s\n' "$$code" > "$$tmp/root.json.status"; \
+		GOWORK=off go test -count=1 -json ./... > "$$log" 2>&1 || code=$$?; \
+		printf '%s\n' "$$code" > "$$log.status"; \
 	}; \
 	find_chromium() { \
 		set -- "$${CHROMIUM_PATH:-}"; \
@@ -107,11 +135,10 @@ test:
 	ts_lane() { \
 		for package in packages/shared-ts apps/desktop/web; do \
 			[ -f "$$package/package.json" ] || continue; \
-			name=$$(printf '%s' "$$package" | tr / -); \
-			base="$$tmp/$$name"; \
+			runner_paths "$$package"; \
 			code=0; \
 			(cd "$$package" || exit; \
-				export JUNIT_OUTPUT_FILE="$$base.xml"; \
+				export JUNIT_OUTPUT_FILE="$$path.xml"; \
 				[ -f package-lock.json ] || { printf '%s\n' "Missing package-lock.json in $$package" >&2; exit 1; }; \
 				if command -v sha256sum > /dev/null 2>&1; then \
 					lock_hash=$$(sha256sum < package-lock.json) || exit $$?; \
@@ -133,8 +160,8 @@ test:
 						./node_modules/.bin/playwright-core install chromium || exit $$?; \
 					fi; \
 				fi; \
-				npm run build && npm run test:junit) > "$$base.log" 2>&1 || code=$$?; \
-			printf '%s\n' "$$code" > "$$base.log.status"; \
+				npm run build && npm run test:junit) > "$$log" 2>&1 || code=$$?; \
+			printf '%s\n' "$$code" > "$$log.status"; \
 		done; \
 	}; \
 	worker() { \
@@ -152,11 +179,11 @@ test:
 	set --; \
 	for runner in go/protocol go/root rust packages/shared-ts apps/desktop/web; do \
 		case "$$runner" in \
-			go/*) kind=go; log="$$tmp/$${runner#go/}.json"; path=$$log ;; \
-			rust) [ -f core/rust/Cargo.toml ] || continue; kind=rust; log="$$tmp/cargo.log"; path=$$log ;; \
-			*) [ -f "$$runner/package.json" ] || continue; \
-				name=$$(printf '%s' "$$runner" | tr / -); kind=junit; path="$$tmp/$$name"; log="$$path.log" ;; \
+			go/*) ;; \
+			rust) [ -f core/rust/Cargo.toml ] || continue ;; \
+			*) [ -f "$$runner/package.json" ] || continue ;; \
 		esac; \
+		runner_paths "$$runner"; \
 		code=$$(cat "$$log.status") || code=1; \
 		if [ "$$code" -ne 0 ]; then cat "$$log" >&2 || :; status=1; fi; \
 		set -- "$$@" -runner "$$kind=$$code=$$runner=$$path"; \
