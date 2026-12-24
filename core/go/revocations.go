@@ -43,6 +43,10 @@ func (s *RevocationSync) deniedLocked(c v1.PermitClaims) bool {
 }
 
 func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*RevocationSync, error) {
+	return client.startRevocationSync(ctx, ctx, ref)
+}
+
+func (client *S2Client) startRevocationSync(ctx, lifetime context.Context, ref string) (*RevocationSync, error) {
 	if !validS2Ref(ref) {
 		return nil, errInvalidS2Reference
 	}
@@ -73,7 +77,7 @@ func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*R
 	if client.registration.GetDevice() != device {
 		return nil, errS2RegistrationChanged
 	}
-	state.start(ctx, ref)
+	state.start(lifetime, ref)
 	client.stopSubscription = state.cancel
 	client.subscription = state
 	return state, nil

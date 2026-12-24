@@ -74,10 +74,11 @@ func (rpc testBusinessRPC) Call(_ context.Context, method string, params, result
 }
 
 type testPermitIssuer struct {
-	protocol string
-	port     uint32
-	key      ed25519.PrivateKey
-	keys     *PermitKeys
+	protocol   string
+	port       uint32
+	extraPorts []uint32
+	key        ed25519.PrivateKey
+	keys       *PermitKeys
 }
 
 func makeTestPermitIssuer(t *testing.T) testPermitIssuer {
@@ -99,7 +100,7 @@ func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id
 		t.Fatal(err)
 	}
 	payload, err := json.Marshal(v1.PermitClaims{
-		GrantID: "grant", VisitorDeviceRef: "visitor", Access: &v1.ServiceAccess{Protocol: issuer.protocol, Ports: []uint32{issuer.port}}, PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
+		GrantID: "grant", VisitorDeviceRef: "visitor", Access: &v1.ServiceAccess{Protocol: issuer.protocol, Ports: append([]uint32{issuer.port}, issuer.extraPorts...)}, PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
 		Issuer: issuer.keys.issuer, Aud: audience, ResourceRef: resource, StateVersion: version, Exp: exp, HardExp: hardExp,
 	})
 	if err != nil {
@@ -206,7 +207,7 @@ func pipeGate(t *testing.T, gate *TCPGate, overlayKey ...[]byte) net.Conn {
 		if len(overlayKey) > 0 {
 			key = overlayKey[0]
 		}
-		gate.handle(t.Context(), server, nil, key, func(context.Context) (net.Conn, error) {
+		gate.handle(t.Context(), server, nil, key, func(context.Context, string, string) (net.Conn, error) {
 			target, peer := net.Pipe()
 			go func() {
 				defer peer.Close()
@@ -623,40 +624,13 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 	now := time.Now().Unix()
 	compact := issuer.issue(t, rpc.identity(), "permit", "source", "provider", "service", "0", now+10, now+20)
 	var wrongPin atomic.Bool
-	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
-		case "/v1/s5/revocations":
-			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch("0", "0")})
-		case "/v1/s5/revocations/sse":
-			writer.Header().Set("Content-Type", "text/event-stream")
-			writer.(http.Flusher).Flush()
-			<-request.Context().Done()
-		case "/v1/s2/services/service:discover":
-			fingerprint := pin
-			if wrongPin.Load() {
-				fingerprint = s2Digest([]byte("unrelated key"))
-			}
-			testWriteProto(t, writer, &v1.DiscoverServiceResponse{
-				Service: &v1.Service{ProviderDeviceRef: "provider", ResourceRef: "service"},
-				Endpoints: &v1.ServiceEndpoints{Direct: &v1.DirectServiceEndpoint{
-					GateAddress: listener.Addr().String(), TlsSpkiSha256: fingerprint,
-				}},
-			})
-		case "/v1/s2/permitSigningKeys":
-			testWriteProto(t, writer, &v1.GetPermitSigningKeysResponse{
-				Issuer: issuer.keys.issuer, Keys: []*v1.PermitSigningKey{{Kid: "key", Alg: "Ed25519", PublicKey: s2Base64(issuer.keys.keys["key"])}},
-			})
-		case "/v1/s2/permits":
-			testWriteProto(t, writer, &v1.IssuePermitResponse{Permit: compact})
-		default:
-			t.Errorf("unexpected request %s", request.RequestURI)
-			writer.WriteHeader(http.StatusNotFound)
+	client := testVisitorClient(t, rpc, issuer, compact, func() *v1.ServiceEndpoints {
+		fingerprint := pin
+		if wrongPin.Load() {
+			fingerprint = s2Digest([]byte("unrelated key"))
 		}
+		return &v1.ServiceEndpoints{Direct: &v1.DirectServiceEndpoint{GateAddress: listener.Addr().String(), TlsSpkiSha256: fingerprint}}
 	})
-	client.identity = rpc.identity()
-	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
-		Device: &v1.RegisteredDevice{DeviceRef: "visitor", Mxid: rpc.identity().MXID, DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub},
-	}}
 	for _, valid := range []bool{false, true} {
 		wrongPin.Store(!valid)
 		proxy, err := client.OpenVisitorProxy(t.Context(), "service", "grant", nil)
@@ -689,4 +663,38 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 			expectDisconnected(t, conn, 3*time.Second)
 		}
 	}
+}
+
+func testVisitorClient(t *testing.T, rpc testBusinessRPC, issuer testPermitIssuer, compact string, endpoints func() *v1.ServiceEndpoints) *S2Client {
+	t.Helper()
+	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/v1/s5/revocations":
+			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch("0", "0")})
+		case "/v1/s5/revocations/sse":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.(http.Flusher).Flush()
+			<-request.Context().Done()
+		case "/v1/s2/services/service:discover":
+			testWriteProto(t, writer, &v1.DiscoverServiceResponse{
+				Service:   &v1.Service{ProviderDeviceRef: "provider", ResourceRef: "service"},
+				Endpoints: endpoints(),
+			})
+		case "/v1/s2/permitSigningKeys":
+			testWriteProto(t, writer, &v1.GetPermitSigningKeysResponse{
+				Issuer: issuer.keys.issuer, Keys: []*v1.PermitSigningKey{{Kid: "key", Alg: "Ed25519", PublicKey: s2Base64(issuer.keys.keys["key"])}},
+			})
+		case "/v1/s2/permits":
+			testWriteProto(t, writer, &v1.IssuePermitResponse{Permit: compact})
+		default:
+			t.Errorf("unexpected request %s", request.RequestURI)
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client.identity = rpc.identity()
+	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
+		Device: &v1.RegisteredDevice{DeviceRef: "visitor", Mxid: rpc.identity().MXID, DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub},
+	}}
+
+	return client
 }

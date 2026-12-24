@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
@@ -228,8 +230,13 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 	}
 	t.Cleanup(func() { visitor.Close() })
 	gate, feed, issuer, rpc := gateTestSetup(t, 25*time.Second)
-	gate.target = target.Addr().String()
 	issuer.port = uint32(target.Addr().(*net.TCPAddr).Port)
+	issuer.protocol = "TCP+UDP"
+	startUDPEcho(t, int(issuer.port))
+	gate, err = NewServiceGate(gate.state, issuer.keys, "service", target.Addr().String(), &v1.ServiceAccess{Protocol: issuer.protocol, Ports: []uint32{issuer.port}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() {
 		if err := gate.ServeOverlay(t.Context(), listener, provider); err != nil {
 			t.Error(err)
@@ -265,6 +272,16 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 		expectEcho(t, conn)
 		return conn
 	}
+	client := testVisitorClient(t, rpc, issuer, compact, func() *v1.ServiceEndpoints {
+		return &v1.ServiceEndpoints{EasyTierGateAddress: new(destination.String())}
+	})
+	udp, err := client.DialVisitorService(t.Context(), "service", "grant", "UDP", uint16(issuer.port), visitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udp.Close() })
+	udp.SetDeadline(time.Now().Add(5 * time.Second))
+	expectEcho(t, udp)
 	original := check()
 	if err := provider.SetRelay(second); err != nil {
 		t.Fatal(err)
@@ -273,6 +290,7 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectDisconnected(t, original, time.Second)
+	expectDisconnected(t, udp, time.Second)
 	waitEasyTierTest(t, 10*time.Second, func() bool {
 		return provider.Status(t.Context()).RelayConnected && visitor.Status(t.Context()).RelayConnected &&
 			visitor.checkGateRoute(t.Context(), destination) == nil

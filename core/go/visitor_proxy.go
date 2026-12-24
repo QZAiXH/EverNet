@@ -81,7 +81,7 @@ func (permit *visitorPermit) current(ctx context.Context) (string, v1.PermitClai
 		return "", v1.PermitClaims{}, err
 	}
 	device, err := permit.client.registeredDevice(ctx, claims.VisitorDeviceRef)
-	if err != nil || device.GetDeviceRef() != claims.VisitorDeviceRef || claims.GrantID != permit.grant || claims.Access.Protocol == "UDP" || claims.MXID != identity.MXID || claims.DeviceID != identity.DeviceID || claims.DevicePub != identity.DevicePub {
+	if err != nil || device.GetDeviceRef() != claims.VisitorDeviceRef || claims.GrantID != permit.grant || claims.MXID != identity.MXID || claims.DeviceID != identity.DeviceID || claims.DevicePub != identity.DevicePub {
 		return "", v1.PermitClaims{}, errInvalidPermit
 	}
 	permit.compact = compact
@@ -89,7 +89,17 @@ func (permit *visitorPermit) current(ctx context.Context) (string, v1.PermitClai
 	return compact, permit.claims, nil
 }
 
-func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant string, easyTier *EasyTier) (*VisitorProxy, error) {
+type visitorRoute struct {
+	permit     *visitorPermit
+	dial       func(context.Context) (net.Conn, error)
+	overlayKey []byte
+	path       string
+	lifetime   context.Context
+	cancel     context.CancelFunc
+	release    func() error
+}
+
+func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant string, easyTier *EasyTier, selection serviceSelection) (*visitorRoute, error) {
 	discovery, err := client.DiscoverService(ctx, resource, grant)
 	if err != nil {
 		return nil, err
@@ -112,7 +122,21 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 	if err != nil {
 		return nil, err
 	}
-	permit.syncer, err = client.StartRevocationSync(ctx, claims.VisitorDeviceRef)
+	subscriptionCtx := ctx
+	if selection == (serviceSelection{}) {
+		if claims.Access.Protocol == "UDP" {
+			return nil, errInvalidPermit
+		}
+	} else {
+		if !claims.Access.Allows(selection.protocol(), uint32(binary.BigEndian.Uint16(selection[1:]))) {
+			return nil, errInvalidPermit
+		}
+
+		// A mesh flow may be the first user of the shared feed. Device
+		// invalidation and S2Client.Close own its lifetime across flows.
+		subscriptionCtx = context.WithoutCancel(ctx)
+	}
+	permit.syncer, err = client.startRevocationSync(ctx, subscriptionCtx, claims.VisitorDeviceRef)
 	if err != nil {
 		return nil, err
 	}
@@ -159,28 +183,36 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 		}
 		return nil, err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(lifetime, "tcp4", "127.0.0.1:0")
-	if err != nil {
+
+	release := func() error {
 		cancel()
 		permit.syncer.remove(flow)
 		if releaseForward != nil {
-			err = errors.Join(err, releaseForward())
+			return releaseForward()
 		}
+		return nil
+	}
+	return &visitorRoute{permit: permit, dial: dial, overlayKey: overlayKey, path: path, lifetime: lifetime, cancel: cancel, release: release}, nil
+}
+
+func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant string, easyTier *EasyTier) (*VisitorProxy, error) {
+	route, err := client.openVisitorRoute(ctx, resource, grant, easyTier, serviceSelection{})
+	if err != nil {
 		return nil, err
 	}
-	proxy := &VisitorProxy{address: listener.Addr().String(), path: path, hardExp: hardExp, cancel: cancel, done: make(chan struct{})}
+	lifetime := route.lifetime
+
+	listener, err := (&net.ListenConfig{}).Listen(lifetime, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, errors.Join(err, route.release())
+	}
+	proxy := &VisitorProxy{address: listener.Addr().String(), path: route.path, hardExp: time.Unix(route.permit.claims.HardExp, 0), cancel: route.cancel, done: make(chan struct{})}
 	go func() {
 		defer close(proxy.done)
-		defer permit.syncer.remove(flow)
 		defer listener.Close()
-		defer cancel()
-		if releaseForward != nil {
-			defer func() {
-				proxy.err = errors.Join(proxy.err, releaseForward())
-			}()
-		}
+		defer func() { proxy.err = errors.Join(proxy.err, route.release()) }()
 		proxy.err = serveTCP(lifetime, listener, func() { listener.Close() }, func(ctx context.Context, local net.Conn) {
-			proxyVisitorConn(ctx, local, dial, overlayKey, permit)
+			proxyVisitorConn(ctx, local, route.dial, route.overlayKey, route.permit)
 		})
 	}()
 	return proxy, nil
@@ -236,6 +268,10 @@ func pinnedGateTLS(fingerprint string) (*tls.Config, error) {
 }
 
 func proveToGate(ctx context.Context, conn net.Conn, rpc BusinessRPC, compact, audience, resource string, overlayKey []byte) error {
+	return proveService(ctx, conn, rpc, compact, audience, resource, overlayKey, serviceSelection{})
+}
+
+func proveService(ctx context.Context, conn net.Conn, rpc BusinessRPC, compact, audience, resource string, overlayKey []byte, selection serviceSelection) error {
 	var nonce [32]byte
 	if _, err := io.ReadFull(conn, nonce[:]); err != nil {
 		return err
@@ -253,6 +289,12 @@ func proveToGate(ctx context.Context, conn net.Conn, rpc BusinessRPC, compact, a
 		if !hmac.Equal(expected, actual[:]) {
 			return errors.New("S2 EasyTier Gate authentication failed")
 		}
+	}
+	if selection != (serviceSelection{}) {
+		if _, err := conn.Write(append([]byte{0, 0}, selection[:]...)); err != nil {
+			return err
+		}
+		nonce = selection.challenge(nonce)
 	}
 	signature, err := signBusiness(ctx, rpc, tcpProofRequest{
 		Purpose: "tcp_pop", Audience: audience, ResourceRef: resource,
@@ -285,4 +327,80 @@ func writeGateProof(writer io.Writer, compact string, signature []byte) error {
 	frame = append(frame, signature...)
 	_, err := writer.Write(frame)
 	return err
+}
+
+// DialVisitorService opens one mesh flow to an approved TCP or UDP port.
+// ctx governs the flow lifetime. Each UDP Read or Write carries one packet.
+// Close the connection when the local flow ends.
+func (client *S2Client) DialVisitorService(ctx context.Context, resource, grant, protocol string, port uint16, tier *EasyTier) (net.Conn, error) {
+	var selection serviceSelection
+	switch protocol {
+	case "TCP":
+		selection[0] = 6
+	case "UDP":
+		selection[0] = 17
+	default:
+		return nil, errInvalidPermit
+	}
+	binary.BigEndian.PutUint16(selection[1:], port)
+	route, err := client.openVisitorRoute(ctx, resource, grant, tier, selection)
+	if err != nil {
+		return nil, err
+	}
+	handshake, cancel := context.WithTimeout(route.lifetime, gateHandshakeTimeout)
+	defer cancel()
+	remote, err := route.dial(handshake)
+	if err != nil {
+		return nil, errors.Join(err, route.release())
+	}
+	conn := &visitorConn{Conn: remote, ctx: route.lifetime}
+	conn.close = sync.OnceValue(func() error {
+		remote.SetDeadline(time.Now())
+		return errors.Join(remote.Close(), route.release())
+	})
+	context.AfterFunc(route.lifetime, func() { conn.Close() })
+	deadline, _ := handshake.Deadline()
+	if err := remote.SetDeadline(deadline); err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	permit := route.permit
+	if err := proveService(handshake, remote, client.rpc, permit.compact, permit.audience, resource, route.overlayKey, selection); err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	if err := handshake.Err(); err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	if err := remote.SetDeadline(time.Time{}); err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	if protocol == "UDP" {
+		return &datagramConn{Conn: conn}, nil
+	}
+	return conn, nil
+}
+
+type visitorConn struct {
+	net.Conn
+	ctx   context.Context
+	close func() error
+}
+
+func (c *visitorConn) Close() error { return c.close() }
+
+func (c *visitorConn) Read(p []byte) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(p)
+	if c.ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *visitorConn) Write(p []byte) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
 }

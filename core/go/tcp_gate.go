@@ -15,8 +15,11 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 const (
@@ -29,6 +32,8 @@ type TCPGate struct {
 	keys     *PermitKeys
 	resource string
 	target   string
+	access   *v1.ServiceAccess
+	slots    chan struct{}
 }
 
 type OverlayGateListener struct {
@@ -84,6 +89,27 @@ func NewTCPGate(state *RevocationSync, keys *PermitKeys, resource, localTarget s
 	return &TCPGate{state: state, keys: keys, resource: resource, target: localTarget}, nil
 }
 
+// NewServiceGate pins the loopback host and published ports. localTarget
+// selects the default port for the original single-port TCP proxy.
+func NewServiceGate(state *RevocationSync, keys *PermitKeys, resource, localTarget string, access *v1.ServiceAccess) (*TCPGate, error) {
+	gate, err := NewTCPGate(state, keys, resource, localTarget)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, _ := netip.ParseAddrPort(localTarget)
+	// IsLoopback covers the entire IPv4 /8, including its directed broadcast.
+	if endpoint.Addr().Unmap() == netip.AddrFrom4([4]byte{127, 255, 255, 255}) {
+		return nil, errors.New("broadcast service target")
+	}
+	if access.Validate() != nil || !slices.Contains(access.Ports, uint32(endpoint.Port())) {
+		return nil, errors.New("invalid service access or default port")
+	}
+	// Bound simultaneous handshakes and relays across both listeners.
+	gate.slots = make(chan struct{}, 128)
+	gate.access = &v1.ServiceAccess{Protocol: access.Protocol, Ports: slices.Clone(access.Ports)}
+	return gate, nil
+}
+
 func loopbackEndpoint(address string) bool {
 	endpoint, err := netip.ParseAddrPort(address)
 	return err == nil && endpoint.Port() != 0 && endpoint.Addr().IsLoopback()
@@ -109,7 +135,7 @@ func (gate *TCPGate) ServeOverlay(ctx context.Context, listener *OverlayGateList
 	}()
 	key := tier.gateKey()
 	return serveTCP(ctx, listener.listener, func() { listener.listener.SetDeadline(time.Now()) },
-		func(ctx context.Context, raw net.Conn) { gate.handle(ctx, raw, nil, key, gate.dialTarget) })
+		func(ctx context.Context, raw net.Conn) { gate.handle(ctx, raw, nil, key, (&net.Dialer{}).DialContext) })
 }
 
 func (gate *TCPGate) ServeDirect(ctx context.Context, listener net.Listener, certificate tls.Certificate) error {
@@ -119,11 +145,9 @@ func (gate *TCPGate) ServeDirect(ctx context.Context, listener net.Listener, cer
 	config := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, SessionTicketsDisabled: true}
 	defer listener.Close()
 	return serveTCP(ctx, listener, func() { listener.Close() },
-		func(ctx context.Context, raw net.Conn) { gate.handle(ctx, raw, config, nil, gate.dialTarget) })
-}
-
-func (gate *TCPGate) dialTarget(ctx context.Context) (net.Conn, error) {
-	return (&net.Dialer{}).DialContext(ctx, "tcp", gate.target)
+		func(ctx context.Context, raw net.Conn) {
+			gate.handle(ctx, raw, config, nil, (&net.Dialer{}).DialContext)
+		})
 }
 
 func NewGateCertificate() (tls.Certificate, error) {
@@ -159,7 +183,15 @@ func GateTLSFingerprint(certificate tls.Certificate) (string, error) {
 }
 
 func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Config, overlayKey []byte,
-	dialTarget func(context.Context) (net.Conn, error)) {
+	dialTarget func(context.Context, string, string) (net.Conn, error)) {
+	if gate.slots != nil {
+		select {
+		case gate.slots <- struct{}{}:
+			defer func() { <-gate.slots }()
+		default:
+			return
+		}
+	}
 	deadline := time.Now().Add(gateHandshakeTimeout)
 	handshake, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -187,13 +219,32 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 			return
 		}
 	}
-	permit, signature, err := readGateProof(conn)
+	var length [2]byte
+	if _, err := io.ReadFull(conn, length[:]); err != nil {
+		return
+	}
+	endpoint, _ := netip.ParseAddrPort(gate.target)
+	protocol, port := "TCP", endpoint.Port()
+	if length == [2]byte{} {
+		var selection serviceSelection
+		if _, err := io.ReadFull(conn, selection[:]); err != nil || gate.access == nil {
+			return
+		}
+		protocol, port = selection.protocol(), binary.BigEndian.Uint16(selection[1:])
+		nonce = selection.challenge(nonce)
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			return
+		}
+	}
+	if gate.access != nil && !gate.access.Allows(protocol, uint32(port)) {
+		return
+	}
+	permit, signature, err := readGateProofBody(conn, length)
 	if err != nil {
 		return
 	}
 	claims, err := gate.keys.verify(permit, gate.state.deviceRef, gate.resource, time.Now())
-	endpoint, _ := netip.ParseAddrPort(gate.target)
-	if err != nil || !claims.Access.Allows("TCP", uint32(endpoint.Port())) {
+	if err != nil || !claims.Access.Allows(protocol, uint32(port)) {
 		return
 	}
 	public, _ := decodeS2Bytes(claims.DevicePub, ed25519.PublicKeySize)
@@ -216,7 +267,8 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 	defer stopClosingRaw()
 	dial, stopDial := context.WithDeadline(lifetime, deadline)
 	defer stopDial()
-	target, err := dialTarget(dial)
+	address := netip.AddrPortFrom(endpoint.Addr(), port)
+	target, err := dialTarget(dial, strings.ToLower(protocol), address.String())
 	if err != nil {
 		return
 	}
@@ -230,6 +282,10 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 		return
 	}
 	raw.SetDeadline(time.Time{})
+	if protocol == "UDP" {
+		relayDatagrams(lifetime, conn, target)
+		return
+	}
 	relayTCP(conn, target)
 }
 
@@ -247,6 +303,10 @@ func readGateProof(reader io.Reader) (string, []byte, error) {
 	if _, err := io.ReadFull(reader, length[:]); err != nil {
 		return "", nil, err
 	}
+	return readGateProofBody(reader, length)
+}
+
+func readGateProofBody(reader io.Reader, length [2]byte) (string, []byte, error) {
 	size := int(binary.BigEndian.Uint16(length[:]))
 	if size == 0 || size > maxPermitBytes {
 		return "", nil, errInvalidPermit
