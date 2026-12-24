@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"sync"
 	"time"
 
@@ -44,71 +45,98 @@ func (s *S4Seeding) challenge(ctx context.Context, b *S4Blocks, index *uint64) (
 }
 
 func (s *S4Seeding) renew(ctx context.Context, b *S4Blocks, index *uint64, expiry time.Time) error {
-	for {
+	for ctx.Err() == nil {
 		remaining := time.Until(expiry)
-		if remaining <= 0 {
-			return context.DeadlineExceeded
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(remaining / 2):
-		}
-		lease, cancel := context.WithDeadline(ctx, expiry)
-		proof, err := s.challenge(lease, b, index)
-		if err != nil {
+		if remaining > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(remaining / 2):
+			}
+			lease, cancel := context.WithDeadline(ctx, expiry)
+			proof, err := s.challenge(lease, b, index)
+			if err == nil {
+				res, renewErr := s.Client.RenewSeeder(lease, s.SeederID, proof)
+				if renewErr != nil && lease.Err() == nil {
+					var failure *HTTPError
+					if !errors.As(renewErr, &failure) || failure.Reason != v1.Reason_REASON_NOT_FOUND.String() {
+						cancel()
+						return renewErr
+					}
+				}
+				if renewErr == nil && time.Now().Before(expiry) && res.LeaseExp > time.Now().Unix() {
+					cancel()
+					expiry = time.Unix(res.LeaseExp, 0)
+					continue
+				}
+			} else if lease.Err() == nil {
+				cancel()
+				return err
+			}
 			cancel()
-			return err
 		}
-		res, err := s.Client.RenewSeeder(lease, s.SeederID, proof)
-		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The server may have skipped events during a lease gap. Keep this
+		// content closed until a new registration cut has been installed.
+		s.Sync.suspendContent(b.id)
+		next, err := s.registerCut(ctx, b, index)
 		if err != nil {
 			return err
 		}
-		expiry = time.Unix(res.LeaseExp, 0)
+		expiry = next
 	}
+	return ctx.Err()
+}
+
+func (s *S4Seeding) registerCut(ctx context.Context, b *S4Blocks, index *uint64) (time.Time, error) {
+	proof, err := s.challenge(ctx, b, index)
+	if err != nil {
+		return time.Time{}, err
+	}
+	reg, err := s.Client.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: b.id, Proof: proof, Endpoints: s.Endpoints})
+	if err != nil {
+		return time.Time{}, err
+	}
+	id := reg.GetSeeder().GetSeederId()
+	if id == "" {
+		return time.Time{}, errS4Content
+	}
+	s.SeederID = id
+	if reg.Seeder.Partial != (index != nil) {
+		return time.Time{}, errS4Content
+	}
+
+	expiry := time.Unix(reg.Seeder.LeaseExp, 0)
+	if !expiry.After(time.Now()) {
+		return time.Time{}, context.DeadlineExceeded
+	}
+	snap, err := s4Snapshot(b.id, reg.Snapshot)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err = s.Sync.RegisterContentSnapshot(ctx, snap); err != nil {
+		return time.Time{}, err
+	}
+	return expiry, nil
 }
 
 func (r *s4Download) register(index *uint64) error {
 	s, ctx, b := r.opt.Seeding, r.lifetime, r.b
-	proof, err := s.challenge(ctx, b, index)
+	expiry, err := s.registerCut(ctx, b, index)
 	if err != nil {
 		return err
 	}
-	reg, err := s.Client.RegisterSeeder(ctx, &v1.RegisterSeederRequest{ContentId: b.id, Proof: proof, Endpoints: s.Endpoints})
-	if err != nil {
-		return err
-	}
-	id := reg.GetSeeder().GetSeederId()
-	if id == "" || s.SeederID != "" && s.SeederID != id {
-		return errS4Content
-	}
-	s.SeederID = id
-	if reg.Seeder.Partial != (index != nil) {
-		return errS4Content
-	}
-	// The lease is already running while the snapshot and feed catch up.
-	r.expiry = time.Unix(reg.Seeder.LeaseExp, 0)
-	if index != nil {
-		expiry := r.expiry
-		if !expiry.After(time.Now()) {
-			return context.DeadlineExceeded
-		}
-		partial, stop := context.WithCancel(ctx)
+	if index != nil || r.keepLease {
+		lease, stop := context.WithCancel(ctx)
 		var renewal sync.WaitGroup
 		renewal.Go(func() {
-			if err := s.renew(partial, b, index, expiry); err != nil && partial.Err() == nil {
+			if err := s.renew(lease, b, index, expiry); err != nil && lease.Err() == nil {
 				r.cancel(err)
 			}
 		})
 		r.stopRenewal = sync.OnceFunc(func() { stop(); renewal.Wait() })
-	}
-	snap, err := s4Snapshot(b.id, reg.Snapshot)
-	if err != nil {
-		return err
-	}
-	if err = s.Sync.RegisterContentSnapshot(ctx, snap); err != nil {
-		return err
 	}
 	for {
 		ready, revoked, changed := s.Sync.seedingState(b.id, s.Self)
@@ -150,7 +178,7 @@ func (s *S4Seeding) stop(b *S4Blocks) error {
 	b.mu.Lock()
 	b.shared = false
 	b.mu.Unlock()
-	s.Sync.Disconnect(func(f *S4FileConnection) bool { return f.ContentID == b.id })
+	s.Sync.suspendContent(b.id)
 	if s.SeederID == "" {
 		return nil
 	}

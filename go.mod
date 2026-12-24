@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	filippo.io/age v1.4.0
-	github.com/QZAiXH/EverNet/protocol v0.5.1
+	github.com/QZAiXH/EverNet/protocol v0.6.0
 	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v0.11.1
 	github.com/google/uuid v1.6.0

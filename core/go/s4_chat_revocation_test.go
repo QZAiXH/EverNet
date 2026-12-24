@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 func TestS4ChatRestartAndRevocation(t *testing.T) {
@@ -112,7 +114,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 }
 
 func TestS4ChatMP3Preview(t *testing.T) {
-	t.Run("content snapshot", func(t *testing.T) { testChatMP3(t, false) })
+	t.Run("room and attachment events", func(t *testing.T) { testChatMP3(t, false) })
 	t.Run("queued then sent before restart and redacted before timeline", func(t *testing.T) { testChatMP3(t, true) })
 }
 
@@ -168,6 +170,15 @@ func testChatMP3(t *testing.T, async bool) {
 	gen := startS3TestSession(t, core, client, identity)
 	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewS4RevocationSynchronizer(S4RevocationConfig{})}
 	cfg.Publish = func(context.Context, *S4Blocks) error { return nil }
+	cfg.Sync.deviceRef = "s3-device"
+	core.BindRevocations(gen, cfg.Sync)
+	before, _, _ := core.Watch(gen)
+	if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding-a", SpaceID: "a", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _, _ := core.Watch(gen); after.Revision <= before.Revision {
+		t.Fatal("room revocation missed before attachment service opened")
+	}
 	defer cfg.Sync.Close()
 	chat, err := core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
@@ -203,9 +214,18 @@ func testChatMP3(t *testing.T, async bool) {
 			t.Fatal("queued attachment redaction lost after restart", err)
 		}
 	} else {
-		content := key.(S4FileState)["content_id"].(string)
-		if err := cfg.Sync.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: content, ActiveRevokedSourceIDs: []string{"clip"}}); err != nil {
+		if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{
+			{Cursor: 2, Domain: "chat", SourceKind: "attachment", SourceID: "clip", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SOURCE_REVOKED},
+		}}); err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case <-preview.Revoked():
+		default:
+			t.Fatal("batch returned before preview closed")
+		}
+		if !revoked {
+			t.Fatal("batch returned before SQLCipher tombstone")
 		}
 	}
 	if _, err := preview.ReadAt(make([]byte, 1), 0); err == nil {

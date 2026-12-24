@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,22 +37,33 @@ type S4RevocationStore interface {
 }
 
 type s4RevocationKey struct {
+	event                         S4RevocationEvent
 	permit, source, grant, device string
 }
 
-func (key s4RevocationKey) empty() bool {
-	return key.permit == "" && key.source == "" && key.grant == "" && key.device == ""
-}
+func eventKey(e S4RevocationEvent) s4RevocationKey { return s4RevocationKey{event: e} }
 func (key s4RevocationKey) matches(flow *S4FileConnection) bool {
-	return key.permit != "" && key.permit == flow.PermitID ||
-		key.source != "" && key.source == flow.SourceID ||
-		key.grant != "" && key.grant == flow.GrantID ||
-		key.device != "" && key.device == flow.VisitorDeviceRef
+	e := key.event
+	if e.Cursor == 0 {
+		// Independent deny lists occur only in a seeder's content snapshot.
+		return key.permit != "" && key.permit == flow.PermitID || key.source != "" && key.source == flow.SourceID || key.grant != "" && key.grant == flow.GrantID || key.device != "" && key.device == flow.VisitorDeviceRef
+	}
+	if e.Domain == "network" || e.SourceKind == "room" {
+		return false
+	}
+	if flow.ResourceRef != "" && e.SourceKind != "" && (e.SourceKind == "attachment") != strings.HasPrefix(flow.ResourceRef, "chat:") {
+		return false
+	}
+	return e.SourceID == flow.SourceID && (e.ContentID == "" || e.ContentID == flow.ContentID) &&
+		(e.ResourceRef == "" || e.ResourceRef == flow.ResourceRef) && (e.SpaceID == "" || flow.SpaceID == "" || e.SpaceID == flow.SpaceID) &&
+		(e.PermitID == "" || e.PermitID == flow.PermitID) && (e.GrantID == "" || e.GrantID == flow.GrantID) &&
+		(e.VisitorDeviceRef == "" || e.VisitorDeviceRef == flow.VisitorDeviceRef)
 }
 
 type s4ContentState struct {
 	snapshotCursor uint64
 	targetCursor   uint64
+	suspended      bool
 	open           bool
 	revoked        map[s4RevocationKey]struct{}
 }
@@ -63,7 +76,17 @@ type S4RevocationConfig struct {
 	NewTimer   func(time.Duration) *time.Timer
 }
 
-type S4RevocationSynchronizer struct {
+type RevocationSync struct {
+	deviceRef  string
+	chats      map[*S4Chat]struct{}
+	onRoom     func()
+	active     map[*gateFlow]struct{}
+	running    bool
+	cancel     context.CancelFunc
+	done       chan struct{}
+	failure    error
+	update     chan struct{}
+	writing    bool
 	mu         sync.Mutex
 	feed       S4RevocationFeed
 	store      S4RevocationStore
@@ -83,7 +106,6 @@ type S4RevocationSynchronizer struct {
 	revoked    map[s4RevocationKey]struct{}
 	contents   map[string]*s4ContentState
 	flows      map[*S4FileConnection]struct{}
-	legacy     map[string]map[io.Closer]struct{}
 	lastProof  time.Time
 }
 
@@ -98,19 +120,19 @@ func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer
 		c.NewTimer = time.NewTimer
 	}
 	return &S4RevocationSynchronizer{
-		feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
+		update: make(chan struct{}, 1),
+		chats:  make(map[*S4Chat]struct{}), active: make(map[*gateFlow]struct{}), feed: c.Feed, store: c.Store, staleAfter: c.StaleAfter, now: c.Now, newTimer: c.NewTimer,
 		changed: make(chan struct{}), revoked: make(map[s4RevocationKey]struct{}),
 		contents: make(map[string]*s4ContentState), flows: make(map[*S4FileConnection]struct{}),
-		legacy: make(map[string]map[io.Closer]struct{}),
 	}
 }
 
-func (s *S4RevocationSynchronizer) signalLocked() {
+func (s *RevocationSync) signalLocked() {
 	close(s.changed)
 	s.changed = make(chan struct{})
 }
 
-func (s *S4RevocationSynchronizer) ensureContentLocked(id string) *s4ContentState {
+func (s *RevocationSync) ensureContentLocked(id string) *s4ContentState {
 	c := s.contents[id]
 	if c == nil {
 		c = &s4ContentState{revoked: make(map[s4RevocationKey]struct{})}
@@ -122,50 +144,21 @@ func (s *S4RevocationSynchronizer) ensureContentLocked(id string) *s4ContentStat
 	return c
 }
 
-func (s *S4RevocationSynchronizer) Track(content string, closer io.Closer) {
+func (s *RevocationSync) Enforce(now time.Time) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.lastProof.IsZero() {
-		s.lastProof = s.now()
-	}
-	if s.legacy[content] == nil {
-		s.legacy[content] = make(map[io.Closer]struct{})
-	}
-	s.legacy[content][closer] = struct{}{}
-	s.ensureContentLocked(content).open = true
-}
-
-func (s *S4RevocationSynchronizer) Apply(event S4RevocationEvent) error {
-	s.mu.Lock()
-	if event.Cursor <= s.cursor {
-		s.mu.Unlock()
-		return errS4InvalidBatch
-	}
-	closers := s.drainLegacyLocked(func(content string) bool { return content == event.ContentID })
-	s.cursor = event.Cursor
-	s.head = event.Cursor
-	s.lastProof = s.now()
-	s.mu.Unlock()
-	closeS4Closers(closers)
-	return nil
-}
-
-func (s *S4RevocationSynchronizer) Enforce(now time.Time) {
-	s.mu.Lock()
-	if s.lastProof.IsZero() || now.Sub(s.lastProof) < s.staleAfter {
+	if s.proofUntil.IsZero() || now.Before(s.proofUntil) {
 		s.mu.Unlock()
 		return
 	}
 	s.proofUntil = time.Time{}
 	s.stopProofTimerLocked()
 	s.signalLocked()
-	closers := s.drainFlowsLocked(nil)
-	closers = append(closers, s.drainLegacyLocked(nil)...)
+	closers := s.drainAllLocked()
 	s.mu.Unlock()
 	closeS4Closers(closers)
 }
 
-func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnection) (func(), error) {
+func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (func(), error) {
 	if flow == nil {
 		return nil, errS4RevocationsUnavailable
 	}
@@ -181,7 +174,7 @@ func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnec
 			return nil, errS4PermitRevoked
 		}
 		now := s.now()
-		if s.closed || ctx.Err() != nil || !now.Before(s.proofUntil) || !now.Before(flow.HardExp) || !c.open || s.cursor < c.targetCursor {
+		if s.closed || s.writing || ctx.Err() != nil || !now.Before(s.proofUntil) || !now.Before(flow.HardExp) || !c.open || s.cursor < c.targetCursor {
 			s.mu.Unlock()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -204,6 +197,10 @@ func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnec
 			}
 			continue
 		}
+		if s.cursor < s.head || s.cursor < s.wanted {
+			s.mu.Unlock()
+			return nil, errS4RevocationsUnavailable
+		}
 		s.flows[flow] = struct{}{}
 		if !s.armHardExpiryLocked(flow) {
 			delete(s.flows, flow)
@@ -225,7 +222,7 @@ func (s *S4RevocationSynchronizer) Admit(ctx context.Context, flow *S4FileConnec
 	}
 }
 
-func (s *S4RevocationSynchronizer) armHardExpiryLocked(flow *S4FileConnection) bool {
+func (s *RevocationSync) armHardExpiryLocked(flow *S4FileConnection) bool {
 	done := make(chan struct{})
 	timer := s.newTimer(flow.HardExp.Sub(s.now()))
 	if timer == nil {
@@ -251,7 +248,7 @@ func (s *S4RevocationSynchronizer) armHardExpiryLocked(flow *S4FileConnection) b
 	return true
 }
 
-func (s *S4RevocationSynchronizer) isRevokedLocked(flow *S4FileConnection, c *s4ContentState) bool {
+func (s *RevocationSync) isRevokedLocked(flow *S4FileConnection, c *s4ContentState) bool {
 	for key := range s.revoked {
 		if key.matches(flow) {
 			return true
@@ -265,7 +262,7 @@ func (s *S4RevocationSynchronizer) isRevokedLocked(flow *S4FileConnection, c *s4
 	return false
 }
 
-func (s *S4RevocationSynchronizer) drainFlowsLocked(match func(*S4FileConnection) bool) []io.Closer {
+func (s *RevocationSync) drainFlowsLocked(match func(*S4FileConnection) bool) []io.Closer {
 	closers := make([]io.Closer, 0, len(s.flows))
 	for flow := range s.flows {
 		if match != nil && !match(flow) {
@@ -284,20 +281,6 @@ func (s *S4RevocationSynchronizer) drainFlowsLocked(match func(*S4FileConnection
 	return closers
 }
 
-func (s *S4RevocationSynchronizer) drainLegacyLocked(match func(string) bool) []io.Closer {
-	var closers []io.Closer
-	for content, set := range s.legacy {
-		if match != nil && !match(content) {
-			continue
-		}
-		for closer := range set {
-			closers = append(closers, closer)
-		}
-		delete(s.legacy, content)
-	}
-	return closers
-}
-
 func closeS4Closers(closers []io.Closer) {
 	for _, closer := range closers {
 		if closer != nil {
@@ -306,26 +289,27 @@ func closeS4Closers(closers []io.Closer) {
 	}
 }
 
-func (s *S4RevocationSynchronizer) Disconnect(match func(*S4FileConnection) bool) {
+func (s *RevocationSync) Disconnect(match func(*S4FileConnection) bool) {
 	s.mu.Lock()
 	closers := s.drainFlowsLocked(match)
 	s.mu.Unlock()
 	closeS4Closers(closers)
 }
 
-func (s *S4RevocationSynchronizer) FailClosed() {
-	s.mu.Lock()
+func (s *RevocationSync) drainAllLocked() []io.Closer {
 	closers := s.drainFlowsLocked(nil)
-	s.cursor, s.head, s.wanted = 0, 0, 0
-	s.proofUntil, s.lastProof = time.Time{}, time.Time{}
-	for key := range s.revoked {
-		delete(s.revoked, key)
+	for f := range s.active {
+		closers = append(closers, f)
+		delete(s.active, f)
 	}
+	return closers
+}
+func (s *RevocationSync) FailClosed() {
+	s.mu.Lock()
+	closers := s.drainAllLocked()
+	s.proofUntil, s.lastProof = time.Time{}, time.Time{}
 	for _, c := range s.contents {
 		c.open = false
-		for key := range c.revoked {
-			delete(c.revoked, key)
-		}
 	}
 	s.stopProofTimerLocked()
 	s.signalLocked()
@@ -333,10 +317,19 @@ func (s *S4RevocationSynchronizer) FailClosed() {
 	closeS4Closers(closers)
 }
 
-func (s *S4RevocationSynchronizer) Close() error {
+func (s *RevocationSync) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+		<-s.done
+	} else {
+		s.shutdown()
+	}
+	return nil
+}
+func (s *RevocationSync) shutdown() {
 	s.mu.Lock()
 	s.closed = true
-	closers := s.drainFlowsLocked(nil)
+	closers := s.drainAllLocked()
 	s.stopProofTimerLocked()
 	if s.streamStop != nil {
 		s.streamStop()
@@ -345,10 +338,9 @@ func (s *S4RevocationSynchronizer) Close() error {
 	s.signalLocked()
 	s.mu.Unlock()
 	closeS4Closers(closers)
-	return nil
 }
 
-func (s *S4RevocationSynchronizer) Restore(ctx context.Context, contentIDs []string) error {
+func (s *RevocationSync) Restore(ctx context.Context, contentIDs []string) error {
 	if s.store == nil {
 		return nil
 	}
@@ -389,24 +381,52 @@ func (s *S4RevocationSynchronizer) Restore(ctx context.Context, contentIDs []str
 	return nil
 }
 
-func (s *S4RevocationSynchronizer) RegisterContentSnapshot(ctx context.Context, snapshot S4RevocationSnapshot) error {
-	if snapshot.ContentID == "" || snapshot.SnapshotCursor > snapshot.HeadCursor {
+func (s *RevocationSync) suspendContent(id string) {
+	s.mu.Lock()
+	c := s.ensureContentLocked(id)
+	c.suspended = true
+	c.open = false
+	closers := s.drainFlowsLocked(func(f *S4FileConnection) bool { return f.ContentID == id })
+	s.signalLocked()
+	s.mu.Unlock()
+	closeS4Closers(closers)
+}
+
+func (s *RevocationSync) RegisterContentSnapshot(ctx context.Context, snapshot S4RevocationSnapshot) error {
+	select {
+	case s.update <- struct{}{}:
+		defer func() { <-s.update }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if snapshot.ContentID == "" || snapshot.SnapshotCursor > snapshot.HeadCursor || (S4RevocationBatch{Events: snapshot.Events, ScannedThrough: snapshot.SnapshotCursor, Head: snapshot.HeadCursor}).validate(0, false) != nil {
 		return errS4InvalidBatch
 	}
 	s.mu.Lock()
 	c := s.ensureContentLocked(snapshot.ContentID)
+	if snapshot.SnapshotCursor < c.snapshotCursor {
+		s.mu.Unlock()
+		return errS4InvalidBatch
+	}
+	c.suspended = false
 	c.snapshotCursor = snapshot.SnapshotCursor
 	c.targetCursor = maxS4(snapshot.SnapshotCursor, snapshot.HeadCursor, s.head)
 	c.open = false
 	c.revoked = snapshotKeys(snapshot)
 	state := s.contentStateLocked(snapshot.ContentID, c)
+	closers := s.drainFlowsLocked(func(f *S4FileConnection) bool { return f.ContentID == snapshot.ContentID && s.isRevokedLocked(f, c) })
 	if s.streamStop != nil {
 		s.streamStop()
 	}
 	s.signalLocked()
 	s.mu.Unlock()
+	closeS4Closers(closers)
 	if s.store != nil {
 		if err := s.store.Put(ctx, state); err != nil {
+			s.mu.Lock()
+			delete(s.contents, snapshot.ContentID)
+			s.mu.Unlock()
+			s.FailClosed()
 			return err
 		}
 	}
@@ -415,6 +435,9 @@ func (s *S4RevocationSynchronizer) RegisterContentSnapshot(ctx context.Context, 
 
 func snapshotKeys(snapshot S4RevocationSnapshot) map[s4RevocationKey]struct{} {
 	keys := make(map[s4RevocationKey]struct{})
+	for _, e := range snapshot.Events {
+		keys[eventKey(e)] = struct{}{}
+	}
 	add := func(values []string, makeKey func(string) s4RevocationKey) {
 		for _, value := range values {
 			if value != "" {
@@ -429,7 +452,7 @@ func snapshotKeys(snapshot S4RevocationSnapshot) map[s4RevocationKey]struct{} {
 	return keys
 }
 
-func (s *S4RevocationSynchronizer) contentStateLocked(id string, c *s4ContentState) S4FileState {
+func (s *RevocationSync) contentStateLocked(id string, c *s4ContentState) S4FileState {
 	return makeS4State("content:"+id, maxS4(s.cursor, c.snapshotCursor), c.snapshotCursor, maxS4(s.head, c.targetCursor), c.revoked)
 }
 
@@ -439,7 +462,12 @@ func makeS4State(stream string, cursor, snapshotCursor, head uint64, revoked map
 
 func snapshotMap(revoked map[s4RevocationKey]struct{}) S4FileState {
 	permits, sources, grants, devices := []string{}, []string{}, []string{}, []string{}
+	var events []S4RevocationEvent
 	for key := range revoked {
+		if key.event.Cursor != 0 {
+			events = append(events, key.event)
+			continue
+		}
 		if key.permit != "" {
 			permits = append(permits, key.permit)
 		}
@@ -457,7 +485,8 @@ func snapshotMap(revoked map[s4RevocationKey]struct{}) S4FileState {
 	sort.Strings(sources)
 	sort.Strings(grants)
 	sort.Strings(devices)
-	return S4FileState{"active_revoked_permit_ids": permits, "active_revoked_source_ids": sources, "active_revoked_grant_ids": grants, "active_revoked_device_refs": devices}
+	sort.Slice(events, func(i, j int) bool { return events[i].Cursor < events[j].Cursor })
+	return S4FileState{"events": events, "active_revoked_permit_ids": permits, "active_revoked_source_ids": sources, "active_revoked_grant_ids": grants, "active_revoked_device_refs": devices}
 }
 
 func formatS4Cursor(value uint64) string { return strconvFormatUint(value) }
@@ -466,93 +495,102 @@ func strconvFormatUint(value uint64) string {
 	return fmtUint(value)
 }
 
-func (s *S4RevocationSynchronizer) ApplyBatch(batch S4RevocationBatch) error {
+func (s *RevocationSync) ApplyBatch(batch S4RevocationBatch) error {
 	return s.applyBatch(batch, s.now().Add(s.staleAfter))
 }
 
-func (s *S4RevocationSynchronizer) applyBatch(batch S4RevocationBatch, proofUntil time.Time) error {
+func (s *RevocationSync) applyBatch(batch S4RevocationBatch, proofUntil time.Time) error {
+	return s.commit(context.Background(), batch, proofUntil, false)
+}
+
+// Serialize durable transitions without holding the gate mutex across helper
+// calls. The previous proof must still be able to expire during a slow write.
+func (s *RevocationSync) commit(ctx context.Context, b S4RevocationBatch, until time.Time, snapshot bool) error {
+	select {
+	case s.update <- struct{}{}:
+		defer func() { <-s.update }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	s.mu.Lock()
-	if batch.ScannedThrough > batch.Head || batch.ScannedThrough < s.cursor || batch.Head < s.head {
-		closers := s.resetInvalidLocked()
+	previous := s.cursor
+	if snapshot {
+		previous = 0
+	}
+	invalid := b.Head < s.head || b.ScannedThrough < s.cursor || b.validate(previous, snapshot) != nil
+	if invalid || s.closed {
 		s.mu.Unlock()
-		closeS4Closers(closers)
+		s.FailClosed()
 		return errS4InvalidBatch
 	}
-	previous := s.cursor
-	for _, event := range batch.Events {
-		if event.Cursor <= previous || event.Cursor > batch.ScannedThrough {
-			closers := s.resetInvalidLocked()
-			s.mu.Unlock()
-			closeS4Closers(closers)
-			return errS4InvalidBatch
-		}
-		previous = event.Cursor
-		key := s4RevocationKey{permit: event.PermitID, source: event.SourceID, grant: event.GrantID, device: event.VisitorDeviceRef}
-		if !key.empty() {
-			s.revoked[key] = struct{}{}
-			if event.ContentID != "" {
-				s.ensureContentLocked(event.ContentID).revoked[key] = struct{}{}
-			}
-		}
+	changed := snapshot || s.cursor != b.ScannedThrough || s.head != b.Head
+	next := s.revoked
+	if snapshot {
+		next = make(map[s4RevocationKey]struct{})
+	} else if len(b.Events) > 0 {
+		next = maps.Clone(s.revoked)
 	}
-	var revoked []io.Closer
-	if len(batch.Events) > 0 {
-		revoked = s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.isRevokedLocked(f, s.contents[f.ContentID]) })
+	for _, e := range b.Events {
+		next[eventKey(e)] = struct{}{}
 	}
-	persist := len(batch.Events) > 0 || batch.ScannedThrough != s.cursor || batch.Head != s.head
-	s.cursor, s.head = batch.ScannedThrough, batch.Head
-	if s.cursor == s.head && s.cursor >= s.wanted {
-		s.proofUntil = proofUntil
-		s.lastProof = s.now()
-		s.resetProofTimerLocked(proofUntil)
-		for _, c := range s.contents {
-			if s.cursor >= c.targetCursor {
-				c.open = true
-			}
-		}
-	}
-	s.signalLocked()
-	state := makeS4State("global", s.cursor, s.cursor, s.head, s.revoked)
-	contentStates := make(map[string]S4FileState, len(s.contents))
-	for id, c := range s.contents {
-		contentStates[id] = s.contentStateLocked(id, c)
-	}
-	s.mu.Unlock()
-	closeS4Closers(revoked)
-	if s.store != nil {
-		if persist {
-			if err := s.store.Put(context.Background(), state); err != nil {
-				return err
-			}
-			for _, value := range contentStates {
-				if err := s.store.Put(context.Background(), value); err != nil {
-					return err
+	if changed {
+		s.writing = true
+		chats := maps.Clone(s.chats)
+		wake, ref := s.onRoom, s.deviceRef
+		s.mu.Unlock()
+		if wake != nil {
+			for _, e := range b.Events {
+				if e.Domain == "chat" && e.SourceKind == "room" && (e.VisitorDeviceRef == "" || e.VisitorDeviceRef == ref) {
+					wake()
+					break
 				}
 			}
 		}
+		var err error
+		for chat := range chats {
+			if err = s.notifyChat(chat, b.Events); err != nil {
+				break
+			}
+		}
+		if err == nil && s.store != nil {
+			err = s.store.Put(ctx, makeS4State("global", b.ScannedThrough, b.ScannedThrough, b.Head, next))
+		}
+		s.mu.Lock()
+		s.writing = false
+		if err != nil || s.closed {
+			s.mu.Unlock()
+			s.FailClosed()
+			return errors.Join(err, errS4RevocationsUnavailable)
+		}
 	}
+	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next
+	var closers []io.Closer
+	if !s.now().Before(s.proofUntil) {
+		closers = s.drainAllLocked()
+	} else if len(b.Events) > 0 || snapshot {
+		for f := range s.active {
+			if s.deniedLocked(f.claims) {
+				closers = append(closers, f)
+				delete(s.active, f)
+			}
+		}
+		closers = append(closers, s.drainFlowsLocked(func(f *S4FileConnection) bool { return s.isRevokedLocked(f, s.contents[f.ContentID]) })...)
+	}
+	if s.cursor == s.head && s.cursor >= s.wanted && s.now().Before(until) {
+		s.proofUntil = until
+		s.lastProof = s.now()
+		s.resetProofTimerLocked(until)
+		for _, c := range s.contents {
+			c.open = !c.suspended && s.cursor >= c.targetCursor
+		}
+	}
+	s.signalLocked()
+	s.mu.Unlock()
+	closeS4Closers(closers)
 	return nil
 }
 
-func (s *S4RevocationSynchronizer) resetInvalidLocked() []io.Closer {
-	closers := s.drainFlowsLocked(nil)
-	s.cursor, s.head, s.wanted = 0, 0, 0
-	s.proofUntil, s.lastProof = time.Time{}, time.Time{}
-	for key := range s.revoked {
-		delete(s.revoked, key)
-	}
-	for _, c := range s.contents {
-		c.open = false
-		for key := range c.revoked {
-			delete(c.revoked, key)
-		}
-	}
-	s.stopProofTimerLocked()
-	s.signalLocked()
-	return closers
-}
-
-func (s *S4RevocationSynchronizer) resetProofTimerLocked(until time.Time) {
+func (s *RevocationSync) resetProofTimerLocked(until time.Time) {
 	s.stopProofTimerLocked()
 	timer := s.newTimer(until.Sub(s.now()))
 	if timer == nil {
@@ -566,7 +604,7 @@ func (s *S4RevocationSynchronizer) resetProofTimerLocked(until time.Time) {
 		case <-timer.C:
 			s.mu.Lock()
 			if s.proofDone == done && !s.now().Before(s.proofUntil) {
-				closers := s.drainFlowsLocked(nil)
+				closers := s.drainAllLocked()
 				s.proofUntil = time.Time{}
 				s.signalLocked()
 				s.mu.Unlock()
@@ -579,7 +617,7 @@ func (s *S4RevocationSynchronizer) resetProofTimerLocked(until time.Time) {
 	}()
 }
 
-func (s *S4RevocationSynchronizer) stopProofTimerLocked() {
+func (s *RevocationSync) stopProofTimerLocked() {
 	if s.proofTimer != nil {
 		s.proofTimer.Stop()
 		s.proofTimer = nil
@@ -590,127 +628,9 @@ func (s *S4RevocationSynchronizer) stopProofTimerLocked() {
 	}
 }
 
-func (s *S4RevocationSynchronizer) Run(ctx context.Context) error {
-	if s.feed == nil {
-		return errors.New("S4 revocation feed unavailable")
-	}
-	for ctx.Err() == nil {
-		s.mu.Lock()
-		cursor, wanted := s.cursor, s.wanted
-		s.mu.Unlock()
-		started := s.now()
-		batch, err := s.feed.List(ctx, cursor)
-		if err != nil {
-			if isS4CursorInvalid(err) {
-				if err = s.rebuild(ctx); err == nil {
-					continue
-				}
-			}
-			if !waitS4Retry(ctx) {
-				return ctx.Err()
-			}
-			continue
-		}
-		if err = s.applyBatch(batch, started.Add(s.staleAfter)); err != nil {
-			if err = s.rebuild(ctx); err != nil {
-				return err
-			}
-			continue
-		}
-		s.mu.Lock()
-		caught := s.cursor == s.head && s.cursor >= wanted
-		s.mu.Unlock()
-		if !caught {
-			continue
-		}
-		streamCtx, stop := context.WithTimeout(ctx, s.staleAfter/2)
-		s.mu.Lock()
-		s.streamStop = stop
-		cursor = s.cursor
-		s.mu.Unlock()
-		err = s.feed.WatchSSE(streamCtx, cursor, func(batch S4RevocationBatch) error { return s.applyBatch(batch, s.now().Add(s.staleAfter)) })
-		streamErr := err
-		stop()
-		s.mu.Lock()
-		s.streamStop = nil
-		s.mu.Unlock()
-		if err != nil && !errors.Is(err, io.EOF) {
-			streamCtx, stop = context.WithTimeout(ctx, s.staleAfter/2)
-			s.mu.Lock()
-			s.streamStop = stop
-			cursor = s.cursor
-			s.mu.Unlock()
-			wsErr := s.feed.WatchWS(streamCtx, cursor, func(batch S4RevocationBatch) error { return s.applyBatch(batch, s.now().Add(s.staleAfter)) })
-			err = wsErr
-			stop()
-			s.mu.Lock()
-			s.streamStop = nil
-			s.mu.Unlock()
-		}
-		if isS4CursorInvalid(streamErr) || errors.Is(streamErr, errS4InvalidBatch) {
-			err = streamErr
-		}
-		if isS4CursorInvalid(err) || errors.Is(err, errS4InvalidBatch) {
-			if err = s.rebuild(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	return ctx.Err()
-}
-
-func (s *S4RevocationSynchronizer) rebuild(ctx context.Context) error {
-	s.FailClosed()
-	s.mu.Lock()
-	ids := make([]string, 0, len(s.contents))
-	for id := range s.contents {
-		ids = append(ids, id)
-	}
-	s.mu.Unlock()
-	sort.Strings(ids)
-	for _, id := range ids {
-		snapshot, err := s.feed.Snapshot(ctx, id)
-		if err != nil {
-			return err
-		}
-		if err := s.RegisterContentSnapshot(ctx, snapshot); err != nil {
-			return err
-		}
-	}
-	for {
-		s.mu.Lock()
-		cursor := s.cursor
-		s.mu.Unlock()
-		batch, err := s.feed.List(ctx, cursor)
-		if err != nil {
-			return err
-		}
-		if err := s.applyBatch(batch, s.now().Add(s.staleAfter)); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		done := s.cursor == s.head
-		s.mu.Unlock()
-		if done {
-			return nil
-		}
-	}
-}
-
 func isS4CursorInvalid(err error) bool {
 	var failure *HTTPError
 	return errors.As(err, &failure) && failure.Reason == "REASON_REVOCATION_CURSOR_INVALID"
-}
-
-func waitS4Retry(ctx context.Context) bool {
-	timer := time.NewTimer(200 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 func stateCursor(state S4FileState, key string) uint64 {
@@ -733,7 +653,7 @@ func loadKeysInto(dst map[s4RevocationKey]struct{}, value any) {
 	// the underlying RPC decoded a JSON object.
 	if wire, ok := value.(s4RevocationSnapshotWire); ok {
 		for key := range snapshotKeys(S4RevocationSnapshot{
-			ActiveRevokedPermitIDs:  wire.ActiveRevokedPermitIDs,
+			Events: wire.Events, ActiveRevokedPermitIDs: wire.ActiveRevokedPermitIDs,
 			ActiveRevokedSourceIDs:  wire.ActiveRevokedSourceIDs,
 			ActiveRevokedGrantIDs:   wire.ActiveRevokedGrantIDs,
 			ActiveRevokedDeviceRefs: wire.ActiveRevokedDeviceRefs,
@@ -748,6 +668,11 @@ func loadKeysInto(dst map[s4RevocationKey]struct{}, value any) {
 			snapshot = map[string]any(typed)
 		} else {
 			return
+		}
+	}
+	if events, ok := snapshot["events"].([]S4RevocationEvent); ok {
+		for _, e := range events {
+			dst[eventKey(e)] = struct{}{}
 		}
 	}
 	load := func(name string, makeKey func(string) s4RevocationKey) {
@@ -802,15 +727,25 @@ func fmtUint(value uint64) string {
 	return string(digits[index:])
 }
 
-func (syncer *S4RevocationSynchronizer) seedingState(id string, self v1.S4FilePermitClaims) (bool, bool, <-chan struct{}) {
+func (syncer *RevocationSync) seedingState(id string, self v1.S4FilePermitClaims) (bool, bool, <-chan struct{}) {
 	syncer.mu.Lock()
 	defer syncer.mu.Unlock()
 	c := syncer.contents[id]
-	flow := &S4FileConnection{GrantID: self.GrantID, VisitorDeviceRef: self.VisitorDeviceRef, PermitID: self.PermitID, SourceID: self.SourceID}
-	return c != nil && c.open && syncer.now().Before(syncer.proofUntil), syncer.closed || c == nil || syncer.isRevokedLocked(flow, c), syncer.changed
+	flow := &S4FileConnection{ContentID: id, ResourceRef: self.ResourceRef, GrantID: self.GrantID, VisitorDeviceRef: self.VisitorDeviceRef, PermitID: self.PermitID, SourceID: self.SourceID}
+	// A neutral seeder has no reader source or grant. Loss of its
+	// registration still ends the lease for the affected content.
+	revoked := syncer.closed || c == nil || syncer.isRevokedLocked(flow, c)
+	for key := range syncer.revoked {
+		e := key.event
+		if e.Domain == "file" && e.ContentID == id && e.VisitorDeviceRef == self.VisitorDeviceRef && s2DeviceInvalid(e.Reason.String()) {
+			revoked = true
+			break
+		}
+	}
+	return c != nil && c.open && syncer.now().Before(syncer.proofUntil), revoked, syncer.changed
 }
 
-func (s *S4RevocationSynchronizer) fileAccessRevoked(source, content string, access privateAccess) bool {
+func (s *RevocationSync) fileAccessRevoked(ref S4SourceRef, content string, access privateAccess) bool {
 	if s == nil {
 		return false
 	}
@@ -820,14 +755,47 @@ func (s *S4RevocationSynchronizer) fileAccessRevoked(source, content string, acc
 	if state == nil {
 		state = &s4ContentState{}
 	}
-	return s.isRevokedLocked(&S4FileConnection{SourceID: source, GrantID: access.GrantID, VisitorDeviceRef: access.Visitor}, state)
+	return s.isRevokedLocked(s.reader(ref, content, access), state)
 }
 
-func (s *S4RevocationSynchronizer) chatChanges() <-chan struct{} {
+func (s *RevocationSync) chatChanges() <-chan struct{} {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.changed
+}
+
+func (s *RevocationSync) reader(ref S4SourceRef, content string, access privateAccess) *S4FileConnection {
+	device := access.Visitor
+	if device == "" {
+		device = s.deviceRef
+	}
+	return &S4FileConnection{PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
+}
+
+func (s *RevocationSync) notifyChat(chat *S4Chat, events []S4RevocationEvent) error {
+	for _, e := range events {
+		if e.Domain == "network" || e.VisitorDeviceRef != "" && e.VisitorDeviceRef != s.deviceRef {
+			continue
+		}
+		if e.SourceKind == "room" {
+			continue
+		}
+		chat.mu.Lock()
+		var matches []S4SourceRef
+		for ref, content := range chat.contents {
+			if eventKey(e).matches(s.reader(ref, content, chat.access[ref])) {
+				matches = append(matches, ref)
+			}
+		}
+		chat.mu.Unlock()
+		for _, ref := range matches {
+			if err := chat.tombstone(chat.ctx, ref, e.ContentID); err != nil && chat.ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -108,8 +108,11 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 		if index.Manifest != nil && (claims.GrantID != index.Access.GrantID || claims.VisitorDeviceRef != index.Access.Visitor || claims.HardExp != index.HardExp) {
 			return stageAuthorization, errS4PermitRevoked
 		}
-		if index.HardExp == 0 || claims.HardExp < index.HardExp {
-			index.HardExp = claims.HardExp
+		if index.Access.PermitID != claims.PermitID || index.HardExp == 0 || claims.HardExp < index.HardExp {
+			index.Access.PermitID = claims.PermitID
+			if index.HardExp == 0 || claims.HardExp < index.HardExp {
+				index.HardExp = claims.HardExp
+			}
 			if err := c.updateIndex(index, key); err != nil {
 				return stageSave, err
 			}
@@ -148,10 +151,14 @@ func (c *S4Chat) download(ctx context.Context, row chatRow) (transferStage, erro
 func (c *S4Chat) updateIndex(index chatIndex, key []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()] != index.Access {
+	if c.revoked[index.ref()] || index.Manifest != nil && c.access[index.ref()].GrantID != index.Access.GrantID || c.cfg.Sync.fileAccessRevoked(index.ref(), index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
-	return c.storeIndex(index, key)
+	if err := c.storeIndex(index, key); err != nil {
+		return err
+	}
+	c.access[index.ref()] = index.Access
+	return nil
 }
 
 func (c *S4Chat) fetch(ctx context.Context, row chatRow, token string, cache *bytes.Buffer) ([]byte, string, transferStage, error) {

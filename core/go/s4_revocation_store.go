@@ -28,6 +28,7 @@ type S4RevocationStateRPC interface {
 // truth after a process restart.
 type HelperS4RevocationStore struct {
 	helper S4RevocationStateRPC
+	prefix string
 
 	mu    sync.Mutex
 	putMu sync.Mutex
@@ -47,7 +48,8 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 	if err != nil {
 		return err
 	}
-	stream := canonical["stream"].(string)
+	stream := s.prefix + canonical["stream"].(string)
+	canonical["stream"] = stream
 
 	s.mu.Lock()
 	previous := cloneS4State(s.cache[stream])
@@ -100,6 +102,7 @@ func (s *HelperS4RevocationStore) Load(ctx context.Context, query S4FileState) (
 	if s.helper == nil {
 		return nil, false, ErrHelperProtocol
 	}
+	stream = s.prefix + stream
 	state, err := s.helper.GetS4RevocationState(ctx, S4FileState{"stream": stream})
 	if err != nil {
 		return nil, false, err
@@ -124,10 +127,11 @@ func (s *HelperS4RevocationStore) Load(ctx context.Context, query S4FileState) (
 }
 
 type s4RevocationSnapshotWire struct {
-	ActiveRevokedPermitIDs  []string `json:"active_revoked_permit_ids"`
-	ActiveRevokedSourceIDs  []string `json:"active_revoked_source_ids"`
-	ActiveRevokedGrantIDs   []string `json:"active_revoked_grant_ids"`
-	ActiveRevokedDeviceRefs []string `json:"active_revoked_device_refs"`
+	Events                  []S4RevocationEvent `json:"events,omitempty"`
+	ActiveRevokedPermitIDs  []string            `json:"active_revoked_permit_ids"`
+	ActiveRevokedSourceIDs  []string            `json:"active_revoked_source_ids"`
+	ActiveRevokedGrantIDs   []string            `json:"active_revoked_grant_ids"`
+	ActiveRevokedDeviceRefs []string            `json:"active_revoked_device_refs"`
 }
 
 func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
@@ -157,8 +161,11 @@ func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(snapshot.Events) > 0 && (S4RevocationBatch{Events: snapshot.Events, ScannedThrough: cursorValue, Head: headCursorValue}).validate(0, false) != nil {
+		return nil, errInvalidS4RevocationState
+	}
 	encoded, err := marshalS4Snapshot(snapshot)
-	if err != nil || len(encoded) > maxS4RevocationSnapshotBytes {
+	if err != nil || len(encoded) > maxUnifiedSnapshotBytes {
 		return nil, errInvalidS4RevocationState
 	}
 	return S4FileState{
@@ -180,6 +187,13 @@ func canonicalS4Snapshot(value any) (s4RevocationSnapshotWire, error) {
 	default:
 		return s4RevocationSnapshotWire{}, errInvalidS4RevocationState
 	}
+	var events []S4RevocationEvent
+	if raw, ok := input["events"]; ok {
+		data, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(data, &events) != nil {
+			return s4RevocationSnapshotWire{}, errInvalidS4RevocationState
+		}
+	}
 	permitIDs, err := canonicalS4StringSlice(input["active_revoked_permit_ids"])
 	if err != nil {
 		return s4RevocationSnapshotWire{}, err
@@ -197,7 +211,7 @@ func canonicalS4Snapshot(value any) (s4RevocationSnapshotWire, error) {
 		return s4RevocationSnapshotWire{}, err
 	}
 	return s4RevocationSnapshotWire{
-		ActiveRevokedPermitIDs: permitIDs, ActiveRevokedSourceIDs: sourceIDs,
+		Events: events, ActiveRevokedPermitIDs: permitIDs, ActiveRevokedSourceIDs: sourceIDs,
 		ActiveRevokedGrantIDs: grantIDs, ActiveRevokedDeviceRefs: deviceRefs,
 	}, nil
 }

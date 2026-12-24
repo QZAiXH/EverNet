@@ -30,6 +30,15 @@ func (proxy *VisitorProxy) Address() string    { return proxy.address }
 func (proxy *VisitorProxy) Path() string       { return proxy.path }
 func (proxy *VisitorProxy) HardExp() time.Time { return proxy.hardExp }
 
+func (proxy *VisitorProxy) Closed() bool {
+	select {
+	case <-proxy.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (proxy *VisitorProxy) Close() error {
 	proxy.cancel()
 	<-proxy.done
@@ -37,6 +46,7 @@ func (proxy *VisitorProxy) Close() error {
 }
 
 type visitorPermit struct {
+	syncer   *RevocationSync
 	client   *S2Client
 	keys     *PermitKeys
 	grant    string
@@ -70,7 +80,8 @@ func (permit *visitorPermit) current(ctx context.Context) (string, v1.PermitClai
 	if err != nil {
 		return "", v1.PermitClaims{}, err
 	}
-	if claims.MXID != identity.MXID || claims.DeviceID != identity.DeviceID || claims.DevicePub != identity.DevicePub {
+	device, err := permit.client.registeredDevice(ctx, claims.VisitorDeviceRef)
+	if err != nil || device.GetDeviceRef() != claims.VisitorDeviceRef || claims.GrantID != permit.grant || claims.Access.Protocol == "UDP" || claims.MXID != identity.MXID || claims.DeviceID != identity.DeviceID || claims.DevicePub != identity.DevicePub {
 		return "", v1.PermitClaims{}, errInvalidPermit
 	}
 	permit.compact = compact
@@ -99,6 +110,15 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 	permit := &visitorPermit{client: client, keys: keys, grant: grant, audience: audience, resource: resource}
 	_, claims, err := permit.current(ctx)
 	if err != nil {
+		return nil, err
+	}
+	permit.syncer, err = client.StartRevocationSync(ctx, claims.VisitorDeviceRef)
+	if err != nil {
+		return nil, err
+	}
+	wait, stop := context.WithTimeout(ctx, client.plane.timeout)
+	defer stop()
+	if err = permit.syncer.awaitProof(wait); err != nil {
 		return nil, err
 	}
 	if easyTier == nil {
@@ -131,9 +151,18 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 	}
 	hardExp := time.Unix(claims.HardExp, 0)
 	lifetime, cancel := context.WithDeadline(ctx, hardExp)
+	flow := &gateFlow{cancel: cancel}
+	if err := permit.syncer.admit(ctx, claims, flow); err != nil {
+		cancel()
+		if releaseForward != nil {
+			err = errors.Join(err, releaseForward())
+		}
+		return nil, err
+	}
 	listener, err := (&net.ListenConfig{}).Listen(lifetime, "tcp4", "127.0.0.1:0")
 	if err != nil {
 		cancel()
+		permit.syncer.remove(flow)
 		if releaseForward != nil {
 			err = errors.Join(err, releaseForward())
 		}
@@ -142,6 +171,7 @@ func (client *S2Client) OpenVisitorProxy(ctx context.Context, resource, grant st
 	proxy := &VisitorProxy{address: listener.Addr().String(), path: path, hardExp: hardExp, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(proxy.done)
+		defer permit.syncer.remove(flow)
 		defer listener.Close()
 		defer cancel()
 		if releaseForward != nil {
@@ -161,10 +191,15 @@ func proxyVisitorConn(ctx context.Context, local net.Conn, dial func(context.Con
 	deadline := time.Now().Add(gateHandshakeTimeout)
 	handshake, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	compact, _, err := permit.current(handshake)
+	compact, claims, err := permit.current(handshake)
 	if err != nil {
 		return
 	}
+	flow := &gateFlow{cancel: func() { local.Close() }}
+	if permit.syncer.admit(handshake, claims, flow) != nil {
+		return
+	}
+	defer permit.syncer.remove(flow)
 	remote, err := dial(handshake)
 	if err != nil {
 		return

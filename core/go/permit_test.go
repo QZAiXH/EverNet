@@ -31,9 +31,9 @@ func TestPermitProtocolVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(1800000000, 0)
-	claims, err := keys.verify(fixture.Permit, fixture.Claims.Aud, fixture.Claims.ResourceRef, now)
-	if err != nil || claims != fixture.Claims {
-		t.Fatalf("contract Permit: %+v, %v", claims, err)
+	_, err = keys.verify(fixture.Permit, fixture.Claims.Aud, fixture.Claims.ResourceRef, now)
+	if err == nil {
+		t.Fatal("accepted pre-S5 permit without registration, grant and TCP scope")
 	}
 	for _, test := range []struct {
 		label, permit, audience, resource string

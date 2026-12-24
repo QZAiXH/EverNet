@@ -238,7 +238,7 @@ func (b *BootstrapBridge) GetS2Registration() S2Result[S2Registration] {
 }
 
 func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S2Registration, explicit bool) {
-	if session.registration != registration {
+	if session.registration != registration && (session.revocations == nil || session.revocations.DeviceRef() != registration.DeviceRef || registration.State != "registered") {
 		session.stopNetworking()
 	}
 	session.blocked = v1.Reason_REASON_UNSPECIFIED

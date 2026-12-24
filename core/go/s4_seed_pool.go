@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"sync"
-	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
@@ -124,30 +123,22 @@ func (l *seedLease) run(ctx context.Context, pool *S4SeedPool, id, path string) 
 		i := uint64(first)
 		index = &i
 	}
-	run := s4Download{lifetime: ctx, b: l.blocks, opt: S4DownloadOptions{Seeding: s}, cancel: l.cancel}
+	run := s4Download{keepLease: true, lifetime: ctx, b: l.blocks, opt: S4DownloadOptions{Seeding: s}, cancel: l.cancel}
 	if err := run.register(index); err != nil {
 		if run.stopRenewal != nil {
 			run.stopRenewal()
 		}
 		return err
 	}
-	if l.partial {
-		defer run.stopRenewal()
-	}
+	defer run.stopRenewal()
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if !run.expiry.After(time.Now()) {
-		return context.DeadlineExceeded
 	}
 	pool.active.Store(id, l)
 	close(l.ready)
 	go s.monitor(ctx, l.blocks, l.cancel)
-	if l.partial {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	return s.renew(ctx, l.blocks, nil, run.expiry)
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (c *S4Chat) stopSeedLocked(id string) error {

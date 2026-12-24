@@ -105,7 +105,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			}
 		case "/v1/s4/chatAttachmentSources":
 			fmt.Fprintf(w, `{"sourceId":"src%d","sourceSecret":"%s","uploadTicket":"ticket"}`, sources.Add(1), pub)
-		case "/v1/s4/fileRevocations/sse":
+		case "/v1/s5/revocations/sse":
 			w.Header().Set("Content-Type", "text/event-stream")
 			if feed.failed.Load() {
 				<-r.Context().Done()
@@ -115,7 +115,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			case <-feed.fail:
 			case <-r.Context().Done():
 			}
-		case "/v1/s4/fileRevocations":
+		case "/v1/s5/revocations":
 			select {
 			case <-feed.fail:
 				if !feed.failed.Load() {
@@ -256,7 +256,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "file.delete_transfer":
 			delete(transfers, p["transfer_id"].(string))
 		case "file.put_revocation_state":
-			if p["stream"] == "global" && p["cursor"] == "1" {
+			if strings.HasSuffix(p["stream"].(string), ":global") && p["cursor"] == "1" {
 				feed.failed.Store(true)
 				return core.ErrHelperProtocol
 			}

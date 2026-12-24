@@ -173,18 +173,29 @@ func TestS4FileGateHardExpirySurvivesCallerCancellation(t *testing.T) {
 
 func TestS4RevocationsFailClosedAfterStaleWindow(t *testing.T) {
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{StaleAfter: 20 * time.Millisecond})
-	conn := &recordConn{}
-	syncer.Track("content-a", conn)
-	if err := syncer.Apply(S4RevocationEvent{ContentID: "content-b", Cursor: 1}); err != nil {
+	id := s2Digest(nil)
+	if err := syncer.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id}); err != nil {
 		t.Fatal(err)
 	}
-	if conn.closed {
-		t.Fatal("connection closed for unrelated state update")
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+		t.Fatal(err)
+	}
+	conn := new(s4SyncTestCloser)
+	release, err := syncer.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Minute), conn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "network", SourceID: "B", SourceKind: "direct_share", Reason: v1.Reason_REASON_SOURCE_REVOKED}}}); err != nil {
+		t.Fatal(err)
+	}
+	if conn.isClosed() {
+		t.Fatal("unrelated event interrupted flow")
 	}
 	time.Sleep(30 * time.Millisecond)
 	syncer.Enforce(time.Now())
-	if !conn.closed {
-		t.Fatal("stale synchronizer left connection open")
+	if !conn.isClosed() {
+		t.Fatal("expired proof left flow open")
 	}
 }
 

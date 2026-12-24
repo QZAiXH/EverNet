@@ -229,6 +229,7 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 	t.Cleanup(func() { visitor.Close() })
 	gate, feed, issuer, rpc := gateTestSetup(t, 25*time.Second)
 	gate.target = target.Addr().String()
+	issuer.port = uint32(target.Addr().(*net.TCPAddr).Port)
 	go func() {
 		if err := gate.ServeOverlay(t.Context(), listener, provider); err != nil {
 			t.Error(err)

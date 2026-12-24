@@ -132,12 +132,12 @@ func (c *S4Chat) acceptGrant(ctx context.Context, g *v1.S4FileGrant, device stri
 		return S4FileGrant{}, ErrHelperProtocol
 	}
 	if device == g.VisitorDeviceRef {
-		access := privateAccess{GrantID: g.GrantId, Visitor: device, Recipient: g.VisitorDeviceAgePub}
+		access := privateAccess{SpaceID: listing.GetSource().GetSpaceId(), GrantID: g.GrantId, Visitor: device, Recipient: g.VisitorDeviceAgePub}
 		var row struct{ Revoked bool }
 		if err := c.file(ctx, "get_key", ref, &row); err != nil {
 			return S4FileGrant{}, err
 		}
-		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, access) {
+		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
 			if err := c.tombstone(ctx, ref, g.ContentId); err != nil {
 				return S4FileGrant{}, err
 			}
@@ -169,7 +169,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	ref := S4SourceRef{g.ResourceRef, g.SourceId}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, access) {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
 		return errS4PermitRevoked
 	}
 	old, oldKey, err := c.load(ctx, ref)
@@ -185,7 +185,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 			return nil
 		}
 		// Only natural expiry permits a new, independently unwrapped grant.
-		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, old.Access) {
+		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, old.Access) {
 			return errS4PermitRevoked
 		}
 	} else if !errors.Is(err, errS4PermitRevoked) && !errors.Is(err, os.ErrNotExist) {
@@ -232,7 +232,7 @@ func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
 
 func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []byte) error {
 	ref := index.ref()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, index.Attachment.Content, index.Access) {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	var row s4FileKeyRow

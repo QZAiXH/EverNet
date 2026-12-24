@@ -163,7 +163,7 @@ func (c *S4Chat) sourceRevoked(ref S4SourceRef, content string) bool {
 	revoked := c.revoked[ref]
 	access := c.access[ref]
 	c.mu.Unlock()
-	return revoked || c.cfg.Sync.fileAccessRevoked(ref.SourceID, content, access)
+	return revoked || c.cfg.Sync.fileAccessRevoked(ref, content, access)
 }
 
 type transferStage string
@@ -572,7 +572,7 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		}
 		return reader.Close()
 	}
-	if c.revoked[r.S4SourceRef] || c.cfg.Sync.fileAccessRevoked(r.SourceID, r.Content, c.access[r.S4SourceRef]) {
+	if c.revoked[r.S4SourceRef] || c.cfg.Sync.fileAccessRevoked(r.S4SourceRef, r.Content, c.access[r.S4SourceRef]) {
 		c.mu.Unlock()
 		return errS4PermitRevoked
 	}

@@ -74,13 +74,13 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if err != nil {
 		return nil, err
 	}
-	feed := core.NewS4RevocationFeed(session.client, device.DeviceRef)
-	helper, ok := caller.(core.S4RevocationStateRPC)
-	if !ok {
+	if _, ok := caller.(core.S4RevocationStateRPC); !ok {
 		return nil, core.ErrHelperProtocol
 	}
-	syncer := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed, Store: core.NewHelperS4RevocationStore(helper)})
-	if err := syncer.Restore(ctx, nil); err != nil {
+	session.mu.Lock()
+	syncer, err := session.ensureRevocations(device.DeviceRef)
+	session.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + config.origin + "\x00" + identity.MXID + "\x00" + identity.DeviceID))
@@ -89,13 +89,11 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	gate := fileGate{stop: stop, ctx: lifetime}
 	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, err
 	}
 	chat, err := b.s3Core.OpenS4Chat(lifetime, generation, cfg)
 	if err != nil {
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, err
 	}
 	service := &fileService{ctx: lifetime, chat: chat, done: make(chan struct{})}
@@ -104,16 +102,18 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if ctx.Err() != nil || b.activeS3Locked() != generation {
 		chat.Close()
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, context.Canceled
 	}
 	b.s2Sessions.Go(func() {
 		defer close(service.done)
 		// A terminal sync error must close every reader and force a fresh restore.
-		reportFileWorkerError(lifetime, "sync_revocations", syncer.Run(lifetime))
+		select {
+		case <-lifetime.Done():
+		case <-syncer.Done():
+			reportFileWorkerError(lifetime, "sync_revocations", syncer.Err())
+		}
 		stop()
 		chat.Close()
-		_ = syncer.Close()
 		gate.shutdown()
 	})
 	return service, nil

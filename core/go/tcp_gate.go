@@ -192,7 +192,8 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 		return
 	}
 	claims, err := gate.keys.verify(permit, gate.state.deviceRef, gate.resource, time.Now())
-	if err != nil {
+	endpoint, _ := netip.ParseAddrPort(gate.target)
+	if err != nil || !claims.Access.Allows("TCP", uint32(endpoint.Port())) {
 		return
 	}
 	public, _ := decodeS2Bytes(claims.DevicePub, ed25519.PublicKeySize)
@@ -203,7 +204,7 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 
 	lifetime, closeFlow := context.WithDeadline(ctx, time.Unix(claims.HardExp, 0))
 	defer closeFlow()
-	flow := &gateFlow{permitID: claims.PermitID, cancel: func() {
+	flow := &gateFlow{cancel: func() {
 		closeFlow()
 		raw.Close()
 	}}

@@ -301,7 +301,7 @@ func privateVisitor(t *testing.T, tc privateVisitorCase) {
 	ref := S4SourceRef{privateTestResource, "src"}
 	revoke := func() {
 		t.Helper()
-		if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, ContentID: m.ContentId, GrantID: "grant"}}}); err != nil {
+		if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: "src", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_GRANT_REVOKED, ContentID: m.ContentId, GrantID: "grant"}}}); err != nil {
 			t.Fatal(err)
 		}
 		select {

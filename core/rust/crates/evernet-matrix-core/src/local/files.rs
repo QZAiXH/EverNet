@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS file_keys (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS file_keys_live_content
     ON file_keys(mxid, device, content_id) WHERE revoked = 0;
+CREATE TABLE IF NOT EXISTS revocation_parts (
+    mxid TEXT NOT NULL, device TEXT NOT NULL, stream TEXT NOT NULL,
+    part INTEGER NOT NULL, version TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (mxid, device, stream, part)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_revocation_events (
     mxid TEXT NOT NULL, device TEXT NOT NULL, stream TEXT NOT NULL,
     cursor INTEGER NOT NULL, snapshot_cursor INTEGER NOT NULL, head_cursor INTEGER NOT NULL,
@@ -204,6 +209,8 @@ struct Source<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stream<'a> {
+    #[serde(default)]
+    part: usize,
     stream: &'a str,
 }
 
@@ -289,7 +296,7 @@ impl LocalStore {
                 keys(&mut connection, method, scope, value)
             }
             "file.put_revocation_state" | "file.get_revocation_state" => {
-                revocation_state(&connection, method, scope, value)
+                revocation_state(&mut connection, method, scope, value)
             }
             "file.put_policy" | "file.get_policy" => policy(&connection, method, scope, value),
             _ => return Err(INVALID_PARAMS),
@@ -568,7 +575,7 @@ fn keys(
 }
 
 fn revocation_state(
-    db: &Connection,
+    db: &mut Connection,
     method: &str,
     scope: &Scope<'_>,
     value: &Value,
@@ -585,7 +592,7 @@ fn revocation_state(
             cursor(row.snapshot_cursor)?,
             cursor(row.head_cursor)?,
         );
-        let snapshot = serde_json::to_string(&row.snapshot).map_err(|_| StateError::Invalid)?;
+        let mut snapshot = serde_json::to_string(&row.snapshot).map_err(|_| StateError::Invalid)?;
         validate(
             token(row.stream)
                 && snapshot_cursor <= cursor
@@ -593,7 +600,63 @@ fn revocation_state(
                 && row.snapshot.is_object()
                 && snapshot.len() <= MAX_SNAPSHOT,
         )?;
-        return changed(db.execute(
+        // Keep the last committed cut readable while receiving a snapshot
+        // larger than one helper frame. A retry starts a new staging set.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let args = params![scope.mxid, scope.device, row.stream];
+        if row.snapshot.get("part").is_some() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Part<'a> {
+                part: usize,
+                count: usize,
+                version: &'a str,
+                data: &'a str,
+            }
+            let piece: Part<'_> = parse(&row.snapshot)?;
+            validate(
+                piece.part < piece.count
+                    && piece.count <= 512
+                    && token(piece.version)
+                    && !piece.data.is_empty(),
+            )?;
+            if piece.part == 0 {
+                tx.execute(
+                    "DELETE FROM revocation_parts WHERE mxid=?1 AND device=?2 AND stream=?3",
+                    args,
+                )?;
+            }
+            let version = format!(
+                "{cursor}:{snapshot_cursor}:{head_cursor}:{}:{}",
+                piece.version, piece.count
+            );
+            tx.execute(
+                "INSERT OR REPLACE INTO revocation_parts VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    scope.mxid,
+                    scope.device,
+                    row.stream,
+                    piece.part,
+                    version,
+                    snapshot
+                ],
+            )?;
+            if piece.part + 1 < piece.count {
+                tx.commit()?;
+                return Ok(json!({"ok":true}));
+            }
+            let (count, combined):(usize,String) = tx.query_row(
+                "SELECT count(*),json_group_array(json(payload) ORDER BY part) FROM revocation_parts
+                 WHERE mxid=?1 AND device=?2 AND stream=?3 AND version=?4",
+                params![scope.mxid,scope.device,row.stream,version],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            validate(count == piece.count)?;
+            snapshot = combined;
+        }
+        tx.execute(
+            "DELETE FROM revocation_parts WHERE mxid=?1 AND device=?2 AND stream=?3",
+            args,
+        )?;
+        let result = changed(tx.execute(
             "INSERT INTO file_revocation_events VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(mxid,device,stream) DO UPDATE SET cursor=excluded.cursor,
                  snapshot_cursor=excluded.snapshot_cursor, head_cursor=excluded.head_cursor, snapshot=excluded.snapshot
@@ -602,13 +665,17 @@ fn revocation_state(
                AND (head_cursor<0,head_cursor)<=(excluded.head_cursor<0,excluded.head_cursor)
                AND (cursor<>excluded.cursor OR snapshot_cursor<>excluded.snapshot_cursor OR snapshot=excluded.snapshot)",
             params![scope.mxid, scope.device, row.stream, cursor as i64, snapshot_cursor as i64, head_cursor as i64, snapshot],
-        )?);
+        )?)?;
+        tx.commit()?;
+        return Ok(result);
     }
     let row: Stream<'_> = parse(value)?;
-    validate(token(row.stream))?;
+    validate(token(row.stream) && row.part < 512)?;
     let Some((cursor, snapshot_cursor, head_cursor, snapshot)) = db.query_row(
-        "SELECT cursor,snapshot_cursor,head_cursor,snapshot FROM file_revocation_events WHERE mxid=?1 AND device=?2 AND stream=?3",
-        params![scope.mxid, scope.device, row.stream], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?,
+        "SELECT cursor,snapshot_cursor,head_cursor,
+         CASE WHEN substr(snapshot,1,1)='[' THEN json_extract(snapshot,'$['||?4||']') ELSE snapshot END
+         FROM file_revocation_events WHERE mxid=?1 AND device=?2 AND stream=?3",
+        params![scope.mxid, scope.device, row.stream,row.part], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?, row.get::<_, String>(3)?))
     ).optional()? else { return Ok(Value::Null); };
     let snapshot: Value =
@@ -721,6 +788,49 @@ mod tests {
                 .unwrap()
                 .file_state("file.put_transfer", &scope(), &transfer),
             Err(INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn unified_snapshot_commits_only_after_all_parts_and_survives_restart() {
+        let directory = crate::storage::rpc_profile_root();
+        let (path, _key) = crate::storage::test_local_database(directory.path());
+        let call = |method, value| {
+            LocalStore::open(&path)
+                .unwrap()
+                .file_state(method, &scope(), &value)
+        };
+        let part = |index, version| {
+            json!({"stream":"s5:registration:global","cursor":"42","snapshot_cursor":"42","head_cursor":"45",
+            "snapshot":{"part":index,"count":2,"version":version,"data":"a".repeat(120000)}})
+        };
+        let query = json!({"stream":"s5:registration:global"});
+        call("file.put_revocation_state", part(0, "a")).unwrap();
+        assert_eq!(
+            call("file.get_revocation_state", query.clone()).unwrap(),
+            Value::Null
+        );
+        assert!(call("file.put_revocation_state", part(1, "b")).is_err());
+        call("file.put_revocation_state", part(1, "a")).unwrap();
+        assert_eq!(
+            call("file.get_revocation_state", query).unwrap()["snapshot"],
+            part(0, "a")["snapshot"]
+        );
+        assert_eq!(
+            call(
+                "file.get_revocation_state",
+                json!({"stream":"s5:registration:global","part":1})
+            )
+            .unwrap()["snapshot"],
+            part(1, "a")["snapshot"]
+        );
+        assert_eq!(
+            call(
+                "file.get_revocation_state",
+                json!({"stream":"s5:other:global"})
+            )
+            .unwrap(),
+            Value::Null
         );
     }
 

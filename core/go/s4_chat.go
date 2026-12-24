@@ -147,6 +147,18 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		cancel()
 		return nil, err
 	}
+	if cfg.Sync != nil {
+		core.BindRevocations(generation, cfg.Sync)
+		s.client.mu.Lock()
+		ref := s.client.registration.GetDevice().GetDeviceRef()
+		s.client.mu.Unlock()
+		cfg.Sync.mu.Lock()
+		if cfg.Sync.deviceRef == "" {
+			cfg.Sync.deviceRef = ref
+		}
+		cfg.Sync.chats[c] = struct{}{}
+		cfg.Sync.mu.Unlock()
+	}
 	context.AfterFunc(lifetime, c.Close)
 	go c.watchRevocations()
 	go c.watchPolicy()
@@ -154,6 +166,11 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 }
 
 func (c *S4Chat) Close() {
+	if syncer := c.cfg.Sync; syncer != nil {
+		syncer.mu.Lock()
+		delete(syncer.chats, c)
+		syncer.mu.Unlock()
+	}
 	c.cancel()
 	c.mu.Lock()
 	c.clearRecordingLocked()
@@ -329,7 +346,7 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	if err := c.file(ctx, "put_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": a.Source, "content_id": a.Content, "age_key": a.Key}, nil); err != nil {
@@ -339,6 +356,7 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 		if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
 			return errS4Content
 		}
+		index.Access = old.Access
 		index.OperationID = old.OperationID
 		index.HardExp = old.HardExp
 		index.CipherDigest = old.CipherDigest
@@ -528,9 +546,7 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 
 func (c *S4Chat) track(index chatIndex) {
 	ref := index.ref()
-	if index.Manifest != nil {
-		c.access[ref] = index.Access
-	}
+	c.access[ref] = index.Access
 	id := index.Attachment.Content
 	if old := c.contents[ref]; old != "" && old != id {
 		c.pool.uncertain[old] = true

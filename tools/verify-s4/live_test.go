@@ -259,7 +259,7 @@ func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, 
 		if id, ok := strings.CutPrefix(r.Request.URL.Path, "/v1/s4/offlineCache/"); ok {
 			cache.Store(r.Request.Method+id, r.StatusCode)
 		}
-		if strings.HasSuffix(r.Request.URL.Path, "/revocationSnapshot") {
+		if r.Request.URL.Path == "/v1/s5/revocations/snapshot" {
 			data, err := io.ReadAll(r.Body)
 			r.Body.Close()
 			if err != nil {
@@ -267,11 +267,11 @@ func startProxy(t *testing.T, l net.Listener, upstream string, cache *sync.Map, 
 			}
 			r.Body = io.NopCloser(bytes.NewReader(data))
 			var payload struct {
-				Snapshot struct{ SnapshotCursor, HeadCursor, ContentId string }
+				SnapshotCursor string
+				Batch          struct{ HeadCursor string }
 			}
 			if json.Unmarshal(data, &payload) == nil {
-				v := payload.Snapshot
-				t.Logf("GET snapshot HTTP %d matched=%t snapshotCursor=%q headCursor=%q", r.StatusCode, len(v.ContentId) == 64 && strings.Contains(r.Request.URL.Path, v.ContentId), v.SnapshotCursor, v.HeadCursor)
+				t.Logf("GET snapshot HTTP %d snapshotCursor=%q headCursor=%q", r.StatusCode, payload.SnapshotCursor, payload.Batch.HeadCursor)
 			}
 		}
 		return nil

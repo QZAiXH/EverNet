@@ -16,7 +16,7 @@ import (
 )
 
 type s3RevocationPush struct {
-	event   *v1.RevocationEvent
+	event   *v1.S5RevocationEvent
 	invalid bool
 }
 
@@ -46,7 +46,14 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 		checkS2RequestSignature(t, request, nil, rpc, &nonces)
 		cursor := request.URL.Query().Get("afterCursor")
 		switch request.URL.Path {
-		case "/v1/s2/revocations":
+		case "/v1/s5/revocations/snapshot":
+			pulls <- "snapshot"
+			if outage.Load() {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			testWriteProto(t, writer, &v1.GetRevocationSnapshotResponse{SnapshotCursor: "1", Batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Seq: "1", Domain: "network", SourceKind: "space_service", SourceId: "space-source", PermitId: "revoked", Reason: v1.Reason_REASON_PERMIT_REVOKED})})
+		case "/v1/s5/revocations":
 			select {
 			case pulls <- cursor:
 			default:
@@ -59,8 +66,8 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 			if head.Load() {
 				current = "1"
 			}
-			testWriteProto(t, writer, &v1.ListRevocationsResponse{Batch: revocationBatch(current, current)})
-		case "/v1/s2/revocations/sse":
+			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch(current, current)})
+		case "/v1/s5/revocations/sse":
 			if outage.Load() {
 				writer.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -86,7 +93,7 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 						return
 					}
 					batch := revocationBatch("1", "1", command.event)
-					data, err := (protojson.MarshalOptions{EmitUnpopulated: true}).Marshal(&v1.WatchRevocationsResponse{Batch: batch})
+					data, err := (protojson.MarshalOptions{EmitUnpopulated: true}).Marshal(&v1.S5WatchRevocationsResponse{Batch: batch})
 					if err != nil {
 						t.Error(err)
 						return
@@ -114,13 +121,14 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 			t.Fatal(err)
 		}
 	} else {
-		state = startRevocationSync(syncContext, s2RevocationFeed{client: client, deviceRef: "provider"}, "provider", grace)
+		state = startRevocationSync(syncContext, NewS4RevocationFeed(client, "provider"), "provider", grace)
 	}
 	t.Cleanup(func() { cancel(); _ = state.Close() })
 	issuer := makeTestPermitIssuer(t)
 	localTarget := "127.0.0.1:44999"
 	if realTCP {
 		localTarget = target.Addr().String()
+		issuer.port = uint32(target.Addr().(*net.TCPAddr).Port)
 	}
 	gate, err := NewTCPGate(state, issuer.keys, "service", localTarget)
 	if err != nil {
@@ -193,8 +201,8 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 	applied := state.changed
 	state.mu.Unlock()
 	committed := time.Now()
-	stream <- s3RevocationPush{event: &v1.RevocationEvent{Cursor: "1", PermitId: "revoked",
-		Reason: v1.LegacyRevocationReason(v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED)}}
+	stream <- s3RevocationPush{event: &v1.S5RevocationEvent{Domain: "network", SourceKind: "space_service", SourceId: "space-source", SpaceId: "space", DeviceRef: "visitor", Seq: "1", PermitId: "revoked",
+		Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}
 	select {
 	case <-applied:
 	case <-time.After(immediate):
@@ -245,7 +253,7 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 	outage.Store(true)
 	stream <- s3RevocationPush{invalid: true}
 	expectDisconnected(t, rebuilt, immediate)
-	expectPull("0", time.Second)
+	expectPull("snapshot", time.Second)
 	outage.Store(false)
 	_ = getPush()
 	expectGateOK(t, open(), rpc, independent)

@@ -158,6 +158,23 @@ func (b *BootstrapBridge) startS3Locked() {
 			return b.openFiles(ctx, session, caller, identity, generation)
 		}
 		messaging.generation = generation
+		if _, ok := caller.(core.S4RevocationStateRPC); ok {
+			b.s2Sessions.Go(func() {
+				registration, err := session.client.EnsureRegistered(lifetime)
+				if err != nil || registration.GetDevice() == nil {
+					return
+				}
+				session.mu.Lock()
+				defer session.mu.Unlock()
+				if lifetime.Err() != nil {
+					return
+				}
+				state, err := session.ensureRevocations(registration.GetDevice().DeviceRef)
+				if err == nil {
+					b.s3Core.BindRevocations(generation, state)
+				}
+			})
+		}
 	})
 }
 

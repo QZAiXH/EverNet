@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/QZAiXH/EverNet/protocol"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -20,22 +22,18 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 	var seenQuery string
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		seenQuery = request.URL.RawQuery
-		if request.URL.Path == "/v1/s4/fileContents/"+strings.Repeat("a", 64)+"/revocationSnapshot" {
+		if request.URL.RequestURI() == "/v1/s5/revocations/snapshot" {
+			fmt.Fprint(writer, `{"snapshotCursor":"7","batch":{"events":[],"scannedThroughCursor":"7","headCursor":"7"}}`)
+			return
+		}
+		if request.URL.Path == "/v1/s5/revocations" {
 			writer.Header().Set("Content-Type", "application/protojson")
-			testWriteProto(t, writer, &v1.GetContentRevocationSnapshotResponse{Snapshot: &v1.S4ContentRevocationSnapshot{
-				ContentId: strings.Repeat("a", 64), SnapshotCursor: "7", HeadCursor: "9",
-				ActiveRevokedPermitIds: []string{"p"}, ActiveRevokedDeviceRefs: []string{},
+			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: &v1.S5RevocationBatch{
+				Events: []*v1.S5RevocationEvent{{Seq: "8", Domain: "network", SourceKind: "direct_share", SourceId: "s", Reason: v1.Reason_REASON_SOURCE_REVOKED}}, ScannedThroughCursor: "8", HeadCursor: "9",
 			}})
 			return
 		}
-		if request.URL.Path == "/v1/s4/fileRevocations" {
-			writer.Header().Set("Content-Type", "application/protojson")
-			testWriteProto(t, writer, &v1.ListFileRevocationsResponse{Batch: &v1.S4FileRevocationBatch{
-				Events: []*v1.S4FileRevocationEvent{{Cursor: "8", ContentId: "content"}}, ScannedThroughCursor: "8", HeadCursor: "9",
-			}})
-			return
-		}
-		if request.URL.Path == "/v1/s4/fileRevocations/sse" {
+		if request.URL.Path == "/v1/s5/revocations/sse" {
 			writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			fmt.Fprint(writer, "event: message\ndata: {\"batch\":{\"events\":[],\"scannedThroughCursor\":\"9\",\"headCursor\":\"9\"}}\n\n")
 			fmt.Fprint(writer, "\n")
@@ -47,7 +45,7 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 	feed := NewS4RevocationFeed(client, "s3-device")
 	content := strings.Repeat("a", 64)
 	snapshot, err := feed.Snapshot(t.Context(), content)
-	if err != nil || snapshot.SnapshotCursor != 7 || snapshot.HeadCursor != 9 || snapshot.ContentID != content {
+	if err != nil || snapshot.SnapshotCursor != 7 || snapshot.HeadCursor != 7 || snapshot.ContentID != content {
 		t.Fatalf("snapshot = %+v, err=%v", snapshot, err)
 	}
 	page, err := feed.List(t.Context(), 7)
@@ -70,7 +68,7 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 func TestProductionS4RevocationFeedSSEErrorAndContentType(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-ERR", 5)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/v1/s4/fileRevocations/sse" {
+		if request.URL.Path == "/v1/s5/revocations/sse" {
 			if request.URL.Query().Get("afterCursor") == "2" {
 				writer.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(writer, "event: error\ndata: {\"code\":403,\"reason\":\"REASON_REVOCATION_CURSOR_INVALID\",\"message\":\"stale\"}\n\n")
@@ -97,7 +95,7 @@ func TestProductionS4RevocationFeedSSEErrorAndContentType(t *testing.T) {
 func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-WS", 6)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/v1/s4/fileRevocations/ws" || request.URL.RawQuery != "afterCursor=4" {
+		if request.URL.Path != "/v1/s5/revocations/ws" || request.URL.RawQuery != "afterCursor=4" {
 			t.Fatalf("unexpected WS request %s?%s", request.URL.Path, request.URL.RawQuery)
 		}
 		upgrader := websocket.Upgrader{}
@@ -106,8 +104,8 @@ func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.
 			return
 		}
 		defer conn.Close()
-		data, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Batch{
-			Batch: &v1.S4FileRevocationBatch{Events: []*v1.S4FileRevocationEvent{{Cursor: "5", ContentId: "c"}}, ScannedThroughCursor: "5", HeadCursor: "5"},
+		data, _ := protojson.Marshal(&v1.S5WatchRevocationsWebSocketResponse{Outcome: &v1.S5WatchRevocationsWebSocketResponse_Batch{
+			Batch: &v1.S5RevocationBatch{Events: []*v1.S5RevocationEvent{{Seq: "5", Domain: "network", SourceKind: "direct_share", SourceId: "s", Reason: v1.Reason_REASON_SOURCE_REVOKED}}, ScannedThroughCursor: "5", HeadCursor: "5"},
 		}})
 		_ = conn.WriteMessage(websocket.TextMessage, data)
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
@@ -123,7 +121,7 @@ func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.
 
 var _ = context.Background
 
-func TestProductionS4RevocationFeedRejectsSnapshotForAnotherContent(t *testing.T) {
+func TestProductionS4RevocationFeedRejectsLegacySnapshot(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-CONTENT-MISMATCH", 7)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/protojson")
@@ -216,7 +214,7 @@ func TestProductionS4RevocationFeedWebSocketErrorFrames(t *testing.T) {
 					return
 				}
 				defer conn.Close()
-				data, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Error{
+				data, _ := protojson.Marshal(&v1.S5WatchRevocationsWebSocketResponse{Outcome: &v1.S5WatchRevocationsWebSocketResponse_Error{
 					Error: &v1.ErrorResponse{Code: 403, Reason: test.reason.String(), Message: "stream failure"},
 				}})
 				_ = conn.WriteMessage(websocket.TextMessage, data)
@@ -237,8 +235,8 @@ func TestProductionS4RevocationFeedWebSocketRejectsInvalidServerFrames(t *testin
 		data []byte
 	}{
 		{name: "invalid cursor", data: func() []byte {
-			value, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Batch{
-				Batch: &v1.S4FileRevocationBatch{Events: []*v1.S4FileRevocationEvent{{Cursor: "bad", ContentId: "c"}}, ScannedThroughCursor: "1", HeadCursor: "1"},
+			value, _ := protojson.Marshal(&v1.S5WatchRevocationsWebSocketResponse{Outcome: &v1.S5WatchRevocationsWebSocketResponse_Batch{
+				Batch: &v1.S5RevocationBatch{Events: []*v1.S5RevocationEvent{{Seq: "bad", ContentId: "c"}}, ScannedThroughCursor: "1", HeadCursor: "1"},
 			}})
 			return value
 		}()},
@@ -274,8 +272,8 @@ func TestProductionS4RevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.
 			return
 		}
 		defer conn.Close()
-		data, _ := protojson.Marshal(&v1.WatchFileRevocationsWebSocketResponse{Outcome: &v1.WatchFileRevocationsWebSocketResponse_Batch{
-			Batch: &v1.S4FileRevocationBatch{Events: []*v1.S4FileRevocationEvent{{Cursor: "1", ContentId: "c"}}, ScannedThroughCursor: "1", HeadCursor: "1"},
+		data, _ := protojson.Marshal(&v1.S5WatchRevocationsWebSocketResponse{Outcome: &v1.S5WatchRevocationsWebSocketResponse_Batch{
+			Batch: &v1.S5RevocationBatch{Events: []*v1.S5RevocationEvent{{Seq: "1", Domain: "chat", SourceKind: "room", SourceId: "r", Reason: v1.Reason_REASON_SOURCE_REVOKED}}, ScannedThroughCursor: "1", HeadCursor: "1"},
 		}})
 		_ = conn.WriteMessage(websocket.TextMessage, data)
 		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
@@ -287,5 +285,50 @@ func TestProductionS4RevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.
 	err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
 	if err == nil {
 		t.Fatal("WS unexpectedly stayed open")
+	}
+}
+
+func TestUnifiedSnapshotContract(t *testing.T) {
+	groups, err := protocol.LoadS5Vectors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range groups["snapshot"] {
+		rpc := makeTestBusinessRPC("D", 7)
+		client := newTestS2Client(t, rpc, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RequestURI() != "/v1/s5/revocations/snapshot" {
+				t.Error(r.URL.RequestURI())
+			}
+			w.Write(v.Body)
+		})
+		registerS3TestDevice(client, rpc.identity())
+		cut, err := NewS4RevocationFeed(client, "s3-device").Snapshot(t.Context(), "")
+		if (err == nil) != v.Valid {
+			t.Fatalf("snapshot %d: %v", i, err)
+		}
+		if i == 0 && (cut.HeadCursor != 9007199254740995 || len(cut.Events) != 3 || cut.Events[2].Reason != v1.Reason_REASON_ACCOUNT_KEY_FROZEN) {
+			t.Fatal("lost cursor or event scope")
+		}
+	}
+}
+
+func TestUnifiedOversizedPageResignsFromSameCursor(t *testing.T) {
+	rpc := makeTestBusinessRPC("D", 7)
+	var nonces sync.Map
+	client := newTestS2Client(t, rpc, func(w http.ResponseWriter, r *http.Request) {
+		checkS2RequestSignature(t, r, nil, rpc, &nonces)
+		switch r.URL.RequestURI() {
+		case "/v1/s5/revocations?afterCursor=40&limit=100":
+			fmt.Fprint(w, strings.Repeat(" ", v1.S4PageMaxBytes+1))
+		case "/v1/s5/revocations?afterCursor=40&limit=50":
+			testWriteProto(t, w, &v1.S5ListRevocationsResponse{Batch: revocationBatch("42", "45")})
+		default:
+			t.Errorf("unexpected retry %s", r.URL.RequestURI())
+		}
+	})
+	registerS3TestDevice(client, rpc.identity())
+	page, err := NewS4RevocationFeed(client, "s3-device").List(t.Context(), 40)
+	if err != nil || page.ScannedThrough != 42 || page.Head != 45 || len(page.Events) != 0 {
+		t.Fatal(page, err)
 	}
 }

@@ -204,9 +204,31 @@ func (b *BootstrapBridge) ListGrants(resourceRef string) S2Result[[]S2Grant] {
 	})
 }
 
+func tcpAccess(access *v1.ServiceAccess) *v1.ServiceAccess {
+	if access.Validate() != nil || access.Protocol == "UDP" {
+		return nil
+	}
+	return &v1.ServiceAccess{Protocol: "TCP", Ports: access.Ports}
+}
+
 func (b *BootstrapBridge) RequestGrant(sourceID string) S2Result[S2Grant] {
 	return s2Call(b, true, func(session *s2Session) (S2Grant, error) {
-		reply, err := session.client.RequestGrant(session.ctx, &v1.RequestGrantRequest{SourceId: sourceID})
+		list, err := session.client.ListServices(session.ctx, "")
+		if err != nil {
+			return S2Grant{}, err
+		}
+		var access *v1.ServiceAccess
+		for _, listing := range list.Services {
+			for _, source := range listing.Sources {
+				if source.SourceId == sourceID {
+					access = tcpAccess(source.Access)
+				}
+			}
+		}
+		if access == nil {
+			return S2Grant{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
+		}
+		reply, err := session.client.RequestGrant(session.ctx, &v1.RequestGrantRequest{SourceId: sourceID, Access: access})
 		if err != nil {
 			return S2Grant{}, err
 		}
@@ -220,7 +242,20 @@ func (b *BootstrapBridge) ApproveGrant(grantID, hardExp string) S2Result[S2Grant
 		if err != nil || expiry.Nanosecond() != 0 || !expiry.After(time.Now()) {
 			return S2Grant{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 		}
-		reply, err := session.client.ApproveGrant(session.ctx, grantID, &v1.GrantApproval{HardExp: timestamppb.New(expiry)})
+		list, err := session.client.ListGrants(session.ctx, "")
+		if err != nil {
+			return S2Grant{}, err
+		}
+		var access *v1.ServiceAccess
+		for _, grant := range list.Grants {
+			if grant.GrantId == grantID {
+				access = tcpAccess(grant.Access)
+			}
+		}
+		if access == nil {
+			return S2Grant{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
+		}
+		reply, err := session.client.ApproveGrant(session.ctx, grantID, &v1.GrantApproval{Access: access, HardExp: timestamppb.New(expiry)})
 		if err != nil {
 			return S2Grant{}, err
 		}

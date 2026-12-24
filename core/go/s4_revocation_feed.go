@@ -17,9 +17,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-// ProductionS4RevocationFeed is the authenticated client for the independent
-// S4 file revocation stream. It deliberately does not share S2 revocation
-// response types or endpoints.
 type ProductionS4RevocationFeed struct {
 	client    *S2Client
 	deviceRef string
@@ -30,6 +27,7 @@ func NewS4RevocationFeed(client *S2Client, deviceRef string) *ProductionS4Revoca
 }
 
 type S4RevocationSnapshot struct {
+	Events                  []S4RevocationEvent
 	ContentID               string
 	SnapshotCursor          uint64
 	HeadCursor              uint64
@@ -51,17 +49,39 @@ func (feed *ProductionS4RevocationFeed) Snapshot(ctx context.Context, contentID 
 		return S4RevocationSnapshot{}, err
 	}
 	defer func() { feed.client.recordDeviceError(device, err) }()
-	path := "/v1/s4/fileContents/" + url.PathEscape(contentID) + "/revocationSnapshot"
+	var out v1.GetRevocationSnapshotResponse
+	if err = feed.read(ctx, device, "/v1/s5/revocations/snapshot", v1.S5SnapshotMaxBytes, out.UnmarshalJSON); err != nil {
+		return snapshot, err
+	}
+	batch, err := convertS4RevocationBatch(out.Batch, 0)
+	if err != nil {
+		return snapshot, err
+	}
+	snapshot.ContentID = contentID
+	snapshot.HeadCursor = batch.Head
+	snapshot.SnapshotCursor = batch.Head
+	for _, e := range batch.Events {
+		if contentID == "" || e.ContentID == contentID {
+			snapshot.Events = append(snapshot.Events, e)
+		}
+	}
+	return snapshot, nil
+}
+
+func (feed *ProductionS4RevocationFeed) read(ctx context.Context, device *v1.RegisteredDevice, path string, limit int64, decode func([]byte) error) error {
 	response, err := feed.client.roundTrip(ctx, http.MethodGet, path, nil, "application/protojson", device)
 	if err != nil {
-		return S4RevocationSnapshot{}, err
+		return err
 	}
 	defer response.Body.Close()
-	var output v1.GetContentRevocationSnapshotResponse
-	if err := v1.ReadS4Page(response.Body, &output); err != nil {
-		return S4RevocationSnapshot{}, &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode, cause: err}
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
+		return err
 	}
-	return s4Snapshot(contentID, output.GetSnapshot())
+	if err = decode(data); err != nil {
+		return errors.Join(errInvalidRevocationBatch, err)
+	}
+	return nil
 }
 
 func s4Snapshot(contentID string, responseSnapshot *v1.S4ContentRevocationSnapshot) (S4RevocationSnapshot, error) {
@@ -94,17 +114,20 @@ func (feed *ProductionS4RevocationFeed) List(ctx context.Context, afterCursor ui
 		return S4RevocationBatch{}, err
 	}
 	defer func() { feed.client.recordDeviceError(device, err) }()
-	query := url.Values{"afterCursor": {strconv.FormatUint(afterCursor, 10)}, "limit": {"100"}}
-	response, err := feed.client.roundTrip(ctx, http.MethodGet, s4RevocationQuery("/v1/s4/fileRevocations", query), nil, "application/protojson", device)
-	if err != nil {
-		return S4RevocationBatch{}, err
+	query := url.Values{"afterCursor": {fmtUint(afterCursor)}}
+	for limit := 100; limit > 0; limit /= 2 {
+		query.Set("limit", strconv.Itoa(limit))
+		var out v1.S5ListRevocationsResponse
+		err = feed.read(ctx, device, s2Query("/v1/s5/revocations", query), v1.S4PageMaxBytes, out.UnmarshalJSON)
+		if errors.Is(err, v1.ErrS4PageTooLarge) {
+			continue
+		}
+		if err != nil {
+			return batch, err
+		}
+		return convertS4RevocationBatch(out.Batch, afterCursor)
 	}
-	defer response.Body.Close()
-	var output v1.ListFileRevocationsResponse
-	if err := v1.ReadS4Page(response.Body, &output); err != nil {
-		return S4RevocationBatch{}, &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode, cause: err}
-	}
-	return convertS4RevocationBatch(output.GetBatch())
+	return batch, err
 }
 
 func (feed *ProductionS4RevocationFeed) WatchSSE(ctx context.Context, afterCursor uint64, apply func(S4RevocationBatch) error) (err error) {
@@ -113,7 +136,7 @@ func (feed *ProductionS4RevocationFeed) WatchSSE(ctx context.Context, afterCurso
 		return err
 	}
 	defer func() { feed.client.recordDeviceError(device, err) }()
-	path := s4RevocationQuery("/v1/s4/fileRevocations/sse", url.Values{"afterCursor": {strconv.FormatUint(afterCursor, 10)}})
+	path := s4RevocationQuery("/v1/s5/revocations/sse", url.Values{"afterCursor": {strconv.FormatUint(afterCursor, 10)}})
 	response, err := feed.client.roundTrip(ctx, http.MethodGet, path, nil, "text/event-stream, application/protojson", device)
 	if err != nil {
 		return err
@@ -123,7 +146,7 @@ func (feed *ProductionS4RevocationFeed) WatchSSE(ctx context.Context, afterCurso
 	if err != nil || media != "text/event-stream" {
 		return &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode}
 	}
-	return readS4RevocationSSE(response.Body, apply)
+	return readS4RevocationSSE(response.Body, afterCursor, apply)
 }
 
 func (feed *ProductionS4RevocationFeed) WatchWS(ctx context.Context, afterCursor uint64, apply func(S4RevocationBatch) error) (err error) {
@@ -132,7 +155,7 @@ func (feed *ProductionS4RevocationFeed) WatchWS(ctx context.Context, afterCursor
 		return err
 	}
 	defer func() { feed.client.recordDeviceError(device, err) }()
-	path := s4RevocationQuery("/v1/s4/fileRevocations/ws", url.Values{"afterCursor": {strconv.FormatUint(afterCursor, 10)}})
+	path := s4RevocationQuery("/v1/s5/revocations/ws", url.Values{"afterCursor": {strconv.FormatUint(afterCursor, 10)}})
 	request, err := feed.client.newRequest(ctx, http.MethodGet, path, nil, "application/protojson", device)
 	if err != nil {
 		return err
@@ -157,22 +180,27 @@ func (feed *ProductionS4RevocationFeed) WatchWS(ctx context.Context, afterCursor
 		return err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
+	conn.SetReadLimit(v1.S4PageMaxBytes)
 	for {
-		_, data, err := conn.Read(ctx)
+		kind, data, err := conn.Read(ctx)
 		if err != nil {
 			if websocket.CloseStatus(err) == websocket.StatusNormalClosure || ctx.Err() != nil {
 				return io.EOF
 			}
 			return err
 		}
-		frame, err := v1.DecodeWatchFileRevocationsWebSocketResponse(data)
+		if kind != websocket.MessageText {
+			return errInvalidRevocationBatch
+		}
+		frame, err := v1.DecodeS5WatchRevocationsWebSocketResponse(data)
 		if err != nil {
 			return err
 		}
 		if failure := frame.GetError(); failure != nil {
 			return &HTTPError{Kind: HTTPStatus, StatusCode: http.StatusForbidden, Code: int(failure.GetCode()), Reason: failure.GetReason(), Message: failure.GetMessage()}
 		}
-		parsedBatch, err := convertS4RevocationBatch(frame.GetBatch())
+		parsedBatch, err := convertS4RevocationBatch(frame.GetBatch(), afterCursor)
+		afterCursor = parsedBatch.ScannedThrough
 		if err != nil {
 			return err
 		}
@@ -183,19 +211,6 @@ func (feed *ProductionS4RevocationFeed) WatchWS(ctx context.Context, afterCursor
 			return err
 		}
 	}
-}
-
-func (feed *ProductionS4RevocationFeed) GetContentRevocationSnapshot(ctx context.Context, contentID string) (S4RevocationSnapshot, error) {
-	return feed.Snapshot(ctx, contentID)
-}
-func (feed *ProductionS4RevocationFeed) ListFileRevocations(ctx context.Context, afterCursor uint64) (S4RevocationBatch, error) {
-	return feed.List(ctx, afterCursor)
-}
-func (feed *ProductionS4RevocationFeed) WatchFileRevocations(ctx context.Context, afterCursor uint64, apply func(S4RevocationBatch) error) error {
-	return feed.WatchSSE(ctx, afterCursor, apply)
-}
-func (feed *ProductionS4RevocationFeed) WatchFileRevocationsWebSocket(ctx context.Context, afterCursor uint64, apply func(S4RevocationBatch) error) error {
-	return feed.WatchWS(ctx, afterCursor, apply)
 }
 
 func (feed *ProductionS4RevocationFeed) device(ctx context.Context) (*v1.RegisteredDevice, error) {
@@ -220,38 +235,29 @@ func parseS4FeedCursor(value string) (uint64, error) {
 	return cursor, nil
 }
 
-func convertS4RevocationBatch(batch *v1.S4FileRevocationBatch) (S4RevocationBatch, error) {
-	if batch == nil {
+func (b S4RevocationBatch) validate(after uint64, snapshot bool) error {
+	wire := v1.S5RevocationBatch{ScannedThroughCursor: fmtUint(b.ScannedThrough), HeadCursor: fmtUint(b.Head)}
+	for _, e := range b.Events {
+		wire.Events = append(wire.Events, &v1.S5RevocationEvent{Seq: fmtUint(e.Cursor), Domain: e.Domain, SourceKind: e.SourceKind, SourceId: e.SourceID, GrantId: e.GrantID, DeviceRef: e.VisitorDeviceRef, ContentId: e.ContentID, PermitId: e.PermitID, ResourceRef: e.ResourceRef, SpaceId: e.SpaceID, Reason: e.Reason})
+	}
+	return wire.ValidateAfter(fmtUint(after), snapshot)
+}
+
+func convertS4RevocationBatch(batch *v1.S5RevocationBatch, after uint64) (S4RevocationBatch, error) {
+	if batch.ValidateAfter(fmtUint(after), false) != nil {
 		return S4RevocationBatch{}, errInvalidRevocationBatch
 	}
-	scanned, err := parseS4FeedCursor(batch.GetScannedThroughCursor())
-	if err != nil {
-		return S4RevocationBatch{}, err
-	}
-	head, err := parseS4FeedCursor(batch.GetHeadCursor())
-	if err != nil || scanned > head {
-		return S4RevocationBatch{}, errInvalidRevocationBatch
-	}
-	out := S4RevocationBatch{ScannedThrough: scanned, Head: head, Events: make([]S4RevocationEvent, 0, len(batch.GetEvents()))}
-	previous := uint64(0)
-	for index, event := range batch.GetEvents() {
-		if event == nil {
-			return S4RevocationBatch{}, errInvalidRevocationBatch
-		}
-		cursor, err := parseS4FeedCursor(event.GetCursor())
-		if err != nil || cursor > scanned || (index > 0 && cursor <= previous) {
-			return S4RevocationBatch{}, errInvalidRevocationBatch
-		}
-		previous = cursor
-		out.Events = append(out.Events, S4RevocationEvent{
-			Cursor: cursor, ContentID: event.GetContentId(), PermitID: event.GetPermitId(),
-			SourceID: event.GetSourceId(), GrantID: event.GetGrantId(), VisitorDeviceRef: event.GetVisitorDeviceRef(),
-		})
+	scanned, _ := parseS2Cursor(batch.ScannedThroughCursor)
+	head, _ := parseS2Cursor(batch.HeadCursor)
+	out := S4RevocationBatch{ScannedThrough: scanned, Head: head}
+	for _, e := range batch.Events {
+		seq, _ := parseS2Cursor(e.Seq)
+		out.Events = append(out.Events, S4RevocationEvent{Cursor: seq, Domain: e.Domain, SourceKind: e.SourceKind, SourceID: e.SourceId, GrantID: e.GrantId, VisitorDeviceRef: e.DeviceRef, ContentID: e.ContentId, PermitID: e.PermitId, SpaceID: e.SpaceId, ResourceRef: e.ResourceRef, Reason: e.Reason})
 	}
 	return out, nil
 }
 
-func readS4RevocationSSE(body io.Reader, apply func(S4RevocationBatch) error) error {
+func readS4RevocationSSE(body io.Reader, after uint64, apply func(S4RevocationBatch) error) error {
 	if apply == nil {
 		return errors.New("nil S4 revocation batch callback")
 	}
@@ -278,11 +284,12 @@ func readS4RevocationSSE(body io.Reader, apply func(S4RevocationBatch) error) er
 		if currentKind != "" && currentKind != "message" {
 			return errors.New("unexpected S4 revocation event")
 		}
-		var message v1.WatchFileRevocationsResponse
-		if err := protojson.Unmarshal([]byte(payload), &message); err != nil {
-			return &HTTPError{Kind: HTTPInvalidResponse, cause: err}
+		var message v1.S5WatchRevocationsResponse
+		if err := message.UnmarshalJSON([]byte(strings.TrimSuffix(payload, "\n"))); err != nil {
+			return errors.Join(errInvalidRevocationBatch, err)
 		}
-		batch, err := convertS4RevocationBatch(message.GetBatch())
+		batch, err := convertS4RevocationBatch(message.GetBatch(), after)
+		after = batch.ScannedThrough
 		if err != nil {
 			return err
 		}

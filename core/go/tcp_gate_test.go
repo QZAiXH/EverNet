@@ -74,8 +74,10 @@ func (rpc testBusinessRPC) Call(_ context.Context, method string, params, result
 }
 
 type testPermitIssuer struct {
-	key  ed25519.PrivateKey
-	keys *PermitKeys
+	protocol string
+	port     uint32
+	key      ed25519.PrivateKey
+	keys     *PermitKeys
 }
 
 func makeTestPermitIssuer(t *testing.T) testPermitIssuer {
@@ -87,7 +89,7 @@ func makeTestPermitIssuer(t *testing.T) testPermitIssuer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return testPermitIssuer{key: key, keys: keys}
+	return testPermitIssuer{protocol: "TCP", port: 44999, key: key, keys: keys}
 }
 
 func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id, source, audience, resource, version string, exp, hardExp int64) string {
@@ -97,7 +99,7 @@ func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id
 		t.Fatal(err)
 	}
 	payload, err := json.Marshal(v1.PermitClaims{
-		PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
+		GrantID: "grant", VisitorDeviceRef: "visitor", Access: &v1.ServiceAccess{Protocol: issuer.protocol, Ports: []uint32{issuer.port}}, PermitID: id, SourceID: source, MXID: identity.MXID, DeviceID: identity.DeviceID, DevicePub: identity.DevicePub,
 		Issuer: issuer.keys.issuer, Aud: audience, ResourceRef: resource, StateVersion: version, Exp: exp, HardExp: hardExp,
 	})
 	if err != nil {
@@ -108,7 +110,7 @@ func (issuer testPermitIssuer) issue(t *testing.T, identity businessIdentity, id
 }
 
 type testRevocationReply struct {
-	batch *v1.RevocationBatch
+	batch *v1.S5RevocationBatch
 	err   error
 }
 
@@ -119,17 +121,27 @@ type testRevocationFeed struct {
 	pushes   chan testRevocationReply
 }
 
-func (feed *testRevocationFeed) pull(ctx context.Context, cursor uint64) (*v1.RevocationBatch, error) {
+func (feed *testRevocationFeed) Snapshot(ctx context.Context, _ string) (S4RevocationSnapshot, error) {
+	b, err := feed.List(ctx, 0)
+	return S4RevocationSnapshot{SnapshotCursor: b.ScannedThrough, HeadCursor: b.Head, Events: b.Events}, err
+}
+func (feed *testRevocationFeed) WatchWS(context.Context, uint64, func(S4RevocationBatch) error) error {
+	return io.EOF
+}
+func (feed *testRevocationFeed) List(ctx context.Context, cursor uint64) (S4RevocationBatch, error) {
 	feed.pulling <- cursor
 	select {
 	case reply := <-feed.pulls:
-		return reply.batch, reply.err
+		if reply.err != nil {
+			return S4RevocationBatch{}, reply.err
+		}
+		return convertS4RevocationBatch(reply.batch, cursor)
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return S4RevocationBatch{}, ctx.Err()
 	}
 }
 
-func (feed *testRevocationFeed) watch(ctx context.Context, cursor uint64, apply func(*v1.RevocationBatch) error) error {
+func (feed *testRevocationFeed) WatchSSE(ctx context.Context, cursor uint64, apply func(S4RevocationBatch) error) error {
 	feed.watching <- cursor
 	for {
 		select {
@@ -137,7 +149,12 @@ func (feed *testRevocationFeed) watch(ctx context.Context, cursor uint64, apply 
 			if reply.err != nil {
 				return reply.err
 			}
-			if err := apply(reply.batch); err != nil {
+			batch, err := convertS4RevocationBatch(reply.batch, cursor)
+			if err != nil {
+				return err
+			}
+			cursor = batch.ScannedThrough
+			if err := apply(batch); err != nil {
 				return err
 			}
 		case <-ctx.Done():
@@ -146,6 +163,11 @@ func (feed *testRevocationFeed) watch(ctx context.Context, cursor uint64, apply 
 	}
 }
 
+func startRevocationSync(ctx context.Context, feed S4RevocationFeed, ref string, grace time.Duration) *RevocationSync {
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, StaleAfter: grace})
+	s.start(ctx, ref)
+	return s
+}
 func startTestRevocations(t *testing.T, grace time.Duration) (*RevocationSync, *testRevocationFeed) {
 	t.Helper()
 	feed := &testRevocationFeed{
@@ -157,8 +179,8 @@ func startTestRevocations(t *testing.T, grace time.Duration) (*RevocationSync, *
 	return state, feed
 }
 
-func revocationBatch(scanned, head string, events ...*v1.RevocationEvent) *v1.RevocationBatch {
-	return &v1.RevocationBatch{ScannedThroughCursor: scanned, HeadCursor: head, Events: events}
+func revocationBatch(scanned, head string, events ...*v1.S5RevocationEvent) *v1.S5RevocationBatch {
+	return &v1.S5RevocationBatch{ScannedThroughCursor: scanned, HeadCursor: head, Events: events}
 }
 
 func expectCursor(t *testing.T, events <-chan uint64, expected uint64) {
@@ -249,6 +271,17 @@ func TestTCPGateDeviceIsolationPoPAndIndependentSources(t *testing.T) {
 	feed.pulls <- testRevocationReply{batch: revocationBatch("0", "0")}
 	expectCursor(t, feed.watching, 0)
 
+	for _, scope := range []struct {
+		protocol string
+		port     uint32
+	}{{"UDP", issuer.port}, {"TCP", issuer.port + 1}} {
+		denied := issuer
+		denied.protocol, denied.port = scope.protocol, scope.port
+		token := denied.issue(t, visitor.identity(), "wrong-scope", "source1", "provider", "service", "0", now+20, now+40)
+		if err := proveToGate(t.Context(), pipeGate(t, gate), visitor, token, "provider", "service", nil); err == nil {
+			t.Fatalf("TCP accepted %+v", scope)
+		}
+	}
 	visitorB := makeTestBusinessRPC("DEV-B", 4)
 	if err := proveToGate(t.Context(), pipeGate(t, gate), visitorB, permit, "provider", "service", nil); err == nil {
 		t.Fatal("the other device used A's Permit")
@@ -279,7 +312,7 @@ func TestTCPGateDeviceIsolationPoPAndIndependentSources(t *testing.T) {
 	}
 	expectDisconnected(t, replay, time.Second)
 
-	feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.RevocationEvent{Cursor: "1", PermitId: "permit1"})}
+	feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Domain: "network", SourceKind: "direct_share", SourceId: "source1", Reason: v1.Reason_REASON_PERMIT_REVOKED, Seq: "1", PermitId: "permit1"})}
 	expectDisconnected(t, first, time.Second)
 	invalidated := pipeGate(t, gate)
 	if err := proveToGate(t.Context(), invalidated, visitor, permit, "provider", "service", nil); err == nil {
@@ -409,7 +442,7 @@ func TestTCPGateLateRevocationFrameDoesNotRenewProof(t *testing.T) {
 		t.Fatal("delayed revocation frame was not applied")
 	}
 	state.mu.Lock()
-	scanned, renewed := state.scanned, state.proofUntil
+	scanned, renewed := state.cursor, state.proofUntil
 	state.mu.Unlock()
 	if scanned != 1 || !renewed.Equal(deadline) {
 		t.Fatalf("push scanned through %d and changed proof deadline from %v to %v", scanned, deadline, renewed)
@@ -449,9 +482,7 @@ func TestTCPGateInvalidBatchAtomicallyClosesAdmission(t *testing.T) {
 	expectCursor(t, feed.watching, 1)
 	conn := pipeGate(t, gate)
 	expectGateOK(t, conn, visitor, permit)
-	if err := gate.state.apply(revocationBatch("2", "2",
-		&v1.RevocationEvent{Cursor: "2", PermitId: "unrelated"},
-		&v1.RevocationEvent{Cursor: "1", PermitId: "out-of-order"}), time.Time{}); !errors.Is(err, errInvalidRevocationBatch) {
+	if err := gate.state.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, PermitID: "unrelated"}, {Cursor: 1, PermitID: "out-of-order"}}}); !errors.Is(err, errS4InvalidBatch) {
 		t.Fatalf("invalid event order: %v", err)
 	}
 	if err := proveToGate(t.Context(), pipeGate(t, gate), visitor, permit, "provider", "service", nil); err == nil {
@@ -573,6 +604,7 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 	target, listener := startTestEcho(t), testListenLoopback(t)
 	gate, feed, issuer, rpc := gateTestSetup(t, 10*time.Second)
 	gate.target = target.Addr().String()
+	issuer.port = uint32(target.Addr().(*net.TCPAddr).Port)
 	certificate, err := NewGateCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -593,6 +625,12 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 	var wrongPin atomic.Bool
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
+		case "/v1/s5/revocations":
+			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch("0", "0")})
+		case "/v1/s5/revocations/sse":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.(http.Flusher).Flush()
+			<-request.Context().Done()
 		case "/v1/s2/services/service:discover":
 			fingerprint := pin
 			if wrongPin.Load() {
@@ -619,7 +657,7 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 	client.registration = &v1.RegisterDeviceResponse{Outcome: &v1.RegisterDeviceResponse_Device{
 		Device: &v1.RegisteredDevice{DeviceRef: "visitor", Mxid: rpc.identity().MXID, DeviceId: rpc.id, DevicePub: rpc.identity().DevicePub},
 	}}
-	for _, valid := range []bool{true, false} {
+	for _, valid := range []bool{false, true} {
 		wrongPin.Store(!valid)
 		proxy, err := client.OpenVisitorProxy(t.Context(), "service", "grant", nil)
 		if err != nil {
@@ -637,8 +675,16 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 		conn.SetDeadline(time.Now().Add(3 * time.Second))
 		if valid {
 			expectEcho(t, conn)
-			feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.RevocationEvent{Cursor: "1", PermitId: "permit"})}
+			feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Domain: "network", SourceKind: "direct_share", SourceId: "source", Reason: v1.Reason_REASON_PERMIT_REVOKED, Seq: "1", PermitId: "permit"})}
 			expectDisconnected(t, conn, time.Second)
+			if err := client.subscription.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "network", SourceKind: "direct_share", SourceID: "source", GrantID: "grant", VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-proxy.done:
+			case <-time.After(time.Second):
+				t.Fatal("revoked listener still open")
+			}
 		} else {
 			expectDisconnected(t, conn, 3*time.Second)
 		}

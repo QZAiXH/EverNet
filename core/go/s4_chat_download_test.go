@@ -632,6 +632,20 @@ func runChatDownload(t *testing.T, scenario string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	event := S4RevocationEvent{Cursor: 3, Domain: "chat", SourceKind: "attachment", SourceID: other.SourceID, VisitorDeviceRef: "s3-device", PermitID: "different", Reason: v1.Reason_REASON_PERMIT_REVOKED}
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 3, Head: 3, Events: []S4RevocationEvent{event}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	event.Cursor, event.PermitID = 4, "p"
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 4, Head: 4, Events: []S4RevocationEvent{event}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-departed"); !IsS4PermitRevoked(err) {
+		t.Fatal("departed attachment still readable", err)
+	}
 	if got, err := chat.ClearTransferCache(ctx); err != nil || got.Cleared != 1 {
 		t.Fatal("cache still pinned after save", got, err)
 	}

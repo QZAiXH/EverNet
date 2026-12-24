@@ -26,7 +26,7 @@ const (
 var (
 	errInvalidPermit   = errors.New("invalid S2 Permit")
 	permitHeaderFields = []string{"typ", "alg", "kid"}
-	permitClaimFields  = []string{"permit_id", "mxid", "device_id", "device_pub", "resource_ref", "source_id", "issuer", "aud", "exp", "hard_exp", "state_version"}
+	permitClaimFields  = []string{"grant_id", "visitor_device_ref", "access", "permit_id", "mxid", "device_id", "device_pub", "resource_ref", "source_id", "issuer", "aud", "exp", "hard_exp", "state_version"}
 )
 
 type PermitKeys struct {
@@ -75,7 +75,7 @@ func (keys *PermitKeys) verify(compact, audience, resource string, now time.Time
 	}
 	_, validCursor := parseS2Cursor(claims.StateVersion)
 	_, validDevice := decodeS2Bytes(claims.DevicePub, ed25519.PublicKeySize)
-	if !validCursor || !validDevice || claims.PermitID == "" || claims.MXID == "" || claims.DeviceID == "" ||
+	if !validS2Ref(claims.GrantID) || !validS2Ref(claims.VisitorDeviceRef) || claims.Access.Validate() != nil || !validCursor || !validDevice || claims.PermitID == "" || claims.MXID == "" || claims.DeviceID == "" ||
 		claims.SourceID == "" || claims.Issuer != keys.issuer || claims.Aud != audience || claims.ResourceRef != resource ||
 		claims.Exp <= now.Unix() || claims.Exp > claims.HardExp {
 		return v1.PermitClaims{}, errInvalidPermit
@@ -101,7 +101,7 @@ func decodePermitObject(data []byte, target any, fields []string) error {
 		}
 		seen[name] = true
 		var raw json.RawMessage
-		if decoder.Decode(&raw) != nil || bytes.Equal(raw, []byte("null")) {
+		if decoder.Decode(&raw) != nil || bytes.Equal(raw, []byte("null")) || name == "access" && decodePermitObject(raw, &v1.ServiceAccess{}, []string{"protocol", "ports"}) != nil {
 			return errInvalidPermit
 		}
 	}

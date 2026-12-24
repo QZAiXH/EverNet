@@ -181,13 +181,17 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	if err := session.ensureRelay(); err != nil {
 		return S2ServiceConnection{}, err
 	}
+	_, err := session.ensureRevocations(session.registration.DeviceRef)
+	if err != nil {
+		return S2ServiceConnection{}, err
+	}
 	grantID, resource := grant.GetGrantId(), grant.GetResourceRef()
 	proxy := session.visitors[grantID]
 	path := "direct"
 	if session.tier != nil {
 		path = "relay"
 	}
-	if proxy != nil && (!proxy.HardExp().After(time.Now()) || (proxy.Path() == "easytier") != (path == "relay")) {
+	if proxy != nil && (proxy.Closed() || !proxy.HardExp().After(time.Now()) || (proxy.Path() == "easytier") != (path == "relay")) {
 		session.closeVisitor(grantID)
 		proxy = nil
 	}
@@ -236,13 +240,9 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	if err != nil {
 		return S2Service{}, err
 	}
-	if session.revocations == nil {
-		session.revocations, err = session.client.StartRevocationSync(session.ctx, session.registration.DeviceRef)
-		if err != nil {
-			return S2Service{}, err
-		}
+	if _, err = session.ensureRevocations(session.registration.DeviceRef); err != nil {
+		return S2Service{}, err
 	}
-	defer session.stopUnusedRevocations()
 	gateCtx, cancel := context.WithCancel(session.ctx)
 	gate := &publishedGate{ctx: gateCtx, cancel: cancel, done: make(chan struct{})}
 	var listener net.Listener
@@ -287,7 +287,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 			}
 		}
 	}
-	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints})
+	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints, Access: &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(target.Port())}}})
 	if err != nil {
 		return S2Service{}, err
 	}
@@ -339,11 +339,25 @@ func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort)
 	return listener, certificate, &v1.DirectServiceEndpoint{GateAddress: bound.String(), TlsSpkiSha256: fingerprint}, nil
 }
 
-func (session *s2Session) stopUnusedRevocations() {
-	if len(session.gates) == 0 && session.revocations != nil {
-		_ = session.revocations.Close()
-		session.revocations = nil
+// The registration owns the stream across service and file lifetimes.
+// Caller holds session.mu.
+func (session *s2Session) ensureRevocations(ref string) (*core.RevocationSync, error) {
+	if current := session.revocations; current != nil {
+		if current.DeviceRef() == ref {
+			select {
+			case <-current.Done():
+			default:
+				return current, nil
+			}
+		}
+		session.stopNetworking()
 	}
+	state, err := session.client.StartRevocationSync(session.ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	session.revocations = state
+	return state, nil
 }
 
 func (b *BootstrapBridge) CloseService(resourceRef string) S2Result[any] {
@@ -352,7 +366,6 @@ func (b *BootstrapBridge) CloseService(resourceRef string) S2Result[any] {
 			gate.close()
 			delete(session.gates, resourceRef)
 			session.closing[resourceRef] = struct{}{}
-			session.stopUnusedRevocations()
 		}
 		return nil, session.withdrawService(resourceRef)
 	})
