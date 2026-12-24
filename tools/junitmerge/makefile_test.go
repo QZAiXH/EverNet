@@ -421,7 +421,7 @@ set -eu
 [ -z "$CARGO_TARGET_DIR" ]
 mkdir "$FIXTURE/acquired"
 mkdir "$FIXTURE/locked"
-export CARGO_TARGET_DIR="$FIXTURE/cache slot"
+export CARGO_TARGET_DIR="$FIXTURE/cache slot" INSIDE_CACHE=1
 "$@"
 rm -rf "$CARGO_TARGET_DIR"
 rmdir "$FIXTURE/locked"
@@ -440,7 +440,8 @@ chmod +x "$CARGO_TARGET_DIR/debug/evernet-matrix-helper"
 `,
 				"go": `#!/bin/sh
 set -eu
-[ ! -d "$FIXTURE/locked" ]
+[ -z "${INSIDE_CACHE:-}" ]
+if [ "$PWD" = "$FIXTURE" ]; then [ ! -d "$FIXTURE/locked" ]; fi
 if [ "$1" = test ] && [ "$PWD" = "$FIXTURE" ]; then
   if [ "$EXPECTED" = caller ]; then
     [ "$EVERNET_TEST_HELPER_BIN" = "$FIXTURE/caller helper" ]
@@ -452,7 +453,7 @@ fi
 `,
 				"npm": `#!/bin/sh
 set -eu
-[ ! -d "$FIXTURE/locked" ]
+[ -z "${INSIDE_CACHE:-}" ]
 if [ "$1" = ci ]; then
   mkdir -p node_modules/.bin
   cp "$FIXTURE/npm" node_modules/.bin/vitest
@@ -504,6 +505,163 @@ func TestMakefileVerifyS4Run(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "-run '"+tc.want+"' -args") {
 			t.Errorf("filter %q: expected %q, got %s (%v)", tc.filter, tc.want, out, err)
+		}
+	}
+}
+
+func TestMakefileTestLanes(t *testing.T) {
+	makefile, err := filepath.Abs("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeBin := filepath.Join(t.TempDir(), "junitmerge")
+	if out, err := exec.Command("go", "build", "-o", mergeBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("building junitmerge: %v\n%s", err, out)
+	}
+	const runner = `#!/bin/sh
+set -eu
+case "${0##*/}" in
+  go)
+    if [ "$1" = run ]; then
+      [ "$2" = ./tools/junitmerge ] && [ "$3" = -check ] || exit 91
+      shift 2
+      exec "$MERGER" "$@"
+    fi
+    if [ "$PWD" = "$FIXTURE" ]; then
+      name=root
+      test -f "$FIXTURE/rust.done"
+    else
+      name=protocol
+    fi ;;
+  cargo) name=rust ;;
+  npm)
+    case "$PWD" in
+      */shared-ts) name=shared ;;
+      */web) name=desktop; test -f "$FIXTURE/shared.done" ;;
+    esac
+    case "$1 $2" in
+      'ci --prefer-offline') mkdir -p node_modules/.bin; cp "$0" node_modules/.bin/vitest; exit ;;
+      'run build') exit 0 ;;
+      'run test:junit') ;;
+      *) exit 92 ;;
+    esac ;;
+esac
+cd "$FIXTURE"
+echo "start $name" >> events
+touch "$name.started"
+# Require the first wave to rendezvous before any member can finish.
+if [ "$EVERNET_TEST_JOBS" != 1 ]; then
+  for peer in protocol rust shared; do
+    if [ "$EVERNET_TEST_JOBS" = 2 ] && [ "$peer" = shared ]; then break; fi
+    attempts=0
+    until [ -f "$peer.started" ]; do
+      attempts=$((attempts+1))
+      [ "$attempts" -lt 200 ] || exit 93
+      sleep 0.02
+    done
+  done
+fi
+case "$name" in
+  protocol|root)
+    printf '{"Action":"pass","Package":"%s","Test":"case-%s"}\n' "$name" "$name"
+    printf '{"Action":"pass","Package":"%s"}\n' "$name" ;;
+  rust)
+    echo '     Running unittests src/lib.rs (/target/debug/deps/fixture-abc)'
+    echo 'running 1 test'
+    echo 'test case-rust ... ok'
+    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' ;;
+  shared|desktop)
+    id=$name
+    if [ "$FAIL" = duplicate ]; then id=shared; fi
+    printf '<testsuite name="%s"><testcase classname="ts" name="case-%s"/></testsuite>\n' "$name" "$id" > "$JUNIT_OUTPUT_FILE" ;;
+esac
+echo "end $name" >> events
+touch "$name.done"
+if [ "$FAIL" = "$name" ] || [ "$FAIL" = all ]; then
+  echo "failure from $name" >&2
+  exit 7
+fi
+`
+	order := []string{"protocol", "root", "rust", "shared", "desktop"}
+	for _, tc := range []struct{ jobs, fail string }{
+		{"1", ""}, {"2", ""}, {"3", ""},
+		{"3", "protocol"}, {"3", "root"}, {"3", "rust"}, {"3", "shared"}, {"3", "desktop"},
+		{"3", "all"}, {"3", "duplicate"},
+	} {
+		t.Run("jobs="+tc.jobs+"/fail="+tc.fail, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"go": runner, "cargo": runner, "npm": runner,
+				"protocol/.keep": "", "core/rust/Cargo.toml": "", "core/rust/Cargo.lock": "",
+				"packages/shared-ts/package.json": "{}", "packages/shared-ts/package-lock.json": "{}",
+				"apps/desktop/web/package.json": "{}", "apps/desktop/web/package-lock.json": "{}",
+			} {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("make", "-f", makefile, "test", "EVERNET_TEST_JOBS="+tc.jobs)
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FIXTURE=" + dir, "MERGER=" + mergeBin, "FAIL=" + tc.fail, "CARGO_TARGET_DIR=" + dir + "/target"}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tc.fail != "") {
+				t.Fatalf("unexpected make result: %v\n%s", err, out)
+			}
+			if tc.fail == "duplicate" {
+				if !strings.Contains(string(out), "duplicate test ID ts::case-shared") {
+					t.Fatalf("expected duplicate ID error: %s", out)
+				}
+				return
+			}
+			events, err := os.ReadFile(filepath.Join(dir, "events"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			active, peak := 0, 0
+			for _, event := range strings.Split(strings.TrimSpace(string(events)), "\n") {
+				if strings.HasPrefix(event, "start ") {
+					active++
+					peak = max(peak, active)
+				} else {
+					active--
+				}
+			}
+			if active != 0 || fmt.Sprint(peak) != tc.jobs {
+				t.Fatalf("unexpected concurrency:\n%s", events)
+			}
+			report, err := os.ReadFile(filepath.Join(dir, "junit.xml"))
+			if err != nil {
+				t.Fatalf("missing report: %v\n%s", err, out)
+			}
+			xml, logs := string(report), string(out)
+			for _, name := range order {
+				var found bool
+				_, xml, found = strings.Cut(xml, `name="case-`+name+`"`)
+				if !found {
+					t.Fatalf("missing or misordered %s:\n%s\n%s", name, report, out)
+				}
+				if tc.fail == name || tc.fail == "all" {
+					_, logs, found = strings.Cut(logs, "failure from "+name)
+					if !found {
+						t.Fatalf("missing or misordered failure for %s:\n%s", name, out)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMakefileRejectsInvalidJobs(t *testing.T) {
+	for _, jobs := range []string{"", "0", "-1", "1.5", "auto"} {
+		cmd := exec.Command("make", "-f", "../../Makefile", "test", "EVERNET_TEST_JOBS="+jobs)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "EVERNET_TEST_JOBS must be a positive integer") {
+			t.Errorf("jobs=%q: %v\n%s", jobs, err, out)
 		}
 	}
 }

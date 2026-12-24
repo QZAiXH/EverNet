@@ -2,53 +2,75 @@ JUNIT_XML ?= junit.xml
 chromium_applications_dir := /Applications
 
 .PHONY: test
-# Rust's stdio integration tests build the helper. Copy it before releasing the slot.
+# At two jobs, the first finished worker claims the TS lane with atomic mkdir.
+# Rust and Go root share a lane so the helper is copied under the Cargo lock.
+# On interruption, include descendants (evernet-cache starts a separate session).
 test:
 	@set -eu; \
 	if [ -d "$(JUNIT_XML)" ]; then \
 		printf '%s\n' "JUnit output path is a directory: $(JUNIT_XML)" >&2; exit 1; \
 	fi; \
+	jobs=$${EVERNET_TEST_JOBS-}; \
+	if [ "$${EVERNET_TEST_JOBS+x}" != x ]; then \
+		cpus=$$(nproc 2>/dev/null || printf 1); \
+		if [ "$$cpus" -ge 8 ]; then jobs=3; else jobs=2; fi; \
+	fi; \
+	case "$$jobs" in \
+		''|*[!0-9]*|0*) printf '%s\n' 'EVERNET_TEST_JOBS must be a positive integer (e.g. 1, 2 or 3)' >&2; exit 2 ;; \
+	esac; \
 	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/evernet-test.XXXXXXXX"); \
 	trap 'rm -rf "$$tmp"' 0; \
-	trap 'exit 1' HUP INT TERM; \
+	stop_tests() { \
+		trap '' HUP INT TERM; \
+		children=$$(ps -eo pid=,ppid= | awk -v root=$$$$ ' \
+			{ parent[$$1] = $$2 } \
+			END { for (pid in parent) { \
+				for (p = pid; p in parent && p != root && p != parent[p]; p = parent[p]) {} \
+				if (p == root && pid != root) print pid; \
+			} }') || children=; \
+		kill -TERM $$children 2>/dev/null || :; \
+		wait; \
+		exit 1; \
+	}; \
+	trap stop_tests HUP INT TERM; \
 	export NODE_COMPILE_CACHE="$$tmp/node-compile-cache"; \
-	status=0; \
-	code=0; \
-	(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$tmp/protocol.json" 2>&1 || code=$$?; \
-	if [ "$$code" -ne 0 ]; then cat "$$tmp/protocol.json" >&2; status=1; fi; \
-	set -- -runner "go=$$code=go/protocol=$$tmp/protocol.json"; \
-	if [ -f core/rust/Cargo.toml ]; then \
-		if [ -f core/rust/Cargo.lock ]; then \
-			rust=core/rust; locked=--locked; \
-		else \
-			rust="$$tmp/core/rust"; locked=; \
-			mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
+	protocol_lane() { \
+		code=0; \
+		(cd protocol && GOWORK=off go test -count=1 -json ./...) > "$$tmp/protocol.json" 2>&1 || code=$$?; \
+		printf '%s\n' "$$code" > "$$tmp/protocol.json.status"; \
+	}; \
+	rust_go_lane() { \
+		if [ -f core/rust/Cargo.toml ]; then \
+			if [ -f core/rust/Cargo.lock ]; then \
+				rust=core/rust; locked=--locked; \
+			else \
+				rust="$$tmp/core/rust"; locked=; \
+				mkdir -p "$$tmp/core"; cp -R core/rust "$$rust"; \
+			fi; \
+			code=0; \
+			cache=; \
+			if [ -z "$${CARGO_TARGET_DIR:-}" ] && command -v evernet-cache >/dev/null 2>&1; then \
+				cache=evernet-cache; \
+			fi; \
+			$$cache sh -ec '\
+				rust=$$1; tmp=$$2; shift 2; \
+				export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$tmp/target}" CARGO_TERM_COLOR=never; \
+				case "$$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$$PWD/$$CARGO_TARGET_DIR" ;; esac; \
+				cd "$$rust"; \
+				cargo test --workspace --no-fail-fast "$$@"; \
+				helper="$$CARGO_TARGET_DIR/debug/evernet-matrix-helper"; \
+				if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -x "$$helper" ]; then \
+					cp "$$helper" "$$tmp/evernet-matrix-helper"; \
+				fi' sh "$$rust" "$$tmp" $$locked > "$$tmp/cargo.log" 2>&1 || code=$$?; \
+			printf '%s\n' "$$code" > "$$tmp/cargo.log.status"; \
+			if [ "$$code" -eq 0 ] && [ -x "$$tmp/evernet-matrix-helper" ]; then \
+				export EVERNET_TEST_HELPER_BIN="$$tmp/evernet-matrix-helper"; \
+			fi; \
 		fi; \
 		code=0; \
-		cache=; \
-		if [ -z "$${CARGO_TARGET_DIR:-}" ] && command -v evernet-cache >/dev/null 2>&1; then \
-			cache=evernet-cache; \
-		fi; \
-		$$cache sh -ec '\
-			rust=$$1; tmp=$$2; shift 2; \
-			export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$tmp/target}" CARGO_TERM_COLOR=never; \
-			case "$$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$$PWD/$$CARGO_TARGET_DIR" ;; esac; \
-			cd "$$rust"; \
-			cargo test --workspace --no-fail-fast "$$@"; \
-			helper="$$CARGO_TARGET_DIR/debug/evernet-matrix-helper"; \
-			if [ -z "$${EVERNET_TEST_HELPER_BIN:-}" ] && [ -x "$$helper" ]; then \
-				cp "$$helper" "$$tmp/evernet-matrix-helper"; \
-			fi' sh "$$rust" "$$tmp" $$locked > "$$tmp/cargo.log" 2>&1 || code=$$?; \
-		if [ "$$code" -ne 0 ]; then cat "$$tmp/cargo.log" >&2; status=1; fi; \
-		set -- "$$@" -runner "rust=$$code=rust=$$tmp/cargo.log"; \
-		if [ "$$code" -eq 0 ] && [ -x "$$tmp/evernet-matrix-helper" ]; then \
-			export EVERNET_TEST_HELPER_BIN="$$tmp/evernet-matrix-helper"; \
-		fi; \
-	fi; \
-	code=0; \
-	GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
-	if [ "$$code" -ne 0 ]; then cat "$$tmp/root.json" >&2; status=1; fi; \
-	set -- "$$@" -runner "go=$$code=go/root=$$tmp/root.json"; \
+		GOWORK=off go test -count=1 -json ./... > "$$tmp/root.json" 2>&1 || code=$$?; \
+		printf '%s\n' "$$code" > "$$tmp/root.json.status"; \
+	}; \
 	find_chromium() { \
 		set -- "$${CHROMIUM_PATH:-}"; \
 		browsers_path=$${PLAYWRIGHT_BROWSERS_PATH:-}; \
@@ -82,39 +104,65 @@ test:
 			'await browser.close();' \
 			'console.log(executablePath);')" -- "$$@" 2>/dev/null; \
 	}; \
-	for package in packages/shared-ts apps/desktop/web; do \
-		[ -f "$$package/package.json" ] || continue; \
-		name=$$(printf '%s' "$$package" | tr / -); \
-		base="$$tmp/$$name"; \
-		code=0; \
-		(cd "$$package" || exit; \
-			export JUNIT_OUTPUT_FILE="$$base.xml"; \
-			[ -f package-lock.json ] || { printf '%s\n' "Missing package-lock.json in $$package" >&2; exit 1; }; \
-			if command -v sha256sum > /dev/null 2>&1; then \
-				lock_hash=$$(sha256sum < package-lock.json) || exit $$?; \
-			else \
-				lock_hash=$$(shasum -a 256 < package-lock.json) || exit $$?; \
-			fi; \
-			lock_hash=$${lock_hash%% *}; \
-			marker=node_modules/.evernet-lock.sha256; \
-			if [ ! -x ./node_modules/.bin/vitest ] || [ ! -f "$$marker" ] || [ "$$(cat "$$marker")" != "$$lock_hash" ]; then \
-				PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --prefer-offline --no-audit --no-fund || exit $$?; \
-				[ -x ./node_modules/.bin/vitest ] || { printf '%s\n' "Missing or nonexecutable local Vitest in $$package" >&2; exit 1; }; \
-				printf '%s\n' "$$lock_hash" > "$$marker" || exit $$?; \
-			fi; \
-			if [ -x ./node_modules/.bin/playwright-core ]; then \
-				if browser=$$(find_chromium); then \
-					export CHROMIUM_PATH="$$browser"; \
+	ts_lane() { \
+		for package in packages/shared-ts apps/desktop/web; do \
+			[ -f "$$package/package.json" ] || continue; \
+			name=$$(printf '%s' "$$package" | tr / -); \
+			base="$$tmp/$$name"; \
+			code=0; \
+			(cd "$$package" || exit; \
+				export JUNIT_OUTPUT_FILE="$$base.xml"; \
+				[ -f package-lock.json ] || { printf '%s\n' "Missing package-lock.json in $$package" >&2; exit 1; }; \
+				if command -v sha256sum > /dev/null 2>&1; then \
+					lock_hash=$$(sha256sum < package-lock.json) || exit $$?; \
 				else \
-					unset CHROMIUM_PATH; \
-					./node_modules/.bin/playwright-core install chromium || exit $$?; \
+					lock_hash=$$(shasum -a 256 < package-lock.json) || exit $$?; \
 				fi; \
-			fi; \
-			npm run build && npm run test:junit) > "$$base.log" 2>&1 || code=$$?; \
-		if [ "$$code" -ne 0 ]; then cat "$$base.log" >&2; status=1; fi; \
-		set -- "$$@" -runner "junit=$$code=$$package=$$base"; \
+				lock_hash=$${lock_hash%% *}; \
+				marker=node_modules/.evernet-lock.sha256; \
+				if [ ! -x ./node_modules/.bin/vitest ] || [ ! -f "$$marker" ] || [ "$$(cat "$$marker")" != "$$lock_hash" ]; then \
+					PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --prefer-offline --no-audit --no-fund || exit $$?; \
+					[ -x ./node_modules/.bin/vitest ] || { printf '%s\n' "Missing or nonexecutable local Vitest in $$package" >&2; exit 1; }; \
+					printf '%s\n' "$$lock_hash" > "$$marker" || exit $$?; \
+				fi; \
+				if [ -x ./node_modules/.bin/playwright-core ]; then \
+					if browser=$$(find_chromium); then \
+						export CHROMIUM_PATH="$$browser"; \
+					else \
+						unset CHROMIUM_PATH; \
+						./node_modules/.bin/playwright-core install chromium || exit $$?; \
+					fi; \
+				fi; \
+				npm run build && npm run test:junit) > "$$base.log" 2>&1 || code=$$?; \
+			printf '%s\n' "$$code" > "$$base.log.status"; \
+		done; \
+	}; \
+	worker() { \
+		"$$1"; \
+		if [ "$$jobs" = 2 ] && mkdir "$$tmp/ts-claimed" 2>/dev/null; then ts_lane; fi; \
+	}; \
+	status=0; \
+	case "$$jobs" in \
+		1) (protocol_lane; (rust_go_lane); ts_lane) & pids=$$! ;; \
+		*) worker rust_go_lane & pids=$$!; \
+			worker protocol_lane & pids="$$pids $$!"; \
+			if [ "$$jobs" != 2 ]; then ts_lane & pids="$$pids $$!"; fi ;; \
+	esac; \
+	for pid in $$pids; do wait "$$pid" || status=1; done; \
+	set --; \
+	for runner in go/protocol go/root rust packages/shared-ts apps/desktop/web; do \
+		case "$$runner" in \
+			go/*) kind=go; log="$$tmp/$${runner#go/}.json"; path=$$log ;; \
+			rust) [ -f core/rust/Cargo.toml ] || continue; kind=rust; log="$$tmp/cargo.log"; path=$$log ;; \
+			*) [ -f "$$runner/package.json" ] || continue; \
+				name=$$(printf '%s' "$$runner" | tr / -); kind=junit; path="$$tmp/$$name"; log="$$path.log" ;; \
+		esac; \
+		code=$$(cat "$$log.status") || code=1; \
+		if [ "$$code" -ne 0 ]; then cat "$$log" >&2 || :; status=1; fi; \
+		set -- "$$@" -runner "$$kind=$$code=$$runner=$$path"; \
 	done; \
-	GOWORK=off go run ./tools/junitmerge -check -out "$(JUNIT_XML)" "$$@" || status=1; \
+	GOWORK=off go run ./tools/junitmerge -check -out "$(JUNIT_XML)" "$$@" & \
+	wait $$! || status=1; \
 	exit "$$status"
 
 .PHONY: verify-s1 verify-s1-desktop
