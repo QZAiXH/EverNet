@@ -44,6 +44,10 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 		t.Fatal("download missing permit binding")
 	}
 	untouched := owner.sendFile(t, room, guest)
+	absent := owner.sendFile(t, room, guest)
+	if guest.waitKey(t, absent.card.S4SourceRef, "live")["permit_id"] != "" {
+		t.Fatal("expected a timeline-only attachment")
+	}
 	withdrawn := owner.sendFile(t, room, guest)
 	guest.download(t, withdrawn.card.S4SourceRef, withdrawn.data)
 	require(t, "withdraw before departure", owner.files.RevokeChatAttachment(ctx, withdrawn.card.S4SourceRef, room, withdrawn.card.EventID))
@@ -104,6 +108,24 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	for _, file := range []chatFile{downloaded, untouched} {
 		guest.waitKey(t, file.card.S4SourceRef, "missing")
 	}
+	guest.waitKey(t, absent.card.S4SourceRef, "missing")
+	require(t, "withdraw while absent", owner.client.RevokeChatAttachmentSource(ctx, absent.meta.Source))
+	hidden, err := core.NewS4RevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
+	require(t, "absent recipient snapshot", err)
+	for _, e := range hidden.Events {
+		if e.SourceID == absent.meta.Source {
+			t.Fatal("withdrawal visible outside the room")
+		}
+	}
+	stream := "s5:" + digest([]byte(f.origin+"\x00"+guest.MXID+"\x00"+guest.ref)) + ":global"
+	awaitChat(t, "advance past hidden withdrawal", func() bool {
+		row, err := guest.helper.GetS4RevocationState(ctx, core.S4FileState{"stream": stream})
+		require(t, "read absent checkpoint", err)
+		cursor, _ := row["cursor"].(string)
+		seq, err := strconv.ParseUint(cursor, 10, 64)
+		require(t, "parse absent checkpoint", err)
+		return seq >= hidden.HeadCursor
+	})
 	invite := chatValue(t, "reinvite", owner.chat.CreateS3SpaceInvite(ctx, owner.session, space, nil))
 	_, err = guest.client.JoinSpace(ctx, &v1.JoinSpaceRequest{Code: invite.Code})
 	require(t, "rejoin space", err)
@@ -121,6 +143,7 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 			t.Fatal("old attachment did not acquire a fresh room binding and permit")
 		}
 	}
+	guest.waitKey(t, absent.card.S4SourceRef, "revoked")
 	guest.waitKey(t, withdrawn.card.S4SourceRef, "revoked")
 	_, err = guest.client.IssueChatAttachmentPermit(ctx, withdrawn.meta.Source, withdrawn.meta.Secret)
 	deniedChat(t, err, 410, "REASON_SOURCE_REVOKED")

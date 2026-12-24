@@ -385,13 +385,14 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 
 func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 	ctx := t.Context()
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}})
 	defer syncer.Close()
 	_, key, obj := encryptedChatObject(t, []byte("timeline"))
 	index := chatIndex{Room: "!chat:test", Event: "$one", Attachment: chatAttachment{Source: "one", Content: obj.ContentID, Key: s2Base64(key)}}
 	var mu sync.Mutex
 	var revision uint64
 	var writes int
+	var tombstone string
 	type delayedObservation struct{}
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) { noS3Departures(t, w, r) }, func(ctx context.Context, method string, input, out any) error {
 		mu.Lock()
@@ -410,6 +411,16 @@ func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 			return nil
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
 			return emptyTransferReply(method, out)
+		case "room.timeline":
+			withdrawn := index.Attachment
+			withdrawn.Source = "gone"
+			return s3SessionTestReply(out, revision, map[string]any{"items": []any{
+				map[string]any{"kind": "attachment", "event_id": "$gone", "attachment": withdrawn},
+				map[string]any{"kind": "attachment", "event_id": "$one", "attachment": index.Attachment},
+			}})
+		case "file.revoke_key":
+			tombstone = input.(S4FileState)["source_id"].(string)
+			return nil
 		case "file.get_key":
 			return s3TestReply(out, nil)
 		case "file.put_key":
@@ -428,7 +439,13 @@ func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 	if !errors.Is(err, errS4PermitRevoked) || writes != 0 {
 		t.Fatalf("stale joined observation published %d keys: %v", writes, err)
 	}
-	if err := chat.rememberAttachment(ctx, index); err != nil || writes != 1 {
-		t.Fatalf("fresh join failed to restore key: writes=%d err=%v", writes, err)
+	// Advance past the invisible withdrawal at 39 while absent. On rejoin
+	// the snapshot includes it, even though the incremental page was empty.
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 40, ScannedThrough: 40}); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := chat.ListAttachmentCards(ctx, index.Room, S3PageRequest{})
+	if err != nil || len(cards.Items) != 2 || cards.Items[0].Access != "revoked" || cards.Items[1].Access != "available" || tombstone != "gone" || writes != 1 {
+		t.Fatalf("rejoin wrote %d keys, tombstone=%q err=%v", writes, tombstone, err)
 	}
 }

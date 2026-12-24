@@ -862,13 +862,19 @@ func (s *RevocationSync) revokeStoredKeys(ctx context.Context, device string, ev
 	return nil
 }
 
-func (s *RevocationSync) attachmentCursor() uint64 {
+func (s *RevocationSync) attachmentObservation(room string) (cursor, departure uint64) {
 	if s == nil {
-		return 0
+		return 0, 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cursor
+	for key := range s.revoked {
+		e := key.event
+		if e.SourceKind == "room" && e.ResourceRef == room && e.appliesToReader(s.deviceRef) {
+			departure = max(departure, e.Cursor)
+		}
+	}
+	return s.cursor, departure
 }
 
 func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {

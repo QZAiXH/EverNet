@@ -50,6 +50,7 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 		return result, ErrHelperProtocol
 	}
 	result.NextCursor = page.NextCursor
+	var history attachmentHistory
 	for _, item := range page.Items {
 		if item.Kind == "redacted" {
 			if err := c.ApplyChatRedaction(ctx, room, item.Event); err != nil {
@@ -72,7 +73,7 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 			}
 			access = "revoked"
 			a.Thumbnail = ""
-		} else if err := c.rememberAttachment(ctx, chatIndex{Attachment: a, Room: room, Event: item.Event}); err != nil {
+		} else if err := c.rememberOnPage(ctx, chatIndex{Attachment: a, Room: room, Event: item.Event}, &history); err != nil {
 			if !IsS4PermitRevoked(err) {
 				return result, err
 			}

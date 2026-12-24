@@ -52,7 +52,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			t.Fatal(message)
 		}
 	}
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}, Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
 	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)

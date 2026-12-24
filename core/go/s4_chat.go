@@ -377,6 +377,44 @@ func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []
 }
 
 func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error {
+	return c.rememberOnPage(ctx, index, &attachmentHistory{})
+}
+
+// Reuse one signed cut across a page, only within the same join interval.
+// A device may have advanced past invisible withdrawals while it was away.
+type attachmentHistory struct {
+	departure uint64
+	withdrawn map[string]bool
+}
+
+func (h *attachmentHistory) reconcile(ctx context.Context, s *RevocationSync, room string, departure, cursor uint64) error {
+	if h.departure == departure {
+		return nil
+	}
+	if s.feed == nil {
+		return errS4RevocationsUnavailable
+	}
+	cut, err := s.feed.Snapshot(ctx, "")
+	if err != nil {
+		return err
+	}
+	if cut.SnapshotCursor != cut.HeadCursor || cut.SnapshotCursor < cursor {
+		return errS4RevocationsUnavailable
+	}
+	withdrawn := make(map[string]bool)
+	for _, e := range cut.Events {
+		if e.SourceKind == "room" && e.ResourceRef == room && e.appliesToReader(s.deviceRef) && e.Cursor > cursor {
+			return errS4PermitRevoked
+		}
+		if e.SourceKind == "attachment" && e.PermitID == "" && e.VisitorDeviceRef == "" && e.Reason == v1.Reason_REASON_SOURCE_REVOKED {
+			withdrawn[e.SourceID] = true
+		}
+	}
+	h.departure, h.withdrawn = departure, withdrawn
+	return nil
+}
+
+func (c *S4Chat) rememberOnPage(ctx context.Context, index chatIndex, history *attachmentHistory) error {
 	a := index.Attachment
 	ref := chatRef(a.Source)
 	key, ok := decodeS2Bytes(a.Key, 32)
@@ -395,7 +433,8 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 		c.cfg.Sync.reset.RLock()
 		defer c.cfg.Sync.reset.RUnlock()
 	}
-	index.Access.RecordedSeq = c.cfg.Sync.attachmentCursor()
+	cursor, departure := c.cfg.Sync.attachmentObservation(index.Room)
+	index.Access.RecordedSeq = cursor
 	room, err := c.session.findRoom(ctx, index.Room)
 	if errors.Is(err, errS3NotFound) || err == nil && room.Membership != "joined" {
 		return errS4PermitRevoked
@@ -404,6 +443,19 @@ func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error 
 		return err
 	}
 	c.mu.Lock()
+	if c.access[ref].RecordedSeq < departure && index.Event != "" && index.OperationID == "" {
+		c.mu.Unlock()
+		if err := history.reconcile(ctx, c.cfg.Sync, index.Room, departure, cursor); err != nil {
+			return err
+		}
+		if history.withdrawn[a.Source] {
+			if err := c.tombstone(ctx, ref, a.Content); err != nil {
+				return err
+			}
+			return errS4PermitRevoked
+		}
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
 		return errS4PermitRevoked
