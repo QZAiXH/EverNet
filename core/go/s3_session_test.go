@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -63,6 +65,68 @@ func startS3TestSession(t *testing.T, core *S3Core, client *S2Client, identity b
 	}
 	t.Cleanup(func() { core.EndSession(generation) })
 	return generation
+}
+
+func TestS3RefreshAndWaitLargeAccount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Distinguish the requested scan from concurrent background polling.
+		type reconnectKey struct{}
+		var revision atomic.Uint64
+		var complete, reconciled atomic.Bool
+		const roomCount = 128
+		offsets := map[string]int{"observe:": 0}
+		for offset := 8; offset < roomCount; offset += 8 {
+			offsets[fmt.Sprintf("observe:!%03d:test", offset)] = offset
+		}
+		client, identity := newS3SessionTestClientWithRoomScan(t, func(w http.ResponseWriter, r *http.Request) {
+			if complete.Load() {
+				reconciled.Store(true)
+			}
+			noS3Departures(t, w, r)
+		}, func(ctx context.Context, method string, params, result any) error {
+			if method != "rooms.list" {
+				t.Error("unexpected helper method", method)
+				return ErrHelperProtocol
+			}
+			if ctx.Value(reconnectKey{}) == nil {
+				return s3SessionTestReply(result, revision.Add(1), map[string]any{"items": []any{}})
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(4 * time.Second):
+			}
+			cursor, _ := params.(map[string]any)["cursor"].(string)
+			offset, ok := offsets[cursor]
+			if !ok {
+				t.Error("unexpected room cursor", cursor)
+				return ErrHelperProtocol
+			}
+			rooms := make([]s3RoomWire, 8)
+			for i := range rooms {
+				rooms[i].RoomID = fmt.Sprintf("!%03d:test", offset+i+1)
+			}
+			page := map[string]any{"items": rooms}
+			if offset+len(rooms) < roomCount {
+				page["next_cursor"] = "observe:" + rooms[7].RoomID
+			} else {
+				complete.Store(true)
+			}
+			return s3SessionTestReply(result, revision.Add(1), page)
+		})
+		var core S3Core
+		generation := startS3TestSession(t, &core, client, identity)
+		ctx := context.WithValue(t.Context(), reconnectKey{}, true)
+		if err := core.RefreshAndWait(ctx, generation); err != nil || !reconciled.Load() {
+			t.Fatalf("128-room refresh did not reach departure reconciliation: %v", err)
+		}
+		limited, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		started := time.Now()
+		if err := core.RefreshAndWait(limited, generation); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != 6*time.Second {
+			t.Fatalf("caller deadline during page two: %v after %s", err, time.Since(started))
+		}
+	})
 }
 
 func TestS3SessionRequiresTheManagedHomeserver(t *testing.T) {

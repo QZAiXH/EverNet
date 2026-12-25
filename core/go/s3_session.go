@@ -198,14 +198,21 @@ func (core *S3Core) RefreshAndWait(ctx context.Context, generation uint64) error
 	if session == nil || session.generation != generation {
 		return errS3StaleSession
 	}
-	ctx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(session.ctx, cancel)
 	defer stop()
 
 	var cursor string
 	for {
-		next, _, err := session.refreshDirectConfirmations(ctx, cursor)
+		// Each page can require an additional member RPC per room. Bound
+		// that work independently of earlier pages and the departure pass.
+		page, finish := context.WithTimeout(ctx, s3RequestTimeout+s3DirectConfirmationPageSize*s3RPCTimeout)
+		next, _, err := session.refreshDirectConfirmations(page, cursor)
+		if err == nil {
+			err = page.Err()
+		}
+		finish()
 		if err != nil {
 			if s3SessionInvalid(err) {
 				core.EndSession(generation)
@@ -217,11 +224,13 @@ func (core *S3Core) RefreshAndWait(ctx context.Context, generation uint64) error
 		}
 		cursor = next
 	}
-	core.refreshDepartures(ctx, session)
+	departures, finish := context.WithTimeout(ctx, s3RequestTimeout)
+	defer finish()
+	core.refreshDepartures(departures, session)
 	if session.ctx.Err() != nil {
 		return errS3StaleSession
 	}
-	return ctx.Err()
+	return departures.Err()
 }
 
 func (core *S3Core) Watch(generation uint64) (S3Version, <-chan struct{}, bool) {

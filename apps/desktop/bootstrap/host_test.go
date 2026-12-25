@@ -587,9 +587,10 @@ func TestHostLockedLogin(t *testing.T) {
 			wantCalls := int32(2)
 			switch action {
 			case "transient":
-				if state := b.RetryUnlock(); state.Keyring != "awaiting_unlock" || !b.host.admissionPaused() {
+				if state := b.RetryUnlock(); state.Keyring != "awaiting_unlock" {
 					t.Fatalf("failed restore reopened admission: %+v", state)
 				}
+				assertConnectionRejected(t, b)
 				wantCalls++
 				b.RetryUnlock()
 			case "logout":
@@ -833,6 +834,13 @@ func TestHostLockedStartupKeepsHelper(t *testing.T) {
 	waitForKeyringReady(t, b, p)
 	if starts.Load() != 1 || restores.Load() != 3 || b.GetSnapshot().Account == nil {
 		t.Fatal("helper replaced or session lost")
+	}
+}
+
+func assertConnectionRejected(t *testing.T, b *BootstrapBridge) {
+	t.Helper()
+	if result := b.ConnectService("grant"); result.OK || result.Reason != "REASON_DEVICE_AUTH_REQUIRED" {
+		t.Fatalf("expected connection rejection while recovery is pending, got %+v", result)
 	}
 }
 

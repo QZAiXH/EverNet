@@ -241,9 +241,7 @@ func TestDesktopMesh(t *testing.T) {
 		t.Fatal("no visitor", proxy)
 	}
 	host.Suspend()
-	if b.ConnectService("grant").OK {
-		t.Fatal("admitted during suspension")
-	}
+	assertConnectionRejected(t, b)
 	failRefresh.Store(true)
 	phase.Store(1)
 	host.Resume()
@@ -252,12 +250,11 @@ func TestDesktopMesh(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no post-restore Matrix refresh")
 	}
-	deadline = time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !b.GetHostState().Reconnecting || !b.host.admissionPaused() {
-			t.Fatal("failed Matrix refresh reopened admission")
-		}
-		time.Sleep(time.Millisecond)
+	// ConnectService serializes with the recovery attempt, so its result
+	// observes admission after the failed refresh has returned.
+	assertConnectionRejected(t, b)
+	if !b.GetHostState().Reconnecting {
+		t.Fatal("failed Matrix refresh ended recovery")
 	}
 	host.Suspend()
 	failRefresh.Store(false)
