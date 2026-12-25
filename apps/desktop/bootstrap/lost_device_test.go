@@ -183,21 +183,32 @@ func TestPendingSignOutCannotCrossSessions(t *testing.T) {
 	}
 }
 
-func TestCustomHomeserverDeletesOnlyMatrixDevice(t *testing.T) {
-	b := newS2TestBridge(t, matrixFixture(func(method string, params, result any) error {
-		if method != "devices.delete" || params.(map[string]any)["deviceId"] != "other" {
-			t.Fatalf("unexpected custom homeserver call %s", method)
-		}
-		return json.Unmarshal([]byte(`[{"deviceId":"DEVICE"}]`), result)
-	}))
-	b.restoring = false
-	b.homeserver.DefaultURL = "https://matrix.test"
-	b.homeserver.CustomURL = "https://custom.test"
-	b.account.HomeserverURL = b.homeserver.CustomURL
-	b.account.VerificationState = "unverified"
-	devices, err := b.DeleteDevice("other", "password")
-	if err != nil || len(devices) != 1 || len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
-		t.Fatal("custom Matrix deletion failed")
+func TestDeviceSignOutRequiresManagedVerifiedSession(t *testing.T) {
+	const managed = "https://matrix.test"
+	const custom = "https://custom.test"
+	for _, tc := range []struct{ name, server, trust string }{
+		{"verified custom", custom, "verified"},
+		{"unverified custom", custom, "unverified"},
+		{"unverified managed", managed, "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newS2TestBridge(t, matrixFixture(func(method string, params, result any) error {
+				t.Fatalf("ineligible session reached %s", method)
+				return nil
+			}))
+			b.restoring = false
+			b.homeserver.DefaultURL = managed
+			b.homeserver.CustomURL = custom
+			b.account.HomeserverURL = tc.server
+			b.account.VerificationState = tc.trust
+			if _, err := b.DeleteDevice("other", "password"); !errors.Is(err, errMatrixSessionEnded) {
+				t.Fatal("ineligible session allowed device sign-out")
+			}
+			b.pendingMatrixSignOuts = []string{"other"}
+			if _, err := b.RetryDeviceSignOut("other"); !errors.Is(err, errMatrixSessionEnded) {
+				t.Fatal("ineligible session allowed pending retry")
+			}
+		})
 	}
 }
 
