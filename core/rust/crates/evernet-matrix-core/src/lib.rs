@@ -339,12 +339,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn environment_service_reports_unsupported_even_with_core_vault_feature() {
+    fn environment_service_never_selects_the_fixture_vault() {
         let reply = dispatch(br#"{"jsonrpc":"2.0","method":"system.capabilities","id":1}"#);
-        assert_eq!(
-            reply.response.unwrap()["result"]["secretStore"],
-            "unsupported"
-        );
+        assert!(matches!(
+            reply.response.unwrap()["result"]["secretStore"].as_str(),
+            Some("unsupported" | "linux-secret-service")
+        ));
     }
 
     #[test]

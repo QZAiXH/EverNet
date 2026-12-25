@@ -4,7 +4,20 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub(crate) const KEYCHAIN_NOT_AVAILABLE: i32 = -25291;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxSecretServiceStore;
+
+impl SecretError {
+    pub(crate) fn from_keychain_status(status: i32) -> Self {
+        match status {
+            -25308 | -25293 => Self::KeyringLocked, // errSecInteractionNotAllowed, errSecAuthFailed
+            -25291 => Self::UnsupportedPlatform,    // errSecNotAvailable
+            _ => Self::Keychain(status),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SecretError {
@@ -13,6 +26,8 @@ pub enum SecretError {
     FixtureVault,
     #[error("native secure storage is unsupported on this platform")]
     UnsupportedPlatform,
+    #[error("keyring is locked")]
+    KeyringLocked,
     #[error("invalid Keychain service name")]
     InvalidService,
     #[error("Keychain operation failed (OSStatus {0})")]
@@ -74,20 +89,20 @@ impl SecretStore for MacOsKeychainStore {
         match get_generic_password(&self.service, account) {
             Ok(value) => Ok(Some(Zeroizing::new(value))),
             Err(err) if err.code() == ITEM_NOT_FOUND => Ok(None),
-            Err(err) => Err(SecretError::Keychain(err.code())),
+            Err(err) => Err(SecretError::from_keychain_status(err.code())),
         }
     }
 
     fn set_secret(&self, account: &str, value: &Zeroizing<Vec<u8>>) -> Result<(), SecretError> {
         security_framework::passwords::set_generic_password(&self.service, account, value)
-            .map_err(|err| SecretError::Keychain(err.code()))
+            .map_err(|err| SecretError::from_keychain_status(err.code()))
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), SecretError> {
         match security_framework::passwords::delete_generic_password(&self.service, account) {
             Ok(()) => Ok(()),
             Err(err) if err.code() == ITEM_NOT_FOUND => Ok(()),
-            Err(err) => Err(SecretError::Keychain(err.code())),
+            Err(err) => Err(SecretError::from_keychain_status(err.code())),
         }
     }
 }

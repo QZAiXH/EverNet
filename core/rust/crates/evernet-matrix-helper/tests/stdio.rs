@@ -593,7 +593,9 @@ impl Drop for Scope {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_secret_store_contract() {
-    let mut helper = Helper::start();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+    command.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+    let mut helper = Helper::start_command(command);
     let caps = helper.rpc("system.capabilities", 1);
     let restore = helper.rpc("auth.restore_session", 2);
     if cfg!(feature = "verify-linux-vault") {
@@ -704,3 +706,7 @@ fn fixture_rejects_invalid_scope_before_processing_input() {
             .env("EVERNET_DATA_DIR", link.join("alice")),
     );
 }
+
+#[cfg(all(target_os = "linux", not(feature = "verify-linux-vault")))]
+#[path = "support/secret_service.rs"]
+mod secret_service;

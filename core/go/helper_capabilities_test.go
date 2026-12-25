@@ -8,7 +8,14 @@ import (
 )
 
 func TestHelperCapabilitiesSecretStore(t *testing.T) {
-	for store, want := range map[string]bool{"macos-keychain": true, "unsupported": true, "linux-fixture-vault": true, "unknown": false, "": false} {
+	for store, want := range map[string]bool{
+		"macos-keychain":       true,
+		"linux-secret-service": true,
+		"unsupported":          true,
+		"linux-fixture-vault":  true,
+		"unknown":              false,
+		"":                     false,
+	} {
 		t.Run(store, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()

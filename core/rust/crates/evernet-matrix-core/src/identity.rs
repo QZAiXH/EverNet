@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use crate::{
     Events, Frame, INVALID_PARAMS, OUTPUT_STALLED, RpcError, RpcResult,
     profile::{Profile, ProfileError},
-    secrets::{MacOsKeychainStore, SecretStore},
+    secrets::SecretStore,
     session_runtime::SessionRuntime,
     storage::MatrixStorage,
 };
@@ -48,6 +48,7 @@ const UNSUPPORTED_STORAGE: RpcError = (-32011, "Native secure storage is unavail
 const REGISTRATION_TOKEN_REQUIRED: RpcError = (-32012, "Matrix registration token is required");
 const REGISTRATION_DISABLED: RpcError = (-32013, "Matrix registration is disabled");
 const LOGOUT_CLEANUP_PENDING: RpcError = (-32014, "Local logout cleanup is pending");
+const KEYRING_LOCKED: RpcError = (-32022, "KEYRING_LOCKED");
 const FIRST_DEVICE_KEY: &[u8] = b"evernet.first-device";
 
 enum DeviceOperation {
@@ -101,7 +102,12 @@ struct AccountIdentity {
 
 impl MatrixService {
     pub fn from_env(output: mpsc::Sender<Frame>) -> Self {
-        let secrets = MacOsKeychainStore::from_env()
+        #[cfg(target_os = "linux")]
+        use crate::secrets::LinuxSecretServiceStore as NativeStore;
+        #[cfg(not(target_os = "linux"))]
+        use crate::secrets::MacOsKeychainStore as NativeStore;
+
+        let secrets = NativeStore::from_env()
             .map(|store| Box::new(store) as Box<dyn SecretStore>)
             .map_err(|_| UNSUPPORTED_STORAGE);
         Self::with_environment_profile(output, secrets)

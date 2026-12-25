@@ -13,7 +13,7 @@ use super::*;
 use crate::{
     network::parse_homeserver_url,
     profile::ProfileMetadata,
-    secrets::{KEYCHAIN_NOT_AVAILABLE, MatrixSession, SecretError},
+    secrets::{MatrixSession, SecretError},
     storage::StorageError,
 };
 
@@ -89,7 +89,7 @@ impl MatrixService {
         let secrets = self.secrets()?;
         if profile
             .load_session(secrets)
-            .map_err(|_| STORAGE_ERROR)?
+            .map_err(secret_error)?
             .is_some()
         {
             return Err(SESSION_EXISTS);
@@ -100,12 +100,12 @@ impl MatrixService {
                 .map_err(|_| STORAGE_ERROR)?
                 .is_some()
         {
-            profile.clear(secrets).map_err(|_| STORAGE_ERROR)?;
+            profile.clear(secrets).map_err(profile_error)?;
         }
         self.storage = Some(
             MatrixStorage::open(profile, homeserver, secrets)
                 .await
-                .map_err(|_| STORAGE_ERROR)?,
+                .map_err(storage_error)?,
         );
         let result = self
             .establish(
@@ -125,7 +125,7 @@ impl MatrixService {
                 }
             }
             if let Some(profile) = self.release_storage().await? {
-                profile.clear(self.secrets()?).map_err(|_| STORAGE_ERROR)?;
+                profile.clear(self.secrets()?).map_err(profile_error)?;
             }
         }
         result
@@ -193,7 +193,7 @@ impl MatrixService {
         storage
             .profile()
             .save_session(self.secrets()?, &session)
-            .map_err(|_| STORAGE_ERROR)?;
+            .map_err(secret_error)?;
         let result = self
             .activate(display_name, homeserver.to_owned(), first, true)
             .await?;
@@ -239,17 +239,14 @@ impl MatrixService {
             ProfileError::MissingDataDirectory | ProfileError::Directory(_) => secrets
                 .get_secret(KEYCHAIN_AVAILABILITY_PROBE)
                 .err()
-                .map_or(STORAGE_ERROR, restore_secret_error),
+                .map_or(STORAGE_ERROR, secret_error),
             _ => STORAGE_ERROR,
         })?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             self.resume_profile_cleanup(profile)?;
             return Ok(Value::Null);
         }
-        let Some(session) = profile
-            .load_session(secrets)
-            .map_err(restore_secret_error)?
-        else {
+        let Some(session) = profile.load_session(secrets).map_err(secret_error)? else {
             return Ok(Value::Null);
         };
         let meta = profile
@@ -272,12 +269,7 @@ impl MatrixService {
         self.storage = Some(
             MatrixStorage::open(profile, &meta.homeserver_url, secrets)
                 .await
-                .map_err(|error| match error {
-                    StorageError::Profile(ProfileError::Secret(error)) => {
-                        restore_secret_error(error)
-                    }
-                    _ => STORAGE_ERROR,
-                })?,
+                .map_err(storage_error)?,
         );
         let result = self.resume(sdk_session, meta.homeserver_url).await;
         if result.is_err()
@@ -394,11 +386,29 @@ impl MatrixService {
     }
 }
 
-fn restore_secret_error(error: SecretError) -> RpcError {
+fn storage_error(error: StorageError) -> RpcError {
     match error {
-        SecretError::UnsupportedPlatform | SecretError::Keychain(KEYCHAIN_NOT_AVAILABLE) => {
-            UNSUPPORTED_STORAGE
-        }
+        StorageError::Profile(error) => profile_error(error),
+        _ => STORAGE_ERROR,
+    }
+}
+
+fn profile_error(error: ProfileError) -> RpcError {
+    match error {
+        ProfileError::Secret(error) => secret_error(error),
+        _ => STORAGE_ERROR,
+    }
+}
+
+fn secret_error(error: SecretError) -> RpcError {
+    // The verify-s1 keychain also passes raw OSStatus values through this boundary.
+    let error = match error {
+        SecretError::Keychain(status) => SecretError::from_keychain_status(status),
+        other => other,
+    };
+    match error {
+        SecretError::KeyringLocked => KEYRING_LOCKED,
+        SecretError::UnsupportedPlatform => UNSUPPORTED_STORAGE,
         _ => STORAGE_ERROR,
     }
 }

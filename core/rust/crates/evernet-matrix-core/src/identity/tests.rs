@@ -956,7 +956,7 @@ async fn restore_checks_keychain_on_directory_failure_but_preserves_lock_errors(
     for (data_dir, profile_id, status, expected, should_query) in [
         (unavailable.as_path(), "default", Some(-25291), -32011, true),
         (unavailable.as_path(), "default", None, -32003, true),
-        (unavailable.as_path(), "default", Some(-25308), -32003, true),
+        (unavailable.as_path(), "default", Some(-25308), -32022, true),
         (root.path(), "locked", None, -32003, false),
         (root.path(), "locked", Some(-25291), -32003, false),
         (root.path(), "bad-lock", Some(-25291), -32003, false),
@@ -1040,13 +1040,22 @@ async fn restore_distinguishes_unavailable_keychain_from_profile_and_session_err
             -32011,
         ),
         (
-            "other Keychain error",
+            "errSecInteractionNotAllowed",
             root.path(),
             Box::new(FailingSecretStore {
                 read_error: Some((SESSION, -25308)),
+                ..saved.clone()
+            }),
+            -32022,
+        ),
+        (
+            "errSecAuthFailed",
+            root.path(),
+            Box::new(FailingSecretStore {
+                read_error: Some((DB_KEY, -25293)),
                 ..saved
             }),
-            -32003,
+            -32022,
         ),
         (
             "invalid saved session",
