@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, RefObject } from 'react'
 import { strongLoginPassword } from '@evernet/shared-ts'
 import type { BootstrapBridge } from '@evernet/shared-ts'
+import { loginRecoveryRejected } from './bridge'
 import { Button, Dialog, Field, submitOnEnter } from './ui'
 import type { SecurityActions } from './device-verification'
 
@@ -228,10 +229,11 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     try {
       await resetPassword(mxid, recoveryToken, newPassword, data.has('signOut'))
       if (form.current === element) setDone(true)
-    } catch {
+    } catch (error) {
       if (form.current !== element) return
-      // The host can lose the reply after the password has already changed.
-      fail('token', '无法确认密码是否已重设，请先用新密码尝试登录。若登录失败，请核对账号和口令，口令过期或已使用时请联系管理员重新获取。')
+      fail('token', loginRecoveryRejected(error)
+        ? '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。'
+        : '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。')
     } finally {
       submitting.current = false
     }

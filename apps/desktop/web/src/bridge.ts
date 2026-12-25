@@ -3,6 +3,23 @@ import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
 
+// These Go methods reject with plain errors. Keep the exact host fallbacks
+// here so unrecognized failures never imply a confirmed outcome.
+function hostMessage(error: unknown) {
+  return error && typeof error === 'object' && 'message' in error ? error.message : error
+}
+
+export function loginRecoveryRejected(error: unknown) {
+  if (error && typeof error === 'object' && 'reason' in error) {
+    return error.reason === 'REASON_LOGIN_RECOVERY_INVALID'
+  }
+  return hostMessage(error) === '登录恢复口令无效，请核对账号和口令或联系管理员重新获取'
+}
+
+export function devicePasswordRequired(error: unknown) {
+  return hostMessage(error) === '聊天服务器要求重新验证，请输入密码完成注销'
+}
+
 type PreviewRevocation = { session_generation: number; token: string; source_id: string }
 
 export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {

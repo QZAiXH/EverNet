@@ -36,10 +36,21 @@ it.each([false, true])('登录找回按用户选择退出其他设备 %s', async
   plainCopy()
 })
 
-it.each(['错口令', '过期', '重放', '错账号', '响应丢失'])('%s 统一拒绝且清空凭据', async (reason) => {
+const rejectedToken = '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。'
+const uncertainReset = '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。'
+const invalidToken = new Error('登录恢复口令无效，请核对账号和口令或联系管理员重新获取')
+
+it.each([
+  ['错口令', invalidToken, rejectedToken],
+  ['过期', invalidToken, rejectedToken],
+  ['重放', invalidToken, rejectedToken],
+  ['错账号', invalidToken, rejectedToken],
+  ['明确拒绝', { reason: 'REASON_LOGIN_RECOVERY_INVALID' }, rejectedToken],
+  ['响应丢失', new Error('无法确认密码是否已重设，请尝试登录或联系管理员'), uncertainReset],
+  ['未知失败', new Error('REASON_UNAVAILABLE'), uncertainReset],
+] as const)('%s 时区分拒绝与送达不确定并清空凭据', async (reason, error, expected) => {
   const bridge = mockBridge()
-  bridge.resetLoginPassword.mockRejectedValue(new Error(reason === '响应丢失'
-    ? 'REASON_UNAVAILABLE' : '登录恢复口令无效，请核对账号和口令或联系管理员重新获取'))
+  bridge.resetLoginPassword.mockRejectedValue(error)
   render(<App bridge={bridge} />)
   fireEvent.click(await screen.findByRole('button', { name: '忘记登录密码' }))
   const token = screen.getByLabelText<HTMLInputElement>('登录恢复口令')
@@ -48,7 +59,8 @@ it.each(['错口令', '过期', '重放', '错账号', '响应丢失'])('%s 统�
   fireEvent.input(token, { target: { value: reason } })
   fireEvent.input(password, { target: { value: 'new-password1' } })
   await act(async () => click('重设登录密码'))
-  expect(screen.getByText('无法确认密码是否已重设，请先用新密码尝试登录。若登录失败，请核对账号和口令，口令过期或已使用时请联系管理员重新获取。')).toBeTruthy()
+  expect(screen.getByText(expected)).toBeTruthy()
+  expect(screen.queryByText(expected === rejectedToken ? uncertainReset : rejectedToken)).toBeNull()
   expect(document.activeElement).toBe(token)
   expect([token.value, password.value]).toEqual(['', ''])
   plainCopy()
@@ -95,7 +107,9 @@ async function openSecurity(bridge: ReturnType<typeof mockBridge>) {
   return within(screen.getByRole('region', { name: '设备' }))
 }
 
-it.each(['聊天服务器要求重新验证，请输入密码完成注销', '请再次验证身份'])('遗失设备先撤销权限，重试时重新收集密码 %s', async message => {
+const passwordChallenge = '聊天服务器要求重新验证，请输入密码完成注销'
+
+it('遗失设备先撤销权限，收到聊天服务器的验证请求后重新收集密码', async () => {
   const bridge = mockBridge({ account: managed })
   bridge.listDevices.mockResolvedValue([lost])
   bridge.deleteDevice.mockImplementationOnce(async () => {
@@ -103,7 +117,7 @@ it.each(['聊天服务器要求重新验证，请输入密码完成注销', '请
     bridge.listDevices.mockResolvedValue([])
     throw new Error('业务权限已撤销，聊天会话尚未确认注销，请重试')
   })
-  bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error(message))
+  bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error(passwordChallenge))
   bridge.deleteDevice.mockImplementationOnce(async () => {
     bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed })
     return []
@@ -154,23 +168,25 @@ it('切换会话后丢弃旧设备的注销结果和完成提示', async () => {
   expect(screen.queryByText('重试注销聊天会话')).toBeNull()
 })
 
-it('聊天重试只执行第二步，失败时保留入口并隐藏错误码', async () => {
-  const bridge = mockBridge({ account: managed, pendingMatrixSignOuts: ['B'] })
-  bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error('UIAA REASON_UNAVAILABLE'))
-    .mockImplementationOnce(async () => {
-      bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed })
-      return []
-    })
-  const group = await openSecurity(bridge)
-  await act(async () => click('重试注销聊天会话 B'))
-  expect(screen.getByText(/可输入登录密码重新验证，或取消后稍后重试/)).toBeTruthy()
-  click('取消')
-  plainCopy()
-  await act(async () => click('重试注销聊天会话 B'))
-  expect(bridge.deleteDevice).not.toHaveBeenCalled()
-  expect(group.getByText('设备已注销。')).toBeTruthy()
-  expect(document.activeElement).toBe(group.getByRole('heading'))
-})
+it.each(['UIAA REASON_UNAVAILABLE', '业务权限已撤销，聊天会话尚未确认注销，请重试', passwordChallenge + '。'])(
+  '聊天重试只执行第二步，普通失败保留入口并隐藏错误码 %s', async message => {
+    const bridge = mockBridge({ account: managed, pendingMatrixSignOuts: ['B'] })
+    bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error(message))
+      .mockImplementationOnce(async () => {
+        bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed })
+        return []
+      })
+    const group = await openSecurity(bridge)
+    await act(async () => click('重试注销聊天会话 B'))
+    expect(group.getByText('暂时无法确认聊天会话是否已注销，请稍后重试。')).toBeTruthy()
+    expect(screen.queryByLabelText('登录密码')).toBeNull()
+    plainCopy()
+    await act(async () => click('重试注销聊天会话 B'))
+    expect(bridge.deleteDevice).not.toHaveBeenCalled()
+    expect(group.getByText('设备已注销。')).toBeTruthy()
+    expect(document.activeElement).toBe(group.getByRole('heading'))
+  }
+)
 
 it('自选服务不显示推荐服务的找回指引和表单', async () => {
   const bridge = mockBridge({ homeserver: { ...ready.homeserver, effectiveUrl: 'https://other.example', accountRecoveryGuidance: '推荐服务说明' } })
@@ -286,4 +302,21 @@ it('快速重新打开找回对话框时，旧关闭事件不会清空新表单�
   fireEvent(previous, new Event('close'))
   expect(document.activeElement).toBe(screen.getByLabelText('完整账号'))
   expect(screen.getByRole('dialog')).not.toBe(previous)
+})
+
+it('等待聊天注销时移走焦点，迟到的验证请求只在设备栏提示', async () => {
+  const bridge = mockBridge({ account: managed, pendingMatrixSignOuts: ['B'] })
+  const delayed = pendingS3<void>()
+  bridge.retryDeviceSignOut.mockImplementationOnce(async () => {
+    await delayed.promise
+    throw new Error(passwordChallenge)
+  })
+  const group = await openSecurity(bridge)
+  click('重试注销聊天会话 B')
+  const next = screen.getByRole('button', { name: '设置恢复密钥' })
+  next.focus()
+  await act(async () => delayed.finish())
+  expect(document.activeElement).toBe(next)
+  expect(screen.queryByLabelText('登录密码')).toBeNull()
+  expect(group.getByText('注销聊天会话需要重新验证。请再次点击重试并输入登录密码。').getAttribute('role')).toBe('status')
 })
