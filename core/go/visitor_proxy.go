@@ -61,6 +61,9 @@ type visitorPermit struct {
 }
 
 func (permit *visitorPermit) current(ctx context.Context) (string, v1.PermitClaims, error) {
+	if permit.client.AdmissionPaused != nil && permit.client.AdmissionPaused() {
+		return "", v1.PermitClaims{}, errRevocationsUnavailable
+	}
 	permit.mu.Lock()
 	defer permit.mu.Unlock()
 	now := time.Now()

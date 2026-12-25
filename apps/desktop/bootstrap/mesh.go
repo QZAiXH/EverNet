@@ -30,6 +30,11 @@ type MeshAddress struct {
 	Access   *v1.ServiceAccess `json:"access"`
 }
 
+type mappedGrant struct {
+	id      string
+	hardExp time.Time
+}
+
 // Elevation and permit acquisition must never hold the desktop operation lock.
 type desktopMesh struct {
 	ctx     context.Context
@@ -40,7 +45,7 @@ type desktopMesh struct {
 	engine  *core.SystemMesh
 	tier    *core.EasyTier
 	paused  bool
-	mapped  map[string]string // source -> grant
+	mapped  map[string]mappedGrant
 	err     error
 }
 
@@ -133,8 +138,11 @@ func (m *desktopMesh) run(client *core.S2Client, adapter core.MeshSystemAdapter,
 
 func (m *desktopMesh) reconcile(grants map[string]*v1.Grant) {
 	m.mu.Lock()
-	for source, id := range m.mapped {
-		if grants[source].GetGrantId() != id {
+	for source, prior := range m.mapped {
+		if grants[source].GetGrantId() == prior.id && !grants[source].HardExp.AsTime().Equal(prior.hardExp) {
+			delete(grants, source)
+		}
+		if grants[source].GetGrantId() != prior.id {
 			m.engine.Unmap(source)
 			delete(m.mapped, source)
 		}
@@ -143,6 +151,9 @@ func (m *desktopMesh) reconcile(grants map[string]*v1.Grant) {
 	for source, g := range grants {
 		if m.ctx.Err() != nil {
 			return
+		}
+		if !g.HardExp.AsTime().After(time.Now()) {
+			continue
 		}
 		if _, ok := m.engine.Lookup(source); ok {
 			continue
@@ -159,7 +170,7 @@ func (m *desktopMesh) reconcile(grants map[string]*v1.Grant) {
 			continue
 		}
 		m.mu.Lock()
-		m.mapped[source] = g.GrantId
+		m.mapped[source] = mappedGrant{g.GrantId, mapping.HardExp}
 		m.mu.Unlock()
 	}
 }
@@ -198,13 +209,13 @@ func (m *desktopMesh) status() MeshStatus {
 	}
 	status.State = "on"
 	status.DNS = m.engine.DNSAvailable()
-	for source, id := range m.mapped {
+	for source, grant := range m.mapped {
 		if mapping, ok := m.engine.Lookup(source); ok {
 			address := MeshAddress{SourceID: source, IP: mapping.IP.String(), Access: mapping.Access, HardExp: mapping.HardExp.UTC().Format(time.RFC3339)}
 			if status.DNS {
 				address.Hostname = mapping.Hostname
 			}
-			status.Addresses[id] = address
+			status.Addresses[grant.id] = address
 		}
 	}
 	return status
@@ -214,14 +225,8 @@ func (m *desktopMesh) status() MeshStatus {
 func SetSystemMeshPaused(b *BootstrapBridge, paused bool) {
 	b.mu.Lock()
 	b.meshPaused = paused
-	s := b.s2
 	b.mu.Unlock()
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.mesh; m != nil {
+	if m := b.host.mesh.Load(); m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.paused = paused
@@ -279,7 +284,7 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 			b.mu.Lock()
 			paused := b.meshPaused
 			b.mu.Unlock()
-			if paused || s.fileCacheDir == "" {
+			if paused || b.host.admissionPaused() || s.fileCacheDir == "" {
 				return S2Result[MeshStatus]{Reason: "REASON_UNAVAILABLE"}
 			}
 			if err := s.stopMesh(); err != nil {
@@ -299,9 +304,12 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 				return S2Result[MeshStatus]{Reason: s2Reason(err).String()}
 			}
 			ctx, cancel := context.WithCancel(owner.ctx)
-			s.mesh = &desktopMesh{tier: s.tier, ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]string)}
+			s.mesh = &desktopMesh{tier: s.tier, ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]mappedGrant)}
 			mesh := s.mesh
+			b.mu.Lock()
+			mesh.paused = b.meshPaused
 			b.host.mesh.Store(mesh)
+			b.mu.Unlock()
 			context.AfterFunc(ctx, func() { b.host.mesh.CompareAndSwap(mesh, nil) })
 			go s.mesh.run(s.client, s.meshAdapter, s.tier, filepath.Join(s.fileCacheDir, "mesh"))
 		}

@@ -55,6 +55,7 @@ func (r S4SourceRef) id() string {
 
 type S4ChatConfig struct {
 	Seeds                  *S4SeedPool
+	PauseInterrupted       bool
 	PowerStateProvider     PowerStateProvider
 	NetworkMeteredProvider NetworkMeteredProvider
 	// CacheDir belongs to one local account and device.

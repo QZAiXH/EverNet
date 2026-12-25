@@ -4,6 +4,7 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -134,6 +135,9 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 		bridge.matrixHealth = newMatrixHealthClient()
 	}
 	config.origin = endpoint
+	if err := core.RecoverEasyTier(); err != nil {
+		slog.Warn("未能清理上次的联机临时目录")
+	}
 	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
 	adapter, err := core.NewPlatformMeshAdapter()
 	if err != nil {
@@ -228,7 +232,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 	probe := func() {
 		b.operations.Lock()
 		defer b.operations.Unlock()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || b.host.admissionPaused() {
 			return
 		}
 		b.mu.Lock()
@@ -471,7 +475,7 @@ func (b *BootstrapBridge) Retry() Snapshot {
 }
 
 func (b *BootstrapBridge) requestProbeLocked() {
-	if b.diagnostics.Configuration == "valid" {
+	if !b.host.locked.Load() && b.diagnostics.Configuration == "valid" {
 		select {
 		case b.recheck <- struct{}{}:
 			b.diagnostics.Checking = b.canShowCheckingLocked()

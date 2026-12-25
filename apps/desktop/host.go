@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
+	"time"
 
 	"github.com/QZAiXH/EverNet/apps/desktop/bootstrap"
 	"github.com/egoist/mygo"
@@ -14,13 +15,50 @@ import (
 var hostState = mygo.NewEvent[bootstrap.HostState]("host:state")
 
 type nativeHost struct {
-	window   *mygo.Window
-	ctx      context.Context
-	exiting  atomic.Bool
-	loopDone <-chan struct{}
+	window           *mygo.Window
+	ctx              context.Context
+	exiting          atomic.Bool
+	battery, metered atomic.Bool
+	loopDone         <-chan struct{}
 }
 
 func (p *nativeHost) Listen(events bootstrap.HostEvents) {
+	// S4 samples while holding its policy lock. Cache native reads on
+	// the UI thread so shutdown can join workers without a UI round trip.
+	sample := func() {
+		p.battery.Store(mygo.Power.IsOnBattery())
+		p.metered.Store(mygo.Network.Status().Metered)
+	}
+	sample()
+	off := []func(){
+		mygo.Power.OnSuspend(events.Suspend),
+		mygo.Power.OnResume(func() { sample(); events.Resume() }),
+		mygo.Network.OnChanged(func(s mygo.NetworkStatus) { p.metered.Store(s.Metered); events.NetworkChanged(s.Online) }),
+		mygo.Power.OnLockScreen(events.LockScreen),
+		mygo.Power.OnUnlockScreen(events.UnlockScreen),
+	}
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		for _, remove := range off {
+			remove()
+		}
+	})
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-ticker.C:
+				mygo.RunOnMain(func() {
+					if p.ctx.Err() == nil && !p.exiting.Load() {
+						p.battery.Store(mygo.Power.IsOnBattery())
+					}
+				})
+			}
+		}
+	}()
+
 	mygo.App.OnSecondInstance(func([]string, string) { events.Activate() })
 	mygo.App.OnActivate(func(bool) { events.Activate() })
 	p.window.OnClose(func(e *mygo.CloseEvent) {
@@ -68,7 +106,9 @@ func (p *nativeHost) Listen(events bootstrap.HostEvents) {
 	})
 }
 
-func (p *nativeHost) Hide() { p.window.Hide() }
+func (p *nativeHost) IsOnBattery() bool { return p.battery.Load() }
+func (p *nativeHost) Metered() bool     { return p.metered.Load() }
+func (p *nativeHost) Hide()             { p.window.Hide() }
 func (p *nativeHost) Minimize() {
 	p.window.ShowInactive()
 	p.window.Minimize()

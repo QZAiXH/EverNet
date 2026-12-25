@@ -219,6 +219,10 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 		if err != nil {
 			return S2ServiceConnection{}, err
 		}
+		if proxy.HardExp().After(grant.HardExp.AsTime()) {
+			_ = proxy.Close()
+			return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_GRANT_EXPIRED)
+		}
 		session.visitors[grantID] = proxy
 	}
 	return S2ServiceConnection{
@@ -373,6 +377,7 @@ func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort,
 // The registration owns the stream across service and file lifetimes.
 // Caller holds session.mu.
 func (session *s2Session) ensureRevocations(ref string) (*core.RevocationSync, error) {
+	session.replayWithdrawals(ref)
 	if current := session.revocations; current != nil {
 		if current.ActiveFor(ref) {
 			return current, nil

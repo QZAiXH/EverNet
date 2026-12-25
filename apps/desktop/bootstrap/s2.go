@@ -44,6 +44,7 @@ type s2Session struct {
 	config       S2Config
 	matrixID     string
 	fileCacheDir string
+	replayed     string
 	client       *core.S2Client
 	registration S2Registration
 	blocked      v1.Reason
@@ -82,7 +83,7 @@ func (b *BootstrapBridge) stopS2() {
 }
 
 func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
-	if b.host.draining.Load() || b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
+	if b.host.admissionPaused() || b.host.draining.Load() || b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
 		b.logout != logoutIdle || b.s2LogoutUnknown {
 		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_REQUIRED)
 	}
@@ -96,6 +97,7 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.AdmissionPaused = b.host.admissionPaused
 	ctx, cancel := context.WithCancel(b.ctx)
 	session := &s2Session{
 		meshAdapter: b.s2Config.meshAdapter, ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
@@ -271,6 +273,9 @@ func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S
 		session.blocked = v1.Reason_REASON_ACCOUNT_KEY_FROZEN
 	}
 	session.registration = registration
+	if registration.State == "registered" {
+		session.replayWithdrawals(registration.DeviceRef)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.s2 != session {

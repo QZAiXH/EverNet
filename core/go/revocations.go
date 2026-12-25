@@ -77,6 +77,7 @@ func (client *S2Client) startRevocationSync(ctx, lifetime context.Context, ref s
 	if client.registration.GetDevice() != device {
 		return nil, errS2RegistrationChanged
 	}
+	state.paused = client.AdmissionPaused
 	state.start(lifetime, ref)
 	client.stopSubscription = state.cancel
 	client.subscription = state
@@ -118,13 +119,15 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 	rebuild := false
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		cursor, closed := s.cursor, s.closed
-		s.mu.Unlock()
-		if closed {
+		if s.closed {
+			s.mu.Unlock()
 			return context.Canceled
 		}
-		until := s.now().Add(s.staleAfter)
+		cursor, requestID := s.cursor, s.requested
 		request, stop := context.WithTimeout(ctx, s.staleAfter)
+		s.pullStop = stop
+		s.mu.Unlock()
+		until := s.now().Add(s.staleAfter)
 		var b S4RevocationBatch
 		var err error
 		if rebuild {
@@ -135,6 +138,9 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 			b, err = s.feed.List(request, cursor)
 		}
 		stop()
+		s.mu.Lock()
+		s.pullStop = nil
+		s.mu.Unlock()
 		if err == nil {
 			err = s.commit(ctx, b, until, rebuild)
 			if errors.Is(err, errS4RevocationsUnavailable) {
@@ -151,6 +157,11 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 				}
 				stream, cancel := context.WithTimeout(ctx, remaining/2)
 				s.mu.Lock()
+				if requestID != s.requested {
+					s.mu.Unlock()
+					cancel()
+					continue
+				}
 				if s.closed || b.ScannedThrough < b.Head || b.ScannedThrough < s.wantedLocked() {
 					s.mu.Unlock()
 					cancel()
@@ -160,6 +171,10 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 					continue
 				}
 				s.streamStop = cancel
+				if s.refreshed != requestID {
+					s.refreshed = requestID
+					s.signalLocked()
+				}
 				s.mu.Unlock()
 				started := time.Now()
 				err = s.feed.WatchSSE(stream, b.ScannedThrough, func(page S4RevocationBatch) error {
@@ -203,6 +218,46 @@ func waitForRevocationRetry(ctx context.Context) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// Reconnect waits for a pull started after this request to reach the
+// current head. A buffered SSE event or pre-sleep proof cannot satisfy it.
+func (s *RevocationSync) Reconnect(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requested++
+	wanted := s.requested
+	if s.pullStop != nil {
+		s.pullStop()
+	}
+	if s.streamStop != nil {
+		s.streamStop()
+	}
+	for !s.closed {
+		if s.refreshed >= wanted && !s.writing && s.cursor >= s.head && s.now().Before(s.proofUntil) {
+			return nil
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return errRevocationsUnavailable
+}
+
+func (s *RevocationSync) admissionPaused() bool { return s.paused != nil && s.paused() }
+
+// GrantRevoked checks source and grant tombstones before requesting a permit.
+func (s *RevocationSync) GrantRevoked(g *v1.Grant) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deniedLocked(v1.PermitClaims{SourceID: g.SourceId, ResourceRef: g.ResourceRef, GrantID: g.GrantId, VisitorDeviceRef: g.VisitorDeviceRef})
 }
 
 func (s *RevocationSync) awaitProof(ctx context.Context) error {
@@ -276,7 +331,7 @@ func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, 
 			state.mu.Unlock()
 			return errPermitRevoked
 		}
-		if state.closed || state.writing || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
+		if state.admissionPaused() || state.closed || state.writing || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
 			state.mu.Unlock()
 			return errRevocationsUnavailable
 		}

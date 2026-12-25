@@ -73,8 +73,6 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), desktopS2Config())
 	stop := sync.OnceFunc(shutdown)
 	defer stop()
-	defer mygo.Power.OnLockScreen(func() { bootstrap.SetSystemMeshPaused(bridge, true) })()
-	defer mygo.Power.OnUnlockScreen(func() { bootstrap.SetSystemMeshPaused(bridge, false) })()
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
 		return err
 	}

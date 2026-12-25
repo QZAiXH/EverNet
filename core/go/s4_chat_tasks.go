@@ -319,6 +319,13 @@ func (c *S4Chat) restore(ctx context.Context) error {
 				c.pool.uncertain[index.Attachment.Content] = true
 			}
 			t.filename = index.Attachment.Filename
+			// Commit crash recovery before starting seed or download workers.
+			if c.cfg.PauseInterrupted && (r.Status == "active" || r.Status == "queued") {
+				t.row.Status = "paused"
+				if err := c.file(ctx, "put_transfer", t.row, nil); err != nil {
+					return err
+				}
+			}
 
 		}
 		if page.Next == "" {

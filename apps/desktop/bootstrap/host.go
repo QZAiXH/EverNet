@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"log/slog"
@@ -16,13 +17,17 @@ const hostHelperTimeout = 450 * time.Millisecond
 // HostEvents are delivered serially by the native UI thread.
 // Close and Quit return true when the native event must be canceled.
 type HostEvents struct {
-	Close, Quit          func() bool
-	Activate, EndSession func()
-	TrayChanged          func(bool)
+	Suspend, Resume, LockScreen, UnlockScreen func()
+	NetworkChanged                            func(online bool)
+	Close, Quit                               func() bool
+	Activate, EndSession                      func()
+	TrayChanged                               func(bool)
 }
 
 type HostPlatform interface {
 	Listen(HostEvents)
+	IsOnBattery() bool
+	Metered() bool
 	Hide()
 	Minimize()
 	Focus()
@@ -38,6 +43,8 @@ type QuitImpact struct {
 
 type HostState struct {
 	QuitImpact
+	Reconnecting    bool   `json:"reconnecting"`
+	Keyring         string `json:"keyring"`
 	Confirmation    string `json:"confirmation"`
 	QuitOnClose     bool   `json:"quitOnClose"`
 	TrayUnavailable bool   `json:"trayUnavailable"`
@@ -45,21 +52,26 @@ type HostState struct {
 }
 
 type desktopHost struct {
-	mu          sync.Mutex
-	draining    atomic.Bool
-	uploads     atomic.Int32
-	network     atomic.Pointer[s2Session]
-	mesh        atomic.Pointer[desktopMesh]
-	files       atomic.Pointer[fileService]
-	state       HostState
-	preference  string
-	platform    HostPlatform
-	hidden      bool // UI thread only
-	stop, force func()
-	done        chan struct{}
+	mu                 sync.Mutex
+	locked             atomic.Bool
+	paused             atomic.Bool
+	suspended, offline bool
+	cancelRecovery     context.CancelFunc
+	draining           atomic.Bool
+	uploads            atomic.Int32
+	network            atomic.Pointer[s2Session]
+	mesh               atomic.Pointer[desktopMesh]
+	files              atomic.Pointer[fileService]
+	state              HostState
+	preference         string
+	platform           HostPlatform
+	hidden             bool // UI thread only
+	stop, force        func()
+	done               chan struct{}
 }
 
 func (h *desktopHost) load(path string) {
+	h.state.Keyring = "ready"
 	h.state.TrayUnavailable = true
 	if path != "" {
 		h.preference = path + ".quit-on-close"
@@ -104,12 +116,24 @@ func (b *BootstrapBridge) SetQuitOnClose(enabled bool) bool {
 
 func AttachHost(b *BootstrapBridge, p HostPlatform, stop, force func()) {
 	h := &b.host
+	h.mu.Lock()
 	h.platform, h.force = p, force
+	h.mu.Unlock()
 	h.stop = func() {
 		b.checkpointTransfers()
 		stop()
 	}
 	p.Listen(HostEvents{
+		Suspend:        func() { b.changeConnectivity(true, false) },
+		Resume:         func() { b.changeConnectivity(true, true) },
+		NetworkChanged: func(online bool) { b.changeConnectivity(false, online) },
+		LockScreen:     func() { SetSystemMeshPaused(b, true) },
+		UnlockScreen: func() {
+			SetSystemMeshPaused(b, false)
+			if h.locked.Load() {
+				go b.RetryUnlock()
+			}
+		},
 		Activate: h.activate,
 		EndSession: func() {
 			// The OS cannot cancel session termination or wait on the UI loop.
@@ -158,6 +182,21 @@ func (h *desktopHost) activate() {
 func (h *desktopHost) trackUpload() func() {
 	h.uploads.Add(1)
 	return func() { h.uploads.Add(-1) }
+}
+
+// Cold restoration can precede window creation. Read the attached
+// platform at sampling time so the same file session picks it up.
+func (h *desktopHost) onBattery() (bool, error) {
+	h.mu.Lock()
+	p := h.platform
+	h.mu.Unlock()
+	return p != nil && p.IsOnBattery(), nil
+}
+func (h *desktopHost) metered() (bool, error) {
+	h.mu.Lock()
+	p := h.platform
+	h.mu.Unlock()
+	return p != nil && p.Metered(), nil
 }
 
 func (h *desktopHost) activeFiles() *fileService {
@@ -242,6 +281,9 @@ func (h *desktopHost) beginDrain() {
 	h.state.Confirmation = ""
 	h.state.Draining = true
 	h.draining.Store(true)
+	if h.cancelRecovery != nil {
+		h.cancelRecovery()
+	}
 	h.done = make(chan struct{})
 	go h.drain()
 }
@@ -271,4 +313,50 @@ func (b *BootstrapBridge) checkpointTransfers() {
 			reportFileWorkerError(service.ctx, "pause_transfer", service.chat.SetFileTaskAction(service.ctx, task.ID, "pause"))
 		}
 	}
+}
+
+func (h *desktopHost) setKeyring(state string) {
+	h.mu.Lock()
+	if h.state.Keyring == state {
+		h.mu.Unlock()
+		return
+	}
+	h.state.Keyring = state
+	h.locked.Store(state != "ready")
+	snapshot, platform := h.state, h.platform
+	h.mu.Unlock()
+	if platform != nil {
+		platform.Notify(snapshot)
+	}
+}
+
+func (b *BootstrapBridge) finishUnlock() {
+	if !b.host.locked.Load() {
+		return
+	}
+	b.host.setKeyring("ready")
+	b.host.mu.Lock()
+	b.scheduleRecoveryLocked()
+	b.host.mu.Unlock()
+}
+
+func (b *BootstrapBridge) RetryUnlock() HostState {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	if b.host.locked.Load() && !b.host.draining.Load() {
+		b.host.setKeyring("probing_keyring")
+		if err := b.restoreSession(); errors.Is(err, errKeyringLocked) {
+			b.host.setKeyring("awaiting_unlock")
+		} else {
+			b.finishUnlock()
+			b.mu.Lock()
+			if err != nil {
+				b.requestProbeLocked()
+			} else {
+				b.startS3Locked()
+			}
+			b.mu.Unlock()
+		}
+	}
+	return b.GetHostState()
 }

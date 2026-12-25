@@ -22,8 +22,11 @@ import (
 var errS2RegistrationChanged = errors.New("S2 device registration changed")
 
 type S2Client struct {
-	plane *ControlPlaneClient
-	rpc   BusinessRPC
+	// AdmissionPaused is configured before first use. It never interrupts
+	// existing flows or the revocation subscription.
+	AdmissionPaused func() bool
+	plane           *ControlPlaneClient
+	rpc             BusinessRPC
 
 	subscriptionMu   sync.Mutex
 	subscription     *RevocationSync

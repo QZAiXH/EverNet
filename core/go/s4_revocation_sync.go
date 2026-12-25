@@ -107,20 +107,22 @@ type RevocationSync struct {
 	now        func() time.Time
 	newTimer   func(time.Duration) *time.Timer
 
-	cursor     uint64
-	head       uint64
-	proofUntil time.Time
-	proofTimer *time.Timer
-	proofDone  chan struct{}
-	waiters    map[uint64]int
-	epoch      uint64
-	changed    chan struct{}
-	streamStop context.CancelFunc
-	closed     bool
-	revoked    map[s4RevocationKey]struct{}
-	contents   map[string]*s4ContentState
-	flows      map[*S4FileConnection]struct{}
-	lastProof  time.Time
+	cursor               uint64
+	head                 uint64
+	proofUntil           time.Time
+	proofTimer           *time.Timer
+	proofDone            chan struct{}
+	waiters              map[uint64]int
+	epoch                uint64
+	changed              chan struct{}
+	streamStop, pullStop context.CancelFunc
+	requested, refreshed uint64
+	paused               func() bool
+	closed               bool
+	revoked              map[s4RevocationKey]struct{}
+	contents             map[string]*s4ContentState
+	flows                map[*S4FileConnection]struct{}
+	lastProof            time.Time
 }
 
 func NewS4RevocationSynchronizer(c S4RevocationConfig) *S4RevocationSynchronizer {
@@ -197,7 +199,7 @@ func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (fun
 			return nil, errS4PermitRevoked
 		}
 		now := s.now()
-		if s.closed || s.writing || ctx.Err() != nil || !now.Before(s.proofUntil) || !now.Before(flow.HardExp) || !c.open || s.cursor < c.targetCursor {
+		if s.admissionPaused() || s.closed || s.writing || ctx.Err() != nil || !now.Before(s.proofUntil) || !now.Before(flow.HardExp) || !c.open || s.cursor < c.targetCursor {
 			s.mu.Unlock()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

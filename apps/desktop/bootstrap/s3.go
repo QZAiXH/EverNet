@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -169,16 +170,23 @@ func (b *BootstrapBridge) startS3Locked() {
 					return
 				}
 				session.mu.Lock()
-				defer session.mu.Unlock()
 				if lifetime.Err() != nil {
+					session.mu.Unlock()
 					return
 				}
 				state, err := session.ensureRevocations(registration.GetDevice().DeviceRef)
+				session.mu.Unlock()
 				if err != nil {
 					reportFileWorkerError(lifetime, "start_revocation_session", err)
 					return
 				}
 				b.s3Core.BindRevocations(generation, state)
+				// Existing caches may contain interrupted transfers. Open them even
+				// if the restored window never visits the transfer screen.
+				if info, err := os.Stat(session.fileCacheDir); err == nil && info.IsDir() && !b.host.admissionPaused() {
+					_, err = messaging.files.ensureService(lifetime)
+					reportFileWorkerError(lifetime, "restore_transfers", err)
+				}
 			})
 		}
 	})

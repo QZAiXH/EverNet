@@ -45,11 +45,26 @@ func TestDesktopMesh(t *testing.T) {
 	pub := encode(public)
 	binding := &v1.S4FileEncryptionKeyBinding{DeviceId: "fixture", DeviceRef: "fixture", Mxid: "@fixture:matrix.example", DevicePub: pub, DeviceAgePub: pub}
 	access := &v1.ServiceAccess{Protocol: "TCP+UDP", Ports: []uint32{25565, 25566}}
-	deadlineAt := time.Now().Truncate(time.Second).Add(time.Minute)
-	var revoked atomic.Bool
+	var expiration atomic.Int64
+	expiration.Store(time.Now().Add(time.Minute).Unix())
+	var revoked, extended atomic.Bool
+	var permits atomic.Int32
+	var phase atomic.Int32
+	host := newTestHost()
 	feed := &feedFixture{binding: binding, permitPub: pub, handle: func(w http.ResponseWriter, r *http.Request) bool {
+		deadlineAt := time.Unix(expiration.Load(), 0)
 		switch r.URL.Path {
+		case "/v1/s5/revocations":
+			phase.CompareAndSwap(1, 2)
+			return false
 		case "/v1/s2/grants":
+			if phase.Load() != 0 && !phase.CompareAndSwap(3, 4) {
+				t.Error("grants before Matrix recovery")
+			}
+			expiry := deadlineAt
+			if extended.Load() {
+				expiry = expiry.Add(time.Hour)
+			}
 			state := "APPROVED"
 			if revoked.Load() {
 				state = "REVOKED"
@@ -58,15 +73,19 @@ func TestDesktopMesh(t *testing.T) {
  {"grantId":"grant","visitorDeviceRef":"fixture","sourceId":"source","resourceRef":"game","access":{"protocol":"TCP+UDP","ports":[25565,25566]},"state":"GRANT_STATE_%s","hardExp":"%s"},
  {"grantId":"sibling","visitorDeviceRef":"other","sourceId":"sibling","resourceRef":"game","access":{"protocol":"TCP","ports":[25565]},"state":"GRANT_STATE_APPROVED","hardExp":"%s"},
  {"grantId":"expired","visitorDeviceRef":"fixture","sourceId":"expired","resourceRef":"game","access":{"protocol":"UDP","ports":[25566]},"state":"GRANT_STATE_APPROVED","hardExp":"2000-01-01T00:00:00Z"}
- ]}`, state, deadlineAt.Format(time.RFC3339), deadlineAt.Format(time.RFC3339))
+ ]}`, state, expiry.Format(time.RFC3339), deadlineAt.Format(time.RFC3339))
 			return true
 		case "/v1/s2/services/game:discover":
 			if r.URL.Query().Get("grantId") != "grant" {
 				t.Error("attempted discovery outside approved device or deadline")
 			}
-			fmt.Fprint(w, `{"service":{"providerDeviceRef":"fixture","resourceRef":"game"}}`)
+			fmt.Fprintf(w, `{"service":{"providerDeviceRef":"fixture","resourceRef":"game"},"endpoints":{"direct":{"gateAddress":"127.0.0.1:25565","tlsSpkiSha256":"%s"}}}`, pub)
 			return true
 		case "/v1/s2/permits":
+			if extended.Load() {
+				t.Error("issued permit after deadline changed")
+			}
+			permits.Add(1)
 			header := encode([]byte(`{"typ":"evernet-permit-v1","alg":"Ed25519","kid":"key"}`))
 			payload, err := json.Marshal(v1.PermitClaims{GrantID: "grant", VisitorDeviceRef: "fixture", Access: access, PermitID: "permit", SourceID: "source",
 				MXID: binding.Mxid, DeviceID: "fixture", DevicePub: pub, Issuer: "https://" + r.Host, Aud: "fixture", ResourceRef: "game", StateVersion: "0", Exp: deadlineAt.Unix(), HardExp: deadlineAt.Unix()})
@@ -88,7 +107,18 @@ func TestDesktopMesh(t *testing.T) {
 		fmt.Fprint(w, `{"service":{"name":"Game","providerDeviceRef":"fixture","resourceRef":"game","access":{"protocol":"TCP+UDP","ports":[25565,25566]}}}`)
 		return true
 	}}
+	feed.helper = func(method string, _, out map[string]any) error {
+		if method == "auth.restore_session" {
+			if !phase.CompareAndSwap(2, 3) {
+				t.Error("Matrix before fresh revocation pull")
+			}
+			out["mxid"], out["deviceId"], out["sessionGeneration"] = binding.Mxid, "fixture", 1
+			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+		}
+		return nil
+	}
 	b, _, _ := fileTestSession(t, feed)
+	AttachHost(b, host, b.stopS2, func() {})
 	scope := json.RawMessage(`{"session_generation":1}`)
 	if !b.GetS4TransferSnapshot(scope).OK || !b.GetS2Registration().OK {
 		t.Fatal("registration")
@@ -174,13 +204,85 @@ func TestDesktopMesh(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	SetSystemMeshPaused(b, true)
+	host.LockScreen()
 	if got := b.GetSystemMesh(scope); !got.OK || got.Value.State != "paused" {
 		t.Fatal(got)
 	}
-	SetSystemMeshPaused(b, false)
+	host.UnlockScreen()
 	waitForAddress(true)
+	recoverNetwork := func(resume func()) {
+		t.Helper()
+		phase.Store(1)
+		resume()
+		deadline := time.After(4 * time.Second)
+		for phase.Load() != 4 || b.GetHostState().Reconnecting {
+			select {
+			case <-host.changed:
+			case <-deadline:
+				t.Fatalf("recovery stalled at %d", phase.Load())
+			}
+		}
+		phase.Store(0)
+	}
+	proxy := b.ConnectService("grant")
+	if !proxy.OK || !gateAvailable(proxy.Value.LocalAddress) {
+		t.Fatal("no visitor", proxy)
+	}
+	host.Suspend()
+	if b.ConnectService("grant").OK {
+		t.Fatal("admitted during suspension")
+	}
+	recoverNetwork(host.Resume)
+	waitForAddress(true)
+	if !gateAvailable(proxy.Value.LocalAddress) {
+		t.Fatal("lost listener after short sleep")
+	}
+	host.Suspend()
+	// Simulate a sleep beyond the proof window. No new permit may
+	// extend the deadline that the installed mapping originally held.
+	b.s2.revocations.FailClosed()
+	extended.Store(true)
+	before := permits.Load()
+	recoverNetwork(host.Resume)
+	waitForAddress(false)
+	if permits.Load() != before || gateAvailable(proxy.Value.LocalAddress) {
+		t.Fatal("changed deadline reconnected")
+	}
+	extended.Store(false)
+	expiration.Store(time.Now().Add(3 * time.Second).Unix())
+	if !b.ListGrants("").OK {
+		t.Fatal("list")
+	}
+	waitForAddress(true)
+	proxy = b.ConnectService("grant")
+	if !proxy.OK {
+		t.Fatal(proxy)
+	}
+
+	host.Suspend()
+	before = permits.Load()
+	<-time.After(time.Until(time.Unix(expiration.Load(), 0)))
+	recoverNetwork(host.Resume)
+	waitForAddress(false)
+	if permits.Load() != before || gateAvailable(proxy.Value.LocalAddress) {
+		t.Fatal("expired service was renewed")
+	}
+	expiration.Store(time.Now().Add(time.Minute).Unix())
+	if !b.ListGrants("").OK {
+		t.Fatal("list")
+	}
+	waitForAddress(true)
+	proxy = b.ConnectService("grant")
+	if !proxy.OK {
+		t.Fatal(proxy)
+	}
+	host.NetworkChanged(false)
 	revoked.Store(true)
+	recoverNetwork(func() { host.NetworkChanged(true) })
+	waitForAddress(false)
+	if gateAvailable(proxy.Value.LocalAddress) {
+		t.Fatal("revoked listener survived")
+	}
 	if got := b.ConnectService("grant"); got.Reason != "REASON_GRANT_REVOKED" {
 		t.Fatal(got)
 	}

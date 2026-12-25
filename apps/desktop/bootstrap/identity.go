@@ -28,8 +28,10 @@ const (
 	matrixNoSession            = -32002
 	matrixAuthenticationFailed = -32004
 	matrixLogoutCleanupPending = -32014
+	matrixKeyringLocked        = -32022
 )
 
+var errKeyringLocked = errors.New("暂时无法读取登录信息，请解锁电脑后重试。")
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
 var errHomeserverChanged = errors.New("Matrix 服务地址已变更，请确认后重试")
 var errVerificationChanged = errors.New("Matrix 验证流程已变更")
@@ -279,7 +281,7 @@ func (b *BootstrapBridge) SignOut() error {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	needsRestore := b.logout == logoutNeedsRestore
+	needsRestore := b.logout == logoutNeedsRestore && !b.host.locked.Load()
 	b.mu.Unlock()
 	var restoreErr error
 	if needsRestore {
@@ -344,6 +346,7 @@ func (b *BootstrapBridge) SignOut() error {
 	b.cancelS2Locked()
 	b.mu.Unlock()
 	if ended {
+		b.finishUnlock()
 		var closeErr error
 		if closeServices != nil {
 			closeErr = closeServices()
@@ -383,6 +386,8 @@ func (b *BootstrapBridge) restoreSession() error {
 			b.logout = logoutIdle
 			b.startS3Locked()
 		}
+	case errors.Is(err, errKeyringLocked):
+	// The helper still owns the profile, pending login and any live session.
 	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
 		b.logout = logoutCleanupPending
 		b.endedGeneration = max(b.endedGeneration, b.generation)
@@ -616,7 +621,15 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
 	defer cancel()
-	return matrix.Call(ctx, method, params, result)
+	if b.host.locked.Load() && method != "auth.restore_session" && method != "auth.logout" {
+		return errors.New("请先解锁电脑，再重试。")
+	}
+	err := matrix.Call(ctx, method, params, result)
+	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixKeyringLocked {
+		b.host.setKeyring("awaiting_unlock")
+		return errKeyringLocked
+	}
+	return err
 }
 
 func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {

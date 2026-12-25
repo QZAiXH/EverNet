@@ -62,7 +62,18 @@ esac
 	}
 	t.Cleanup(func() { tier.Close() })
 	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(ctx).RelayConnected })
+	if err := RecoverEasyTier(); err != nil {
+		t.Fatal(err)
+	}
+	before := tier.Status(ctx)
+	if err := tier.Reconnect(); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(ctx).RelayConnected })
 	initial := tier.Status(ctx)
+	if before.PID == initial.PID || initial.Relay != before.Relay {
+		t.Fatal("transport was not rebuilt")
+	}
 	arguments, err := os.ReadFile(filepath.Join(tier.dir, "params"))
 	if err != nil {
 		t.Fatal(err)
@@ -661,4 +672,59 @@ func startTestRelay(t *testing.T, core, network, secret string, extra ...string)
 		_ = cmd.Wait()
 	})
 	return relay
+}
+
+func TestEasyTierHostCrash(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Unix supervisor")
+	}
+	if os.Getenv("EVERNET_CRASH_PARENT") == "1" {
+		tier, err := startEasyTier(t.Context(), EasyTierConfig{CorePath: filepath.Join(os.TempDir(), "easytier-core")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitEasyTierTest(t, 3*time.Second, func() bool { _, err := os.Stat(filepath.Join(tier.dir, "ready")); return err == nil })
+		fmt.Println(tier.dir)
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	path := filepath.Join(dir, "easytier-core")
+	if err := os.WriteFile(path, []byte(`#!/usr/bin/env python3
+import socket,time
+s=socket.socket()
+s.bind(("127.0.0.1",0))
+s.listen()
+with open("ready","w") as f: f.write(str(s.getsockname()[1]))
+time.sleep(15)
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestEasyTierHostCrash$")
+	parent.Env = append(os.Environ(), "EVERNET_CRASH_PARENT=1")
+	data, err := parent.Output()
+	if err != nil {
+		t.Fatal(err, string(data))
+	}
+	orphan := strings.TrimSpace(string(data))
+	port, err := os.ReadFile(filepath.Join(orphan, "ready"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, 3*time.Second, func() bool {
+		l, err := net.Listen("tcp4", "127.0.0.1:"+string(port))
+		if err != nil {
+			return false
+		}
+		l.Close()
+		return true
+	})
+	for range 2 {
+		if err := RecoverEasyTier(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("stale private directory")
+	}
 }

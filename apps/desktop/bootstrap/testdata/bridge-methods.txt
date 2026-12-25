@@ -80,6 +80,7 @@ RestoreRoomHistory
 Retry
 RetryChatOperation
 RetryDeviceSignOut
+RetryUnlock
 RevokeChatAttachment
 RevokeFileGrant
 RevokeFileSource

@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // The parent cache identity already scopes this outbox by profile, origin,
@@ -65,5 +67,43 @@ func acknowledgeWithdrawal(cache, device, resource string) {
 	}
 	if err := os.Remove(withdrawalPath(cache, device, resource)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		slog.Warn("未能清理已关闭服务的本地记录")
+	}
+}
+
+// Called under the session lock before publication is possible. Bind each
+// request to the registered device, including automatic S3 registration.
+func (s *s2Session) replayWithdrawals(device string) {
+	if device == "" || s.fileCacheDir == "" || s.replayed == device {
+		return
+	}
+	dir := s.fileCacheDir + ".withdrawals"
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("未能读取待关闭服务记录")
+		return
+	}
+	s.replayed = device
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		var item pendingWithdrawal
+		if err != nil || json.Unmarshal(data, &item) != nil || item.DeviceRef != device ||
+			path != withdrawalPath(s.fileCacheDir, device, item.ResourceRef) || s.gates[item.ResourceRef] != nil {
+			continue
+		}
+		send, err := s.client.PrepareServiceClosures(ctx, device, []string{item.ResourceRef})
+		if err == nil && send != nil && send() == nil {
+			acknowledgeWithdrawal(s.fileCacheDir, device, item.ResourceRef)
+		} else {
+			slog.Warn("上次的联机服务暂未确认关闭")
+		}
 	}
 }

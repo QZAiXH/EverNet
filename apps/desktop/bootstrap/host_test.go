@@ -20,11 +20,15 @@ import (
 
 type testHost struct {
 	HostEvents
-	window  string
-	changed chan HostState
-	exited  chan bool
+	battery, metered atomic.Bool
+	batteryReads     atomic.Int32
+	window           string
+	changed          chan HostState
+	exited           chan bool
 }
 
+func (p *testHost) IsOnBattery() bool   { p.batteryReads.Add(1); return p.battery.Load() }
+func (p *testHost) Metered() bool       { return p.metered.Load() }
 func (p *testHost) Listen(e HostEvents) { p.HostEvents = e }
 func (p *testHost) Hide()               { p.window = "hidden" }
 func (p *testHost) Minimize()           { p.window = "minimized" }
@@ -547,5 +551,229 @@ func TestHostUnreadablePreference(t *testing.T) {
 	b := newBootstrapBridge(t.Context(), false)
 	if b.GetHostState().QuitOnClose || b.SetQuitOnClose(false) {
 		t.Fatal("unreadable preference treated as an absent marker")
+	}
+}
+
+func TestHostLockedLogin(t *testing.T) {
+	for _, action := range []string{"unlock", "manual", "logout"} {
+		t.Run(action, func(t *testing.T) {
+			b := newBootstrapBridge(t.Context(), false)
+			b.diagnostics = summarize(healthyDiagnosis(), true)
+			b.homeserver.DefaultURL = "https://matrix.example"
+			p := newTestHost()
+			AttachHost(b, p, func() {}, func() {})
+			var calls atomic.Int32
+			b.matrix = matrixFixture(func(method string, _ any, out any) error {
+				calls.Add(1)
+				switch method {
+				case "auth.login":
+					return &core.HelperRPCError{Code: -32022}
+				case "auth.restore_session":
+					return json.Unmarshal([]byte(`{"mxid":"@alice:example","deviceId":"D","sessionGeneration":1}`), out)
+				case "auth.logout":
+					return json.Unmarshal([]byte(`{"loggedOut":true}`), out)
+				}
+				return fmt.Errorf("unexpected %s", method)
+			})
+			if _, err := b.SignIn("alice", "pass"); err == nil || b.GetHostState().Keyring != "awaiting_unlock" {
+				t.Fatal("locked login lost")
+			}
+			b.Retry()
+			if _, err := b.SignIn("alice", "pass"); err == nil || calls.Load() != 1 {
+				t.Fatal("duplicate login while waiting")
+			}
+			switch action {
+			case "logout":
+				if err := b.SignOut(); err != nil {
+					t.Fatal(err)
+				}
+			case "manual":
+				b.RetryUnlock()
+			case "unlock":
+				p.UnlockScreen()
+			}
+			deadline := time.After(2 * time.Second)
+			for b.GetHostState().Keyring != "ready" {
+				select {
+				case <-p.changed:
+				case <-deadline:
+					t.Fatal("stuck waiting")
+				}
+			}
+			if calls.Load() != 2 || (b.GetSnapshot().Account == nil) != (action == "logout") {
+				t.Fatal("incorrect recovery or logout")
+			}
+		})
+	}
+}
+
+func TestHostTransferProbes(t *testing.T)      { hostTransfer(t, false) }
+func TestHostInterruptedTransfer(t *testing.T) { hostTransfer(t, true) }
+func hostTransfer(t *testing.T, restart bool) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	p := newTestHost()
+	p.metered.Store(true)
+	p.battery.Store(true)
+	paused := make(chan struct{}, 1)
+	b, _, _ := fileTestSession(t, &feedFixture{helper: func(method string, in, _ map[string]any) error {
+		if method == "file.put_transfer" && in["status"] == "paused" {
+			paused <- struct{}{}
+		}
+		return nil
+	}})
+	AttachHost(b, p, b.stopS2, func() {})
+	path := filepath.Join(t.TempDir(), "large.bin")
+	if err := os.WriteFile(path, make([]byte, 11<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.s4Open = func() (string, error) { return path, nil }
+	pick := b.ChooseS4File([]byte(`{"session_generation":1,"media_kind":"file"}`))
+	if !pick.OK {
+		t.Fatal(pick.Reason)
+	}
+	token := (*pick.Value).(map[string]any)["selection_token"]
+	send := fmt.Appendf(nil, `{"session_generation":1,"media_kind":"file","selection_token":"%s","room_id":"!room:test","operation_id":"large"}`, token)
+	if r := b.SendChatAttachment(send); !r.OK {
+		t.Fatal(r.Reason)
+	}
+	if r := b.StartFileDownload([]byte(`{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1"}`)); !r.OK {
+		t.Fatal(r.Reason)
+	}
+	snapshot := func() core.S4TransferTask {
+		r := b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`))
+		if !r.OK {
+			t.Fatal(r.Reason)
+		}
+		return (*r.Value).(core.S4TransferSnapshot).Tasks[0]
+	}
+	if task := snapshot(); task.PauseReason != "metered_network" || p.batteryReads.Load() == 0 {
+		t.Fatal(task)
+	}
+	if restart {
+		// Stop the live session without invoking the graceful quit checkpoint.
+		b.stopS2()
+		b.mu.Lock()
+		b.startS3Locked()
+		b.mu.Unlock()
+		gen := awaitS3TestGeneration(t, b)
+		select {
+		case <-paused:
+		case <-time.After(3 * time.Second):
+			t.Fatal("startup did not checkpoint interrupted transfer")
+		}
+		r := b.GetS4TransferSnapshot(fmt.Appendf(nil, `{"session_generation":%d}`, gen))
+		if !r.OK {
+			t.Fatal(r.Reason)
+		}
+		tasks := (*r.Value).(core.S4TransferSnapshot).Tasks
+		if len(tasks) != 1 || tasks[0].Status != "paused" || tasks[0].PauseReason != "user" {
+			t.Fatal(tasks)
+		}
+		return
+	}
+	p.metered.Store(false)
+	deadline := time.Now().Add(3 * time.Second)
+	for snapshot().PauseReason != "" {
+		if time.Now().After(deadline) {
+			t.Fatal("metered pause persisted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHostReplaysOnlyRegisteredDevice(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	var attempts atomic.Int32
+	var cache string
+	feed := &feedFixture{start: func(b *BootstrapBridge) {
+		cache = fileCacheDir(b.s2Config.origin, "@fixture:matrix.example", "fixture")
+		if err := os.MkdirAll(cache+".withdrawals", 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, device := range []string{"fixture", "other"} {
+			data := fmt.Appendf(nil, `{"deviceRef":"%s","resourceRef":"game"}`, device)
+			if err := os.WriteFile(withdrawalPath(cache, device, "game"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, handle: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/s2/services/game" {
+			return false
+		}
+		if r.Method != http.MethodDelete {
+			t.Error(r.Method)
+		}
+		attempts.Add(1)
+		fmt.Fprint(w, "{}")
+		return true
+	}}
+	b, _, _ := fileTestSession(t, feed)
+	if r := b.GetS2Registration(); !r.OK {
+		t.Fatal(r.Reason)
+	}
+	if r := b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`)); !r.OK {
+		t.Fatal(r.Reason)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts %d", attempts.Load())
+	}
+	if _, err := os.Stat(withdrawalPath(cache, "fixture", "game")); !os.IsNotExist(err) {
+		t.Fatal("missing acknowledgment")
+	}
+	if _, err := os.Stat(withdrawalPath(cache, "other", "game")); err != nil {
+		t.Fatal("unrelated device record removed")
+	}
+}
+
+func TestHostLockedStartupKeepsHelper(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	b := newBootstrapBridge(ctx, true)
+	p := newTestHost()
+	AttachHost(b, p, func() {}, cancel)
+	var starts, restores atomic.Int32
+	var unlocked atomic.Bool
+	helper := &matrixFixtureHelper{matrixFixture: func(method string, _ any, out any) error {
+		if method != "auth.restore_session" {
+			t.Errorf("unexpected %s", method)
+			return core.ErrHelperProtocol
+		}
+		restores.Add(1)
+		if !unlocked.Load() {
+			return &core.HelperRPCError{Code: -32022}
+		}
+		return json.Unmarshal([]byte(`{"mxid":"@user:test","deviceId":"D","sessionGeneration":1}`), out)
+	}}
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() {
+		defer close(done)
+		b.run(ctx, func() managedHelper { starts.Add(1); return helper }, func(managedHelper) core.Diagnosis { return healthyDiagnosis() })
+	}()
+	awaitProbe(t, b)
+	for range 3 {
+		b.Retry()
+	}
+	if b.GetHostState().Keyring != "awaiting_unlock" || restores.Load() != 1 {
+		t.Fatal("startup polled locked keyring")
+	}
+	if b.RetryUnlock().Keyring != "awaiting_unlock" {
+		t.Fatal("still locked")
+	}
+	unlocked.Store(true)
+	p.UnlockScreen()
+	deadline := time.After(2 * time.Second)
+	for b.GetHostState().Keyring != "ready" {
+		select {
+		case <-p.changed:
+		case <-deadline:
+			t.Fatal("automatic unlock timeout")
+		}
+	}
+	if starts.Load() != 1 || restores.Load() != 3 || b.GetSnapshot().Account == nil {
+		t.Fatal("helper replaced or session lost")
 	}
 }

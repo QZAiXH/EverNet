@@ -52,6 +52,7 @@ type fileService struct {
 	starting    atomic.Int32
 	downloading atomic.Bool
 	ctx         context.Context
+	tier        *core.EasyTier
 	chat        *core.S4Chat
 	done        chan struct{}
 }
@@ -116,7 +117,9 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if err != nil {
 		return nil, err
 	}
-	cfg := core.S4ChatConfig{CacheDir: session.fileCacheDir, PermitKey: key, Sync: syncer}
+	cfg := core.S4ChatConfig{PauseInterrupted: true, CacheDir: session.fileCacheDir, PermitKey: key, Sync: syncer}
+	cfg.PowerStateProvider = b.host.onBattery
+	cfg.NetworkMeteredProvider = b.host.metered
 	lifetime, stop := context.WithCancel(ctx)
 	gate := fileGate{stop: stop, ctx: lifetime}
 	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
@@ -128,7 +131,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 		gate.shutdown()
 		return nil, err
 	}
-	service := &fileService{ctx: lifetime, chat: chat, done: make(chan struct{})}
+	service := &fileService{ctx: lifetime, tier: cfg.Tier, chat: chat, done: make(chan struct{})}
 	// Include restored tasks before publishing this session to the host.
 	changed := service.observeDownloads()
 	b.mu.Lock()
@@ -171,24 +174,31 @@ func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(con
 	})
 }
 
-func serviceCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(*fileService, *desktopFiles, I) (any, error)) S2Result[any] {
-	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
-		f.init.Lock()
-		var err error
-		if f.service != nil && f.service.ctx.Err() != nil {
-			<-f.service.done
-			f.service = nil
-		}
-		if f.service == nil && ctx.Err() == nil {
-			f.service, err = f.open(ctx)
-		}
-		service := f.service
-		f.init.Unlock()
+func (f *desktopFiles) ensureService(ctx context.Context) (*fileService, error) {
+	f.init.Lock()
+	defer f.init.Unlock()
+	if f.service != nil && f.service.ctx.Err() != nil {
+		<-f.service.done
+		f.service = nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if f.service == nil {
+		service, err := f.open(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if service == nil {
-			return nil, context.Canceled
+		f.service = service
+	}
+	return f.service, nil
+}
+
+func serviceCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(*fileService, *desktopFiles, I) (any, error)) S2Result[any] {
+	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
+		service, err := f.ensureService(ctx)
+		if err != nil {
+			return nil, err
 		}
 		return call(service, f, in)
 	})
