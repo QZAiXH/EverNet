@@ -321,7 +321,8 @@ func (b *BootstrapBridge) checkpointTransfers() {
 	}
 }
 
-func (h *desktopHost) setKeyring(state string) {
+func (b *BootstrapBridge) setKeyring(state string) {
+	h := &b.host
 	h.mu.Lock()
 	if h.state.Keyring == state {
 		h.mu.Unlock()
@@ -331,6 +332,7 @@ func (h *desktopHost) setKeyring(state string) {
 	h.locked.Store(state != "ready")
 	snapshot, platform := h.state, h.platform
 	h.mu.Unlock()
+	b.syncSystemMeshPaused()
 	if platform != nil {
 		platform.Notify(snapshot)
 	}
@@ -340,7 +342,7 @@ func (b *BootstrapBridge) finishUnlock() {
 	if !b.host.locked.Load() {
 		return
 	}
-	b.host.setKeyring("ready")
+	b.setKeyring("ready")
 	b.host.mu.Lock()
 	b.scheduleRecoveryLocked()
 	b.host.mu.Unlock()
@@ -350,9 +352,9 @@ func (b *BootstrapBridge) RetryUnlock() HostState {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	if b.host.locked.Load() && !b.host.draining.Load() {
-		b.host.setKeyring("probing_keyring")
+		b.setKeyring("probing_keyring")
 		if err := b.restoreSession(); err != nil {
-			b.host.setKeyring("awaiting_unlock")
+			b.setKeyring("awaiting_unlock")
 		} else {
 			b.finishUnlock()
 			b.mu.Lock()

@@ -226,12 +226,20 @@ func SetSystemMeshPaused(b *BootstrapBridge, paused bool) {
 	b.mu.Lock()
 	b.meshPaused = paused
 	b.mu.Unlock()
+	b.syncSystemMeshPaused()
+}
+
+func (b *BootstrapBridge) syncSystemMeshPaused() {
 	if m := b.host.mesh.Load(); m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.paused = paused
+		// Read both inputs under the mesh lock so concurrent events cannot
+		// overwrite a newer pause decision with an older snapshot.
+		b.mu.Lock()
+		m.paused = b.meshPaused || b.host.locked.Load()
+		b.mu.Unlock()
 		if m.engine != nil {
-			m.engine.SetPaused(paused)
+			m.engine.SetPaused(m.paused)
 		}
 	}
 }
@@ -306,10 +314,8 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 			ctx, cancel := context.WithCancel(owner.ctx)
 			s.mesh = &desktopMesh{tier: s.tier, ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]mappedGrant)}
 			mesh := s.mesh
-			b.mu.Lock()
-			mesh.paused = b.meshPaused
 			b.host.mesh.Store(mesh)
-			b.mu.Unlock()
+			b.syncSystemMeshPaused()
 			context.AfterFunc(ctx, func() { b.host.mesh.CompareAndSwap(mesh, nil) })
 			go s.mesh.run(s.client, s.meshAdapter, s.tier, filepath.Join(s.fileCacheDir, "mesh"))
 		}

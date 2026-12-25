@@ -387,7 +387,11 @@ func (b *BootstrapBridge) restoreSession() error {
 			b.startS3Locked()
 		}
 	case errors.Is(err, errKeyringLocked):
-	// The helper still owns the profile, pending login and any live session.
+		// The helper still owns the profile, pending login and any live session.
+	case errors.Is(err, context.DeadlineExceeded) && b.host.locked.Load() &&
+		b.logout == logoutIdle && b.account != nil && b.account.VerificationState == "verified":
+		// A timed-out unlock probe leaves admission paused. Keep the live
+		// session that owns the mesh until the helper confirms its state.
 	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
 		b.logout = logoutCleanupPending
 		b.endedGeneration = max(b.endedGeneration, b.generation)
@@ -626,7 +630,7 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	}
 	err := matrix.Call(ctx, method, params, result)
 	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixKeyringLocked {
-		b.host.setKeyring("awaiting_unlock")
+		b.setKeyring("awaiting_unlock")
 		return errKeyringLocked
 	}
 	return err

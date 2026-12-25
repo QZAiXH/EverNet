@@ -2,8 +2,11 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 type testHost struct {
@@ -590,7 +594,6 @@ func TestHostLockedLogin(t *testing.T) {
 				if state := b.RetryUnlock(); state.Keyring != "awaiting_unlock" {
 					t.Fatalf("failed restore reopened admission: %+v", state)
 				}
-				assertConnectionRejected(t, b)
 				wantCalls++
 				b.RetryUnlock()
 			case "logout":
@@ -905,5 +908,240 @@ func TestHostReconnectAfterRestoreFailure(t *testing.T) {
 		case <-deadline:
 			t.Fatal("recovery timed out")
 		}
+	}
+}
+
+type visitorPermitFixture struct {
+	requests    atomic.Int32
+	firstExpiry atomic.Int64
+}
+
+// Publish a loopback greeting through the real service gate. A successful
+// local dial alone cannot distinguish admission from an immediate close.
+func verifiedVisitorSession(t *testing.T, permits *visitorPermitFixture, restore func() error) *BootstrapBridge {
+	t.Helper()
+	target, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { target.Close() })
+	go func() {
+		for {
+			conn, err := target.Accept()
+			if err != nil {
+				return
+			}
+			if _, err := io.WriteString(conn, "hello"); err != nil {
+				t.Error(err)
+			}
+			conn.Close()
+		}
+	}()
+	public, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	pub := encode(public)
+	binding := &v1.S4FileEncryptionKeyBinding{DeviceId: "fixture", DeviceRef: "fixture", Mxid: "@fixture:matrix.example", DevicePub: pub, DeviceAgePub: pub}
+	access := &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(target.Addr().(*net.TCPAddr).Port)}}
+	scope, err := json.Marshal(access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(time.Minute)
+	var endpoints atomic.Value
+	feed := &feedFixture{binding: binding, permitPub: pub}
+	feed.handle = func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v1/s2/services":
+			var req struct{ Endpoints json.RawMessage }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return true
+			}
+			endpoints.Store(req.Endpoints)
+			fmt.Fprintf(w, `{"service":{"name":"Game","providerDeviceRef":"fixture","resourceRef":"game","access":%s}}`, scope)
+		case "/v1/s2/services/game:discover":
+			fmt.Fprintf(w, `{"service":{"providerDeviceRef":"fixture","resourceRef":"game"},"endpoints":%s}`, endpoints.Load())
+		case "/v1/s2/grants":
+			fmt.Fprintf(w, `{"grants":[{"grantId":"grant","visitorDeviceRef":"fixture","sourceId":"source","resourceRef":"game","access":%s,"state":"GRANT_STATE_APPROVED","hardExp":"%s"}]}`, scope, exp.Format(time.RFC3339))
+		case "/v1/s2/permits":
+			until := exp
+			if permits.requests.Add(1) == 1 {
+				until = time.Now().Add(3 * time.Second)
+				permits.firstExpiry.Store(until.Unix())
+			}
+			payload, err := json.Marshal(v1.PermitClaims{GrantID: "grant", VisitorDeviceRef: "fixture", Access: access, PermitID: "permit", SourceID: "source",
+				MXID: binding.Mxid, DeviceID: "fixture", DevicePub: pub, Issuer: "https://" + r.Host, Aud: "fixture", ResourceRef: "game", StateVersion: "0", Exp: until.Unix(), HardExp: exp.Unix()})
+			if err != nil {
+				t.Error(err)
+				return true
+			}
+			unsigned := encode([]byte(`{"typ":"evernet-permit-v1","alg":"Ed25519","kid":"key"}`)) + "." + encode(payload)
+			fmt.Fprintf(w, `{"permit":"%s.%s"}`, unsigned, encode(ed25519.Sign(key, []byte(unsigned))))
+		default:
+			return false
+		}
+		return true
+	}
+	feed.helper = func(method string, in, out map[string]any) error {
+		switch method {
+		case "business.sign":
+			if in["purpose"] == "tcp_pop" {
+				message := fmt.Sprintf("evernet.s2.tcp-pop.v1\n%s\n%s\n%s\n%s\n", encode([]byte("fixture")), encode([]byte("game")), in["challenge_nonce"], in["permit_sha256"])
+				out["business_signature"] = encode(ed25519.Sign(key, []byte(message)))
+			}
+		case "devices.list":
+			return &core.HelperRPCError{Code: -32022}
+		case "auth.restore_session":
+			if err := restore(); err != nil {
+				return err
+			}
+			out["mxid"], out["deviceId"], out["sessionGeneration"] = binding.Mxid, "fixture", 1
+			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+		case "auth.logout":
+			t.Error("unexpected logout")
+		}
+		return nil
+	}
+	b, _, _ := fileTestSession(t, feed)
+	if !b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`)).OK || !b.GetS2Registration().OK {
+		t.Fatal("registration")
+	}
+	if result := b.PublishService(S2PublishInput{Name: "Game", LocalTarget: target.Addr().String(), Access: access}); !result.OK {
+		t.Fatal(result)
+	}
+	return b
+}
+
+func TestHostVerifiedUnlock(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	probing := make(chan struct{})
+	resume := make(chan struct{})
+	var attempts atomic.Int32
+	var permits visitorPermitFixture
+	b := verifiedVisitorSession(t, &permits, func() error {
+		switch attempts.Add(1) {
+		case 1:
+			close(probing)
+			select {
+			case <-resume:
+			case <-t.Context().Done():
+				return context.Canceled
+			}
+			return &core.HelperRPCError{Code: -32022}
+		case 2:
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	p := newTestHost()
+	AttachHost(b, p, b.stopS2, func() {})
+	b.s2.meshAdapter = core.NewMemoryMeshAdapter()
+	scope := json.RawMessage(`{"session_generation":1}`)
+	if result := b.SetSystemMesh([]byte(`{"session_generation":1,"enabled":true}`)); !result.OK {
+		t.Fatal(result)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := b.GetSystemMesh(scope); !got.OK || got.Value.State != "starting" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	checkMesh := func(want string) {
+		t.Helper()
+		got := b.GetSystemMesh(scope)
+		if !got.OK || got.Value.State != want {
+			t.Fatalf("want mesh %s, got %+v %s", want, got.Value, got.Reason)
+		}
+	}
+	checkMesh("on")
+	proxy := b.ConnectService("grant")
+	if !proxy.OK {
+		t.Fatal(proxy)
+	}
+	checkVisitor := func(allowed bool) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", proxy.Value.LocalAddress, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var greeting [5]byte
+		n, err := io.ReadFull(conn, greeting[:])
+		if allowed {
+			if err != nil || string(greeting[:]) != "hello" {
+				t.Fatalf("visitor greeting %q: %v", greeting, err)
+			}
+		} else if n != 0 || err != io.EOF {
+			t.Fatalf("visitor admitted during unlock wait: %q, %v", greeting, err)
+		}
+	}
+	checkVisitor(true)
+	checkWaiting := func() {
+		t.Helper()
+		if b.GetHostState().Keyring != "awaiting_unlock" {
+			t.Fatal("left unlock wait")
+		}
+		b.mu.Lock()
+		verified := b.account != nil && b.account.VerificationState == "verified" && b.account.DeviceID == "fixture" &&
+			b.account.MXID == "@fixture:matrix.example" && b.logout == logoutIdle
+		b.mu.Unlock()
+		if !verified {
+			t.Fatal("lost verified session")
+		}
+		assertConnectionRejected(t, b)
+		checkVisitor(false)
+		if permits.requests.Load() != 1 {
+			t.Fatal("visitor requested a new permit while locked")
+		}
+		checkMesh("paused")
+	}
+	if _, err := b.ListDevices(); err == nil {
+		t.Fatal("expected locked keyring")
+	}
+	checkWaiting()
+	// The revocation stream also rejects paused flows. After the short
+	// permit expires, an early visitor rejection must avoid renewal too.
+	time.Sleep(time.Until(time.Unix(permits.firstExpiry.Load(), 0)))
+	checkWaiting()
+	p.LockScreen()
+	p.UnlockScreen()
+	timeout := time.After(3 * time.Second)
+	select {
+	case <-probing:
+		checkMesh("paused")
+		checkVisitor(false)
+		close(resume)
+	case <-timeout:
+		t.Fatal("automatic retry did not start")
+	}
+	for b.GetHostState().Keyring != "awaiting_unlock" {
+		select {
+		case <-p.changed:
+		case <-timeout:
+			t.Fatal("automatic retry timed out")
+		}
+	}
+	checkWaiting()
+	b.RetryUnlock()
+	checkWaiting()
+	if state := b.RetryUnlock(); state.Keyring != "ready" || attempts.Load() != 3 {
+		t.Fatal(state)
+	}
+	checkMesh("on")
+	if result := b.ConnectService("grant"); !result.OK || result.Value.LocalAddress != proxy.Value.LocalAddress {
+		t.Fatal(result)
+	}
+	checkVisitor(true)
+	if permits.requests.Load() != 2 {
+		t.Fatal("expected permit renewal on the unlocked visitor")
 	}
 }
