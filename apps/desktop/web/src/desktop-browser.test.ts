@@ -3673,7 +3673,8 @@ it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts 
     expect(await rate.getAttribute('aria-invalid')).toBe('true')
     await quota.fill('3')
     await page.keyboard.press('Escape')
-    await expectClosed(settings, opener)
+    // Escape hides the native dialog before its close event unmounts it.
+    await expectClosed(page.locator('dialog.settings-dialog'), opener)
     await opener.press('Enter')
     await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
     expect(await quota.inputValue()).toBe('3')
