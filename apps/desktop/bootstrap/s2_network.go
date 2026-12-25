@@ -104,6 +104,7 @@ func (session *s2Session) stopNetworking() {
 		gate.close()
 		delete(session.gates, resource)
 	}
+	session.published.Store(false)
 	for grantID := range session.visitors {
 		session.closeVisitor(grantID)
 	}
@@ -391,6 +392,7 @@ func (b *BootstrapBridge) CloseService(resourceRef string) S2Result[any] {
 		if gate := session.gates[resourceRef]; gate != nil {
 			gate.close()
 			delete(session.gates, resourceRef)
+			session.published.Store(len(session.gates) > 0)
 			session.closing[resourceRef] = struct{}{}
 		}
 		return nil, session.withdrawService(resourceRef)

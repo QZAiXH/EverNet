@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
@@ -46,6 +47,7 @@ type s2Session struct {
 	client       *core.S2Client
 	registration S2Registration
 	blocked      v1.Reason
+	published    atomic.Bool
 	gates        map[string]*publishedGate
 	closing      map[string]struct{}
 	visitors     map[string]*core.VisitorProxy
@@ -59,6 +61,7 @@ func (b *BootstrapBridge) cancelS2Locked() {
 	b.s3Blocked = false
 	if b.s2 != nil {
 		b.s2.cancel()
+		b.host.network.Store(nil)
 		b.s2 = nil
 	}
 }
@@ -101,6 +104,7 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 		gates:        make(map[string]*publishedGate), closing: make(map[string]struct{}), visitors: make(map[string]*core.VisitorProxy),
 	}
 	b.s2 = session
+	b.host.network.Store(session)
 	b.s2Sessions.Go(func() {
 		<-ctx.Done()
 		session.mu.Lock()
@@ -156,6 +160,7 @@ func s2CallLocked[Value any](b *BootstrapBridge, registered bool, revision *uint
 		return S2Result[Value]{Reason: session.registrationFailure().String()}
 	}
 	value, err := action(session)
+	session.published.Store(len(session.gates) > 0)
 	if session.ctx.Err() != nil {
 		return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
 	}

@@ -137,13 +137,12 @@ func (f *desktopFiles) takeSelection(token, kind string) (string, error) {
 }
 
 func (b *BootstrapBridge) SendChatAttachment(raw json.RawMessage) S2Result[any] {
-	b.host.uploads.Add(1)
-	defer b.host.uploads.Add(-1)
 	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in sendFileInput) (any, error) {
 		path, err := f.takeSelection(in.SelectionToken, in.MediaKind)
 		if err != nil {
 			return nil, err
 		}
+		defer b.host.trackUpload()()
 		return chat.SendChatAttachmentFromPath(ctx, in.RoomID, in.OperationID, in.MediaKind, path)
 	})
 }

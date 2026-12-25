@@ -33,6 +33,8 @@ func (s *s2Session) recordWithdrawal(resource string) error {
 	// Shutdown may revisit a publication already recorded by this session.
 	if _, err := os.Stat(path); err == nil {
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {

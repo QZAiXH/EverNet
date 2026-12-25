@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -46,9 +47,10 @@ func filePermitKey(ctx context.Context, origin string) (string, ed25519.PublicKe
 }
 
 type fileService struct {
-	ctx  context.Context
-	chat *core.S4Chat
-	done chan struct{}
+	downloading atomic.Bool
+	ctx         context.Context
+	chat        *core.S4Chat
+	done        chan struct{}
 }
 
 func fileCacheDir(origin, mxid, device string) string {
@@ -111,6 +113,19 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 		gate.shutdown()
 		return nil, context.Canceled
 	}
+	b.host.files.Store(service)
+	b.s2Sessions.Go(func() {
+		defer b.host.files.CompareAndSwap(service, nil)
+		for lifetime.Err() == nil {
+			snapshot, changed := chat.WatchTransfers()
+			service.downloading.Store(snapshot.Capsule.Active > 0)
+			select {
+			case <-lifetime.Done():
+				return
+			case <-changed:
+			}
+		}
+	})
 	b.s2Sessions.Go(func() {
 		defer close(service.done)
 		// A terminal sync error must close every reader and force a fresh restore.

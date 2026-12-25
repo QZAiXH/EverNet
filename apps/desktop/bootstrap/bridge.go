@@ -141,9 +141,7 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 	}
 	config.meshAdapter = adapter
 	bridge.s2Config = config
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	return bridge, bridge.startRuntime(cancel, func() {
 		if valid {
 			defer bridge.matrixHealth.CloseIdleConnections()
 			bridge.run(ctx, func() managedHelper {
@@ -163,8 +161,16 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 				})
 			})
 		}
+	})
+}
+
+func (bridge *BootstrapBridge) startRuntime(cancel context.CancelFunc, probe func()) func() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		probe()
 	}()
-	return bridge, func() {
+	return func() {
 		bridge.operations.Lock()
 		bridge.mu.Lock()
 		bridge.s3Suspended = true

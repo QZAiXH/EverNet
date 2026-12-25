@@ -32,6 +32,7 @@ import (
 // Exercise the desktop session and real S4Chat with local substitutes for
 // the external control plane, Matrix helper and user dialog choices.
 type feedFixture struct {
+	start         func(*BootstrapBridge)
 	binding       *v1.S4FileEncryptionKeyBinding
 	permitPub     string
 	handle        func(http.ResponseWriter, *http.Request) bool
@@ -175,6 +176,9 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 	t.Setenv("SSL_CERT_FILE", cert)
 	b := newBootstrapBridge(t.Context(), true)
 	b.s2Config = S2Config{origin: server.URL, DirectListenIP: "127.0.0.1"}
+	if feed.start != nil {
+		feed.start(b)
+	}
 	b.homeserver.DefaultURL = "https://matrix.example"
 	b.s3Capable = true
 	b.s4Open = func() (string, error) { return <-choices, nil }

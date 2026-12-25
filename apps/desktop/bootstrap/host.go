@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -33,7 +34,6 @@ type QuitImpact struct {
 	Transfers  bool `json:"transfers"`
 	Services   bool `json:"services"`
 	SystemMesh bool `json:"systemMesh"`
-	Busy       bool `json:"busy"`
 }
 
 type HostState struct {
@@ -48,6 +48,9 @@ type desktopHost struct {
 	mu          sync.Mutex
 	draining    atomic.Bool
 	uploads     atomic.Int32
+	network     atomic.Pointer[s2Session]
+	mesh        atomic.Pointer[desktopMesh]
+	files       atomic.Pointer[fileService]
 	state       HostState
 	preference  string
 	platform    HostPlatform
@@ -61,7 +64,13 @@ func (h *desktopHost) load(path string) {
 	if path != "" {
 		h.preference = path + ".quit-on-close"
 		_, err := os.Stat(h.preference)
-		h.state.QuitOnClose = err == nil
+		switch {
+		case err == nil:
+			h.state.QuitOnClose = true
+		case !errors.Is(err, os.ErrNotExist):
+			slog.Warn("无法读取关窗设置，暂时保留后台运行")
+			h.preference = ""
+		}
 	}
 }
 
@@ -146,24 +155,38 @@ func (h *desktopHost) activate() {
 	h.platform.Focus()
 }
 
-func (b *BootstrapBridge) quitImpact() QuitImpact {
-	b.mu.Lock()
-	s, chat := b.s2, b.s3
-	b.mu.Unlock()
-	impact := QuitImpact{Transfers: b.host.uploads.Load() > 0}
-	if s != nil {
-		s.mu.Lock()
-		impact.Services = len(s.gates)+len(s.closing) > 0
-		mesh := s.mesh.status().State
-		impact.SystemMesh = mesh != "off" && mesh != "failed"
-		s.mu.Unlock()
+func (h *desktopHost) trackUpload() func() {
+	h.uploads.Add(1)
+	return func() { h.uploads.Add(-1) }
+}
+
+func (h *desktopHost) activeFiles() *fileService {
+	service := h.files.Load()
+	if service == nil || service.ctx.Err() != nil {
+		return nil
 	}
-	if chat != nil {
-		chat.files.init.Lock()
-		service := chat.files.service
-		chat.files.init.Unlock()
-		if service != nil && service.ctx.Err() == nil {
-			impact.Transfers = impact.Transfers || service.chat.GetS4TransferSnapshot().Capsule.Active > 0
+	return service
+}
+
+// Quit runs on the UI thread. Session locks may be held across unrelated
+// RPCs, so read activity published by the owners of the live resources.
+func (h *desktopHost) quitImpact() QuitImpact {
+	network := h.network.Load()
+	mesh := h.mesh.Load()
+	impact := QuitImpact{
+		Services:   network != nil && network.published.Load(),
+		SystemMesh: mesh != nil && mesh.ctx.Err() == nil,
+		Transfers:  h.uploads.Load() > 0,
+	}
+	if service := h.activeFiles(); service != nil && !impact.Transfers {
+		// Prefer a current snapshot. If a worker holds the chat lock during
+		// an RPC, fall back to the last observed transfer count.
+		active := make(chan bool, 1)
+		go func() { active <- service.chat.GetS4TransferSnapshot().Capsule.Active > 0 }()
+		select {
+		case impact.Transfers = <-active:
+		case <-time.After(100 * time.Millisecond):
+			impact.Transfers = service.downloading.Load()
 		}
 	}
 	return impact
@@ -177,15 +200,7 @@ func (b *BootstrapBridge) quit() bool {
 		return true
 	}
 	if h.state.Confirmation == "" {
-		// An in-flight RPC can hold a session lock. Ask for confirmation
-		// conservatively instead of hanging the native close callback.
-		result := make(chan QuitImpact, 1)
-		go func() { result <- b.quitImpact() }()
-		select {
-		case h.state.QuitImpact = <-result:
-		case <-time.After(100 * time.Millisecond):
-			h.state.Busy = true
-		}
+		h.state.QuitImpact = h.quitImpact()
 		if h.state.QuitImpact == (QuitImpact{}) {
 			h.beginDrain()
 		} else {
@@ -242,16 +257,8 @@ func (h *desktopHost) drain() {
 }
 
 func (b *BootstrapBridge) checkpointTransfers() {
-	b.mu.Lock()
-	chat := b.s3
-	b.mu.Unlock()
-	if chat == nil {
-		return
-	}
-	chat.files.init.Lock()
-	service := chat.files.service
-	chat.files.init.Unlock()
-	if service == nil || service.ctx.Err() != nil {
+	service := b.host.activeFiles()
+	if service == nil {
 		return
 	}
 	for _, task := range service.chat.GetS4TransferSnapshot().Tasks {

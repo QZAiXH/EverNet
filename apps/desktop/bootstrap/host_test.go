@@ -2,7 +2,9 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -81,12 +83,59 @@ func TestHostBackgroundAndIdleQuit(t *testing.T) {
 	}
 }
 
+// Expose the fixture gate through a real listener for the lifetime of
+// the publication. A successful connection is the externally visible signal.
+func hostTestGate(t *testing.T, b *BootstrapBridge) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	result := s2Call(b, false, func(session *s2Session) (any, error) {
+		ctx, cancel := context.WithCancel(session.ctx)
+		gate := &publishedGate{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		session.registration = S2Registration{State: "registered", DeviceRef: "device-ref"}
+		session.gates["published-service"] = gate
+		go func() {
+			defer close(gate.done)
+			stop := context.AfterFunc(ctx, func() { listener.Close() })
+			defer stop()
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				conn.Close()
+			}
+		}()
+		return nil, nil
+	})
+	if !result.OK {
+		listener.Close()
+		t.Fatal(result.Reason)
+	}
+	if !gateAvailable(address) {
+		t.Fatal("gate did not open")
+	}
+	return address
+}
+
+func gateAvailable(address string) bool {
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
 func TestHostQuitConfirmation(t *testing.T) {
 	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
 	b := newS2TestBridge(t, matrixFixture(func(string, any, any) error { return nil }))
-	gate := attachS2TestGate(b)
+	gateAddress := hostTestGate(t, b)
 	p := newTestHost()
-	AttachHost(b, p, func() { gate.cancel(); <-gate.done }, func() {})
+	AttachHost(b, p, b.stopS2, func() {})
 	p.TrayChanged(true)
 	<-p.changed
 	p.Close()
@@ -97,7 +146,7 @@ func TestHostQuitConfirmation(t *testing.T) {
 	if state.Confirmation == "" || !state.Services || p.window != "focused" {
 		t.Fatal(state)
 	}
-	if !b.ResolveQuit(state.Confirmation, false) || gate.ctx.Err() != nil {
+	if !b.ResolveQuit(state.Confirmation, false) || !gateAvailable(gateAddress) {
 		t.Fatal("cancel interrupted service")
 	}
 	p.Quit()
@@ -107,7 +156,7 @@ func TestHostQuitConfirmation(t *testing.T) {
 	}
 	select {
 	case forced := <-p.exited:
-		if forced || gate.ctx.Err() == nil {
+		if forced || gateAvailable(gateAddress) {
 			t.Fatal("did not drain gate")
 		}
 	case <-time.After(time.Second):
@@ -119,7 +168,7 @@ func TestHostStalledShutdown(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("EVERNET_DATA_DIR", root)
 	b := newS2TestBridge(t, matrixFixture(func(string, any, any) error { return context.DeadlineExceeded }))
-	gate := attachS2TestGate(b)
+	gateAddress := hostTestGate(t, b)
 	p := newTestHost()
 	release := make(chan struct{})
 	defer close(release)
@@ -154,7 +203,7 @@ func TestHostStalledShutdown(t *testing.T) {
 	if !child.Reaped() {
 		t.Fatal("stuck helper survived deadline")
 	}
-	if gate.ctx.Err() == nil {
+	if gateAvailable(gateAddress) {
 		t.Fatal("gate left open")
 	}
 	dir := fileCacheDir("https://control.example.test", "@tester:example.test", "DEVICE") + ".withdrawals"
@@ -163,7 +212,8 @@ func TestHostStalledShutdown(t *testing.T) {
 		t.Fatalf("missing compensation: %v %v", entries, err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
-	if err != nil || string(data) != `{"deviceRef":"device-ref","resourceRef":"published-service"}` {
+	var record pendingWithdrawal
+	if err != nil || json.Unmarshal(data, &record) != nil || record.DeviceRef != "device-ref" || record.ResourceRef != "published-service" {
 		t.Fatalf("bad compensation %s %v", data, err)
 	}
 }
@@ -183,6 +233,9 @@ func TestHostGracefulQuit(t *testing.T) {
 	uploadStarted := make(chan struct{})
 	continueUpload := make(chan struct{})
 	resume := sync.OnceFunc(func() { close(continueUpload) })
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	paused := make(chan string, 1)
 	var closed atomic.Bool
 	feed := &feedFixture{handle: func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
@@ -190,6 +243,15 @@ func TestHostGracefulQuit(t *testing.T) {
 			close(uploadStarted)
 			<-continueUpload
 			return false
+		case "/v1/s4/chatAttachmentPermits":
+			if err := json.NewDecoder(r.Body).Decode(&map[string]any{}); err != nil {
+				t.Error(err)
+			}
+			close(downloadStarted)
+			select {
+			case <-r.Context().Done():
+			case <-releaseDownload:
+			}
 		case "/v1/s2/services":
 			fmt.Fprint(w, `{"service":{"name":"Game","providerDeviceRef":"fixture","resourceRef":"game","access":{"protocol":"TCP","ports":[25565]}}}`)
 		case "/v1/s2/services/game":
@@ -200,10 +262,50 @@ func TestHostGracefulQuit(t *testing.T) {
 		}
 		return true
 	}}
+	feed.helper = func(method string, in, reply map[string]any) error {
+		if method == "file.put_transfer" && in["status"] == "paused" {
+			paused <- in["transfer_id"].(string)
+		}
+		return nil
+	}
+	var stop func()
+	var child *core.Helper
+	feed.start = func(bridge *BootstrapBridge) {
+		ctx, cancel := context.WithCancel(bridge.ctx)
+		bridge.ctx = ctx
+		path := filepath.Join(t.TempDir(), "helper")
+		const script = `#!/usr/bin/env python3
+import json,sys
+request=json.loads(sys.stdin.readline())
+assert request["method"]=="system.shutdown"
+print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"shutdown":True}}),flush=True)
+`
+		if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		child, err = core.StartHelper(ctx, path, core.HelperOptions{ShutdownTimeout: hostHelperTimeout})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		// The file fixture supplies Matrix RPCs. Keep the real probe loop and
+		// process supervisor responsible for shutdown and reaping.
+		stop = sync.OnceFunc(bridge.startRuntime(cancel, func() {
+			bridge.run(ctx, func() managedHelper {
+				return struct{ managedHelper }{child}
+			}, func(managedHelper) core.Diagnosis {
+				return healthyDiagnosis()
+			})
+		}))
+		t.Cleanup(stop)
+		awaitProbe(t, bridge)
+	}
 	b, _, _ := fileTestSession(t, feed)
 	defer resume()
+	defer close(releaseDownload)
 	p := newTestHost()
-	AttachHost(b, p, b.stopS2, func() {})
+	AttachHost(b, p, stop, func() {})
 	choose := b.ChooseS4File([]byte(`{"session_generation":1,"media_kind":"image"}`))
 	if !choose.OK {
 		t.Fatal(choose.Reason)
@@ -226,6 +328,16 @@ func TestHostGracefulQuit(t *testing.T) {
 	if result := <-sent; !result.OK {
 		t.Fatal(result.Reason)
 	}
+	download := b.StartFileDownload([]byte(`{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1"}`))
+	if !download.OK {
+		t.Fatal(download.Reason)
+	}
+	taskID := (*download.Value).(map[string]string)["task_id"]
+	select {
+	case <-downloadStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("download did not start")
+	}
 	if !b.GetS2Registration().OK {
 		t.Fatal("registration failed")
 	}
@@ -240,7 +352,7 @@ func TestHostGracefulQuit(t *testing.T) {
 	}
 	p.Quit()
 	state := b.GetHostState()
-	if !state.Services || !state.SystemMesh || !b.ResolveQuit(state.Confirmation, true) {
+	if !state.Transfers || !state.Services || !state.SystemMesh || !b.ResolveQuit(state.Confirmation, true) {
 		t.Fatal(state)
 	}
 	select {
@@ -251,7 +363,87 @@ func TestHostGracefulQuit(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("graceful shutdown stalled")
 	}
+	if !child.Reaped() || child.Close() != nil {
+		t.Fatal("helper shutdown was not acknowledged and reaped")
+	}
+	select {
+	case id := <-paused:
+		if id != taskID {
+			t.Fatal("wrong download paused")
+		}
+	default:
+		t.Fatal("missing persisted download checkpoint")
+	}
+	if result := b.ListRooms([]byte(`{"session_generation":1}`)); result.Reason != "stale_session" {
+		t.Fatal("S3 still active", result.Reason)
+	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatalf("acknowledged service still pending: %v %v", entries, err)
+	}
+}
+
+func TestHostQuitDuringRegistration(t *testing.T) {
+	t.Run("idle", func(t *testing.T) { quitDuringRegistration(t, false) })
+	t.Run("published", func(t *testing.T) { quitDuringRegistration(t, true) })
+}
+
+func quitDuringRegistration(t *testing.T, published bool) {
+	t.Helper()
+	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	b := newS2TestBridge(t, matrixFixture(func(string, any, any) error {
+		select {
+		case <-release:
+			return context.Canceled
+		default:
+		}
+		close(started)
+		<-release
+		return context.Canceled
+	}))
+	if published {
+		hostTestGate(t, b)
+	}
+	p := newTestHost()
+	AttachHost(b, p, b.stopS2, unblock)
+	go b.RegisterS2Device()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("registration did not start")
+	}
+	go p.Quit()
+	select {
+	case state := <-p.changed:
+		if published {
+			if !state.Services || !b.ResolveQuit(state.Confirmation, true) {
+				t.Fatalf("published service missed during registration: %+v", state)
+			}
+		} else if !state.Draining || state.Confirmation != "" {
+			t.Fatalf("idle registration prompted for quit: %+v", state)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("quit waited on registration")
+	}
+	unblock()
+	select {
+	case <-p.exited:
+	case <-time.After(time.Second):
+		t.Fatal("quit stalled")
+	}
+}
+
+func TestHostUnreadablePreference(t *testing.T) {
+	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	path := customHomeserverPath() + ".quit-on-close"
+	if err := os.Symlink(path, path); err != nil {
+		t.Fatal(err)
+	}
+	b := newBootstrapBridge(t.Context(), false)
+	if b.GetHostState().QuitOnClose || b.SetQuitOnClose(false) {
+		t.Fatal("unreadable preference treated as an absent marker")
 	}
 }

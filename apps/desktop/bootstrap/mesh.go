@@ -300,6 +300,9 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 			}
 			ctx, cancel := context.WithCancel(owner.ctx)
 			s.mesh = &desktopMesh{tier: s.tier, ctx: ctx, cancel: cancel, done: make(chan struct{}), updates: make(chan map[string]*v1.Grant, 1), mapped: make(map[string]string)}
+			mesh := s.mesh
+			b.host.mesh.Store(mesh)
+			context.AfterFunc(ctx, func() { b.host.mesh.CompareAndSwap(mesh, nil) })
 			go s.mesh.run(s.client, s.meshAdapter, s.tier, filepath.Join(s.fileCacheDir, "mesh"))
 		}
 	}
