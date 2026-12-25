@@ -198,7 +198,7 @@ function ProviderGrant({ grant, s2, act }: { grant: S2Grant; s2: S2Workspace; ac
 }
 
 function VisitorAccess({ source, grants, s2, act }: { source: S2Source; grants: S2Grant[]; s2: S2Workspace; act: Act }) {
-  const displayed = visitorGrants(grants, s2.visitor.access.get(source.sourceId)?.grant.grantId)
+  const displayed = visitorGrants(grants, s2.visitor.previousGrantId(source))
   const active = displayed.some((grant) => ['pending', 'approved'].includes(grantState(grant)))
   const busy = s2.busy
   return <>

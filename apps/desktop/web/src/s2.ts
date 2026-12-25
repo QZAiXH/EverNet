@@ -96,7 +96,15 @@ export function visibleSource(source: S2Source, deviceRef?: string, spaceId?: st
   return source.kind === 'space_service' ? source.spaceId === spaceId : source.visitorDeviceRef === deviceRef
 }
 
-type VisitorAccess = { spaceId?: string; grant: S2Grant; lost: boolean }
+type VisitorAccess = { source?: { spaceId?: string; visible: boolean }; grant?: S2Grant; lost: boolean }
+
+function visitorKey(item: S2Grant | S2Source) {
+  return JSON.stringify([item.sourceId, item.resourceRef])
+}
+
+function lossDeadline({ lost, grant }: VisitorAccess) {
+  return lost && grant && 'hardExp' in grant && grant.hardExp ? Date.parse(grant.hardExp) : Infinity
+}
 
 function revokedAccess(grant: S2Grant) {
   return grant.state === 'revoked' && (!grant.hardExp || Date.parse(grant.hardExp) > Date.now())
@@ -106,52 +114,95 @@ export function visitorGrants(grants: S2Grant[], previousId?: string) {
   const active = grants.filter((grant) => ['pending', 'approved'].includes(grantState(grant)))
   if (active.length) return active
   // Grants arrive in opaque ID order. Prefer the actual approval over unrelated history.
-  const previous = grants.find((grant) => grant.grantId === previousId)
-  const revoked = grants.find(revokedAccess)
-  const terminal = previous ?? revoked ?? (previousId ? undefined : grants.at(-1))
+  const terminal = previousId
+    ? grants.find((grant) => grant.grantId === previousId)
+    : grants.find(revokedAccess) ?? grants.at(-1)
   return terminal ? [terminal] : []
 }
 
-function useVisitorAccess(deviceRef: string | undefined, spaceId: string | undefined,
+function useVisitorAccess(bridge: S2Bridge | undefined, generation: number | undefined,
+  deviceRef: string | undefined, spaceId: string | undefined,
   services: ServiceList | undefined, grants: S2Grant[] | undefined, registrationVersion: number) {
   const [access, setAccess] = useState(new Map<string, VisitorAccess>())
+  const session = useRef({ bridge, generation })
   useLayoutEffect(() => {
     setAccess(new Map())
-  }, [registrationVersion])
+  }, [registrationVersion, deviceRef])
 
   useLayoutEffect(() => {
-    if (!deviceRef || !grants || !services?.items || services.loading || services.error) return
-    const visible = new Map<string, { resourceRef: string; spaceId?: string }>()
-    for (const service of services.items) {
-      if (service.providerDeviceRef === deviceRef) continue
-      for (const source of service.sources) {
-        if (!visibleSource(source, deviceRef, spaceId)) continue
-        visible.set(source.sourceId, {
-          resourceRef: service.resourceRef, spaceId: source.kind === 'space_service' ? source.spaceId : undefined,
-        })
+    // On a session change this render still holds the previous poll results.
+    if (session.current.bridge !== bridge || session.current.generation !== generation) {
+      session.current = { bridge, generation }
+      setAccess(new Map())
+      return
+    }
+    if (!deviceRef) return
+    const grouped = new Map<string, S2Grant[]>()
+    for (const grant of grants ?? []) {
+      if (grant.visitorDeviceRef !== deviceRef) continue
+      const key = visitorKey(grant)
+      const items = grouped.get(key) ?? []
+      items.push(grant)
+      grouped.set(key, items)
+    }
+    const listed = services && !services.loading && !services.error ? services.items : undefined
+    const visible = new Map<string, { spaceId?: string }>()
+    if (listed) {
+      for (const service of listed) {
+        if (service.providerDeviceRef === deviceRef) continue
+        for (const source of service.sources) {
+          if (visibleSource(source, deviceRef, spaceId)) {
+            visible.set(visitorKey(source), { spaceId: source.kind === 'space_service' ? source.spaceId : undefined })
+          }
+        }
       }
     }
     setAccess((previous) => {
-      const next = new Map(previous)
-      for (const sourceId of new Set([...previous.keys(), ...visible.keys()])) {
-        const source = visible.get(sourceId)
-        const prior = previous.get(sourceId)
-        const scope = source ?? prior
-        if (!scope || (scope.spaceId && scope.spaceId !== spaceId)) continue
-        const resource = source?.resourceRef ?? prior?.grant.resourceRef
-        const matching = grants.filter((grant) => grant.visitorDeviceRef === deviceRef &&
-          grant.sourceId === sourceId && grant.resourceRef === resource)
-        const [current] = visitorGrants(matching, prior?.grant.grantId)
+      const next = new Map<string, VisitorAccess>()
+      for (const key of new Set([...previous.keys(), ...visible.keys(), ...grouped.keys()])) {
+        const prior = previous.get(key)
+        const shown = visible.get(key)
+        const known = prior?.source
+        const disappeared = listed && known?.visible && (!known.spaceId || known.spaceId === spaceId) && !shown
+        let source = known
+        if (shown) source = { ...shown, visible: true }
+        else if (disappeared) source = { ...known, visible: false }
+
+        const [current] = visitorGrants(grouped.get(key) ?? [], prior?.grant?.grantId)
         const grant = current ?? prior?.grant
-        if (!grant) continue
-        const lost = revokedAccess(grant) || (grantState(grant) === 'approved' && (!source || !current))
-        next.set(sourceId, { spaceId: scope.spaceId, grant, lost })
+        let lost = false
+        if (grant && prior?.grant?.grantId === grant.grantId) {
+          const approved = grantState(prior.grant) === 'approved'
+          if (grantState(grant) === 'approved') {
+            lost = prior.lost || Boolean(disappeared || (grants && !current))
+          } else if (revokedAccess(grant)) {
+            lost = prior.lost || approved
+          }
+        }
+        if (shown && current && revokedAccess(current)) lost = true
+        next.set(key, { source, grant, lost })
       }
       return next
     })
-  }, [deviceRef, spaceId, services, grants])
-  const lostAccess = [...access.values()].some((entry) => entry.lost && (!entry.spaceId || entry.spaceId === spaceId))
-  return { access, lostAccess }
+  }, [bridge, generation, deviceRef, spaceId, services, grants])
+
+  useEffect(() => {
+    let deadline = Infinity
+    for (const entry of access.values()) deadline = Math.min(deadline, lossDeadline(entry))
+    if (!Number.isFinite(deadline)) return
+    return atDeadline(deadline, () => setAccess((previous) => {
+      const next = new Map(previous)
+      for (const [key, entry] of previous) {
+        if (lossDeadline(entry) <= Date.now()) {
+          next.set(key, { ...entry, lost: false })
+        }
+      }
+      return next
+    }))
+  }, [access])
+
+  const lostAccess = [...access.values()].some(({ lost, source }) => lost && (!source?.spaceId || source.spaceId === spaceId))
+  return { previousGrantId: (source: S2Source) => access.get(visitorKey(source))?.grant?.grantId, lostAccess }
 }
 
 type ReceiptCheck<Value> = 'device' | { registration(value: Value): S2Registration }
@@ -281,8 +332,12 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
 
   useLayoutEffect(() => {
     lifetime.current = {}
+    active.current = undefined
+    setBusy(false)
+    publishGrants(undefined)
+    setServiceList(undefined)
     return () => { lifetime.current = undefined }
-  }, [])
+  }, [bridge, generation])
 
   const mesh = useMesh(bridge, generation, deviceRef, online, revision)
 
@@ -377,7 +432,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     void poll()
     const timer = setInterval(() => void poll(), 3000)
     return () => { disposed = true; clearInterval(timer) }
-  }, [bridge, registrationRevision])
+  }, [bridge, generation, registrationRevision])
 
   useEffect(() => {
     const host = bridge
@@ -453,7 +508,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     poll()
     const timer = setInterval(poll, 3000)
     return () => { disposed = true; clearInterval(timer) }
-  }, [bridge, revision, servicesOpen, spaceId, deviceRef, registrationState])
+  }, [bridge, generation, revision, servicesOpen, spaceId, deviceRef, registrationState])
 
   useEffect(() => {
     if (!connections.length) return
@@ -552,8 +607,8 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
       }
       return accept()
     } finally {
-      active.current = undefined
       if (session === lifetime.current) {
+        active.current = undefined
         writeRevision.current++
         setBusy(false)
         setRevision((value) => value + 1)
@@ -576,7 +631,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
   }
 
   const serviceView = serviceList?.spaceId === spaceId ? serviceList : undefined
-  const visitor = useVisitorAccess(deviceRef, spaceId, serviceView, grants, renderedRegistrationVersion)
+  const visitor = useVisitorAccess(bridge, generation, deviceRef, spaceId, serviceView, grants, renderedRegistrationVersion)
   const usableConnections = registrationFailure ? [] : connections.filter((entry) => isUsableConnection(entry, grants, deviceRef) &&
     (entry.path === 'direct' || (!networkError && network?.state === 'online')))
 

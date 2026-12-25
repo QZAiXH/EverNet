@@ -67,6 +67,7 @@ declare global {
       inviteExpiresAt: string
       grantHardExp: string
       connectionHardExp: string
+      grants: S2Grant[]
       revokeVisitorGrant(): void
       holdS2: string[]
       finishS2: Record<string, () => void>
@@ -1839,6 +1840,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         inviteExpiresAt: '2099-01-01T00:00:00Z',
         grantHardExp: '2099-01-01T00:00:00Z',
         connectionHardExp: '2099-01-01T00:00:00Z',
+        grants,
         revokeVisitorGrant: () => {
           const index = grants.findIndex(({ grantId }) => grantId === 'my-grant')
           grants[index] = { ...grants[index]!, state: 'revoked' }
@@ -3282,6 +3284,43 @@ it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无�
     await retry.click()
     await expectFocus(retry)
   }, { offline: true })
+})
+
+it('首次打开联机服务前后台撤权，服务列表为空仍提示一次', async () => {
+  await withDesktop({ width: 960, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).click()
+    const toggle = settings.getByRole('switch', { name: '系统组网' })
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+
+    const reads = (name: string) => page.evaluate((method) =>
+      window.browserFixture.s2Calls.filter((call) => call.method === method).length, name)
+    const pollGrants = async () => {
+      const before = await reads('ListGrants')
+      await page.clock.runFor(3000)
+      await expect.poll(() => reads('ListGrants')).toBeGreaterThan(before)
+    }
+    await page.evaluate(() => window.browserFixture.grants.push({
+      state: 'approved', grantId: 'my-grant', resourceRef: 'their-service', sourceId: 'game',
+      visitorDeviceRef: 'this-device', hardExp: window.browserFixture.grantHardExp,
+    }))
+    await pollGrants()
+    await page.evaluate(() => window.browserFixture.revokeVisitorGrant())
+    await pollGrants()
+    const notice = '访问权限已失效，如需继续请重新申请'
+    expect(await page.getByText(notice).count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    await page.getByRole('button', { name: '关联营地' }).press('Enter')
+    expect(await reads('ListServices')).toBe(0)
+    await page.getByRole('button', { name: '空间信息' }).click()
+    const drawer = page.getByRole('dialog', { name: '空间信息' })
+    await drawer.getByText('暂无联机服务').waitFor()
+    expect(await reads('ListServices')).toBeGreaterThan(0)
+    expect(await drawer.getByText(notice).count()).toBe(1)
+  }, { ...s3Browser, controlS2Clock: true })
 })
 
 it('系统组网开关支持键盘，在胶囊和设置间共享会话状态，重启关闭', async () => {
