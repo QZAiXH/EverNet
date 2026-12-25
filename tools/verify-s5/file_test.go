@@ -356,3 +356,49 @@ func (d *chatDevice) signedRequest(t *testing.T, method, path string, body []byt
 	req.Header.Set("Authorization", fmt.Sprintf("EverNet-S2 %s.%s.%d.%s.%s", text(d.MXID), text(d.Device), now, encode(nonce), signed.Signature))
 	return req
 }
+
+// A third device has a separate live grant for the same ciphertext. Its
+// discovery and ENF1 reads remain meaningful after the contributor is lost.
+func (f *fixture) contributingDevice(t *testing.T, owner, lost *chatDevice, file *transfer, card core.S4PrivateFileCard) func() {
+	ctx := t.Context()
+	reader := f.device(t)
+	reader.verify(t, owner)
+	owner.verify(t, reader)
+	invite := chatValue(t, "invite independent reader", owner.chat.CreateS3SpaceInvite(ctx, owner.session, card.Target.SpaceID, nil))
+	_, err := reader.client.JoinSpace(ctx, &v1.JoinSpaceRequest{Code: invite.Code})
+	require(t, "join independent reader", err)
+	independent := approve(t, owner, reader, card, file.data)
+	if independent.id != file.id {
+		t.Fatal("reader received different ciphertext")
+	}
+	require(t, "enable lost device contribution", lost.files.SetS4TransferPolicy(ctx, core.S4TransferPolicy{CacheQuotaBytes: 64 << 20, Contribute: true}))
+	token, id := reader.checkPermit(t, independent.grant, 200, "")
+	discover := func() *v1.S4Seeder {
+		page, err := reader.client.DiscoverFileSeeders(ctx, &v1.DiscoverFileSeedersRequest{ContentId: id, FilePermit: token})
+		require(t, "independent seeder discovery", err)
+		var contributor *v1.S4Seeder
+		publisher := false
+		for _, remote := range page.Seeders {
+			switch remote.SeederDeviceRef {
+			case lost.ref:
+				contributor = remote
+			case owner.ref:
+				publisher = true
+			}
+		}
+		if !publisher || page.NextCursor != "" {
+			t.Fatal("incomplete seeder discovery")
+		}
+		return contributor
+	}
+	var remote *v1.S4Seeder
+	awaitChat(t, "lost device advertises its seed", func() bool { remote = discover(); return remote != nil })
+	peer := independent.file.active(t, reader.privateSource(t, remote, token, id, independent.grant))
+	return func() {
+		if discover() != nil {
+			t.Fatal("revoked device still advertised as seeder during Matrix outage")
+		}
+		expectClose(t, peer, time.Now().Add(3*time.Second))
+		independent.alive(t)
+	}
+}

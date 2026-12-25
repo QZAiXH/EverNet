@@ -27,7 +27,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-// A second stack plays the OS. Only raw packets cross the adapter.
+// Keep an independent packet peer here: the core package's _test.go
+// fixtures cannot be imported by this black-box suite. Only raw packets
+// cross the production adapter.
 func meshHost(t *testing.T, host core.TunDriver) *stack.Stack {
 	t.Helper()
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
@@ -133,22 +135,32 @@ func (deniedAdapter) Open(context.Context) (core.TunDriver, bool, error) {
 }
 
 func startDatagrams(t *testing.T, target *echoTarget, socket *net.UDPConn) {
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		buf := make([]byte, 65535)
-		for {
-			n, peer, err := socket.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			target.accepted.Add(1)
-			if _, err = socket.WriteToUDP(buf[:n], peer); err != nil {
-				return
-			}
-		}
+		done <- echoDatagrams(socket, target)
 	}()
-	t.Cleanup(func() { socket.Close(); <-done })
+	t.Cleanup(func() {
+		if err := socket.Close(); err != nil {
+			t.Errorf("close UDP echo: %v", err)
+		}
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("UDP echo failed: %v", err)
+		}
+	})
+}
+
+func echoDatagrams(socket *net.UDPConn, target *echoTarget) error {
+	buf := make([]byte, 65535)
+	for {
+		n, peer, err := socket.ReadFromUDP(buf)
+		if err != nil {
+			return err
+		}
+		target.accepted.Add(1)
+		if _, err = socket.WriteToUDP(buf[:n], peer); err != nil {
+			return err
+		}
+	}
 }
 
 type liveMesh struct {
@@ -245,6 +257,10 @@ func (m *liveMesh) denied(t *testing.T, flow *meshFlow) {
 
 func (m *liveMesh) cut(t *testing.T, flow *meshFlow) {
 	m.removed(t, flow)
+	_, err := m.Map(t.Context(), flow.stream.metadata, flow.stream.grant)
+	if failure, ok := errors.AsType[*core.HTTPError](err); !ok || failure.StatusCode != 410 || failure.Reason != "REASON_GRANT_REVOKED" {
+		t.Fatalf("expected revoked grant remap denial, got %v", err)
+	}
 	require(t, "bound mesh disconnect", flow.tcp.SetReadDeadline(time.Now().Add(time.Second)))
 	if n, err := flow.tcp.Read(make([]byte, 1)); n != 0 || err == nil || os.IsTimeout(err) {
 		t.Fatal("mesh TCP survived")
@@ -262,7 +278,4 @@ func (m *liveMesh) removed(t *testing.T, flow *meshFlow) {
 		t.Fatal("revoked mapping retained DNS")
 	}
 	denyUDP(t, flow.udp)
-	if _, err := m.Map(t.Context(), flow.stream.metadata, flow.stream.grant); err == nil {
-		t.Fatal("readmitted unavailable mapping")
-	}
 }

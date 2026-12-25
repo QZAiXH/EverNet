@@ -141,7 +141,8 @@ rc_login:
 	matrix := stack.endpoint(t, ctx, "synapse", "8008")
 	deletion, desktopMatrix := matrixProxy(t, matrix)
 	admin := stack.adminToken(t, ctx, matrix)
-	stack.env = append(stack.env, "EVERNET_SYNAPSE_ADMIN_URL=http://synapse:8008", "EVERNET_SYNAPSE_ADMIN_TOKEN="+admin, "EVERNET_S2_SYNAPSE_TOKEN="+readerToken(t, ctx, matrix), "EVERNET_DEFAULT_HOMESERVER_URL="+desktopMatrix)
+	signout := stack.observeSignout(t)
+	stack.env = append(stack.env, "EVERNET_SYNAPSE_ADMIN_URL=http://synapse:18081", "EVERNET_SYNAPSE_ADMIN_TOKEN="+admin, "EVERNET_S2_SYNAPSE_TOKEN="+readerToken(t, ctx, matrix), "EVERNET_DEFAULT_HOMESERVER_URL="+desktopMatrix)
 	if err := stack.up(ctx, "control-plane"); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +152,12 @@ rc_login:
 	control := stack.endpoint(t, ctx, "control-plane", "8080")
 
 	outage := startProxy(t, listener, control, deletion)
-	f := &fixture{deletion: deletion, stack: stack, matrix: matrix, root: root, origin: origin, key: ed25519.NewKeyFromSeed(seed), outage: outage, samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY"))}
+	f := &fixture{
+		signout: signout, deletion: deletion, outage: outage,
+		stack: stack, matrix: matrix, root: root, origin: origin,
+		key:     ed25519.NewKeyFromSeed(seed),
+		samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")),
+	}
 	t.Run("lifecycle", lifecycle)
 	t.Run("logout_all", f.logoutAll)
 	t.Run("recovery", f.recovery)
@@ -167,6 +173,7 @@ rc_login:
 }
 
 type fixture struct {
+	signout              *signoutObserver
 	deletion             *deleteFault
 	stack                *liveStack
 	matrix, root, origin string
@@ -324,11 +331,16 @@ func (s *liveStack) compose(ctx context.Context, args ...string) ([]byte, error)
 }
 
 func (s *liveStack) composeInput(ctx context.Context, input string, args ...string) ([]byte, error) {
+	cmd := s.composeCommand(ctx, args...)
+	cmd.Stdin = strings.NewReader(input)
+	return cmd.CombinedOutput()
+}
+
+func (s *liveStack) composeCommand(ctx context.Context, args ...string) *exec.Cmd {
 	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml"), "-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml"), "-f", s.override}
 	cmd := exec.CommandContext(ctx, "docker", append(base, args...)...)
 	cmd.Dir, cmd.Env = s.dir, s.env
-	cmd.Stdin = strings.NewReader(input)
-	return cmd.CombinedOutput()
+	return cmd
 }
 
 func (s *liveStack) up(ctx context.Context, services ...string) error {
