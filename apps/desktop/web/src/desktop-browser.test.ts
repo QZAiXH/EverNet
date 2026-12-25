@@ -50,6 +50,7 @@ declare global {
       signInCalls: number
       signUpCalls: number
       tokenSignUpCalls: number
+      rejectLoginReset?: () => void
       rejectTokenSignUp?: () => void
       probes: string[]
       finishProbe?: () => void
@@ -1528,7 +1529,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
-  pendingMatrixSignOuts?: string[]; holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
+  pendingMatrixSignOuts?: string[]; holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean; holdLoginReset?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
   s3?: boolean; s4?: boolean
 } = {}) {
@@ -1542,7 +1543,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, pendingMatrixSignOuts, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, pendingMatrixSignOuts, holdProbe, controlDeviceReads, holdTokenSignUp, holdLoginReset, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       function expectReset(args: unknown[]) {
         if (args[0] !== '@test:recommended.example' || args[1] !== 'fixture-code' ||
@@ -2018,7 +2019,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                 }
                 return devices.slice()
               case 'BootstrapBridge.ResetLoginPassword':
+                if (args[1] === 'rate-limited-code') throw new Error('REASON_RATE_LIMITED')
                 expectReset(args)
+                if (holdLoginReset) await new Promise<never>((_, reject) => {
+                  window.browserFixture.rejectLoginReset = () => reject(new Error('REASON_RATE_LIMITED'))
+                })
                 return
               case 'BootstrapBridge.RecoverWithKey':
                 throw new Error('Fixture recovery key rejected')
@@ -2137,6 +2142,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
       pendingMatrixSignOuts: options.pendingMatrixSignOuts,
+      holdLoginReset: options.holdLoginReset,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
       s2: options.s2, failRegistration: options.failRegistration, s3: options.s3, s4: options.s4,
     })
@@ -3818,4 +3824,58 @@ it('320px 键盘找回登录密码，返回登录时清空凭据并恢复焦点'
     expect(await dialog.getByLabel('新登录密码').inputValue()).toBe('')
     expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
   }, { loggedOut: true })
+})
+
+it('键盘找回限流时保留密码框焦点，切换退出选项即清除表单错误', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    const token = dialog.getByLabel('登录恢复口令')
+    const password = dialog.getByLabel('新登录密码')
+    await dialog.getByLabel('完整账号').fill('@test:recommended.example')
+    await token.fill('rate-limited-code')
+    await password.fill('fixture-password1')
+    await password.press('Enter')
+    const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })
+    await alert.waitFor()
+    await expectFocus(password)
+    expect(await dialog.locator('input[aria-invalid="true"]').count()).toBe(0)
+    expect(await token.getAttribute('aria-describedby')).toBeNull()
+    expect(await token.inputValue()).toBe('')
+    expect(await password.inputValue()).toBe('')
+    const detail = dialog.getByText('REASON_RATE_LIMITED')
+    expect(await detail.count()).toBe(1)
+    expect(await detail.isVisible()).toBe(false)
+    await dialog.getByRole('checkbox').press('Space')
+    expect(await alert.count()).toBe(0)
+    expect(await detail.count()).toBe(0)
+  }, { loggedOut: true })
+})
+
+it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁定选项，失败后可取消勾选清错', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    await dialog.getByLabel('完整账号').fill('@test:recommended.example')
+    await dialog.getByLabel('登录恢复口令').fill('fixture-code')
+    await dialog.getByLabel('新登录密码').fill('fixture-password1')
+    const choice = dialog.getByRole('checkbox', { name: /同时退出其他设备/ })
+    await choice.press('Space')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.rejectLoginReset))).toBe(true)
+    await expectFocus(choice)
+    expect(await choice.getAttribute('aria-disabled')).toBe('true')
+    await page.keyboard.press('Space')
+    expect(await choice.isChecked()).toBe(true)
+    await choice.click({ force: true })
+    expect(await choice.isChecked()).toBe(true)
+    await page.evaluate(() => window.browserFixture.rejectLoginReset!())
+    const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })
+    await alert.waitFor()
+    await expectFocus(choice)
+    await page.keyboard.press('Space')
+    expect(await choice.isChecked()).toBe(false)
+    expect(await alert.count()).toBe(0)
+    expect(await dialog.getByText('REASON_RATE_LIMITED').count()).toBe(0)
+  }, { loggedOut: true, holdLoginReset: true })
 })

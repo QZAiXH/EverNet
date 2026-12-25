@@ -65,38 +65,84 @@ it.each([true, false])('重设密码等待时移至关闭按钮，完成后保�
   expect(document.activeElement).toBe(close)
 })
 
-it.each([
-  ['错口令', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
-  ['过期', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
-  ['重放', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
-  ['错账号', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
-  ['明确拒绝', { reason: 'REASON_LOGIN_RECOVERY_INVALID' }, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
-  ['响应丢失', new Error('无法确认密码是否已重设，请尝试登录或联系管理员'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
-  ['未知失败', new Error('REASON_PRIVATE_DATA'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
-  ['服务不可用', new Error('REASON_UNAVAILABLE'), uncertainReset, 'REASON_UNAVAILABLE'],
-  ['请求无效', new Error('REASON_INVALID_REQUEST'), '重设信息不符合要求。请核对账号和新密码后重试。', 'REASON_INVALID_REQUEST'],
-  ['操作频繁', new Error('REASON_RATE_LIMITED'), '重设次数过多，请稍后再试。', 'REASON_RATE_LIMITED'],
-] as const)('%s 时区分拒绝与送达不确定并清空凭据', async (reason, error, expected, protocolCode) => {
+async function submitRejectedReset(reason: string, error: unknown) {
   const bridge = mockBridge()
   bridge.resetLoginPassword.mockRejectedValue(error)
   render(<App bridge={bridge} />)
   fireEvent.click(await screen.findByRole('button', { name: '忘记登录密码' }))
   const token = screen.getByLabelText<HTMLInputElement>('登录恢复口令')
   const password = screen.getByLabelText<HTMLInputElement>('新登录密码')
-  fireEvent.input(screen.getByLabelText('完整账号'), { target: { value: reason === '错账号' ? '@other:example.org' : account.mxid } })
+  const id = screen.getByLabelText('完整账号')
+  fireEvent.input(id, { target: { value: reason === '错账号' ? '@other:example.org' : account.mxid } })
   fireEvent.input(token, { target: { value: reason } })
   fireEvent.input(password, { target: { value: 'new-password1' } })
-  await act(async () => click('重设登录密码'))
-  expect(screen.getByText(expected)).toBeTruthy()
-  expect(screen.getByText(protocolCode).closest('details')?.open).toBe(false)
-  expect(screen.queryByText(expected === rejectedToken ? uncertainReset : rejectedToken)).toBeNull()
-  expect(document.activeElement).toBe(token)
+  const submit = screen.getByRole('button', { name: '重设登录密码' })
+  submit.focus()
+  await act(async () => fireEvent.click(submit))
   expect([token.value, password.value]).toEqual(['', ''])
   plainCopy()
-  fireEvent.input(token, { target: { value: 'unused' } })
+  return { token, password, submit }
+}
+
+it.each([
+  ['错口令', invalidToken],
+  ['过期', invalidToken],
+  ['重放', invalidToken],
+  ['错账号', invalidToken],
+  ['明确拒绝', { reason: 'REASON_LOGIN_RECOVERY_INVALID' }],
+] as const)('%s 时定位登录恢复口令并在字段下展示详情', async (reason, error) => {
+  const { token, password } = await submitRejectedReset(reason, error)
+  expect(document.activeElement).toBe(token)
+  expect(token.getAttribute('aria-invalid')).toBe('true')
+  const alert = screen.getByText(rejectedToken)
+  expect(alert.getAttribute('role')).toBe('alert')
+  expect(token.getAttribute('aria-describedby')).toBe(alert.id)
+  const detail = screen.getByText('REASON_LOGIN_RECOVERY_INVALID').closest('details')
+  expect(detail?.open).toBe(false)
+  expect(token.parentElement?.nextElementSibling).toBe(detail)
+  expect(screen.queryByText(uncertainReset)).toBeNull()
   fireEvent.input(password, { target: { value: 'unused' } })
+  expect(alert.textContent).toBe(rejectedToken)
+  fireEvent.input(token, { target: { value: 'unused' } })
+  expect(token.getAttribute('aria-invalid')).toBe('false')
+  expect(alert.textContent).toBe('')
+  expect(detail?.isConnected).toBe(false)
   click('返回登录')
   expect([token.value, password.value]).toEqual(['', ''])
+})
+
+it.each([
+  ['响应丢失', new Error('无法确认密码是否已重设，请尝试登录或联系管理员'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
+  ['未知失败', new Error('REASON_PRIVATE_DATA'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
+  ['服务不可用', new Error('REASON_UNAVAILABLE'), uncertainReset, 'REASON_UNAVAILABLE'],
+  ['请求无效', new Error('REASON_INVALID_REQUEST'), '重设信息不符合要求。请核对账号和新密码后重试。', 'REASON_INVALID_REQUEST'],
+  ['操作频繁', new Error('REASON_RATE_LIMITED'), '重设次数过多，请稍后再试。', 'REASON_RATE_LIMITED'],
+] as const)('%s 时在表单底部播报并保留提交焦点', async (reason, error, expected, protocolCode) => {
+  const { token, submit } = await submitRejectedReset(reason, error)
+  expect(document.activeElement).toBe(submit)
+  expect(token.form?.querySelector('input[aria-invalid="true"]')).toBeNull()
+  expect(token.hasAttribute('aria-describedby')).toBe(false)
+  expect(screen.queryByText(rejectedToken)).toBeNull()
+  const alert = screen.getByText(expected)
+  expect(alert.getAttribute('role')).toBe('alert')
+  expect(alert.hasAttribute('tabindex')).toBe(false)
+  const detail = screen.getByText(protocolCode).closest('details')
+  expect(detail?.open).toBe(false)
+  expect(alert.nextElementSibling).toBe(detail)
+  expect(detail?.nextElementSibling).toBe(submit)
+})
+
+it.each(['完整账号', '登录恢复口令', '新登录密码', '同时退出其他设备'])('编辑%s 清空表单播报和展开的详情', async label => {
+  await submitRejectedReset('操作频繁', new Error('REASON_RATE_LIMITED'))
+  const alert = screen.getByText('重设次数过多，请稍后再试。')
+  const detail = screen.getByText('REASON_RATE_LIMITED').closest('details')
+  fireEvent.click(screen.getByText('查看详情'))
+  expect(detail?.open).toBe(true)
+  if (label === '同时退出其他设备') fireEvent.click(screen.getByRole('checkbox', { name: /同时退出其他设备/ }))
+  else fireEvent.input(screen.getByLabelText(label), { target: { value: 'edited' } })
+  expect(alert.isConnected).toBe(true)
+  expect(alert.textContent).toBe('')
+  expect(detail?.isConnected).toBe(false)
 })
 
 it('新设备优先验证或恢复，确认重置后可复制新旧指纹', async () => {

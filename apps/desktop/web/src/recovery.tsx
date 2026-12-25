@@ -195,6 +195,8 @@ export function managedServer(url?: string, defaultUrl?: string) {
   return normalize(url) === normalize(defaultUrl)
 }
 
+type RecoveryTarget = 'mxid' | 'token' | 'password' | 'form'
+
 export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose }: {
   resetPassword: BootstrapBridge['resetLoginPassword']; managed: boolean; guidance?: string; busy: boolean; onClose(): void
 }) {
@@ -203,7 +205,8 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     /Revocation\s+Tombstone|StatusNotifierWatcher|systemd-resolved|[A-Z]+(?:_[A-Z0-9]+)+/i.test(guidance)
   )
   const [done, setDone] = useState(false)
-  const [failure, setFailure] = useState<{ field: string; message: string; code?: RecoveryCode }>()
+  const [failure, setFailure] = useState<{ field: RecoveryTarget; message: string; code?: RecoveryCode }>()
+  const formError = failure?.field === 'form' ? failure : undefined
   const form = useRef<HTMLFormElement>(null)
   const finish = useRef<HTMLButtonElement>(null)
   const submitting = useRef(false)
@@ -226,9 +229,9 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     const recoveryToken = String(data.get('token')).trim()
     const newPassword = String(data.get('password'))
     const focusAtSubmit = document.activeElement
-    function fail(field: string, message: string, code?: RecoveryCode) {
+    function fail(field: RecoveryTarget, message: string, code?: RecoveryCode) {
       setFailure({ field, message, code })
-      if (document.activeElement !== focusAtSubmit) return
+      if (field === 'form' || document.activeElement !== focusAtSubmit) return
       const input = element.elements.namedItem(field)
       if (input instanceof HTMLInputElement) input.focus()
     }
@@ -250,11 +253,11 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
         case 'REASON_LOGIN_RECOVERY_INVALID':
           return fail('token', '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。', code)
         case 'REASON_INVALID_REQUEST':
-          return fail('token', '重设信息不符合要求。请核对账号和新密码后重试。', code)
+          return fail('form', '重设信息不符合要求。请核对账号和新密码后重试。', code)
         case 'REASON_RATE_LIMITED':
-          return fail('token', '重设次数过多，请稍后再试。', code)
+          return fail('form', '重设次数过多，请稍后再试。', code)
         default:
-          return fail('token', '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。', code)
+          return fail('form', '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。', code)
       }
     } finally {
       submitting.current = false
@@ -270,19 +273,26 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
         <p>重设登录密码不会恢复聊天历史和加密身份。</p>
         <form ref={form} data-slot="field-group" onSubmit={submit} onKeyDown={submitOnEnter} noValidate
           onInput={event => {
-            if (event.target instanceof HTMLInputElement && event.target.name === failure?.field) setFailure(undefined)
+            if (event.target instanceof HTMLInputElement && (formError || event.target.name === failure?.field)) {
+              setFailure(undefined)
+            }
           }}>
           <Field data-initial-focus name="mxid" label="完整账号" autoComplete="username" placeholder="@小明:example.org…"
             spellCheck={false} autoCapitalize="none" autoCorrect="off"
             required readOnly={busy} announceError error={failure?.field === 'mxid' ? failure.message : ''} />
           <Field name="token" spellCheck={false} autoCapitalize="none" autoCorrect="off" label="登录恢复口令" type="password" autoComplete="off" required readOnly={busy}
             announceError error={failure?.field === 'token' ? failure.message : ''} />
-          {failure?.code && <RecoveryDetail code={failure.code} />}
+          {failure?.field === 'token' && failure.code && <RecoveryDetail code={failure.code} />}
           <Field name="password" label="新登录密码" type="password" autoComplete="new-password" required readOnly={busy}
             announceError error={failure?.field === 'password' ? failure.message : ''} />
-          <label><input type="checkbox" name="signOut" disabled={busy} /> 同时退出其他设备（如怀疑密码泄露）</label>
+          <label>
+            <input type="checkbox" name="signOut" aria-disabled={busy}
+              onClick={event => { if (busy) event.preventDefault() }} /> 同时退出其他设备（如怀疑密码泄露）
+          </label>
           <p className="dialog-note">默认保留其他已验证设备。勾选后会先撤销联机和文件权限，再退出聊天。</p>
           <span role="status" className="sr-only">{busy ? '正在重设密码…' : ''}</span>
+          <span role="alert" className={formError ? 'field-error' : 'sr-only'}>{formError?.message}</span>
+          {formError?.code && <RecoveryDetail code={formError.code} />}
           <Button type="submit" variant="primary" aria-disabled={busy}>
             {busy && <LoaderCircle aria-hidden size={16} className="motion-safe:animate-spin" />}
             {busy ? '正在重设密码…' : '重设登录密码'}
