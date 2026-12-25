@@ -6,7 +6,7 @@ import type { S4Bridge, S4AttachmentCard, S4TransferSnapshot } from '@evernet/sh
 
 export const recommended = 'https://matrix.example'
 export const account: Account = {
-  mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
+  homeserverUrl: recommended, mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
   isFirstDevice: false, crossSigningReady: true, recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
 }
 export const ready: Snapshot = {
@@ -155,6 +155,8 @@ export function mockBridge(initial: Partial<Snapshot> = {}) {
     recoverWithKey: vi.fn(),
     resetCryptoIdentity: vi.fn(),
     listDevices: vi.fn(async (): Promise<DeviceInfo[]> => []),
+    resetLoginPassword: vi.fn<BootstrapBridge['resetLoginPassword']>(),
+    retryDeviceSignOut: vi.fn<BootstrapBridge['retryDeviceSignOut']>(),
     deleteDevice: vi.fn(),
   } satisfies BootstrapBridge
 }

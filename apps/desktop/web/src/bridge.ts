@@ -24,7 +24,7 @@ type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDi
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
   'MismatchSasVerification' | 'CancelVerification' | 'DismissFirstDeviceRecoveryPrompt' |
   'SetupRecoveryKey' | 'ResetRecoveryKey' | 'ClaimOneTimeRecoveryKey' | 'RecoverWithKey' |
-  'ResetCryptoIdentity' | 'ListDevices' | 'DeleteDevice' |
+  'ResetLoginPassword' | 'RetryDeviceSignOut' | 'ResetCryptoIdentity' | 'ListDevices' | 'DeleteDevice' |
   'GetS2Registration' | 'RegisterS2Device' | 'RevokeS2Device' |
   'ListSpaces' | 'CreateSpace' | 'CreateSpaceInvite' | 'JoinSpace' |
   'ListServices' | 'PublishService' | 'CloseService' | 'CreateSource' | 'RevokeSource' |
@@ -87,6 +87,8 @@ export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   recoverWithKey: (recoveryKey) => call<Account>('RecoverWithKey', recoveryKey),
   resetCryptoIdentity: (password) => call<Account>('ResetCryptoIdentity', password),
   listDevices: () => call<DeviceInfo[] | null>('ListDevices'),
+  resetLoginPassword: (mxid, token, password, signOut) => call<void>('ResetLoginPassword', mxid, token, password, signOut),
+  retryDeviceSignOut: (deviceId) => call<DeviceInfo[] | null>('RetryDeviceSignOut', deviceId),
   deleteDevice: (deviceId, password) => call<DeviceInfo[] | null>('DeleteDevice', deviceId, password),
   getS2Registration: () => call('GetS2Registration'),
   registerS2Device: () => call('RegisterS2Device'),

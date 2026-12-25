@@ -5,6 +5,7 @@ import { AuthScreen, SessionGate } from './auth'
 import { isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
+import { managedServer } from './recovery'
 import { Workspace } from './workspace'
 
 const defaults: Preferences = { theme: 'system', downloadNotifications: true }
@@ -111,13 +112,17 @@ function useBootstrap(bridge: BootstrapBridge) {
 
   const change = useCallback(async (
     operation: (publish: (snapshot: Snapshot | null) => void, isCurrent: () => boolean) => Promise<void>,
-    { watchedFlow, completesOnSessionChange = false }: { watchedFlow?: string; completesOnSessionChange?: boolean } = {},
+    { watchedFlow, completesOnSessionChange = false, watchLogin = false }: {
+      watchedFlow?: string; completesOnSessionChange?: boolean; watchLogin?: boolean
+    } = {},
   ) => {
     if (mutation.current) throw new Error('请等待当前操作完成')
     epoch.current++
     const starting = current.current?.snapshot
     const accountKey = sessionKey(starting)
-    const monitor: SnapshotMonitor | undefined = accountKey ? (next, polling) => {
+    const monitor: SnapshotMonitor | undefined = accountKey || watchLogin ? (next, polling) => {
+      if (watchLogin && (next?.sessionRevision !== starting?.sessionRevision ||
+        next?.sessionGeneration !== starting?.sessionGeneration || next?.homeserver.effectiveUrl !== starting?.homeserver.effectiveUrl)) return true
       if (sessionKey(next) !== accountKey || next?.account?.verificationState !== starting?.account?.verificationState) return true
       const flow = next?.activeVerification
       return polling && watchedFlow !== undefined && (flow?.flowId !== watchedFlow || !isActiveVerification(flow))
@@ -223,10 +228,12 @@ export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge | S3B
   if (snapshot === undefined || snapshot?.sessionState === 'restoring') {
     return <SessionGate switchTheme={switchTheme} />
   }
-  if (!account) return <AuthScreen connection={connection} invalidConfig={invalidConfig} busy={busy}
+  if (!account) return <AuthScreen key={JSON.stringify([snapshot?.sessionRevision, snapshot?.sessionGeneration])}
+    connection={connection} invalidConfig={invalidConfig} busy={busy}
     serverConfigInvalid={serverConfigInvalid} homeserver={snapshot?.homeserver}
     sessionReady={snapshot?.sessionState === 'ready'} retry={retry} switchTheme={switchTheme}
     probeRegistration={probeRegistration}
+    resetPassword={(...args) => change(() => bridge.resetLoginPassword(...args), { watchLogin: true })}
     changeHomeserver={(url) => change(async (publish) => {
       publish(await (url ? bridge.setCustomHomeserver(url) : bridge.clearCustomHomeserver()))
     })}
@@ -244,7 +251,9 @@ export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge | S3B
 
   const accountKey = sessionKey(snapshot)
   const security: SecurityActions = {
-    bridge, busy, devicesRevision: snapshot?.devicesRevision,
+    canSignOutDevices: account.verificationState === 'verified' && managedServer(account.homeserverUrl, snapshot?.homeserver.defaultUrl),
+    pendingSignOuts: snapshot?.pendingMatrixSignOuts ?? [],
+    bridge, busy, pendingIdentityReset: Boolean(snapshot?.pendingIdentityResetReason), devicesRevision: snapshot?.devicesRevision,
     run: (operation, watchedFlow) => change(async (_, isCurrent) => {
       try { await operation() } finally { if (isCurrent()) await refresh(false) }
     }, { watchedFlow }),

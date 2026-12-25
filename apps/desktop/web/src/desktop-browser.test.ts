@@ -1505,9 +1505,13 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
     }
     await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
+      function expectReset(args: unknown[]) {
+        if (args[0] !== '@test:recommended.example' || args[1] !== 'fixture-code' ||
+            args[2] !== 'fixture-password1' || args[3] !== true) throw new Error('Invalid reset request')
+      }
       const recommended = 'https://recommended.example'
       const account = {
-        mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
+        homeserverUrl: recommended, mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
         verificationState: 'verified', isFirstDevice: !!firstDevice, crossSigningReady: true,
         recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: !!firstDevice,
       } as const
@@ -1959,6 +1963,9 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                   })
                 }
                 return devices.slice()
+              case 'BootstrapBridge.ResetLoginPassword':
+                expectReset(args)
+                return
               case 'BootstrapBridge.RecoverWithKey':
                 throw new Error('Fixture recovery key rejected')
               case 'BootstrapBridge.DeleteDevice':
@@ -2135,7 +2142,7 @@ it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试�
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
     const group = settings.getByRole('region', { name: '设备' })
-    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = group.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.waitFor()
     await settings.getByRole('tab', { name: '安全与设备' }).press('ArrowUp')
     await page.clock.runFor(1)
@@ -2165,7 +2172,7 @@ it.each(['独立发起', '复用在途轮询'] as const)('320px 手动设备重�
     const status = group.getByRole('status')
     const alert = group.getByRole('alert')
     const retry = group.getByRole('button', { name: '重试读取设备' })
-    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = group.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await finishDeviceRead(page, 'keep')
     await expect.poll(() => revoke.isEnabled()).toBe(true)
     const cached = await group.getByRole('list').innerText()
@@ -2240,7 +2247,7 @@ it.each(['light', 'dark'] as const)('320px %s 主题的手动设备重试播报�
     expect(await alert.textContent()).toBe('')
     expect(await group.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
     await page.keyboard.press('Tab')
-    await expectFocus(group.getByRole('button', { name: /注销设备.*OTHER/ }))
+    await expectFocus(group.getByRole('button', { name: /注销遗失设备.*OTHER/ }))
   }, { controlDeviceReads: true })
 })
 
@@ -2276,7 +2283,7 @@ it('320px 定时刷新移除聚焦的设备操作后聚焦设备分组', async (
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.focus()
     await expectFocus(revoke)
     await startDevicePoll(page)
@@ -2292,7 +2299,7 @@ it.each([
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.press('Enter')
     const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
     const cancel = confirmation.getByRole('button', { name: '取消', exact: true })
@@ -2529,7 +2536,7 @@ it('Chromium 在两个应用页面完成发起、接受和双端 SAS 比对，�
   await withDesktop({ width: 1000, height: 760 }, async (first) => {
     await withDesktop({ width: 320, height: 640 }, async (second) => {
       await second.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
-      await second.getByRole('button', { name: '请求设备验证' }).click()
+      await second.getByRole('button', { name: '用另一台已验证设备验证' }).click()
       await second.getByText('等待另一台设备接受验证请求。').waitFor()
       const flowId = 'browser-flow'
       await first.evaluate((flowId) => window.browserFixture.setVerification({ flowId, stage: 'requested' }), flowId)
@@ -2615,13 +2622,13 @@ it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定�
     expect(await settings.getByRole('tab').allTextContents()).toEqual(['通用', '账号', '安全与设备', '联机与传输'])
     expect(await page.locator('html').getAttribute('data-theme')).toBe('dark')
     expect(await settings.getByText('当前设备 · 已验证').count()).toBe(1)
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.press('Enter')
     const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
     await expectFocus(confirmation.getByRole('button', { name: '取消', exact: true }))
     await confirmation.getByText(/将注销设备.*OTHER/).waitFor()
     await confirmation.getByRole('button', { name: '继续注销' }).press('Enter')
-    const password = confirmation.getByLabel('Matrix 密码')
+    const password = confirmation.getByLabel('登录密码')
     await expectFocus(password)
     expect(await password.getAttribute('autocomplete')).toBe('current-password')
     await password.fill('synthetic-wrong-password')
@@ -2772,8 +2779,8 @@ it.each(['light', 'dark'])('Chromium %s 主题恢复凭据边界和异步错误�
     const toggle = page.getByRole('button', { name: '切换深浅色' })
     if (await page.locator('html').getAttribute('data-theme') !== theme) await toggle.click()
     expect(await page.locator('html').getAttribute('data-theme')).toBe(theme)
-    await page.getByRole('button', { name: '使用恢复密钥' }).click()
-    const dialog = page.getByRole('dialog', { name: '使用恢复密钥' })
+    await page.getByRole('button', { name: '用恢复密钥恢复聊天记录' }).click()
+    const dialog = page.getByRole('dialog', { name: '用恢复密钥恢复聊天记录' })
     const field = dialog.getByLabel('恢复密钥', { exact: true })
     await dialog.getByRole('button', { name: '取消', exact: true }).focus()
     const contrast = await inputBorderContrast(field, 'dialog')
@@ -3713,4 +3720,28 @@ it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts 
     await page.keyboard.press('Escape')
     await expectClosed(settings, opener)
   }, { ...s3Browser, s4 })
+})
+
+it('320px 键盘找回登录密码，返回登录时清空凭据并恢复焦点', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '忘记登录密码' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    const id = dialog.getByLabel('完整账号')
+    await expectFocus(id)
+    await id.fill('@test:recommended.example')
+    await dialog.getByLabel('登录恢复口令').fill('fixture-code')
+    await dialog.getByLabel('新登录密码').fill('fixture-password1')
+    await dialog.getByRole('checkbox').press('Space')
+    await dialog.getByRole('button', { name: '重设登录密码' }).press('Enter')
+    await dialog.getByText('登录密码已重设，请用新密码登录。').waitFor()
+    await expectFocus(dialog.getByRole('button', { name: '返回登录' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    await trigger.press('Enter')
+    await expectFocus(id)
+    expect(await dialog.getByLabel('登录恢复口令').inputValue()).toBe('')
+    expect(await dialog.getByLabel('新登录密码').inputValue()).toBe('')
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  }, { loggedOut: true })
 })

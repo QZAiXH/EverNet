@@ -6,6 +6,9 @@ import { Button } from './ui'
 export interface SecurityActions {
   bridge: BootstrapBridge
   busy: boolean
+  canSignOutDevices: boolean
+  pendingSignOuts: string[]
+  pendingIdentityReset?: boolean
   devicesRevision?: number
   run(operation: () => Promise<unknown>, watchedFlow?: string): Promise<void>
 }
@@ -103,7 +106,7 @@ export function DeviceVerification({ flow, security, surface, returnFocus }: {
     <div className="security-actions" onFocusCapture={(event) => { focused.current = event.target }}
       onBlurCapture={(event) => { if (event.relatedTarget) focused.current = null }}>
       {surface === 'gate' && !active &&
-        <Button variant="primary" aria-disabled={disabled} onClick={request}>{flow ? '重新发起验证' : '请求设备验证'}</Button>}
+        <Button variant="primary" aria-disabled={disabled} onClick={request}>{flow ? '重新发起验证' : '用另一台已验证设备验证'}</Button>}
       {flowId && stage === 'requested' && <Button variant="primary" aria-disabled={disabled}
         onClick={() => void act(() => bridge.acceptVerification(flowId), failedStep)}>接受验证</Button>}
       {flowId && stage === 'ready' && flow?.initiatedHere === true && <Button variant="primary" aria-disabled={disabled}

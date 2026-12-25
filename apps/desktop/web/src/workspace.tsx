@@ -418,7 +418,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
             description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           <div className="workspace-security">
-            <RegistrationNotice s2={s2} openDetails={openFrozen} />
+            <RegistrationNotice pendingReset={security.pendingIdentityReset} s2={s2} openDetails={openFrozen} />
             <DeviceVerification flow={flow} security={security} surface="workspace" returnFocus={chatHeading} />
             {account.needsRecoveryPrompt && <section className="security-notice" aria-label="首次设置恢复密钥">
               <h2>设置恢复密钥</h2>

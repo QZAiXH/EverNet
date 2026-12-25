@@ -7599,6 +7599,7 @@ describe('独立登录页', () => {
       connection: 'online' as const, invalidConfig: false, serverConfigInvalid: false, sessionReady: true, busy: false,
       homeserver: { ...ready.homeserver, registrationMode: 'token' as const },
       switchTheme: vi.fn(), retry: vi.fn(), probeRegistration: vi.fn(), changeHomeserver: vi.fn(),
+      resetPassword: vi.fn(),
       authenticate: vi.fn(() => new Promise<void>((_, reject) => {
         rejectRegistration = () => reject(new Error('synthetic registration failure'))
       })),
@@ -8276,7 +8277,7 @@ describe('聊天工作区', () => {
     expect(screen.queryByRole('navigation') !== null).toBe(outcome !== 'revoked')
     expect(screen.queryByLabelText('本次恢复密钥') !== null).toBe(outcome === 'newer' || outcome === 'reread')
     if (outcome === 'stale') {
-      expect(screen.getByText('无法显示本次密钥。关闭后可在安全与设备中轮换。')).toBeTruthy()
+      expect(screen.getByText('无法显示本次密钥。关闭后可在安全与设备中更换。')).toBeTruthy()
     }
   })
 
@@ -8312,7 +8313,7 @@ describe('聊天工作区', () => {
     bridge.getSnapshot.mockResolvedValueOnce(changed)
       .mockImplementationOnce(() => new Promise((resolve) => { lateSnapshot = resolve }))
       .mockResolvedValue(changed)
-    const label = state === 'revoked' ? '登录' : '请求设备验证'
+    const label = state === 'revoked' ? '登录' : '用另一台已验证设备验证'
     const next = await screen.findByRole('button', { name: label }, { timeout: 2200 })
     expect(next.getAttribute('aria-disabled')).toBe('false')
     expect(screen.queryByRole('navigation')).toBeNull()
@@ -8396,9 +8397,9 @@ describe('聊天工作区', () => {
     await screen.findByText('新电脑', {}, { timeout: 2200 })
     bridge.getSnapshot.mockResolvedValue({ ...current, devicesRevision: 2 })
     await waitFor(() => expect(staleList).toBeTypeOf('function'), { timeout: 2200 })
-    click('注销设备 旧电脑（B）')
+    click('注销遗失设备 旧电脑（B）')
     click('继续注销')
-    fireEvent.input(screen.getByLabelText('Matrix 密码'), { target: { value: 'synthetic-password' } })
+    fireEvent.input(screen.getByLabelText('登录密码'), { target: { value: 'synthetic-password' } })
     await act(async () => click('确认注销设备'))
     await act(async () => staleList([first, second]))
     expect(screen.queryByText('旧电脑')).toBeNull()
@@ -8468,7 +8469,7 @@ describe('聊天工作区', () => {
     selectTab('通用')
     selectTab('安全与设备')
     expect(failRead).toBeTypeOf('function')
-    const oldAction = screen.getByRole('button', { name: '注销设备 旧电脑（B）' })
+    const oldAction = screen.getByRole('button', { name: '注销遗失设备 旧电脑（B）' })
     fireEvent.click(oldAction)
     expect(screen.queryByRole('dialog', { name: '注销其他设备' })).toBeNull()
     await act(async () => failRead())
@@ -8498,7 +8499,7 @@ describe('聊天工作区', () => {
     expect(group.queryByText('暂时无法读取设备。')).toBeNull()
     expect(group.queryByText('旧电脑')).toBeNull()
     expect(group.queryByRole('button', { name: '重试读取设备' })).toBeNull()
-    fireEvent.click(group.getByRole('button', { name: '注销设备 新电脑（C）' }))
+    fireEvent.click(group.getByRole('button', { name: '注销遗失设备 新电脑（C）' }))
     expect(await screen.findByRole('dialog', { name: '注销其他设备' })).toBeTruthy()
   })
 
@@ -8523,9 +8524,9 @@ describe('聊天工作区', () => {
     render(<App bridge={bridge} />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
-    fireEvent.click(await screen.findByRole('button', { name: '注销设备 将注销的电脑（B）' }))
+    fireEvent.click(await screen.findByRole('button', { name: '注销遗失设备 将注销的电脑（B）' }))
     click('继续注销')
-    fireEvent.input(screen.getByLabelText('Matrix 密码'), { target: { value: 'synthetic-password' } })
+    fireEvent.input(screen.getByLabelText('登录密码'), { target: { value: 'synthetic-password' } })
     await act(async () => click('确认注销设备'))
     expect(finishProjection).toBeTypeOf('function')
     await waitFor(() => expect(finishList).toBeTypeOf('function'))
@@ -8577,12 +8578,13 @@ describe('聊天工作区', () => {
     if (rotate) {
       fireEvent.click(await screen.findByRole('button', { name: '设置' }))
       fireEvent.mouseDown(screen.getByRole('tab', { name: '安全与设备' }), { button: 0 })
-      click('轮换恢复密钥')
+      click('更换恢复密钥')
+      expect(screen.getByText(/不会影响其他已验证设备和现有联机、文件权限/)).toBeTruthy()
     } else {
       fireEvent.click(await screen.findByRole('button', { name: '立即设置' }))
     }
-    const button = within(screen.getByRole('dialog', { name: rotate ? '轮换恢复密钥' : '设置恢复密钥' }))
-      .getByRole('button', { name: rotate ? '确认轮换' : '生成恢复密钥' })
+    const button = within(screen.getByRole('dialog', { name: rotate ? '更换恢复密钥' : '设置恢复密钥' }))
+      .getByRole('button', { name: rotate ? '确认更换' : '生成恢复密钥' })
     await act(async () => {
       button.click()
       button.click()
@@ -8656,10 +8658,10 @@ describe('聊天工作区', () => {
       return cancelled
     })
     render(<App bridge={bridge} />)
-    fireEvent.click(await screen.findByRole('button', { name: '请求设备验证' }))
+    fireEvent.click(await screen.findByRole('button', { name: '用另一台已验证设备验证' }))
     await screen.findByText('暂时无法发送请求。确认另一台设备在线后重试。')
     expect(screen.queryByText('internal fixture')).toBeNull()
-    await act(async () => click('请求设备验证'))
+    await act(async () => click('用另一台已验证设备验证'))
     await screen.findByText('等待另一台设备接受验证请求。')
     await act(async () => click('取消验证'))
     expect(bridge.cancelVerification).toHaveBeenCalledExactlyOnceWith('old')
@@ -8681,7 +8683,7 @@ describe('聊天工作区', () => {
     bridge.recoverWithKey.mockRejectedValueOnce(new Error('private mock'))
     bridge.resetCryptoIdentity.mockResolvedValue(account)
     render(<App bridge={bridge} />)
-    fireEvent.click(await screen.findByRole('button', { name: '使用恢复密钥' }))
+    fireEvent.click(await screen.findByRole('button', { name: '用恢复密钥恢复聊天记录' }))
     const key = screen.getByLabelText<HTMLInputElement>('恢复密钥')
     fireEvent.change(key, { target: { value: ' synthetic-input-key ' } })
     fireEvent.keyDown(key, { key: 'Enter', isComposing: true })
@@ -8691,11 +8693,11 @@ describe('聊天工作区', () => {
     expect(key.value).toBe('')
     expect(screen.getByText('无法用这把密钥恢复，请检查完整密钥后重试。')).toBeTruthy()
     click('取消')
-    click('重置加密身份')
-    expect(screen.queryByLabelText('Matrix 密码')).toBeNull()
-    expect(screen.getByText(/以前的加密消息可能再也无法恢复/)).toBeTruthy()
+    click('忘记全部密钥并重置身份')
+    expect(screen.queryByLabelText('登录密码')).toBeNull()
+    expect(screen.getByText(/旧聊天记录将无法解密/)).toBeTruthy()
     click('继续重置')
-    const password = screen.getByLabelText<HTMLInputElement>('Matrix 密码')
+    const password = screen.getByLabelText<HTMLInputElement>('登录密码')
     expect(document.activeElement).toBe(password)
     fireEvent.change(password, { target: { value: 'synthetic-reset-password' } })
     await act(async () => click('确认重置加密身份'))
@@ -8714,7 +8716,7 @@ describe('聊天工作区', () => {
       return account
     })
     render(<App bridge={bridge} />)
-    fireEvent.click(await screen.findByRole('button', { name: '使用恢复密钥' }))
+    fireEvent.click(await screen.findByRole('button', { name: '用恢复密钥恢复聊天记录' }))
     fireEvent.change(screen.getByLabelText('恢复密钥'), { target: { value: 'synthetic-single-recovery-key' } })
     await act(async () => click('验证恢复密钥'))
     expect(bridge.recoverWithKey).toHaveBeenCalledExactlyOnceWith('synthetic-single-recovery-key')

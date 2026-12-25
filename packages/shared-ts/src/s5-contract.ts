@@ -17,6 +17,14 @@ export function validServiceAccess(access: { protocol?: string; ports?: number[]
     && ports.every(port => Number.isInteger(port) && port >= 1 && port <= 65535)
 }
 
+// Match the managed server's password policy without trimming the submitted password.
+export function strongLoginPassword(password: string): boolean {
+  const trimmed = password.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+  if (password.length > 72 || /[\p{Cc}\p{Cs}]/u.test(password)) return false
+  const bytes = encodeURIComponent(password).replace(/%[0-9A-F]{2}/g, '_').length
+  return bytes <= 72 && [...trimmed].length >= 12 && /\p{L}/u.test(password) && /[^\p{L}\p{White_Space}]/u.test(password)
+}
+
 export function validLoginReset(value: Partial<Record<keyof ResetLoginPasswordRequest, unknown>>): value is ResetLoginPasswordRequest {
   const { mxid, recoveryToken, newPassword, signOutOtherDevices } = value
   return typeof mxid === 'string' && /^@[^:\s]+:\S+$/.test(mxid)

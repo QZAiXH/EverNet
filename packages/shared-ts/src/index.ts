@@ -21,6 +21,8 @@ export interface Snapshot extends Diagnostics {
   sessionGeneration?: number
   sessionRevision?: number
   snapshotSequence?: number
+  pendingMatrixSignOuts?: string[]
+  pendingIdentityResetReason?: string
   devicesRevision?: number
   homeserver: Homeserver
   activeVerification: VerificationState | null
@@ -94,6 +96,7 @@ export interface BootstrapBridge {
   signIn(username: string, password: string, homeserver: string): Promise<Account>
   signUp(username: string, password: string, displayName: string, homeserver: string): Promise<Account>
   signUpWithToken(username: string, password: string, displayName: string, token: string, homeserver: string): Promise<Account>
+  resetLoginPassword(mxid: string, token: string, newPassword: string, signOutOtherDevices: boolean): Promise<void>
   signOut(): Promise<void>
   requestSelfVerification(): Promise<VerificationState>
   acceptVerification(flowId: string): Promise<VerificationState>
@@ -108,6 +111,7 @@ export interface BootstrapBridge {
   recoverWithKey(recoveryKey: string): Promise<Account>
   resetCryptoIdentity(password: string): Promise<Account>
   listDevices(): Promise<DeviceInfo[] | null>
+  retryDeviceSignOut(deviceId: string): Promise<DeviceInfo[] | null>
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 

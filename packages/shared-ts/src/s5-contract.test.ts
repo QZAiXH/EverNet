@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import vectors from '../../../protocol/testdata/s5-vectors.json'
 import {
-  validLoginReset, validDiagnosticHeaders, validDiagnosticReceipt, validServiceAccess,
+  strongLoginPassword, validLoginReset, validDiagnosticHeaders, validDiagnosticReceipt, validServiceAccess,
   type S5WatchRevocationsWebSocketResponse, type ServiceAccess,
   type GetRevocationSnapshotResponse, type PublishServiceRequest, type RequestGrantRequest, type GrantApproval,
 } from './index'
@@ -45,3 +45,13 @@ const missingPublishAccess: PublishServiceRequest = { name: 'Game' }
 const missingGrantAccess: RequestGrantRequest = { sourceId: 'source-1' }
 // @ts-expect-error approval must include the explicitly approved subset
 const missingApprovalAccess: GrantApproval = { hardExp: '2027-01-08T00:00:00Z' }
+
+test('login password counts trimmed code points and limits unmodified UTF-8 bytes', () => {
+  for (const password of ['a'.repeat(11) + '1', '界'.repeat(23) + '123', '  中文密码测试中文密码测💡  ']) {
+    expect(strongLoginPassword(password)).toBe(true)
+  }
+  for (const password of ['  abcdefghij1 ', 'abcdefghij💡', '界'.repeat(24) + '1', 'a'.repeat(12) + ' ',
+    '123456789012', 'abcdefghijk1\t', 'abcdefghijk1\ud800']) {
+    expect(strongLoginPassword(password)).toBe(false)
+  }
+})
