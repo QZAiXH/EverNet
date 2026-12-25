@@ -104,7 +104,7 @@ impl Item {
 #[test]
 fn secret_service_bus() {
     if std::env::var_os("EVERNET_INSIDE_TEST_BUS").is_none() {
-        let status = Command::new("dbus-run-session")
+        let output = Command::new("dbus-run-session")
             .arg("--")
             .arg(std::env::current_exe().unwrap())
             .args([
@@ -114,9 +114,16 @@ fn secret_service_bus() {
             ])
             .env("EVERNET_INSIDE_TEST_BUS", "1")
             .env("XDG_DATA_DIRS", "/nonexistent/evernet-test")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        if !output.status.success() {
+            panic!(
+                "expected dbus-run-session to succeed, got {}\nstdout:\n| {}\nstderr:\n| {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).replace('\n', "\n| "),
+                String::from_utf8_lossy(&output.stderr).replace('\n', "\n| "),
+            );
+        }
         return;
     }
 

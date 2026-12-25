@@ -427,10 +427,22 @@ mod file_tests {
 
         let directory = rpc_profile_root();
         let path = directory.path().canonicalize().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit"])
-            .env(CHILD,&path).status().unwrap();
-        assert_eq!(status.code(), Some(77));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        if output.status.code() != Some(77) {
+            panic!(
+                "expected exit code 77, got {}\nstdout:\n| {}\nstderr:\n| {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).replace('\n', "\n| "),
+                String::from_utf8_lossy(&output.stderr).replace('\n', "\n| "),
+            );
+        }
         let scan = |bytes: &[u8], seed: &[u8; 32]| {
             assert!(!bytes.is_empty());
             for plaintext in [
