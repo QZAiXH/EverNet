@@ -33,7 +33,7 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
   authenticate: Authenticate
   resetPassword: BootstrapBridge['resetLoginPassword']
 }) {
-  const [recovering, setRecovering] = useState(false)
+  const [recoveryRound, setRecoveryRound] = useState(0)
   const [signup, setSignup] = useState(false)
   const [probing, setProbing] = useState(false)
   const probePending = useRef(false)
@@ -119,11 +119,11 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
       if (busy) return
       event.currentTarget.focus()
       usernameInput.current?.form?.reset()
-      setRecovering(true)
+      setRecoveryRound(round => round + 1)
     }}>忘记登录密码</Button>}
-    {recovering && <LoginRecovery key={target} resetPassword={resetPassword} busy={busy}
+    {recoveryRound > 0 && <LoginRecovery key={JSON.stringify([target, recoveryRound])} resetPassword={resetPassword} busy={busy}
       managed={managedServer(target, homeserver?.defaultUrl)} guidance={homeserver?.accountRecoveryGuidance}
-      onClose={() => setRecovering(false)} />}
+      onClose={() => setRecoveryRound(0)} />}
     <footer className="welcome-foot">
       <span role="status"><Status state={connection} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} /></span>
       <Button variant="link" disabled={busy} onClick={() => {

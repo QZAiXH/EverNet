@@ -176,11 +176,6 @@ export function SecurityCredentialDialog({ action, title, description, continueL
   </Dialog>
 }
 
-export function hostErrorContains(error: unknown, text: string) {
-  const message = error && typeof error === 'object' && 'message' in error ? error.message : error
-  return typeof message === 'string' && message.includes(text)
-}
-
 export function managedServer(url?: string, defaultUrl?: string) {
   if (!url || !defaultUrl || !/^https?:\/\/[^/?#@\s]+(\/[^?#\s]*)?$/i.test(url)) return false
   const normalize = (value: string) => value.replace(/^(https?:\/\/[^/]+)/i, host => host.toLowerCase()).replace(/\/$/, '')
@@ -190,7 +185,10 @@ export function managedServer(url?: string, defaultUrl?: string) {
 export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose }: {
   resetPassword: BootstrapBridge['resetLoginPassword']; managed: boolean; guidance?: string; busy: boolean; onClose(): void
 }) {
-  const technical = guidance && /AccountKeyPin|cross-signing|RevokeDevice|UIAA|Matrix|\b[A-Z]+(?:_[A-Z]+)+\b/i.test(guidance)
+  const technical = guidance && (
+    /AccountKeyPin|cross-signing|RevokeDevice|UIAA|Matrix|TUN|Permit|PoP|fail-closed/i.test(guidance) ||
+    /Revocation\s+Tombstone|StatusNotifierWatcher|systemd-resolved|[A-Z]+(?:_[A-Z0-9]+)+/i.test(guidance)
+  )
   const [done, setDone] = useState(false)
   const [failure, setFailure] = useState<{ field: string; message: string }>()
   const form = useRef<HTMLFormElement>(null)
@@ -230,11 +228,10 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     try {
       await resetPassword(mxid, recoveryToken, newPassword, data.has('signOut'))
       if (form.current === element) setDone(true)
-    } catch (error) {
+    } catch {
       if (form.current !== element) return
-      fail('token', hostErrorContains(error, '无法确认密码是否已重设')
-        ? '暂时无法确认密码是否已重设。请尝试登录或联系管理员。'
-        : '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。')
+      // The host can lose the reply after the password has already changed.
+      fail('token', '无法确认密码是否已重设，请先用新密码尝试登录。若登录失败，请核对账号和口令，口令过期或已使用时请联系管理员重新获取。')
     } finally {
       submitting.current = false
     }

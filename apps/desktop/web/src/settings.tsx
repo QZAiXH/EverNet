@@ -2,7 +2,7 @@ import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
 import type { SecurityActions } from './device-verification'
-import { hostErrorContains, SecurityCredentialDialog } from './recovery'
+import { SecurityCredentialDialog } from './recovery'
 import type { RecoveryKeyMode } from './recovery'
 import { Button, Dialog, Switch, Tabs } from './ui'
 import { TransferSettings } from './s4-transfer-settings'
@@ -247,13 +247,12 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
     try {
       await remove(deviceId)
       setFeedback('设备已注销。')
-    } catch (error) {
-      if (hostErrorContains(error, '聊天服务器要求重新验证') && trigger.isConnected) {
-        revokeTrigger.current = trigger
-        setSelected({ deviceId, challenge: true })
-      } else {
-        setFeedback('聊天会话仍未注销，请稍后重试。')
-      }
+    } catch {
+      // RetryDeviceSignOut has no typed challenge reason. Offer reauthentication
+      // only while the host still lists this device as pending.
+      if (!trigger.isConnected) return
+      revokeTrigger.current = trigger
+      setSelected({ deviceId, challenge: true })
     }
   }
 
@@ -341,10 +340,10 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
     </section>
     {selected && <SecurityCredentialDialog action="delete" title="注销其他设备" continueLabel={selected.challenge ? undefined : '继续注销'}
       description={selected.challenge
-        ? <>设备 {selected.deviceId} 的联机和文件权限已撤销。请再次输入密码完成聊天注销。</>
+        ? <>设备 {selected.deviceId} 的联机和文件权限已撤销，聊天会话仍未确认注销。可输入登录密码重新验证，或取消后稍后重试。</>
         : <>将注销设备 <strong>{selected.displayName || selected.deviceId}</strong>（{selected.deviceId}）。将先撤销联机、文件访问和做种权限，再退出聊天。</>}
       submitLabel="确认注销设备"
-      failureCopy={selected.challenge ? '聊天会话仍未注销，请检查登录密码后重试。' : '无法注销该设备，请检查登录密码后重试。'}
+      failureCopy={selected.challenge ? '无法确认聊天会话是否已注销，请核对密码或稍后重试。' : '无法注销该设备，联机和文件权限可能仍然有效。请核对密码并重试，若仍失败请联系管理员。'}
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {
         await remove(selected.deviceId, password)
         setFeedback('设备已注销。')

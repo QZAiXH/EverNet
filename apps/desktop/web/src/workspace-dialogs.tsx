@@ -1,5 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { FormEvent, KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, KeyboardEvent, RefObject } from 'react'
 import type { S2Space, S2SpaceInvite } from '@evernet/shared-ts'
 import { atDeadline, formatDeadline, s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
@@ -223,7 +223,16 @@ export function S2Feedback({ feedback }: Pick<ReturnType<typeof useS2Feedback>, 
   </>
 }
 
-export function RegistrationNotice({ s2, openDetails, pendingReset }: { pendingReset?: boolean; s2: S2Workspace; openDetails(control: HTMLElement): void }) {
+export function RegistrationNotice({ s2, openDetails, pendingReset, returnFocus }: {
+  pendingReset?: boolean; s2: S2Workspace; openDetails(control: HTMLElement): void
+  returnFocus: RefObject<HTMLHeadingElement | null>
+}) {
+  const trackRefresh = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return
+    return () => {
+      if (document.activeElement === button) returnFocus.current?.focus()
+    }
+  }, [returnFocus])
   const { feedback, act } = useS2Feedback()
   if (s2.registration?.state === 'frozen') return <section className="security-notice" aria-label="联机账号冻结">
     <p role="status">安全身份已重置，请联系管理员确认后再恢复联机和文件访问。</p>
@@ -231,7 +240,7 @@ export function RegistrationNotice({ s2, openDetails, pendingReset }: { pendingR
   </section>
   if (pendingReset && s2.registration?.state !== 'registered') return <section className="security-notice" aria-label="等待核对安全身份">
     <p role="status">安全身份已重置，暂时无法获取核对指纹。请联网后重新检查。</p>
-    <div><Button onClick={s2.refresh}>重新检查登记状态</Button></div>
+    <div><Button ref={trackRefresh} onClick={s2.refresh}>重新检查登记状态</Button></div>
   </section>
   if (s2.registration?.state !== 'unregistered' && !s2.registrationError) return null
   return <section className="security-notice" aria-label="联机设备登记">
@@ -242,7 +251,7 @@ export function RegistrationNotice({ s2, openDetails, pendingReset }: { pendingR
           const device = await s2.register()
           if (device.state === 'unregistered') throw new Error('设备还未登记，请重试。')
         })
-      }}>登记设备</Button> : <Button onClick={s2.refresh}>重新检查登记状态</Button>}</div>
+      }}>登记设备</Button> : <Button ref={trackRefresh} onClick={s2.refresh}>重新检查登记状态</Button>}</div>
     <S2Feedback feedback={feedback} />
   </section>
 }

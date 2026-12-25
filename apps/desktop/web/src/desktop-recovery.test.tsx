@@ -5,7 +5,7 @@ import { App } from './app'
 import { account, click, mockBridge, mockS2Bridge, ok, pendingS3, ready, writeText } from './desktop-chat-shell.test-helpers'
 
 function plainCopy() {
-  expect(document.body.textContent).not.toMatch(/AccountKeyPin|cross-signing|RevokeDevice|UIAA|REASON_|Matrix 密码/i)
+  expect(document.body.textContent).not.toMatch(/AccountKeyPin|cross-signing|RevokeDevice|UIAA|REASON_|Matrix 密码|TUN|Permit|fail-closed|KEYRING_LOCKED|Revocation Tombstone|StatusNotifierWatcher|systemd-resolved/i)
 }
 
 it.each([false, true])('登录找回按用户选择退出其他设备 %s', async (optIn) => {
@@ -36,9 +36,10 @@ it.each([false, true])('登录找回按用户选择退出其他设备 %s', async
   plainCopy()
 })
 
-it.each(['错口令', '过期', '重放', '错账号'])('%s 统一拒绝且清空凭据', async (reason) => {
+it.each(['错口令', '过期', '重放', '错账号', '响应丢失'])('%s 统一拒绝且清空凭据', async (reason) => {
   const bridge = mockBridge()
-  bridge.resetLoginPassword.mockRejectedValue(new Error('登录恢复口令无效，请核对账号和口令或联系管理员重新获取'))
+  bridge.resetLoginPassword.mockRejectedValue(new Error(reason === '响应丢失'
+    ? 'REASON_UNAVAILABLE' : '登录恢复口令无效，请核对账号和口令或联系管理员重新获取'))
   render(<App bridge={bridge} />)
   fireEvent.click(await screen.findByRole('button', { name: '忘记登录密码' }))
   const token = screen.getByLabelText<HTMLInputElement>('登录恢复口令')
@@ -47,7 +48,7 @@ it.each(['错口令', '过期', '重放', '错账号'])('%s 统一拒绝且清�
   fireEvent.input(token, { target: { value: reason } })
   fireEvent.input(password, { target: { value: 'new-password1' } })
   await act(async () => click('重设登录密码'))
-  expect(screen.getByText('账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。')).toBeTruthy()
+  expect(screen.getByText('无法确认密码是否已重设，请先用新密码尝试登录。若登录失败，请核对账号和口令，口令过期或已使用时请联系管理员重新获取。')).toBeTruthy()
   expect(document.activeElement).toBe(token)
   expect([token.value, password.value]).toEqual(['', ''])
   plainCopy()
@@ -94,7 +95,7 @@ async function openSecurity(bridge: ReturnType<typeof mockBridge>) {
   return within(screen.getByRole('region', { name: '设备' }))
 }
 
-it('遗失设备先撤销权限，聊天重试遇到密码验证时重新收集密码', async () => {
+it.each(['聊天服务器要求重新验证，请输入密码完成注销', '请再次验证身份'])('遗失设备先撤销权限，重试时重新收集密码 %s', async message => {
   const bridge = mockBridge({ account: managed })
   bridge.listDevices.mockResolvedValue([lost])
   bridge.deleteDevice.mockImplementationOnce(async () => {
@@ -102,7 +103,7 @@ it('遗失设备先撤销权限，聊天重试遇到密码验证时重新收集�
     bridge.listDevices.mockResolvedValue([])
     throw new Error('业务权限已撤销，聊天会话尚未确认注销，请重试')
   })
-  bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error('聊天服务器要求重新验证，请输入密码完成注销'))
+  bridge.retryDeviceSignOut.mockRejectedValueOnce(new Error(message))
   bridge.deleteDevice.mockImplementationOnce(async () => {
     bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed })
     return []
@@ -162,7 +163,8 @@ it('聊天重试只执行第二步，失败时保留入口并隐藏错误码', a
     })
   const group = await openSecurity(bridge)
   await act(async () => click('重试注销聊天会话 B'))
-  expect(group.getByText('聊天会话仍未注销，请稍后重试。')).toBeTruthy()
+  expect(screen.getByText(/可输入登录密码重新验证，或取消后稍后重试/)).toBeTruthy()
+  click('取消')
   plainCopy()
   await act(async () => click('重试注销聊天会话 B'))
   expect(bridge.deleteDevice).not.toHaveBeenCalled()
@@ -196,21 +198,26 @@ it('登录找回请求等待时也能切换会话，迟到回包不会打开旧�
   expect(screen.queryByLabelText('登录恢复口令')).toBeNull()
 })
 
-it('技术指引仅在查看详情时显示', async () => {
-  const bridge = mockBridge({ homeserver: { ...ready.homeserver, accountRecoveryGuidance: '联系管理员核对 AccountKeyPin。' } })
+it.each(['AccountKeyPin', 'cross-signing', 'RevokeDevice', 'UIAA', 'TUN', 'no-TUN', 'Permit', 'PoP', 'fail-closed',
+  'KEYRING_LOCKED', 'Revocation Tombstone', 'StatusNotifierWatcher', 'systemd-resolved', 'REASON_UNAVAILABLE']
+)('技术指引 %s 仅在查看详情时显示', async term => {
+  const bridge = mockBridge({ homeserver: { ...ready.homeserver, accountRecoveryGuidance: `联系管理员核对${term}。` } })
   render(<App bridge={bridge} />)
   fireEvent.click(await screen.findByRole('button', { name: '忘记登录密码' }))
   expect(screen.getByText('请联系管理员获取一次性登录恢复口令。')).toBeTruthy()
   const details = screen.getByText('查看详情').closest('details')
   expect(details?.open).toBe(false)
-  expect(details?.textContent).toContain('AccountKeyPin')
+  expect(details?.textContent).toContain(term)
+  const primary = screen.getByRole('dialog').cloneNode(true) as HTMLElement
+  primary.querySelector('details')?.remove()
+  expect(primary.textContent).not.toContain(term)
 })
 
-it('更换和注销失败只提示可执行的下一步，离开时清空密码', async () => {
+it.each(['未确认业务权限已撤销，请稍后重试', 'RevokeDevice UIAA'])('注销失败明确权限可能仍有效 %s', async message => {
   const bridge = mockBridge({ account: { ...managed, recoveryState: 'enabled' } })
   bridge.listDevices.mockResolvedValue([lost])
   bridge.resetRecoveryKey.mockRejectedValue(new Error('cross-signing REASON_UNAVAILABLE'))
-  bridge.deleteDevice.mockRejectedValue(new Error('RevokeDevice UIAA'))
+  bridge.deleteDevice.mockRejectedValue(new Error(message))
   const group = await openSecurity(bridge)
   click('更换恢复密钥')
   await act(async () => click('确认更换'))
@@ -223,7 +230,7 @@ it('更换和注销失败只提示可执行的下一步，离开时清空密码'
   const password = screen.getByLabelText<HTMLInputElement>('登录密码')
   fireEvent.input(password, { target: { value: 'fixture' } })
   await act(async () => click('确认注销设备'))
-  expect(screen.getByText('无法注销该设备，请检查登录密码后重试。')).toBeTruthy()
+  expect(screen.getByText('无法注销该设备，联机和文件权限可能仍然有效。请核对密码并重试，若仍失败请联系管理员。')).toBeTruthy()
   expect(password.value).toBe('')
   plainCopy()
   fireEvent.input(password, { target: { value: 'unused' } })
@@ -252,4 +259,31 @@ it('重置失败和暂时无法获取指纹时隐藏技术错误', async () => {
   await act(async () => click('确认重置加密身份'))
   await screen.findByText('安全身份已重置，暂时无法获取核对指纹。请联网后重新检查。')
   plainCopy()
+})
+
+it.each([true, false])('重新登记成功时仅在重查按钮仍聚焦时回到工作区标题 %s', async keepFocus => {
+  const bridge = mockS2Bridge()
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed, pendingIdentityResetReason: 'REASON_UNAVAILABLE' })
+  bridge.getS2Registration.mockResolvedValueOnce({ ok: false, reason: 'REASON_UNAVAILABLE' })
+  render(<App bridge={bridge} />)
+  const retry = await screen.findByRole('button', { name: '重新检查登记状态' })
+  const heading = screen.getByRole('heading', { level: 1 })
+  const settings = screen.getByRole('button', { name: '设置' })
+  retry.focus()
+  fireEvent.click(retry)
+  if (!keepFocus) settings.focus()
+  await waitFor(() => expect(retry.isConnected).toBe(false))
+  expect(document.activeElement).toBe(keepFocus ? heading : settings)
+})
+
+it('快速重新打开找回对话框时，旧关闭事件不会清空新表单或移走焦点', async () => {
+  render(<App bridge={mockBridge()} />)
+  const trigger = await screen.findByRole('button', { name: '忘记登录密码' })
+  fireEvent.click(trigger)
+  const previous = screen.getByRole<HTMLDialogElement>('dialog')
+  previous.close()
+  fireEvent.click(trigger)
+  fireEvent(previous, new Event('close'))
+  expect(document.activeElement).toBe(screen.getByLabelText('完整账号'))
+  expect(screen.getByRole('dialog')).not.toBe(previous)
 })
