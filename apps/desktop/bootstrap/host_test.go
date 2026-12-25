@@ -1035,6 +1035,8 @@ func TestHostVerifiedUnlock(t *testing.T) {
 			return &core.HelperRPCError{Code: -32022}
 		case 2:
 			return context.DeadlineExceeded
+		case 3:
+			return &core.HelperRPCError{Code: matrixRequestFailed}
 		}
 		return nil
 	})
@@ -1133,7 +1135,9 @@ func TestHostVerifiedUnlock(t *testing.T) {
 	checkWaiting()
 	b.RetryUnlock()
 	checkWaiting()
-	if state := b.RetryUnlock(); state.Keyring != "ready" || attempts.Load() != 3 {
+	b.RetryUnlock()
+	checkWaiting()
+	if state := b.RetryUnlock(); state.Keyring != "ready" || attempts.Load() != 4 {
 		t.Fatal(state)
 	}
 	checkMesh("on")

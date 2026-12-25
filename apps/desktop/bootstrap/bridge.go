@@ -62,6 +62,8 @@ type BootstrapBridge struct {
 
 	pendingIdentityResetReason string
 	pendingMatrixSignOuts      []string
+
+	ensureUnlockHelper func() // guarded by operations
 }
 
 type Readiness struct {
@@ -229,10 +231,8 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 	}()
 	var capabilityChecked bool
-	probe := func() {
-		b.operations.Lock()
-		defer b.operations.Unlock()
-		if ctx.Err() != nil || b.host.admissionPaused() {
+	probeLocked := func() {
+		if ctx.Err() != nil {
 			return
 		}
 		b.mu.Lock()
@@ -240,12 +240,13 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			b.diagnostics.Checking = true
 		}
 		b.mu.Unlock()
-		if closing && helper.Reaped() {
+		if helper != nil && helper.Reaped() {
 			helper, closing = nil, false
 		}
 		if helper == nil {
 			capabilityChecked = false
 			b.mu.Lock()
+			b.matrix = nil
 			b.s3Capable = false
 			b.logout = logoutNeedsRestore
 			b.restoring = true
@@ -300,7 +301,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			}
 			needsRestore := b.logout != logoutIdle
 			b.mu.Unlock()
-			if needsRestore {
+			if needsRestore && !b.host.locked.Load() {
 				_ = b.restoreSession()
 			}
 		}
@@ -328,6 +329,27 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		b.startS3Locked()
 		if generation := b.activeS3Locked(); reconnected && generation != 0 {
 			b.s3Core.Refresh(generation)
+		}
+	}
+	// Only explicit unlock attempts may restart a lost helper while locked.
+	// RetryUnlock owns the single restore call after the replacement starts.
+	b.operations.Lock()
+	b.ensureUnlockHelper = func() {
+		if helper == nil || closing || helper.Reaped() {
+			probeLocked()
+		}
+	}
+	b.operations.Unlock()
+	defer func() {
+		b.operations.Lock()
+		b.ensureUnlockHelper = nil
+		b.operations.Unlock()
+	}()
+	probe := func() {
+		b.operations.Lock()
+		defer b.operations.Unlock()
+		if !b.host.admissionPaused() {
+			probeLocked()
 		}
 	}
 	probe()

@@ -353,6 +353,9 @@ func (b *BootstrapBridge) RetryUnlock() HostState {
 	defer b.operations.Unlock()
 	if b.host.locked.Load() && !b.host.draining.Load() {
 		b.setKeyring("probing_keyring")
+		if b.ensureUnlockHelper != nil {
+			b.ensureUnlockHelper()
+		}
 		if err := b.restoreSession(); err != nil {
 			b.setKeyring("awaiting_unlock")
 		} else {

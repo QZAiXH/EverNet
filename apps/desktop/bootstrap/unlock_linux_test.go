@@ -7,6 +7,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -93,10 +96,43 @@ func TestHostHelperCrashRecovery(t *testing.T) {
 	if _, err := os.Stat(meta); err != nil {
 		t.Fatal("profile deleted while locked")
 	}
+	crash := func() {
+		t.Helper()
+		b.mu.Lock()
+		native, ok := b.matrix.(*core.Helper)
+		b.mu.Unlock()
+		if !ok {
+			t.Fatal("missing helper")
+		}
+		process, err := os.FindProcess(native.PID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer process.Release()
+		if err := process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for b.GetSnapshot().LocalCore != core.StatusError {
+			if time.Now().After(deadline) {
+				t.Fatal("helper exit not observed")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// A fresh Linux helper resolves the collection once at startup and
+	// once for the restore. Retrying on the same helper only costs one read.
+	const replacementReads = 2
+	crash()
+	if state := b.RetryUnlock(); state.Keyring != "awaiting_unlock" || secrets.reads.Load() != reads+replacementReads {
+		t.Fatalf("manual retry did not probe replacement helper once: %s reads=%d", state.Keyring, secrets.reads.Load()-reads)
+	}
+	reads += replacementReads
+	crash()
 	secrets.locked.Store(false)
 	p.UnlockScreen()
 	waitForKeyringReady(t, b, p)
-	if secrets.reads.Load() != reads+1 || b.GetSnapshot().SessionState != "ready" {
+	if secrets.reads.Load() != reads+replacementReads || b.GetSnapshot().SessionState != "ready" {
 		t.Fatal("unexpected keyring retry")
 	}
 	stop()
