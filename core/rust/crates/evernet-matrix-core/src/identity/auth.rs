@@ -352,11 +352,28 @@ impl MatrixService {
     }
 
     pub(super) async fn logout(&mut self) -> RpcResult {
+        if matches!(self.logout, LogoutState::RestoreLocked) {
+            // Prefer remote logout if the keyring has become accessible since startup.
+            match self.restore().await {
+                Err(KEYRING_LOCKED) => {
+                    let profile = self.profile().map_err(|_| STORAGE_ERROR)?;
+                    profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
+                    self.cleanup_profile = Some(profile);
+                    return match self.clean_logged_out_profile().await {
+                        Err(KEYRING_LOCKED) => Err(LOGOUT_CLEANUP_PENDING),
+                        result => result.map(|_| json!({"loggedOut": true})),
+                    };
+                }
+                Err(error) => return Err(error),
+                Ok(Value::Null) => return Ok(json!({"loggedOut": true})),
+                Ok(_) => {}
+            }
+        }
         match self.logout {
             LogoutState::Idle if self.pending_login.is_some() => {
                 logout_remote(self.storage()?.client()).await?;
             }
-            LogoutState::Idle => logout_remote(self.client()?).await?,
+            LogoutState::Idle | LogoutState::RestoreLocked => logout_remote(self.client()?).await?,
             LogoutState::Pending(_) => {}
             LogoutState::Complete => return Ok(json!({"loggedOut": true})),
         }

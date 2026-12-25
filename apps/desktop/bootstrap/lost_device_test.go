@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,6 +128,12 @@ func TestDeviceRecovery(t *testing.T) {
 		t.Fatal("missing Matrix failure")
 	}
 
+	events := recoveryEvents(t, b, "DEVICE_SIGN_OUT_FAILED", "DEVICE_SIGN_OUT_PENDING")
+	for _, secret := range []string{"lost", "password", "network failure", "rejected"} {
+		if strings.Contains(events, secret) {
+			t.Fatal("private sign-out detail in bundle")
+		}
+	}
 	if !slices.Equal(b.GetSnapshot().PendingMatrixSignOuts, []string{"lost"}) {
 		t.Fatal("missing pending sign-out")
 	}
@@ -234,6 +241,7 @@ func TestRetryDeviceSignOutRequestsPasswordOnlyOnChallenge(t *testing.T) {
 	if _, err := b.RetryDeviceSignOut("lost"); !errors.Is(err, errDevicePasswordRequired) || len(b.GetSnapshot().PendingMatrixSignOuts) != 1 {
 		t.Fatal("missing renewed confirmation request")
 	}
+	recoveryEvents(t, b, "DEVICE_PASSWORD_REQUIRED")
 	if _, err := b.DeleteDevice("lost", "renewed"); err != nil || len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
 		t.Fatal("renewed confirmation failed")
 	}

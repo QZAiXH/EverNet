@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode, RefObject } from 'react'
 import { strongLoginPassword } from '@evernet/shared-ts'
 import { LoaderCircle } from 'lucide-react'
 import type { BootstrapBridge } from '@evernet/shared-ts'
-import { loginRecoveryRejected } from './bridge'
+import { devicePasswordRequired, loginRecoveryRejected } from './bridge'
 import { Button, Dialog, Field, submitOnEnter } from './ui'
 import type { SecurityActions } from './device-verification'
 
@@ -112,13 +112,21 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
   </Dialog>
 }
 
-export function SecurityCredentialDialog({ action, title, description, continueLabel, submitLabel, failureCopy, onSubmit, onClose }: {
-  action: 'recover' | 'reset' | 'delete'; title: string; description: ReactNode; continueLabel?: string
+type RecoveryCode = 'REASON_LOGIN_RECOVERY_INVALID' | 'LOGIN_RESET_UNCONFIRMED'
+  | 'DEVICE_SIGN_OUT_FAILED' | 'DEVICE_SIGN_OUT_PENDING' | 'DEVICE_PASSWORD_REQUIRED'
+
+export function RecoveryDetail({ code }: { code: RecoveryCode }) {
+  return <details key={code}><summary>查看详情</summary><code>{code}</code></details>
+}
+
+export function SecurityCredentialDialog({ action, passwordChallenge, title, description, continueLabel, submitLabel, failureCopy, onSubmit, onClose }: {
+  action: 'recover' | 'reset' | 'delete'; passwordChallenge?: boolean; title: string; description: ReactNode; continueLabel?: string
   submitLabel: string; failureCopy: string; onSubmit(value: string): Promise<void>; onClose(): void
 }) {
   const [confirmed, setConfirmed] = useState(!continueLabel)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const [detail, setDetail] = useState<RecoveryCode | undefined>(passwordChallenge ? 'DEVICE_PASSWORD_REQUIRED' : undefined)
   const field = useSensitiveField<HTMLInputElement>(confirmed)
   const locked = useRef(false)
   const recovery = action === 'recover'
@@ -140,14 +148,19 @@ export function SecurityCredentialDialog({ action, title, description, continueL
     }
     locked.current = true
     input.value = ''
+    setDetail(undefined)
     setPending(true)
     setError('')
     try {
       await onSubmit(value)
       if (input.closest('dialog')?.open) onClose()
-    } catch {
+    } catch (cause) {
       if (input.closest('dialog')?.open) {
         setError(failureCopy)
+        if (action === 'delete') {
+          setDetail(devicePasswordRequired(cause) ? 'DEVICE_PASSWORD_REQUIRED'
+            : passwordChallenge ? 'DEVICE_SIGN_OUT_PENDING' : 'DEVICE_SIGN_OUT_FAILED')
+        }
       }
     } finally {
       locked.current = false
@@ -162,6 +175,7 @@ export function SecurityCredentialDialog({ action, title, description, continueL
         <Field ref={field} data-initial-focus label={label} name={recovery ? 'recoveryKey' : 'password'} type="password"
           autoComplete={recovery ? 'off' : 'current-password'} spellCheck={false} autoCapitalize="none" autoCorrect="off"
           required readOnly={pending} error={error} announceError onInput={() => setError('')} />
+        {detail && <RecoveryDetail code={detail} />}
         <div className="security-actions">
           <Button onClick={onClose}>取消</Button>
           <Button type="submit" variant={recovery ? 'primary' : 'danger'} aria-disabled={pending}>{submitLabel}</Button>
@@ -189,7 +203,7 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     /Revocation\s+Tombstone|StatusNotifierWatcher|systemd-resolved|[A-Z]+(?:_[A-Z0-9]+)+/i.test(guidance)
   )
   const [done, setDone] = useState(false)
-  const [failure, setFailure] = useState<{ field: string; message: string }>()
+  const [failure, setFailure] = useState<{ field: string; message: string; code?: RecoveryCode }>()
   const form = useRef<HTMLFormElement>(null)
   const finish = useRef<HTMLButtonElement>(null)
   const submitting = useRef(false)
@@ -212,8 +226,8 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     const recoveryToken = String(data.get('token')).trim()
     const newPassword = String(data.get('password'))
     const focusAtSubmit = document.activeElement
-    function fail(field: string, message: string) {
-      setFailure({ field, message })
+    function fail(field: string, message: string, code?: RecoveryCode) {
+      setFailure({ field, message, code })
       if (document.activeElement !== focusAtSubmit) return
       const input = element.elements.namedItem(field)
       if (input instanceof HTMLInputElement) input.focus()
@@ -231,9 +245,11 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
       if (form.current === element) setDone(true)
     } catch (error) {
       if (form.current !== element) return
-      fail('token', loginRecoveryRejected(error)
+      const rejected = loginRecoveryRejected(error)
+      fail('token', rejected
         ? '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。'
-        : '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。')
+        : '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。',
+        rejected ? 'REASON_LOGIN_RECOVERY_INVALID' : 'LOGIN_RESET_UNCONFIRMED')
     } finally {
       submitting.current = false
     }
@@ -255,6 +271,7 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
             required readOnly={busy} announceError error={failure?.field === 'mxid' ? failure.message : ''} />
           <Field name="token" spellCheck={false} autoCapitalize="none" autoCorrect="off" label="登录恢复口令" type="password" autoComplete="off" required readOnly={busy}
             announceError error={failure?.field === 'token' ? failure.message : ''} />
+          {failure?.code && <RecoveryDetail code={failure.code} />}
           <Field name="password" label="新登录密码" type="password" autoComplete="new-password" required readOnly={busy}
             announceError error={failure?.field === 'password' ? failure.message : ''} />
           <label><input type="checkbox" name="signOut" disabled={busy} /> 同时退出其他设备（如怀疑密码泄露）</label>

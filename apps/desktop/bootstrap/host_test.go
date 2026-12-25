@@ -1,12 +1,14 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -557,6 +559,40 @@ func TestHostUnreadablePreference(t *testing.T) {
 	}
 }
 
+func TestHostLockedColdLogoutPendingCleanup(t *testing.T) {
+	b := newBootstrapBridge(t.Context(), true)
+	AttachHost(b, newTestHost(), func() {}, func() {})
+	pending := &core.HelperRPCError{Code: matrixLogoutCleanupPending}
+	var attempts int
+	b.matrix = matrixFixture(func(method string, _ any, out any) error {
+		switch method {
+		case "auth.restore_session":
+			if attempts != 0 {
+				t.Fatal("retried locked restore during explicit sign-out")
+			}
+			return &core.HelperRPCError{Code: matrixKeyringLocked}
+		case "auth.logout":
+			attempts++
+			if attempts == 1 {
+				return pending
+			}
+			return json.Unmarshal([]byte(`{"loggedOut":true}`), out)
+		default:
+			t.Fatalf("unexpected %s", method)
+			return core.ErrHelperProtocol
+		}
+	})
+	if err := b.restoreSession(); err != errKeyringLocked || b.GetHostState().Keyring != "awaiting_unlock" {
+		t.Fatal("expected locked startup")
+	}
+	if err := b.SignOut(); err != pending || b.GetHostState().Keyring != "ready" || b.GetSnapshot().SessionState != "unavailable" {
+		t.Fatal("explicit logout did not retain pending cleanup")
+	}
+	if err := b.SignOut(); err != nil || attempts != 2 || b.GetSnapshot().SessionState != "ready" {
+		t.Fatal("logout never completed after cleanup")
+	}
+}
+
 func TestHostLockedLogin(t *testing.T) {
 	for _, action := range []string{"unlock", "manual", "logout", "transient"} {
 		t.Run(action, func(t *testing.T) {
@@ -737,6 +773,55 @@ func hostTransfer(t *testing.T, restart bool) {
 	}
 }
 
+func TestHostRetriesUnreadableWithdrawal(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	var log bytes.Buffer
+	var path string
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		if !bytes.Contains(log.Bytes(), []byte("待关闭服务记录")) || bytes.Contains(log.Bytes(), []byte("private-game")) || bytes.Contains(log.Bytes(), []byte(path)) {
+			t.Error("missing or unsafe withdrawal diagnostic")
+		}
+	})
+	var closed atomic.Bool
+	b, _, _ := fileTestSession(t, &feedFixture{
+		start: func(b *BootstrapBridge) {
+			cache := fileCacheDir(b.s2Config.origin, "@fixture:matrix.example", "fixture")
+			path = withdrawalPath(cache, "fixture", "private-game")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("private-game"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		handle: func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodDelete || r.URL.Path != "/v1/s2/services/private-game" {
+				return false
+			}
+			closed.Store(true)
+			fmt.Fprint(w, "{}")
+			return true
+		},
+	})
+	if !b.GetS2Registration().OK {
+		t.Fatal("registration")
+	}
+	if err := os.WriteFile(path, []byte(`{"deviceRef":"fixture","resourceRef":"private-game"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`)).OK || !closed.Load() {
+		t.Fatal("repaired withdrawal skipped")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("missing acknowledgement")
+	}
+}
+
 func TestHostReplaysOnlyRegisteredDevice(t *testing.T) {
 	if !isolatedHostSession(t) {
 		return
@@ -859,6 +944,96 @@ func waitForKeyringReady(t *testing.T, b *BootstrapBridge, p *testHost) {
 	}
 }
 
+func TestHostReconnectChatRevocations(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	for _, scenario := range []string{"registration retry", "stream replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			var unavailable, caughtUp, restored atomic.Bool
+			unavailable.Store(scenario == "registration retry")
+			b, _, _ := fileTestSession(t, &feedFixture{
+				handle: func(w http.ResponseWriter, r *http.Request) bool {
+					switch r.URL.Path {
+					case "/v1/s2/registrationChallenges":
+						if unavailable.Load() {
+							http.Error(w, "unavailable", http.StatusServiceUnavailable)
+							return true
+						}
+					case "/v1/s5/revocations":
+						caughtUp.Store(true)
+					}
+					return false
+				},
+				helper: func(method string, _, out map[string]any) error {
+					if method == "auth.restore_session" {
+						if !caughtUp.Load() {
+							t.Error("Matrix restored before revocation catch-up")
+						}
+						restored.Store(true)
+						out["mxid"], out["deviceId"], out["sessionGeneration"] = "@fixture:matrix.example", "fixture", 1
+						out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+					}
+					return nil
+				},
+			})
+			p := newTestHost()
+			AttachHost(b, p, b.stopS2, func() {})
+			generation := b.GetSnapshot().SessionGeneration
+			if registration := b.GetS2Registration(); registration.OK == unavailable.Load() {
+				t.Fatal("unexpected initial registration", registration)
+			}
+			p.Suspend()
+			if !unavailable.Load() {
+				until := time.Now().Add(3 * time.Second)
+				for !caughtUp.Load() {
+					if time.Now().After(until) {
+						t.Fatal("initial stream")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				b.s2.mu.Lock()
+				old := b.s2.revocations
+				b.s2.mu.Unlock()
+				if err := old.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			caughtUp.Store(false)
+			unavailable.Store(false)
+			p.Resume()
+			deadline := time.After(5 * time.Second)
+			for b.GetHostState().Reconnecting {
+				select {
+				case <-p.changed:
+				case <-deadline:
+					t.Fatal("reconnect timed out")
+				}
+			}
+			if !caughtUp.Load() || !restored.Load() {
+				t.Fatal("admission reopened before recovery")
+			}
+			if b.host.activeFiles() != nil {
+				t.Fatal("unexpected file service")
+			}
+			b.s2.mu.Lock()
+			stream := b.s2.revocations
+			b.s2.mu.Unlock()
+			before, _, _ := b.s3Core.Watch(generation)
+			err := stream.ApplyBatch(core.S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []core.S4RevocationEvent{{
+				Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding", SpaceID: "space",
+				VisitorDeviceRef: "fixture", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED,
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after, _, active := b.s3Core.Watch(generation); !active || after.Revision <= before.Revision {
+				t.Fatal("room departure did not notify the existing chat generation")
+			}
+		})
+	}
+}
+
 func TestHostReconnectAfterRestoreFailure(t *testing.T) {
 	if !isolatedHostSession(t) {
 		return
@@ -866,26 +1041,26 @@ func TestHostReconnectAfterRestoreFailure(t *testing.T) {
 	p := newTestHost()
 	failed := make(chan struct{})
 	var restores atomic.Int32
-	var refreshed atomic.Bool
-	b, _, _ := fileTestSession(t, &feedFixture{helper: func(method string, _, out map[string]any) error {
-		switch method {
-		case "auth.restore_session":
-			if restores.Add(1) == 1 {
-				close(failed)
-				return context.DeadlineExceeded
-			}
-			out["mxid"], out["deviceId"], out["sessionGeneration"] = "@fixture:matrix.example", "fixture", 1
-			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
-		case "rooms.list":
-			if restores.Load() >= 2 {
-				refreshed.Store(true)
-			}
+	permits := &visitorPermitFixture{}
+	b := verifiedVisitorSession(t, permits, func() error {
+		if restores.Add(1) == 1 {
+			close(failed)
+			return context.DeadlineExceeded
 		}
 		return nil
-	}})
+	})
 	AttachHost(b, p, b.stopS2, func() {})
-	if !b.GetS2Registration().OK {
-		t.Fatal("registration")
+	checkMesh := enableVisitorMesh(t, b)
+	if !b.ListGrants("").OK {
+		t.Fatal("list grants")
+	}
+	var before MeshAddress
+	for until := time.Now().Add(3 * time.Second); before.IP == ""; {
+		if time.Now().After(until) {
+			t.Fatal("missing active mapping")
+		}
+		time.Sleep(time.Millisecond)
+		before = checkMesh("on").Addresses["grant"]
 	}
 	p.Suspend()
 	p.Resume()
@@ -900,8 +1075,12 @@ func TestHostReconnectAfterRestoreFailure(t *testing.T) {
 		select {
 		case state := <-p.changed:
 			if !state.Reconnecting {
-				if !refreshed.Load() {
-					t.Fatal("admission reopened before replacement Matrix session refreshed")
+				if !permits.refreshed.Load() {
+					t.Fatal("admission reopened before Matrix refresh")
+				}
+				after := checkMesh("on").Addresses["grant"]
+				if after.IP != before.IP || after.HardExp != before.HardExp || !b.ConnectService("grant").OK {
+					t.Fatal("active grant lost or renewed on retry")
 				}
 				return
 			}
@@ -912,8 +1091,9 @@ func TestHostReconnectAfterRestoreFailure(t *testing.T) {
 }
 
 type visitorPermitFixture struct {
-	requests    atomic.Int32
-	firstExpiry atomic.Int64
+	requests            atomic.Int32
+	firstExpiry         atomic.Int64
+	restored, refreshed atomic.Bool
 }
 
 // Publish a loopback greeting through the real service gate. A successful
@@ -998,8 +1178,13 @@ func verifiedVisitorSession(t *testing.T, permits *visitorPermitFixture, restore
 			if err := restore(); err != nil {
 				return err
 			}
+			permits.restored.Store(true)
 			out["mxid"], out["deviceId"], out["sessionGeneration"] = binding.Mxid, "fixture", 1
 			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+		case "rooms.list":
+			if permits.restored.Load() {
+				permits.refreshed.Store(true)
+			}
 		case "auth.logout":
 			t.Error("unexpected logout")
 		}
@@ -1013,6 +1198,30 @@ func verifiedVisitorSession(t *testing.T, permits *visitorPermitFixture, restore
 		t.Fatal(result)
 	}
 	return b
+}
+
+func enableVisitorMesh(t *testing.T, b *BootstrapBridge) func(string) *MeshStatus {
+	t.Helper()
+	b.s2.meshAdapter = core.NewMemoryMeshAdapter()
+	scope := json.RawMessage(`{"session_generation":1}`)
+	if result := b.SetSystemMesh([]byte(`{"session_generation":1,"enabled":true}`)); !result.OK {
+		t.Fatal(result)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := b.GetSystemMesh(scope); !got.OK || got.Value.State != "starting" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return func(want string) *MeshStatus {
+		t.Helper()
+		got := b.GetSystemMesh(scope)
+		if !got.OK || got.Value.State != want {
+			t.Fatalf("want mesh %s, got %+v %s", want, got.Value, got.Reason)
+		}
+		return got.Value
+	}
 }
 
 func TestHostVerifiedUnlock(t *testing.T) {
@@ -1042,25 +1251,7 @@ func TestHostVerifiedUnlock(t *testing.T) {
 	})
 	p := newTestHost()
 	AttachHost(b, p, b.stopS2, func() {})
-	b.s2.meshAdapter = core.NewMemoryMeshAdapter()
-	scope := json.RawMessage(`{"session_generation":1}`)
-	if result := b.SetSystemMesh([]byte(`{"session_generation":1,"enabled":true}`)); !result.OK {
-		t.Fatal(result)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if got := b.GetSystemMesh(scope); !got.OK || got.Value.State != "starting" {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	checkMesh := func(want string) {
-		t.Helper()
-		got := b.GetSystemMesh(scope)
-		if !got.OK || got.Value.State != want {
-			t.Fatalf("want mesh %s, got %+v %s", want, got.Value, got.Reason)
-		}
-	}
+	checkMesh := enableVisitorMesh(t, b)
 	checkMesh("on")
 	proxy := b.ConnectService("grant")
 	if !proxy.OK {

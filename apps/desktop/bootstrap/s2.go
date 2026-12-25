@@ -181,18 +181,25 @@ func s2CallLocked[Value any](b *BootstrapBridge, registered bool, revision *uint
 			return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
 		}
 		reason := s2Reason(err)
-		switch reason {
-		case v1.Reason_REASON_ACCOUNT_KEY_FROZEN, v1.Reason_REASON_DEVICE_AUTH_INVALID, v1.Reason_REASON_DEVICE_REVOKED:
-			b.mu.Lock()
-			if b.s2 == session {
-				b.blockS3Locked()
-			}
-			b.mu.Unlock()
-		}
+		b.blockChatOnIdentityFailure(session, reason)
 		session.recordFailure(reason)
 		return S2Result[Value]{Reason: reason.String()}
 	}
 	return S2Result[Value]{OK: true, Value: &value}
+}
+
+// Caller holds session.mu. Only terminal identity failures also end chat.
+func (b *BootstrapBridge) blockChatOnIdentityFailure(session *s2Session, reason v1.Reason) bool {
+	switch reason {
+	case v1.Reason_REASON_ACCOUNT_KEY_FROZEN, v1.Reason_REASON_DEVICE_AUTH_INVALID, v1.Reason_REASON_DEVICE_REVOKED:
+		b.mu.Lock()
+		if b.s2 == session {
+			b.blockS3Locked()
+		}
+		b.mu.Unlock()
+		return true
+	}
+	return false
 }
 
 func (session *s2Session) registrationFailure() v1.Reason {

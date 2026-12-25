@@ -120,6 +120,11 @@ it('S5 键盘导出预览、上传和退出确认，解锁后焦点返回设置'
     })
     const retry = page.getByRole('button', { name: '我已解锁，立即重试' })
     await expectFocus(retry)
+    const locked = page.getByRole('dialog', { name: '等待解锁' })
+    await locked.getByRole('button', { name: '退出登录' }).press('Enter')
+    await expectFocus(locked.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Enter')
+    await expectFocus(retry)
     await retry.press('Enter')
     await expectFocus(trigger)
     await page.evaluate(() => {
@@ -637,6 +642,7 @@ it('用加入码建立空间、按来源审批服务，并从胶囊切换中继'
     expect(await drawer.getByLabel('本地目标').getAttribute('aria-invalid')).toBe('false')
     const protocol = drawer.getByRole('combobox', { name: '协议' })
     await protocol.press('End')
+    expect(await drawer.getByLabel('端口列表').getAttribute('placeholder')).toBe('25565,25566…')
     await drawer.getByLabel('端口列表').fill('25565,25566')
     await drawer.getByRole('button', { name: '开放服务' }).click()
     await drawer.getByRole('button', { name: '共享到当前空间' }).click()
@@ -1521,7 +1527,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
-  holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
+  pendingMatrixSignOuts?: string[]; holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
   s3?: boolean; s4?: boolean
 } = {}) {
@@ -1535,7 +1541,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, pendingMatrixSignOuts, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
       function expectReset(args: unknown[]) {
         if (args[0] !== '@test:recommended.example' || args[1] !== 'fixture-code' ||
@@ -1553,7 +1559,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       ]
       let defaultUrl = missingDefault ? '' : recommended
       const snapshot: Snapshot = {
-        checking: false, configuration: 'valid', localCore: 'healthy',
+        checking: false, configuration: 'valid', localCore: 'healthy', pendingMatrixSignOuts,
         service: offline ? 'degraded' : 'healthy', latencyMillis: 8,
         account: loggedOut ? null : account, sessionState: sessionState ?? 'ready', activeVerification: null,
         homeserver: { defaultUrl, effectiveUrl: defaultUrl, customUrl: '', displayName: '',
@@ -2128,6 +2134,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
+      pendingMatrixSignOuts: options.pendingMatrixSignOuts,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
       s2: options.s2, failRegistration: options.failRegistration, s3: options.s3, s4: options.s4,
     })
@@ -2184,6 +2191,17 @@ async function startDevicePoll(page: Page) {
   await page.evaluate(() => { window.browserFixture.holdNextDeviceRead = true })
   await page.clock.runFor(5000)
 }
+
+it('320px 待注销设备长编号在设置内换行', async () => {
+  const id = 'A'.repeat(160)
+  await withDesktop({ width: 320, height: 480 }, async page => {
+    const settings = await openDeviceSettings(page)
+    await finishDeviceRead(page, 'keep')
+    const identifier = settings.getByText(id, { exact: true })
+    expect(await identifier.evaluate(node => node.getClientRects().length)).toBeGreaterThan(1)
+    expect(await settings.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  }, { controlDeviceReads: true, pendingMatrixSignOuts: [id] })
+})
 
 it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试后才允许注销', async () => {
   await withDesktop({ width: 320, height: 480 }, async (page) => {

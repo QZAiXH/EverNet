@@ -82,6 +82,7 @@ pub enum SessionCleanupError {
 
 enum LogoutState {
     Idle,
+    RestoreLocked,
     Pending(Instant),
     Complete,
 }
@@ -251,7 +252,16 @@ impl MatrixService {
     pub(crate) async fn call(&mut self, method: &str, params: &Value, empty: bool) -> RpcResult {
         let result = match method {
             "auth.probe_homeserver" => auth::probe(required(params, "homeserverUrl", 8192)?).await,
-            "auth.restore_session" if empty => self.restore().await,
+            "auth.restore_session" if empty => {
+                let result = self.restore().await;
+                if result == Err(KEYRING_LOCKED)
+                    && self.storage.is_none()
+                    && matches!(self.logout, LogoutState::Idle)
+                {
+                    self.logout = LogoutState::RestoreLocked;
+                }
+                result
+            }
             "auth.login" | "auth.register" => self.authenticate(method, params).await,
             "auth.logout" if empty => self.logout().await,
             "session.status" if empty => Ok(self.status().await),

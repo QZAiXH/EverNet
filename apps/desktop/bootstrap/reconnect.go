@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
@@ -72,34 +73,17 @@ func (b *BootstrapBridge) reconnect(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	s, active := b.s2, b.account != nil
+	_, supportsRevocations := b.matrix.(core.S4RevocationStateRPC)
+	autoRegister := supportsRevocations && !b.s3Blocked && b.s3Capable && active &&
+		b.logout == logoutIdle && !b.s2LogoutUnknown && b.account.VerificationState == "verified" &&
+		managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL)
 	b.mu.Unlock()
+	var syncer *core.RevocationSync
 	if s != nil {
-		s.mu.Lock()
-		syncer := s.revocations
-		ref := s.registration.DeviceRef
 		var err error
-		if ref == "" && syncer != nil {
-			ref = syncer.DeviceRef()
-		}
-		if ref != "" && !syncer.ActiveFor(ref) {
-			syncer, err = s.ensureRevocations(ref)
-		}
-		s.mu.Unlock()
+		syncer, err = b.recoveryStream(ctx, s, autoRegister)
 		if err != nil {
-			reason := s2Reason(err)
-			switch reason {
-			case v1.Reason_REASON_ACCOUNT_KEY_FROZEN, v1.Reason_REASON_DEVICE_AUTH_INVALID, v1.Reason_REASON_DEVICE_REVOKED:
-				s.mu.Lock()
-				s.recordFailure(reason)
-				s.mu.Unlock()
-				b.mu.Lock()
-				if b.s2 == s {
-					b.blockS3Locked()
-				}
-				b.mu.Unlock()
-			default:
-				return err
-			}
+			return err
 		}
 		if syncer != nil {
 			wait, stop := context.WithTimeout(ctx, 5*time.Second)
@@ -133,6 +117,9 @@ func (b *BootstrapBridge) reconnect(ctx context.Context) error {
 			case <-messaging.ctx.Done():
 				return messaging.ctx.Err()
 			case <-messaging.ready:
+			}
+			if syncer != nil && s != nil {
+				b.s3Core.BindRevocations(messaging.generation, syncer)
 			}
 			if err := b.s3Core.RefreshAndWait(ctx, messaging.generation); err != nil {
 				return err
@@ -180,6 +167,45 @@ func (b *BootstrapBridge) reconnect(ctx context.Context) error {
 	state := h.state
 	h.mu.Unlock()
 	h.platform.Notify(state)
+	return nil
+}
+
+func (b *BootstrapBridge) recoveryStream(ctx context.Context, s *s2Session, autoRegister bool) (*core.RevocationSync, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref := s.registration.DeviceRef
+	if ref == "" && s.revocations != nil {
+		ref = s.revocations.DeviceRef()
+	}
+	// Startup registration runs asynchronously and may have failed before
+	// the first stream existed. Retry it while admission is still closed.
+	if ref == "" {
+		if !autoRegister || s.blocked != v1.Reason_REASON_UNSPECIFIED {
+			return nil, nil
+		}
+		reply, err := s.client.EnsureRegistered(ctx)
+		if err != nil {
+			return nil, b.recoveryStreamError(s, err)
+		}
+		b.applyS2Registration(s, registrationView(reply), false)
+		if s.registration.State == "frozen" {
+			return nil, nil
+		}
+		ref = s.registration.DeviceRef
+	}
+	stream, err := s.ensureRevocations(ref)
+	if err != nil {
+		return nil, b.recoveryStreamError(s, err)
+	}
+	return stream, nil
+}
+
+func (b *BootstrapBridge) recoveryStreamError(s *s2Session, err error) error {
+	reason := s2Reason(err)
+	if !b.blockChatOnIdentityFailure(s, reason) {
+		return err
+	}
+	s.recordFailure(reason)
 	return nil
 }
 

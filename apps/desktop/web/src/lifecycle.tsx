@@ -45,6 +45,10 @@ function HostDialog({ desktop: { host, refresh }, state, mode, signOut }: {
   const [pending, setPending] = useState(false)
   const [failed, setFailed] = useState(false)
   const [logout, setLogout] = useState(false)
+  const cancelLogout = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (logout) cancelLogout.current?.focus()
+  }, [logout])
   const busy = pending || state.keyring === 'probing_keyring' && mode === 'locked'
   async function run(action: () => Promise<unknown>) {
     if (busy) return
@@ -81,7 +85,7 @@ function HostDialog({ desktop: { host, refresh }, state, mode, signOut }: {
       </> : logout ? <>
         <p>确认退出当前会话？</p>
         <div className="flex flex-wrap gap-2">
-          <Button autoFocus onClick={() => setLogout(false)}>取消</Button>
+          <Button ref={cancelLogout} onClick={() => setLogout(false)}>取消</Button>
           <Button variant="danger" aria-disabled={busy} onClick={() => run(signOut)}>确认退出登录</Button>
         </div>
       </> : <>
@@ -111,8 +115,8 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
   const [detail, setDetail] = useState('')
   const authenticated = settings && generation > 0
   const scoped = state?.diagnosticGeneration === generation
-  const [report, setReport] = useState('')
-  const id = report || (scoped && state?.crashReport) || ''
+  const [report, setReport] = useState<string>()
+  const id = report ?? (scoped ? state?.crashReport : '')
   const scope = { session_generation: generation }
   async function change(action: () => Promise<boolean>) {
     if (busy) return
@@ -128,6 +132,7 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
     if (busy) return
     setBusy(true)
     setDetail('')
+    if (upload) setReport('')
     setNotice(upload ? '正在上传…' : '正在导出…')
     function failure(reason = '') {
       setDetail(diagnosticReason(reason, upload ? 'upload_failed' : 'export_failed'))
@@ -162,7 +167,7 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
         aria-disabled={busy} onChange={enabled => change(() => host.setCrashUpload(scope, enabled))} />}
     </>}
     <Button variant="link" onClick={() => { setOpen(true); setNotice(''); setDetail('') }}>诊断与帮助</Button>
-    {!open && notice && <p role="status">{notice}</p>}
+    {settings && <p className={open || !notice ? 'sr-only' : undefined} role="status">{open ? '' : notice}</p>}
     {open && <Dialog title="诊断与帮助" onClose={() => setOpen(false)}>
       <div className="lifecycle-body">
         <p>诊断包包含运行状态，以及应用、聊天、联机和系统组网的脱敏记录。</p>

@@ -1,9 +1,11 @@
 package bootstrap
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +33,9 @@ func TestLoginRecovery(t *testing.T) {
 			t.Error("unexpected login reset request")
 		}
 		switch body.RecoveryToken {
+		case token + "-offline":
+			http.Error(w, password, 503)
+			return
 		case token, token + "-all":
 			if body.MXID == "@a:test" && (body.RecoveryToken != token || !consumed.Swap(true)) {
 				if body.SignOutOtherDevices != (body.RecoveryToken == token+"-all") {
@@ -65,13 +70,39 @@ func TestLoginRecovery(t *testing.T) {
 		}
 		rejection = err.Error()
 	}
+	if err := b.ResetLoginPassword("@a:test", token+"-offline", password, false); err == nil {
+		t.Fatal("expected unconfirmed reset")
+	}
+	events := recoveryEvents(t, b, "REASON_LOGIN_RECOVERY_INVALID", "LOGIN_RESET_UNCONFIRMED")
 	snapshot, err := json.Marshal(b.GetSnapshot())
 	if err != nil || b.GetSnapshot().Account != nil {
 		t.Fatal("reset changed session")
 	}
 	for _, secret := range []string{token, password} {
-		if strings.Contains(string(snapshot)+logs.String()+rejection, secret) {
+		if strings.Contains(string(snapshot)+logs.String()+rejection+events, secret) {
 			t.Fatal("credential exposed")
 		}
 	}
+}
+
+func recoveryEvents(t *testing.T, b *BootstrapBridge, codes ...string) string {
+	t.Helper()
+	data, err := b.diagnosticBundle(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := fs.ReadFile(z, "host.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range codes {
+		if !bytes.Contains(log, []byte(" "+code+"\n")) {
+			t.Errorf("missing diagnostic %s", code)
+		}
+	}
+	return string(log)
 }

@@ -15,6 +15,7 @@ func (b *BootstrapBridge) ResetLoginPassword(mxid, token, newPassword string, si
 	ready := b.account == nil && b.logout == logoutIdle && !b.restoring && managedS3Homeserver(b.effectiveHomeserverLocked(), b.homeserver.DefaultURL)
 	b.mu.Unlock()
 	if !ready {
+		b.events.Host("LOGIN_RESET_UNCONFIRMED")
 		return errors.New("请先回到默认服务器的登录页再重设密码")
 	}
 	client, err := core.NewControlPlaneClient(origin, identityTimeout)
@@ -22,10 +23,15 @@ func (b *BootstrapBridge) ResetLoginPassword(mxid, token, newPassword string, si
 		defer client.Close()
 		err = client.ResetLoginPassword(ctx, mxid, token, newPassword, signOutOtherDevices)
 	}
-	if err != nil && !errors.Is(err, core.ErrLoginRecoveryInvalid) {
+	if errors.Is(err, core.ErrLoginRecoveryInvalid) {
+		b.events.Host("REASON_LOGIN_RECOVERY_INVALID")
+		return err
+	}
+	if err != nil {
+		b.events.Host("LOGIN_RESET_UNCONFIRMED")
 		return errors.New("无法确认密码是否已重设，请尝试登录或联系管理员")
 	}
-	return err
+	return nil
 }
 
 func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo, error) {
@@ -38,7 +44,13 @@ func (b *BootstrapBridge) RetryDeviceSignOut(deviceID string) ([]DeviceInfo, err
 	return b.signOutDevice(deviceID, "", true)
 }
 
-func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly bool) ([]DeviceInfo, error) {
+func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly bool) (devices []DeviceInfo, err error) {
+	failure := "DEVICE_SIGN_OUT_FAILED"
+	defer func() {
+		if err != nil {
+			b.events.Host(failure)
+		}
+	}()
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
@@ -85,14 +97,15 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 		b.pendingMatrixSignOuts = append(b.pendingMatrixSignOuts, deviceID)
 	}
 	b.mu.Unlock()
-	var devices []DeviceInfo
-	err := b.callMatrix(method, params, &devices)
+	failure = "DEVICE_SIGN_OUT_PENDING"
+	err = b.callMatrix(method, params, &devices)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sessionRevision != revision || b.logout != logoutIdle {
 		return nil, errMatrixSessionEnded
 	}
 	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixAuthenticationFailed {
+		failure = "DEVICE_PASSWORD_REQUIRED"
 		return nil, errDevicePasswordRequired
 	}
 	if err != nil {

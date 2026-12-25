@@ -392,10 +392,10 @@ func (b *BootstrapBridge) restoreSession() error {
 		b.logout = logoutCleanupPending
 		b.endedGeneration = max(b.endedGeneration, b.generation)
 		b.setAccountLocked(nil)
-	case b.host.locked.Load() && b.logout == logoutIdle && b.account != nil &&
+	case b.host.admissionPaused() && b.logout == logoutIdle && b.account != nil &&
 		b.account.VerificationState == "verified" &&
 		(rpc == nil || (rpc.Code != matrixNoSession && rpc.Code != matrixAuthenticationFailed)):
-		// An inconclusive unlock probe leaves admission paused. Keep the
+		// An inconclusive unlock or reconnect probe leaves admission paused. Keep the
 		// session that owns the mesh until the helper confirms its state.
 	default:
 		b.logout = logoutNeedsRestore

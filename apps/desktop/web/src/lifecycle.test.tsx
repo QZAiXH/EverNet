@@ -86,6 +86,10 @@ it('关窗与崩溃偏好、上传限流、错误和可复制编号', async () =
   }
   await act(async () => click('复制编号'))
   expect(writeText).toHaveBeenCalledWith('short-id')
+  host.uploadDiagnosticBundle.mockResolvedValueOnce({ ok: false, reason: 'REASON_RATE_LIMITED' })
+  await act(async () => click('上传诊断包'))
+  expect(screen.queryByText('short-id')).toBeNull()
+  expect(screen.queryByText('复制编号')).toBeNull()
 })
 
 it('锁屏恢复与退出确认保留键盘焦点并显示排空进度', async () => {
@@ -106,4 +110,24 @@ it('锁屏恢复与退出确认保留键盘焦点并显示排空进度', async (
   expect(host.resolveQuit).toHaveBeenCalledWith('private-path', true)
   expect(screen.getByText(/正在保存进度/)).toBeTruthy()
   plainCopy()
+})
+
+it('偏好保存失败时更新已挂载的状态区域', async () => {
+  const { host } = fixture()
+  fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+  const regions = screen.getAllByRole('status')
+  host.setQuitOnClose.mockResolvedValueOnce(false)
+  await act(async () => fireEvent.click(screen.getByLabelText('关闭窗口时保持后台运行')))
+  expect(regions).toContain(screen.getByText('设置未保存，请重试。'))
+})
+
+it('锁屏退出确认将焦点从退出登录移到取消', async () => {
+  const { state, update } = fixture()
+  await screen.findByRole('button', { name: '设置' })
+  state.keyring = 'awaiting_unlock'
+  await update()
+  const logout = screen.getByRole('button', { name: '退出登录' })
+  logout.focus()
+  fireEvent.click(logout)
+  expect(document.activeElement).toBe(screen.getByText('取消'))
 })

@@ -4,7 +4,7 @@ import type { KeyboardEvent, MouseEvent } from 'react'
 import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
 import type { SecurityActions } from './device-verification'
 import { devicePasswordRequired } from './bridge'
-import { SecurityCredentialDialog } from './recovery'
+import { RecoveryDetail, SecurityCredentialDialog } from './recovery'
 import type { RecoveryKeyMode } from './recovery'
 import { Button, Dialog, Switch, Tabs } from './ui'
 import { TransferSettings } from './s4-transfer-settings'
@@ -317,7 +317,8 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
       </div> :
         listReady && !pending.length && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {pending.map(id => <div key={id} className="security-steps">
-        <p role="status">设备 <span translate="no">{id}</span> 已撤销联机和文件权限，聊天会话仍需注销。请重试。</p>
+        <p role="status">设备 <span className="wrap-anywhere" translate="no">{id}</span> 已撤销联机和文件权限，聊天会话仍需注销。请重试。</p>
+        <RecoveryDetail code="DEVICE_SIGN_OUT_PENDING" />
         <div className="security-actions">
           <Button ref={trackDeviceAction} aria-disabled={busy} aria-label={`重试注销聊天会话 ${id}`}
             onClick={event => void retryChat(id, event.currentTarget)}>重试注销聊天会话</Button>
@@ -350,6 +351,7 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
       description={selected.challenge
         ? <>设备 <span translate="no">{selected.deviceId}</span> 的联机和文件权限已撤销，聊天会话仍未确认注销。请再次输入登录密码完成注销。</>
         : <>将注销设备 <strong translate="no">{selected.displayName || selected.deviceId}</strong>（<span translate="no">{selected.deviceId}</span>）。将先撤销联机、文件访问和做种权限，再退出聊天。</>}
+      passwordChallenge={selected.challenge}
       submitLabel="确认注销设备"
       failureCopy={selected.challenge ? '无法确认聊天会话是否已注销，请核对密码或稍后重试。' : '无法注销该设备，联机和文件权限可能仍然有效。请核对密码并重试，若仍失败请联系管理员。'}
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {

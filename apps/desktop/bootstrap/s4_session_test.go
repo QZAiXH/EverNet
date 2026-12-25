@@ -260,7 +260,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "file.delete_transfer":
 			delete(transfers, p["transfer_id"].(string))
 		case "file.put_revocation_state":
-			if strings.HasSuffix(p["stream"].(string), ":global") && p["cursor"] == "1" {
+			if feed.fail != nil && strings.HasSuffix(p["stream"].(string), ":global") && p["cursor"] == "1" {
 				feed.failed.Store(true)
 				return core.ErrHelperProtocol
 			}

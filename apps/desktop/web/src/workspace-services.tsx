@@ -97,7 +97,7 @@ export function S2Services({ s2, space, openDetails }: {
         <label className="settings-row">协议<select name="protocol" defaultValue="TCP">
           <option>TCP</option><option>UDP</option><option>TCP+UDP</option>
         </select></label>
-        <Field label="端口列表" name="ports" aria-describedby={portsHint} placeholder="25565,25566" autoComplete="off"
+        <Field label="端口列表" name="ports" aria-describedby={portsHint} placeholder="25565,25566…" autoComplete="off"
           error={portError} announceError onChange={() => setPortError('')} />
         <p id={portsHint} className="dialog-note">用逗号分隔，留空只开放本地目标端口。</p>
         <div><Button variant="primary" type="submit" aria-disabled={busy}>开放服务</Button></div>

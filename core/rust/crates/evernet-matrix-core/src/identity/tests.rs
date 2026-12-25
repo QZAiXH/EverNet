@@ -1430,6 +1430,12 @@ struct FailingSecretStore {
 
 impl SecretStore for FailingSecretStore {
     fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
+        if account.ends_with(":matrix-session")
+            && self.locked.load(Ordering::Relaxed)
+            && self.inner.get_secret(account)?.is_some()
+        {
+            return Err(SecretError::KeyringLocked);
+        }
         if let Some((failed_account, code)) = self.read_error
             && account == failed_account
         {
@@ -1630,6 +1636,71 @@ async fn unlock_retries_failed_messaging_start() {
     .expect("session sync did not restart");
     assert_eq!(server.state.lock().unwrap().logout_attempts, 0);
     service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn locked_cold_restore_allows_durable_explicit_logout() {
+    cold_restore_logout(true).await;
+}
+
+#[tokio::test]
+async fn cold_restore_logs_out_remotely_if_unlocked_before_confirmation() {
+    cold_restore_logout(false).await;
+}
+
+async fn cold_restore_logout(still_locked: bool) {
+    let root = rpc_profile_root();
+    let secrets = FailingSecretStore::default();
+    let (sender, _events) = mpsc::channel(128);
+    let start = || {
+        MatrixService::new(
+            sender.clone(),
+            "first".into(),
+            Some(root.path().to_owned()),
+            Ok(Box::new(secrets.clone())),
+        )
+    };
+    let mut service = start();
+    let server = MatrixFixture::start();
+    let credentials = json!({"homeserverUrl":format!("http://{}",server.address),"username":"alice","password":PASSWORD,"registrationToken":TOKEN});
+    assert_eq!(
+        rpc(&mut service, "auth.register", credentials).await["result"]["deviceId"],
+        "A"
+    );
+    service.close().await.unwrap();
+    drop(service);
+
+    secrets.locked.store(true, Ordering::Relaxed);
+    let mut service = start();
+    assert_eq!(
+        rpc(&mut service, "auth.restore_session", Value::Null).await["error"]["code"],
+        -32022
+    );
+    let marker = root.path().join("profiles/first/.logout-pending");
+    assert!(!marker.exists());
+    secrets.locked.store(still_locked, Ordering::Relaxed);
+    let reply = rpc(&mut service, "auth.logout", Value::Null).await;
+    if still_locked {
+        assert_eq!(reply["error"]["code"], -32014);
+        assert!(marker.exists());
+    } else {
+        assert_eq!(reply["result"]["loggedOut"], true);
+        assert_eq!(server.state.lock().unwrap().logout_attempts, 1);
+    }
+    drop(service);
+
+    secrets.locked.store(false, Ordering::Relaxed);
+    let mut service = start();
+    assert_eq!(
+        rpc(&mut service, "auth.restore_session", Value::Null)
+            .await
+            .get("result"),
+        Some(&Value::Null)
+    );
+    assert!(!marker.exists());
+    for key in ["profile:first:matrix-session", "profile:first:db-key"] {
+        assert!(secrets.get_secret(key).unwrap().is_none());
+    }
 }
 
 #[tokio::test]

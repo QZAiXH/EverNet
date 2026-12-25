@@ -34,6 +34,7 @@ func (r *eventRing) record(event string) {
 	switch event {
 	case "on", "off", "mesh_unavailable", "mesh_cancelled", "mesh_denied", "mesh_device", "mesh_install", "mesh_busy":
 	case "ready", "starting", "stopped", "healthy", "unconfigured", "degraded", "error", "paused", "awaiting_unlock", "probing_keyring", "crash":
+	case "LOGIN_RESET_UNCONFIRMED", "DEVICE_SIGN_OUT_FAILED", "DEVICE_SIGN_OUT_PENDING", "DEVICE_PASSWORD_REQUIRED":
 	case "KEYRING_LOCKED", "stale_session", "exported", "uploaded", "export_failed", "upload_failed", "cancelled":
 	default:
 		if v1.Reason_value[event] == 0 {

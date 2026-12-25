@@ -82,7 +82,7 @@ func (s *s2Session) replayWithdrawals(device string) {
 		slog.Warn("未能读取待关闭服务记录")
 		return
 	}
-	s.replayed = device
+	complete := true
 	for _, entry := range entries {
 		if s.ctx.Err() != nil {
 			return
@@ -93,7 +93,12 @@ func (s *s2Session) replayWithdrawals(device string) {
 		path := filepath.Join(dir, entry.Name())
 		data, err := os.ReadFile(path)
 		var item pendingWithdrawal
-		if err != nil || json.Unmarshal(data, &item) != nil || item.DeviceRef != device ||
+		if err != nil || json.Unmarshal(data, &item) != nil || item.DeviceRef == "" || item.ResourceRef == "" {
+			slog.Warn("未能读取待关闭服务记录")
+			complete = false
+			continue
+		}
+		if item.DeviceRef != device ||
 			path != withdrawalPath(s.fileCacheDir, device, item.ResourceRef) || s.gates[item.ResourceRef] != nil {
 			continue
 		}
@@ -106,5 +111,8 @@ func (s *s2Session) replayWithdrawals(device string) {
 		} else {
 			slog.Warn("上次的联机服务暂未确认关闭")
 		}
+	}
+	if complete {
+		s.replayed = device
 	}
 }
