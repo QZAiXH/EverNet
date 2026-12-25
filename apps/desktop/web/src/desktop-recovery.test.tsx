@@ -27,7 +27,10 @@ it.each([false, true])('登录找回按用户选择退出其他设备 %s', async
   click('重设登录密码')
   expect(document.activeElement).toBe(password)
   expect(bridge.resetLoginPassword).not.toHaveBeenCalled()
+  fireEvent.input(token, { target: { value: 'one-time' } })
+  expect(password.getAttribute('aria-invalid')).toBe('true')
   fireEvent.input(password, { target: { value: 'new-password1' } })
+  expect(password.getAttribute('aria-invalid')).not.toBe('true')
   await act(async () => fireEvent.keyDown(password, { key: 'Enter' }))
   expect(bridge.resetLoginPassword).toHaveBeenCalledExactlyOnceWith(account.mxid, 'one-time', 'new-password1', optIn)
   expect([token.value, password.value]).toEqual(['', ''])
@@ -39,6 +42,27 @@ it.each([false, true])('登录找回按用户选择退出其他设备 %s', async
 const rejectedToken = '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。'
 const uncertainReset = '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。'
 const invalidToken = new Error('登录恢复口令无效，请核对账号和口令或联系管理员重新获取')
+
+it.each([true, false])('重设密码等待时移至关闭按钮，完成后保留焦点 %s', async (success) => {
+  const bridge = mockBridge()
+  const delayed = pendingS3<void>()
+  bridge.resetLoginPassword.mockImplementationOnce(async () => {
+    await delayed.promise
+    if (!success) throw invalidToken
+  })
+  render(<App bridge={bridge} />)
+  fireEvent.click(await screen.findByRole('button', { name: '忘记登录密码' }))
+  fireEvent.input(screen.getByLabelText('完整账号'), { target: { value: account.mxid } })
+  fireEvent.input(screen.getByLabelText('登录恢复口令'), { target: { value: 'fixture' } })
+  fireEvent.input(screen.getByLabelText('新登录密码'), { target: { value: 'new-password1' } })
+  click('重设登录密码')
+  const close = screen.getByRole('button', { name: '关闭忘记登录密码' })
+  expect(screen.getByRole('button', { name: '正在重设密码…' }).querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+  close.focus()
+  await act(async () => delayed.finish())
+  expect(screen.getByText(success ? '登录密码已重设，请用新密码登录。' : rejectedToken)).toBeTruthy()
+  expect(document.activeElement).toBe(close)
+})
 
 it.each([
   ['错口令', invalidToken, rejectedToken],
@@ -124,18 +148,20 @@ it('遗失设备先撤销权限，收到聊天服务器的验证请求后重新�
   })
   const group = await openSecurity(bridge)
   fireEvent.click(await group.findByRole('button', { name: '注销遗失设备 旧电脑（B）' }))
+  expect(screen.getByText(/将注销设备/).querySelector('span[translate="no"]')?.textContent).toBe('B')
   click('继续注销')
   const input = screen.getByLabelText<HTMLInputElement>('登录密码')
   fireEvent.input(input, { target: { value: 'first' } })
   await act(async () => click('确认注销设备'))
   expect(input.value).toBe('')
-  expect(group.getByText(/已撤销联机和文件权限，聊天会话仍需注销/)).toBeTruthy()
+  expect(group.getByText(/已撤销联机和文件权限，聊天会话仍需注销/).querySelector('[translate="no"]')?.textContent).toBe('B')
   expect(screen.queryByLabelText('登录密码')).toBeNull()
   plainCopy()
   await act(async () => click('重试注销聊天会话 B'))
   expect(bridge.retryDeviceSignOut).toHaveBeenCalledExactlyOnceWith('B')
   expect(bridge.deleteDevice).toHaveBeenCalledTimes(1)
   const challenge = screen.getByLabelText<HTMLInputElement>('登录密码')
+  expect(screen.getByText(/请再次输入登录密码完成注销/).querySelector('[translate="no"]')?.textContent).toBe('B')
   expect(document.activeElement).toBe(challenge)
   expect(challenge.value).toBe('')
   fireEvent.input(challenge, { target: { value: 'second' } })

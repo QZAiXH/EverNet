@@ -1,12 +1,24 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, RefObject } from 'react'
 import { strongLoginPassword } from '@evernet/shared-ts'
+import { LoaderCircle } from 'lucide-react'
 import type { BootstrapBridge } from '@evernet/shared-ts'
 import { loginRecoveryRejected } from './bridge'
 import { Button, Dialog, Field, submitOnEnter } from './ui'
 import type { SecurityActions } from './device-verification'
 
 export type RecoveryKeyMode = 'setup' | 'rotate'
+
+function useSensitiveField<T extends HTMLInputElement | HTMLTextAreaElement>(step: string | boolean) {
+  const field = useRef<T>(null)
+  useLayoutEffect(() => {
+    const input = field.current
+    return () => {
+      if (input) input.value = ''
+    }
+  }, [step])
+  return field
+}
 
 export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose }: {
   mode: RecoveryKeyMode; security: SecurityActions; verifySession(): Promise<boolean>
@@ -21,7 +33,7 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
   const [key, setKey] = useState('')
   const [error, setError] = useState('')
   const finish = useRef<HTMLButtonElement>(null)
-  const keyField = useRef<HTMLTextAreaElement>(null)
+  const keyField = useSensitiveField<HTMLTextAreaElement>(phase)
 
   useLayoutEffect(() => {
     if (phase === 'shown') keyField.current?.focus()
@@ -29,13 +41,6 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
   }, [phase])
 
   useLayoutEffect(() => () => { pending.current = { ticket: '', key: '' } }, [])
-
-  useLayoutEffect(() => {
-    const field = keyField.current
-    return () => {
-      if (field) field.value = ''
-    }
-  }, [phase])
 
   function close() {
     pending.current = { ticket: '', key: '' }
@@ -114,7 +119,7 @@ export function SecurityCredentialDialog({ action, title, description, continueL
   const [confirmed, setConfirmed] = useState(!continueLabel)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
-  const field = useRef<HTMLInputElement>(null)
+  const field = useSensitiveField<HTMLInputElement>(confirmed)
   const locked = useRef(false)
   const recovery = action === 'recover'
   const label = recovery ? '恢复密钥' : '登录密码'
@@ -122,13 +127,6 @@ export function SecurityCredentialDialog({ action, title, description, continueL
   useLayoutEffect(() => {
     if (confirmed) field.current?.focus()
   }, [confirmed, error])
-
-  useLayoutEffect(() => {
-    const input = field.current
-    return () => {
-      if (input) input.value = ''
-    }
-  }, [confirmed])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -202,7 +200,7 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
   }, [managed])
 
   useLayoutEffect(() => {
-    if (done) finish.current?.focus()
+    if (done && document.activeElement === document.body) finish.current?.focus()
   }, [done])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -213,8 +211,10 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
     const mxid = String(data.get('mxid')).trim()
     const recoveryToken = String(data.get('token')).trim()
     const newPassword = String(data.get('password'))
+    const focusAtSubmit = document.activeElement
     function fail(field: string, message: string) {
       setFailure({ field, message })
+      if (document.activeElement !== focusAtSubmit) return
       const input = element.elements.namedItem(field)
       if (input instanceof HTMLInputElement) input.focus()
     }
@@ -247,8 +247,11 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
         {technical && <details><summary>查看详情</summary><p>{guidance}</p></details>}
         <p>重设登录密码不会恢复聊天历史和加密身份。</p>
         <form ref={form} data-slot="field-group" onSubmit={submit} onKeyDown={submitOnEnter} noValidate
-          onInput={() => setFailure(undefined)}>
-          <Field data-initial-focus name="mxid" label="完整账号" autoComplete="username" placeholder="@小明:example.org"
+          onInput={event => {
+            if (event.target instanceof HTMLInputElement && event.target.name === failure?.field) setFailure(undefined)
+          }}>
+          <Field data-initial-focus name="mxid" label="完整账号" autoComplete="username" placeholder="@小明:example.org…"
+            spellCheck={false} autoCapitalize="none" autoCorrect="off"
             required readOnly={busy} announceError error={failure?.field === 'mxid' ? failure.message : ''} />
           <Field name="token" spellCheck={false} autoCapitalize="none" autoCorrect="off" label="登录恢复口令" type="password" autoComplete="off" required readOnly={busy}
             announceError error={failure?.field === 'token' ? failure.message : ''} />
@@ -257,7 +260,10 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
           <label><input type="checkbox" name="signOut" disabled={busy} /> 同时退出其他设备（如怀疑密码泄露）</label>
           <p className="dialog-note">默认保留其他已验证设备。勾选后会先撤销联机和文件权限，再退出聊天。</p>
           <span role="status" className="sr-only">{busy ? '正在重设密码…' : ''}</span>
-          <Button type="submit" variant="primary" aria-disabled={busy}>{busy ? '正在重设密码…' : '重设登录密码'}</Button>
+          <Button type="submit" variant="primary" aria-disabled={busy}>
+            {busy && <LoaderCircle aria-hidden size={16} className="motion-safe:animate-spin" />}
+            {busy ? '正在重设密码…' : '重设登录密码'}
+          </Button>
         </form>
       </>}
       <Button ref={finish} onClick={onClose}>返回登录</Button>
