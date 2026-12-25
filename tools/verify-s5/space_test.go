@@ -33,6 +33,8 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	out := publishService(t, guest, false).connect(t, owner, space)
 	unrelated := service.connect(t, guest, other)
 	direct := service.connect(t, guest, "")
+	mesh := openMesh(t, guest, service)
+	affected, survivor := mesh.connect(t, in), mesh.connect(t, unrelated)
 	received := share(t, owner, guest, space)
 	sent := share(t, guest, owner, space)
 	otherFile := share(t, owner, guest, other)
@@ -76,6 +78,8 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	})
 	in.cut(t, deadline)
 	out.cut(t, deadline)
+	mesh.cut(t, affected)
+	survivor.alive(t)
 	received.cut(t, deadline)
 	sent.cut(t, deadline)
 	for _, x := range []*transfer{received, sent} {

@@ -29,16 +29,18 @@ type service struct {
 }
 
 type stream struct {
-	source string
-	conn   net.Conn
-	proxy  *core.VisitorProxy
-	target *echoTarget
+	metadata *v1.Source
+	grant    string
+	source   string
+	conn     net.Conn
+	proxy    *core.VisitorProxy
+	target   *echoTarget
 }
 
 func publishService(t *testing.T, owner *chatDevice, overlay bool) *service {
 	ctx := t.Context()
 	target := startEcho(t, ctx)
-	access := &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(netip.MustParseAddrPort(target.address).Port())}}
+	access := &v1.ServiceAccess{Protocol: "TCP+UDP", Ports: []uint32{uint32(netip.MustParseAddrPort(target.address).Port())}}
 	ep := &v1.ServiceEndpoints{}
 	var serve func(*core.TCPGate) error
 	var tier *core.EasyTier
@@ -53,11 +55,11 @@ func publishService(t *testing.T, owner *chatDevice, overlay bool) *service {
 		serve = func(g *core.TCPGate) error { return g.ServeDirect(ctx, l, cert) }
 	}
 	res, err := owner.client.PublishService(ctx, &v1.PublishServiceRequest{Access: access, Name: "S5 echo", Endpoints: ep})
-	require(t, "publish TCP", err)
+	require(t, "publish TCP+UDP", err)
 	resource := res.Service.ResourceRef
 	keys, err := owner.client.PermitSigningKeys(ctx)
 	require(t, "service signing keys", err)
-	gate, err := core.NewTCPGate(owner.syncer, keys, resource, target.address)
+	gate, err := core.NewServiceGate(owner.syncer, keys, resource, target.address, access)
 	require(t, "TCP gate", err)
 	done := make(chan error, 1)
 	go func() { done <- serve(gate) }()
@@ -87,7 +89,7 @@ func (s *service) connect(t *testing.T, guest *chatDevice, space string) *stream
 	}
 	conn := waitForEcho(t, ctx, proxy)
 	t.Cleanup(func() { conn.Close() })
-	return &stream{id, conn, proxy, s.target}
+	return &stream{src.Source, grant, id, conn, proxy, s.target}
 }
 
 func (s *stream) alive(t *testing.T) { require(t, "surviving TCP stream", echo(s.conn)) }
@@ -111,9 +113,25 @@ type echoTarget struct {
 
 func startEcho(t *testing.T, ctx context.Context) *echoTarget {
 	t.Helper()
-	listener := mustListen(t)
+	// A free TCP port may already be in use by an unrelated UDP socket.
+	var listener net.Listener
+	var socket *net.UDPConn
+	for range 10 {
+		listener = mustListen(t)
+		var err error
+		socket, err = net.ListenUDP("udp4", net.UDPAddrFromAddrPort(listener.Addr().(*net.TCPAddr).AddrPort()))
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			require(t, "bind UDP echo", err)
+			break
+		}
+		listener.Close()
+	}
+	if socket == nil {
+		t.Fatal("no shared TCP and UDP port available")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	target := &echoTarget{address: listener.Addr().String()}
+	startDatagrams(t, target, socket)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

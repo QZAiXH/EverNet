@@ -1,6 +1,7 @@
 package verifys5
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -21,6 +22,11 @@ func (f *fixture) sources(t *testing.T) {
 	if direct.id != file.id || file.grant.SourceID == direct.grant.SourceID {
 		t.Fatal("expected distinct sources for one ciphertext")
 	}
+	if _, err := guest.client.OpenSystemMesh(ctx, deniedAdapter{}, service.tier, core.MeshAddressDirectory(t.TempDir())); !errors.Is(err, core.ErrMeshDenied) {
+		t.Fatal("missing elevation denial")
+	}
+	first.alive(t)
+	file.alive(t)
 	f.withdrawTwin(t, owner, guest, room)
 	file.alive(t)
 	first.alive(t)
@@ -28,8 +34,13 @@ func (f *fixture) sources(t *testing.T) {
 	file.cut(t, time.Now().Add(10*time.Second))
 	direct.alive(t)
 	first.alive(t)
+	mesh := openMesh(t, guest, service)
+	a, b := mesh.connect(t, first), mesh.connect(t, other)
+	mesh.denied(t, a)
 	require(t, "revoke service source", owner.client.RevokeSource(ctx, first.source))
 	first.cut(t, time.Now().Add(10*time.Second))
+	mesh.cut(t, a)
+	b.alive(t)
 	other.alive(t)
 	direct.alive(t)
 }

@@ -8,8 +8,13 @@ import (
 
 func (f *fixture) failClosed(t *testing.T) {
 	owner, guest := f.device(t), f.device(t)
-	owner.verify(t, guest)
-	guest.verify(t, owner)
+	room, _ := f.spaceRoom(t, guest, owner)
+	attachment := f.sendWave(t, guest, owner, room)
+	preview := owner.previewAttachment(t, attachment)
+	reverse := publishService(t, guest, false)
+	proxy := reverse.connect(t, owner, "")
+	mesh := openMesh(t, owner, reverse)
+	flow := mesh.connect(t, proxy)
 	file := share(t, owner, guest, "")
 	tcp := publishService(t, owner, false).connect(t, guest, "")
 	start := f.outage.interrupt(t, owner)
@@ -27,17 +32,27 @@ func (f *fixture) failClosed(t *testing.T) {
 		}()
 		return done
 	}
-	fileEnd, tcpEnd := observe(file.peer), observe(tcp.conn)
-	a, b := <-fileEnd, <-tcpEnd
-	for name, end := range map[string]time.Time{"file": a, "tcp": b} {
+	fileEnd, tcpEnd, meshEnd := observe(file.peer), observe(tcp.conn), observe(flow.tcp)
+	previewEnd := make(chan time.Time, 1)
+	go func() {
+		select {
+		case <-preview.Revoked():
+			previewEnd <- time.Now()
+		case <-time.After(time.Until(deadline)):
+		}
+		close(previewEnd)
+	}()
+	a, b, c, d := <-fileEnd, <-tcpEnd, <-meshEnd, <-previewEnd
+	for name, end := range map[string]time.Time{"file": a, "tcp": b, "mesh": c, "chat attachment": d} {
 		if end.Before(start.Add(29*time.Second)) || end.After(deadline) {
 			t.Fatalf("%s gate did not disconnect at 30s (elapsed %s)", name, end.Sub(start))
 		}
 	}
-	if a.Sub(b).Abs() > time.Second {
+	if a.Sub(b).Abs() > time.Second || a.Sub(c).Abs() > time.Second || a.Sub(d).Abs() > time.Second {
 		t.Fatal("gates did not close together")
 	}
-	t.Logf("provider feed interrupted: file=%s TCP=%s", a.Sub(start), b.Sub(start))
+	t.Logf("provider feed interrupted: file=%s TCP=%s mesh=%s chat=%s", a.Sub(start), b.Sub(start), c.Sub(start), d.Sub(start))
+	mesh.removed(t, flow)
 	if tcp.proxy.Closed() {
 		t.Fatal("healthy visitor lost its proxy")
 	}

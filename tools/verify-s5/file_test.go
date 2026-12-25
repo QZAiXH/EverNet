@@ -172,22 +172,7 @@ func (d *chatDevice) privateRequest(t *testing.T, path string, input, output pro
 		body, err = protojson.Marshal(input)
 		require(t, "encode request", err)
 	}
-	ctx := t.Context()
-	req, err := http.NewRequestWithContext(ctx, method, d.fixture.origin+path, bytes.NewReader(body))
-	require(t, "private request", err)
-	nonce := make([]byte, 32)
-	rand.Read(nonce)
-	now := time.Now().Unix()
-	proof := map[string]any{
-		"purpose": "control_request", "aud": d.fixture.origin, "mxid": d.MXID, "device_id": d.Device,
-		"method": method, "path_and_query": req.URL.RequestURI(), "body_sha256": digest(body),
-		"timestamp": now, "nonce": encode(nonce),
-	}
-	var signed struct {
-		Signature string `json:"business_signature"`
-	}
-	require(t, "sign fixture request", d.helper.Call(ctx, "business.sign", proof, &signed))
-	req.Header.Set("Authorization", fmt.Sprintf("EverNet-S2 %s.%s.%d.%s.%s", text(d.MXID), text(d.Device), now, encode(nonce), signed.Signature))
+	req := d.signedRequest(t, method, path, body)
 	req.Header.Set("Accept", "application/protojson")
 	if input != nil {
 		req.Header.Set("Content-Type", "application/protojson")
@@ -349,4 +334,25 @@ func (x *fileCase) checkBlock(t *testing.T, p *core.S4Peer, index uint32) {
 
 func remoteDisconnect(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
+func (d *chatDevice) signedRequest(t *testing.T, method, path string, body []byte) *http.Request {
+	t.Helper()
+	ctx := t.Context()
+	req, err := http.NewRequestWithContext(ctx, method, d.fixture.origin+path, bytes.NewReader(body))
+	require(t, "private request", err)
+	nonce := make([]byte, 32)
+	rand.Read(nonce)
+	now := time.Now().Unix()
+	proof := map[string]any{
+		"purpose": "control_request", "aud": d.fixture.origin, "mxid": d.MXID, "device_id": d.Device,
+		"method": method, "path_and_query": req.URL.RequestURI(), "body_sha256": digest(body),
+		"timestamp": now, "nonce": encode(nonce),
+	}
+	var signed struct {
+		Signature string `json:"business_signature"`
+	}
+	require(t, "sign fixture request", d.helper.Call(ctx, "business.sign", proof, &signed))
+	req.Header.Set("Authorization", fmt.Sprintf("EverNet-S2 %s.%s.%d.%s.%s", text(d.MXID), text(d.Device), now, encode(nonce), signed.Signature))
+	return req
 }

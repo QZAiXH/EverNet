@@ -41,4 +41,17 @@ func (f *fixture) freeze(t *testing.T) {
 	guest.privateRequest(t, "/v1/s4/chatAttachmentPermits", &v1.IssueChatAttachmentPermitRequest{SourceId: attachment.meta.Source, SourceSecret: attachment.meta.Secret}, nil, int(frozen.Code), frozen.Reason)
 	tcp.denied(t)
 	reject(t, file.src, enfUnavailable)
+	reg, err := guest.client.RegisterDevice(ctx)
+	require(t, "read frozen registration", err)
+	pins := reg.GetFrozen()
+	if pins.GetPreviousFingerprint() == "" || pins.GetCurrentFingerprint() == "" || pins.PreviousFingerprint == pins.CurrentFingerprint {
+		t.Fatal("missing distinct frozen fingerprints")
+	}
+	f.stack.admin(t, "s2-confirm-account-key", "-mxid", guest.MXID, "-previous", pins.PreviousFingerprint, "-current", pins.CurrentFingerprint)
+	reg, err = guest.client.RegisterDevice(ctx)
+	require(t, "register after fingerprint confirmation", err)
+	if reg.GetDevice().GetDeviceRef() == "" {
+		t.Fatal("account still frozen")
+	}
+	tcp.denied(t)
 }

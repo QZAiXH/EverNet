@@ -303,7 +303,7 @@ Some files carry the "BSD" license, noted at the top of each file:
    POSSIBILITY OF SUCH DAMAGE.
 ```
 
-Split-DNS 使用 golang.org/x/net/dns/dnsmessage。golang.org/x/net、golang.org/x/exp 和 golang.org/x/time 使用以下 BSD 三条款许可，版本及校验和见 go.mod 与 go.sum。
+Split-DNS 使用 golang.org/x/net/dns/dnsmessage。golang.org/x/net、golang.org/x/exp、golang.org/x/time、golang.org/x/sys v0.50.0、golang.org/x/crypto v0.59.0 和 golang.org/x/text v0.44.0 使用以下 BSD 三条款许可，版本及校验和见 go.mod 与 go.sum。
 
 ```text
 Copyright 2009 The Go Authors.
@@ -335,13 +335,104 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## github.com/godbus/dbus/v5 v5.1.0
+
+Linux 桌面宿主使用该库探测系统托盘并接收 D-Bus 事件。以下为 BSD-2-Clause 许可全文。
+
+```text
+Copyright (c) 2013, Georg Reinke (<guelfey at gmail dot com>), Google
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## zbus v5.19.0
 
 Linux 客户端通过纯 Rust D-Bus 库 `zbus` 访问系统 Secret Service。版本与校验和见 [Cargo.lock](core/rust/Cargo.lock)。该版本及配套组件 `zbus_macros`、`zbus_names`、`zvariant`、`zvariant_derive`、`zvariant_utils` 和 `zcheapstr` 采用 MIT 许可。
 
+Linux Helper 还使用以下间接依赖，双许可组件在此选用 MIT 许可。各组件与上列库共用下方的 MIT 许可正文。
+
+`async-broadcast v0.7.2`、`async-channel v2.5.0`、`async-executor v1.14.1`、`async-io v2.7.0`、`async-lock v3.4.2`、`async-process v2.6.0`、`async-recursion v1.1.1`、`async-signal v0.2.15`、`async-task v4.8.0`、`blocking v1.7.0`、`concurrent-queue v2.5.0`、`crossbeam-utils v0.8.23`、`endi v1.1.1`、`enumflags2 v0.7.12`、`enumflags2_derive v0.7.12`、`event-listener-strategy v0.5.4`、`futures-lite v2.6.1`、`ordered-stream v0.2.0`、`piper v0.2.5`、`polling v3.12.0`、`serde_repr v0.1.21`、`signal-hook-registry v1.4.8`。
+
 ```text
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
+Copyright (c) 2020 Yoshua Wuyts
+Copyright (c) 2019 The Crossbeam Project Developers
+Copyright (c) 2017-2023 Maik Klein, Maja Kądziołka
+Copyright (c) 2017 Maik Klein
+Copyright (c) 2017 tokio-jsonrpc developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+以下保留 futures-lite 随附的第三方声明（LICENSE-THIRD-PARTY）。
+
+```text
+===============================================================================
+
+Copyright (c) 2016 Alex Crichton
+Copyright (c) 2017 The Tokio Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+===============================================================================
+
+Copyright (c) 2016 Alex Crichton
+Copyright (c) 2017 The Tokio Authors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

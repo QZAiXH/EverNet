@@ -24,12 +24,13 @@ import (
 )
 
 var (
-	verifyS5Enabled  = flag.Bool("verify-s5", false, "run the real S5 cross-repository suite")
-	verifyS5Server   = flag.String("verify-s5-server", "", "EverNet-server checkout containing deploy/docker-compose.yml")
-	verifyS5Image    = flag.String("verify-s5-image", "", "immutable EverNet-server image ID or digest")
-	verifyS5Entry    = flag.String("verify-s5-entry", "", "black-box matrix-entry executable for the Synapse container architecture")
-	verifyS5Helper   = flag.String("verify-s5-helper", "", "precompiled evernet-matrix-helper executable")
-	verifyS5EasyTier = flag.String("verify-s5-easytier", "", "patched EasyTier no-TUN bundle")
+	verifyS5Production = flag.String("verify-s5-production-helper", "", "Linux production helper with Secret Service support")
+	verifyS5Enabled    = flag.Bool("verify-s5", false, "run the real S5 cross-repository suite")
+	verifyS5Server     = flag.String("verify-s5-server", "", "EverNet-server checkout containing deploy/docker-compose.yml")
+	verifyS5Image      = flag.String("verify-s5-image", "", "immutable EverNet-server image ID or digest")
+	verifyS5Entry      = flag.String("verify-s5-entry", "", "black-box matrix-entry executable for the Synapse container architecture")
+	verifyS5Helper     = flag.String("verify-s5-helper", "", "precompiled evernet-matrix-helper executable")
+	verifyS5EasyTier   = flag.String("verify-s5-easytier", "", "patched EasyTier no-TUN bundle")
 )
 
 type liveStack struct {
@@ -65,9 +66,9 @@ func requireLocalDocker(t *testing.T, ctx context.Context) error {
 
 func TestS5a(t *testing.T) {
 	if !*verifyS5Enabled {
-		t.Skip("enable with -args -verify-s5 -verify-s5-server <checkout> -verify-s5-easytier <bundle>")
+		t.Skip("enable with -args -verify-s5 and supply the server, image, entry, helper, production-helper and easytier flags")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 	defer cancel()
 	if err := requireLocalDocker(t, ctx); err != nil {
 		t.Fatal("real S5 preflight: " + err.Error())
@@ -104,7 +105,13 @@ func TestS5a(t *testing.T) {
 	config, err := os.ReadFile(filepath.Join(serverDir, "deploy/synapse/homeserver.yaml"))
 	require(t, "read Synapse config", err)
 	path := filepath.Join(dir, "homeserver.yaml")
-	config = append(config, []byte("\nrc_registration: {per_second: 100, burst_count: 100}\n")...)
+	config = fmt.Appendf(config, `
+rc_registration: {per_second: 100, burst_count: 100}
+registration_shared_secret: "%s"
+rc_login:
+  address: {per_second: 100, burst_count: 100}
+  account: {per_second: 100, burst_count: 100}
+`, randomHex(32))
 	require(t, "write isolated Synapse config", os.WriteFile(path, config, 0644))
 	stack.override = filepath.Join(dir, "compose.json")
 	override, err := json.Marshal(map[string]any{"services": map[string]any{"synapse": map[string]any{"volumes": []string{path + ":/etc/evernet/synapse/homeserver.yaml:ro"}}}})
@@ -132,7 +139,9 @@ func TestS5a(t *testing.T) {
 		t.Fatal(err)
 	}
 	matrix := stack.endpoint(t, ctx, "synapse", "8008")
-	stack.env = append(stack.env, "EVERNET_S2_SYNAPSE_TOKEN="+readerToken(t, ctx, matrix), "EVERNET_DEFAULT_HOMESERVER_URL="+matrix)
+	deletion, desktopMatrix := matrixProxy(t, matrix)
+	admin := stack.adminToken(t, ctx, matrix)
+	stack.env = append(stack.env, "EVERNET_SYNAPSE_ADMIN_URL=http://synapse:8008", "EVERNET_SYNAPSE_ADMIN_TOKEN="+admin, "EVERNET_S2_SYNAPSE_TOKEN="+readerToken(t, ctx, matrix), "EVERNET_DEFAULT_HOMESERVER_URL="+desktopMatrix)
 	if err := stack.up(ctx, "control-plane"); err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +150,11 @@ func TestS5a(t *testing.T) {
 	}
 	control := stack.endpoint(t, ctx, "control-plane", "8080")
 
-	outage := startProxy(t, listener, control)
-	f := &fixture{stack: stack, matrix: matrix, root: root, origin: origin, key: ed25519.NewKeyFromSeed(seed), outage: outage, samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY"))}
+	outage := startProxy(t, listener, control, deletion)
+	f := &fixture{deletion: deletion, stack: stack, matrix: matrix, root: root, origin: origin, key: ed25519.NewKeyFromSeed(seed), outage: outage, samples: vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY"))}
+	t.Run("lifecycle", lifecycle)
+	t.Run("logout_all", f.logoutAll)
+	t.Run("recovery", f.recovery)
 	t.Run("sources", f.sources)
 	t.Run("freeze", f.freeze)
 	t.Run("fail_closed_30s", f.failClosed)
@@ -150,10 +162,12 @@ func TestS5a(t *testing.T) {
 	t.Run("space_leave", func(t *testing.T) { f.departure(t, false) })
 	t.Run("restart_exit", func(t *testing.T) { f.restart(t, false) })
 	t.Run("restart_crash", func(t *testing.T) { f.restart(t, true) })
+	t.Run("diagnostics", f.diagnostics)
 	require(t, "audit stopped profiles", scanPlaintext(root, f.samples))
 }
 
 type fixture struct {
+	deletion             *deleteFault
 	stack                *liveStack
 	matrix, root, origin string
 	key                  ed25519.PrivateKey
@@ -205,7 +219,7 @@ func readerToken(t *testing.T, ctx context.Context, matrix string) string {
 	return ""
 }
 
-func startProxy(t *testing.T, l net.Listener, upstream string) *feedOutage {
+func startProxy(t *testing.T, l net.Listener, upstream string, deletion *deleteFault) *feedOutage {
 	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
 	cert, err := serverCertificate()
 	if err != nil {
@@ -214,6 +228,12 @@ func startProxy(t *testing.T, l net.Listener, upstream string) *feedOutage {
 	target, err := url.Parse(upstream)
 	require(t, "parse control URL", err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == 200 && resp.Request.Method == "DELETE" && resp.Request.URL.Path == "/v1/s2/devices/"+text(deletion.device.Load().(string)) {
+			deletion.revocations.Add(1)
+		}
+		return nil
+	}
 	fault := &feedOutage{}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if fault.block(r) {
@@ -300,9 +320,14 @@ func newLiveStack(serverDir, entry string, seed []byte) *liveStack {
 }
 
 func (s *liveStack) compose(ctx context.Context, args ...string) ([]byte, error) {
+	return s.composeInput(ctx, "", args...)
+}
+
+func (s *liveStack) composeInput(ctx context.Context, input string, args ...string) ([]byte, error) {
 	base := []string{"compose", "--env-file", os.DevNull, "-p", s.project, "-f", filepath.Join(s.dir, "deploy", "docker-compose.yml"), "-f", filepath.Join(s.dir, "deploy", "docker-compose.release.yml"), "-f", s.override}
 	cmd := exec.CommandContext(ctx, "docker", append(base, args...)...)
 	cmd.Dir, cmd.Env = s.dir, s.env
+	cmd.Stdin = strings.NewReader(input)
 	return cmd.CombinedOutput()
 }
 
