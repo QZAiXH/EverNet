@@ -347,6 +347,11 @@ func (b *BootstrapBridge) SignOut() error {
 		var closeErr error
 		if closeServices != nil {
 			closeErr = closeServices()
+			if closeErr == nil && preparationErr == nil {
+				for _, resource := range withdrawal.resources {
+					acknowledgeWithdrawal(withdrawal.cache, withdrawal.deviceRef, resource)
+				}
+			}
 		}
 		if preparationErr != nil || closeErr != nil {
 			slog.Warn("退出已确认，部分已发布服务未确认关闭")

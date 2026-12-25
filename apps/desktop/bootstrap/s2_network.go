@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -49,6 +50,7 @@ type publishedGate struct {
 }
 
 type s2ServiceWithdrawal struct {
+	cache     string
 	client    *core.S2Client
 	deviceRef string
 	resources []string
@@ -70,7 +72,7 @@ func (session *s2Session) serviceWithdrawal() *s2ServiceWithdrawal {
 			resources = append(resources, resource)
 		}
 	}
-	return &s2ServiceWithdrawal{client: session.client, deviceRef: session.registration.DeviceRef, resources: resources}
+	return &s2ServiceWithdrawal{cache: session.fileCacheDir, client: session.client, deviceRef: session.registration.DeviceRef, resources: resources}
 }
 
 func (gate *publishedGate) close() {
@@ -115,6 +117,11 @@ func (session *s2Session) withdrawServices() {
 	for resource := range session.gates {
 		session.closing[resource] = struct{}{}
 	}
+	for resource := range session.closing {
+		if err := session.recordWithdrawal(resource); err != nil {
+			slog.Warn("未能保存待关闭服务记录")
+		}
+	}
 	session.stopNetworking()
 	if session.registration.State != "registered" {
 		return
@@ -125,7 +132,9 @@ func (session *s2Session) withdrawServices() {
 		if ctx.Err() != nil {
 			break
 		}
-		_ = session.client.CloseService(ctx, resource)
+		if session.client.CloseService(ctx, resource) == nil {
+			acknowledgeWithdrawal(session.fileCacheDir, session.registration.DeviceRef, resource)
+		}
 	}
 }
 
@@ -311,6 +320,9 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 	}
 	resource = service.GetResourceRef()
+	if err := session.recordWithdrawal(resource); err != nil {
+		return S2Service{}, err
+	}
 	if !service.Access.Includes(access) || !access.Includes(service.Access) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 	}
@@ -389,6 +401,7 @@ func (session *s2Session) withdrawService(resourceRef string) error {
 	err := session.client.CloseService(session.ctx, resourceRef)
 	if err == nil {
 		delete(session.closing, resourceRef)
+		acknowledgeWithdrawal(session.fileCacheDir, session.registration.DeviceRef, resourceRef)
 	}
 	return err
 }

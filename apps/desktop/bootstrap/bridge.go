@@ -25,6 +25,7 @@ const (
 
 // BootstrapBridge is the complete EverNet service exposed to the WebView.
 type BootstrapBridge struct {
+	host            desktopHost
 	mu              sync.Mutex
 	operations      sync.Mutex
 	ctx             context.Context
@@ -121,7 +122,7 @@ func StartWithHelperOptions(ctx context.Context, helperPath string, options core
 
 func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*BootstrapBridge, func()) {
 	return start(ctx, helperPath, core.HelperOptions{
-		RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
+		RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout,
 	}, config)
 }
 
@@ -193,6 +194,7 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		homeserverPath: path,
 		recheck:        make(chan struct{}, 1),
 	}
+	bridge.host.load(path)
 	bridge.diagnostics.Checking = valid
 	return bridge
 }

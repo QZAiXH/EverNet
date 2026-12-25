@@ -261,7 +261,7 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 	b.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if owner.ctx.Err() != nil {
+	if b.host.draining.Load() || owner.ctx.Err() != nil {
 		return stale
 	}
 	if change {

@@ -23,6 +23,8 @@ type publishPrivateInput struct {
 }
 
 func (b *BootstrapBridge) PublishPrivateFile(raw json.RawMessage) S2Result[any] {
+	b.host.uploads.Add(1)
+	defer b.host.uploads.Add(-1)
 	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in publishPrivateInput) (any, error) {
 		path, err := f.takeSelection(in.SelectionToken, "file")
 		if err != nil {

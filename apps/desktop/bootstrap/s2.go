@@ -79,7 +79,7 @@ func (b *BootstrapBridge) stopS2() {
 }
 
 func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
-	if b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
+	if b.host.draining.Load() || b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
 		b.logout != logoutIdle || b.s2LogoutUnknown {
 		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_REQUIRED)
 	}

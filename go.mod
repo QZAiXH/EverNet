@@ -7,6 +7,7 @@ require (
 	github.com/QZAiXH/EverNet/protocol v0.6.0
 	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v0.11.1
+	github.com/godbus/dbus/v5 v5.1.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	golang.org/x/net v0.63.0

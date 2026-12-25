@@ -108,3 +108,6 @@ StartFileDownload
 StartSasVerification
 UnbindSpaceRoom
 VerifyContact
+GetHostState
+SetQuitOnClose
+ResolveQuit
