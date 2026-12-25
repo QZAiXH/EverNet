@@ -57,7 +57,7 @@ func lockAndClearLease(dir string) (*lease, error) {
 	return &lease{lock: f, marker: marker}, nil
 }
 
-func recoverLease(dir string) error {
+func recoverLease(dir string, recoverPlatform func() error) error {
 	l, err := lockAndClearLease(dir)
 	if errors.Is(err, ErrBusy) {
 		return nil
@@ -65,7 +65,7 @@ func recoverLease(dir string) error {
 	if err != nil {
 		return err
 	}
-	return l.lock.Close()
+	return errors.Join(recoverPlatform(), l.lock.Close())
 }
 
 func acquire(dir string) (*lease, error) {

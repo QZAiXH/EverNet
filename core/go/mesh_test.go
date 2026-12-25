@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,6 +259,9 @@ func testMeshPackets(t *testing.T, cut string) {
 	}
 	if _, err := mesh.Map(t.Context(), src, "grant"); err == nil {
 		t.Fatal("readmitted after", cut)
+	}
+	if err := mesh.Close(); err != nil {
+		t.Fatalf("normal flow teardown after %s: %v", cut, err)
 	}
 }
 
@@ -655,4 +661,40 @@ func TestSystemMeshSwitchTransport(t *testing.T) {
 	expectEcho(t, direct)
 	mesh.SetEasyTier(nil)
 	expectEcho(t, dial())
+}
+
+// Exercise the real overlay after the relay switch, then lose both the
+// management CLI and the executable used for fallback restart.
+func checkMeshForwardRelease(t *testing.T, client *S2Client, visitor *EasyTier, port uint32) {
+	t.Helper()
+	adapter := NewMemoryMeshAdapter()
+	mesh, err := client.OpenSystemMesh(t.Context(), adapter, visitor, MeshAddressDirectory(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	src := meshSource("TCP+UDP")
+	src.Access.Ports = []uint32{port}
+	mapping, err := mesh.Map(t.Context(), src, "grant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := tcpip.FullAddress{Addr: mapping.IP, Port: uint16(port)}
+	packet, err := gonet.DialUDP(meshHost(t, adapter.Host), nil, &addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+	if err := packet.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	expectEcho(t, packet)
+	visitor.mu.Lock()
+	visitor.config.CLIPath = visitor.dir + "/missing-remove"
+	visitor.config.CorePath = visitor.dir + "/missing-restart"
+	visitor.mu.Unlock()
+	err = mesh.Close()
+	if !errors.Is(err, os.ErrNotExist) || strings.Count(err.Error(), "missing-remove") != 1 || strings.Count(err.Error(), "missing-restart") != 1 {
+		t.Fatalf("expected both release failures exactly once, got %v", err)
+	}
 }

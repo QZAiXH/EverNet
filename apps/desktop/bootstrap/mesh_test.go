@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,12 @@ import (
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
+
+type missingMeshDevice struct{}
+
+func (missingMeshDevice) Open(context.Context) (core.TunDriver, bool, error) {
+	return nil, false, fmt.Errorf("device: %w", core.ErrMeshDevice)
+}
 
 func TestDesktopMesh(t *testing.T) {
 	if runtime.GOOS != "linux" {
@@ -107,6 +114,19 @@ func TestDesktopMesh(t *testing.T) {
 		t.Fatal("activation while locked", got)
 	}
 	SetSystemMeshPaused(b, false)
+	b.s2.meshAdapter = missingMeshDevice{}
+	if got := b.SetSystemMesh(enable); !got.OK {
+		t.Fatal(got)
+	}
+	select {
+	case <-b.s2.mesh.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("device failure timed out")
+	}
+	if got := b.GetSystemMesh(scope); !got.OK || got.Value.State != "failed" || got.Value.Detail != "mesh_device" {
+		t.Fatalf("missing device: %+v", got.Value)
+	}
+	b.s2.meshAdapter = adapter
 	if got := b.SetSystemMesh(enable); !got.OK || got.Value.State != "starting" {
 		t.Fatal(got)
 	}

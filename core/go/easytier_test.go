@@ -369,6 +369,7 @@ exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
 	if count, _ := bypass.Read(response[:]); count != 0 {
 		t.Fatal("real local target port responded over EasyTier")
 	}
+	checkMeshForwardRelease(t, client, visitor, issuer.port)
 }
 
 func TestEasyTierForwardReleaseReapsListenerWhenRelayManagementIsUnavailable(t *testing.T) {

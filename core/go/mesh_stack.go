@@ -71,7 +71,7 @@ func (m *SystemMesh) run(owner context.Context, serve func() error) {
 			if err == nil {
 				err = io.ErrUnexpectedEOF
 			}
-			m.err = err
+			m.err = errors.Join(m.err, err)
 			m.cancel()
 		}
 	})
@@ -264,7 +264,15 @@ func (m *SystemMesh) forward(s *meshService, local net.Conn, protocol string, po
 	if err != nil {
 		return
 	}
-	defer remote.Close()
+	// Cancellation and either pump can interrupt I/O first. Only the flow
+	// owner records the cached visitor close result, before workers.Wait returns.
+	defer func() {
+		if err := remote.Close(); err != nil {
+			m.mu.Lock()
+			m.err = errors.Join(m.err, err)
+			m.mu.Unlock()
+		}
+	}()
 	if m.paused.Load() {
 		return
 	}

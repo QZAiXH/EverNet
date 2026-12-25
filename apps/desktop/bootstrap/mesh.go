@@ -69,8 +69,12 @@ func (s *s2Session) stopMesh() error {
 }
 
 func reportMeshStop(err error) {
+	reportMeshFailure("系统组网停止时发生异常", err)
+}
+
+func reportMeshFailure(message string, err error) {
 	// Platform errors may contain private lease paths.
-	slog.Warn("系统组网停止时发生异常", "type", fmt.Sprintf("%T", err), "reason", s2Reason(err).String())
+	slog.Warn(message, "type", fmt.Sprintf("%T", err), "reason", s2Reason(err).String())
 }
 
 func (s *s2Session) syncMesh(grants []*v1.Grant) {
@@ -175,6 +179,8 @@ func (m *desktopMesh) status() MeshStatus {
 			status.Detail = "mesh_cancelled"
 		case errors.Is(m.err, core.ErrMeshDenied):
 			status.Detail = "mesh_denied"
+		case errors.Is(m.err, core.ErrMeshDevice):
+			status.Detail = "mesh_device"
 		case errors.Is(m.err, core.ErrMeshInstall):
 			status.Detail = "mesh_install"
 		case errors.Is(m.err, core.ErrMeshBusy):

@@ -62,26 +62,19 @@ func lockResolver() (*os.File, error) {
 	if !trustedDirectory(resolverDir) {
 		return nil, ErrDenied
 	}
-	f, err := os.Open(resolverDir)
-	if err != nil {
-		return nil, err
-	}
-	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err = split.remove(); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return split.lock()
+}
+
+func recoverPlatform() error {
+	return split.requestCleanup("/private/var/run/evernet-mesh-cleanup.sock")
 }
 
 func recoveryInstalled() bool {
-	return trusted("/Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist", 0400)
+	return trusted("/Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist", 0400) &&
+		trusted("/Library/LaunchDaemons/internal.evernet.mesh-cleanup-request.plist", 0400)
 }
 
-// launchd runs this one-shot at boot. Skip a clean machine entirely and
+// launchd runs this at boot and on a desktop cleanup request. Skip a clean machine entirely and
 // take the same exclusive lock as setup before touching an owned resolver.
 func cleanup() error {
 	if _, err := os.Lstat(split.marker); os.IsNotExist(err) {
@@ -90,6 +83,9 @@ func cleanup() error {
 		return err
 	}
 	lock, err := lockResolver()
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return nil // A live helper still owns the resolver.
+	}
 	if err != nil {
 		return err
 	}

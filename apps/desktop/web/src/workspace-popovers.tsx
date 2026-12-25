@@ -18,14 +18,22 @@ export function MeshControl({ mesh }: { mesh: S2Workspace['mesh'] }) {
   const { status, disabled, toggle } = mesh
   const checked = status.state === 'on' || status.state === 'paused'
   const failed = status.state === 'failed'
-  const labels = { off: '已关闭', starting: '开启中…', on: '已开启', paused: '等待解锁', failed: '已关闭' }
+  const states = {
+    off: ['offline', '已关闭'],
+    starting: ['connecting', '开启中…'],
+    on: ['online', '已开启'],
+    paused: ['connecting', '等待解锁'],
+    failed: ['core-error', '未开启系统组网，聊天和文件仍可正常使用'],
+    unavailable: ['offline', '暂时无法读取系统组网状态，正在自动重试。'],
+    degraded: ['offline', '本地域名暂不可用，可直接复制虚拟 IP 访问'],
+  } as const
+  const degraded = status.state === 'on' && !status.dns
+  const [state, label] = states[mesh.unavailable ? 'unavailable' : degraded ? 'degraded' : status.state]
   const region = useRef<HTMLDivElement>(null)
   return <div ref={region}>
     <Switch label="系统组网" description="用原端口连接已获准的服务。" checked={checked}
       aria-disabled={disabled} onChange={toggle} />
-    <p role="status">{mesh.unavailable ? '暂时无法读取系统组网状态' : failed ? '未开启系统组网，聊天和文件仍可正常使用'
-      : checked && status.state === 'on' && !status.dns ? '本地域名暂不可用，可直接复制虚拟 IP 访问'
-        : labels[status.state]}</p>
+    <p role="status"><Status state={state} label={label} /></p>
     {failed && <>
       <Button aria-disabled={disabled} onClick={() => {
         if (disabled) return

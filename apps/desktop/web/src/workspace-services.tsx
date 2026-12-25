@@ -1,21 +1,31 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { validServiceAccess } from '@evernet/shared-ts'
 import { MeshControl } from './workspace-popovers'
 import type { S2Grant, S2Service, S2Source, S2Space } from '@evernet/shared-ts'
-import { eligibleMeshAddress, approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback, visibleSource, visitorGrants } from './s2'
+import { activeVisitorGrant, eligibleMeshAddress, approvalDeadline, formatDeadline, grantState, s2Error, useS2Feedback, visibleSource, visitorGrants } from './s2'
 import type { S2Workspace } from './s2'
-import { Button, Field, submitOnEnter } from './ui'
+import { Button, Field, Status, submitOnEnter } from './ui'
 import { S2Feedback } from './workspace-dialogs'
 
 const grantLabels = { pending: '待批准', approved: '已批准', expired: '已过期', revoked: '已撤销' }
+
+function AccessNotice({ lost }: { lost: boolean }) {
+  // Mount an empty live region first, even when loss predates opening the drawer.
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => { setMounted(true) }, [])
+  const show = mounted && lost
+  return <p role="status" className={show ? undefined : 'sr-only'}>
+    {show && <Status state="offline" label={s2Error('REASON_GRANT_REVOKED')} />}
+  </p>
+}
 
 export function S2Services({ s2, space, openDetails }: {
   s2: S2Workspace; space?: S2Space; openDetails(control: HTMLElement): void
 }) {
   const { registration, serviceView, grants, grantsError, busy } = s2
   const { feedback, act } = useS2Feedback()
-  const revokedNotice = s2Error('REASON_GRANT_REVOKED')
+  const portsHint = useId()
   const [targetError, setTargetError] = useState('')
   const [portError, setPortError] = useState('')
   const panel = useRef<HTMLElement>(null)
@@ -87,16 +97,16 @@ export function S2Services({ s2, space, openDetails }: {
         <label className="settings-row">协议<select name="protocol" defaultValue="TCP">
           <option>TCP</option><option>UDP</option><option>TCP+UDP</option>
         </select></label>
-        <Field label="端口列表" name="ports" placeholder="25565,25566" autoComplete="off"
+        <Field label="端口列表" name="ports" aria-describedby={portsHint} placeholder="25565,25566" autoComplete="off"
           error={portError} announceError onChange={() => setPortError('')} />
-        <p className="dialog-note">用逗号分隔，留空只开放本地目标端口。</p>
+        <p id={portsHint} className="dialog-note">用逗号分隔，留空只开放本地目标端口。</p>
         <div><Button variant="primary" type="submit" aria-disabled={busy}>开放服务</Button></div>
       </form>
       <div className="s2-service-heading">
         <h3>服务列表</h3>
         <Button aria-disabled={busy} onClick={() => { if (!busy) s2.refresh() }}>刷新</Button>
       </div>
-      {s2.visitor.lostAccess && feedback?.text !== revokedNotice && <p role="status">{revokedNotice}</p>}
+      <AccessNotice lost={s2.visitor.lostAccess && feedback?.text !== s2Error('REASON_GRANT_REVOKED')} />
       {serviceView?.error && <p role="alert" className="field-error">读取服务失败。{serviceView.error}</p>}
       {grantsError && <p role="alert" className="field-error">读取授权失败。{grantsError}</p>}
       {(!serviceView || serviceView.loading) && <p role="status">正在加载联机服务…</p>}
@@ -199,7 +209,7 @@ function ProviderGrant({ grant, s2, act }: { grant: S2Grant; s2: S2Workspace; ac
 
 function VisitorAccess({ source, grants, s2, act }: { source: S2Source; grants: S2Grant[]; s2: S2Workspace; act: Act }) {
   const displayed = visitorGrants(grants, s2.visitor.previousGrantId(source))
-  const active = displayed.some((grant) => ['pending', 'approved'].includes(grantState(grant)))
+  const active = displayed.some(activeVisitorGrant)
   const busy = s2.busy
   return <>
     {!active && <div><Button aria-disabled={busy} onClick={() => {
@@ -216,12 +226,13 @@ function VisitorAccess({ source, grants, s2, act }: { source: S2Source; grants: 
           {(['ip', 'hostname'] as const).map((field) => {
             const value = mapped[field]
             if (!value) return null
+            const label = field === 'ip' ? '复制虚拟 IP' : '复制域名'
             return <div key={field} className="s2-address">
               <code>{value}</code>{' '}
-              <Button onClick={(event) => {
+              <Button aria-label={label + ' ' + value} onClick={(event) => {
                 const control = event.currentTarget
                 void act(() => s2.copyMesh(grant, field, value, control), '已复制连接地址。')
-              }}>{field === 'ip' ? '复制虚拟 IP' : '复制域名'}</Button>
+              }}>{label}</Button>
             </div>
           })}
         </>}

@@ -57,7 +57,7 @@ func Recover() error {
 	if os.Geteuid() == 0 {
 		return ErrDenied
 	}
-	return recoverLease(directory(os.Getuid()))
+	return recoverLease(directory(os.Getuid()), recoverPlatform)
 }
 
 func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {

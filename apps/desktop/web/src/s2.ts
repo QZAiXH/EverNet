@@ -110,8 +110,12 @@ function revokedAccess(grant: S2Grant) {
   return grant.state === 'revoked' && (!grant.hardExp || Date.parse(grant.hardExp) > Date.now())
 }
 
+export function activeVisitorGrant(grant: S2Grant) {
+  return ['pending', 'approved'].includes(grantState(grant))
+}
+
 export function visitorGrants(grants: S2Grant[], previousId?: string) {
-  const active = grants.filter((grant) => ['pending', 'approved'].includes(grantState(grant)))
+  const active = grants.filter(activeVisitorGrant)
   if (active.length) return active
   // Grants arrive in opaque ID order. Prefer the actual approval over unrelated history.
   const terminal = previousId
@@ -235,6 +239,8 @@ const meshOff: MeshStatus = { state: 'off', dns: false, addresses: {} }
 function useMesh(host: S2Bridge | undefined, generation: number | undefined, device: string | undefined,
   online: boolean, revision: number) {
   const [status, setStatus] = useState(meshOff)
+  const latest = useRef(status)
+  useLayoutEffect(() => { latest.current = status }, [status])
   const [unavailable, setUnavailable] = useState(false)
   const [pending, setPending] = useState(false)
   const sequence = useRef(0)
@@ -295,7 +301,7 @@ function useMesh(host: S2Bridge | undefined, generation: number | undefined, dev
     })
   }, [status])
 
-  return { status, disabled, toggle, sequence, unavailable }
+  return { status, disabled, toggle, sequence, unavailable, latest }
 }
 
 export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | undefined, servicesOpen: boolean,
@@ -722,14 +728,27 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     change, copy, mesh,
     copyMesh(grant: S2Grant, field: 'ip' | 'hostname', value: string, control: HTMLElement) {
       const started = mesh.sequence.current
-      const denied = s2Error('REASON_GRANT_REVOKED')
+      const changed = '连接地址已更新，请刷新后重试。'
+      let confirmed: MeshStatus | undefined
+      function validate(status: MeshStatus, currentGrant: S2Grant) {
+        const address = eligibleMeshAddress(status, currentGrant)
+        if (address && field === 'hostname' && !status.dns) {
+          throw new Error('本地域名暂不可用，请复制虚拟 IP 或稍后重试。')
+        }
+        if (address?.[field] !== value) throw new Error(changed)
+      }
       return copy(() => {
-        requireApprovedGrant(grant.grantId)
-        if (!control.isConnected || started !== mesh.sequence.current) throw new Error(denied)
+        // Only the visitor grant tracker owns revocation notices.
+        const currentGrant = currentGrants.current?.find((item) => item.grantId === grant.grantId &&
+          item.visitorDeviceRef === deviceRef && item.sourceId === grant.sourceId && item.resourceRef === grant.resourceRef)
+        if (!currentGrant || !control.isConnected || started !== mesh.sequence.current) throw new Error(changed)
+        validate(mesh.latest.current, currentGrant)
+        if (confirmed) validate(confirmed, currentGrant)
         return value
       }, renderedEvidence, async () => {
         const reply = await bridge?.getSystemMesh({ session_generation: generation! }).catch(() => undefined)
-        if (!reply?.ok || eligibleMeshAddress(reply.value, grant)?.[field] !== value) throw new Error(denied)
+        if (!reply?.ok) throw new Error('暂时无法读取系统组网状态，请稍后重试。')
+        confirmed = reply.value
       })
     },
     rememberGrant, editServices,

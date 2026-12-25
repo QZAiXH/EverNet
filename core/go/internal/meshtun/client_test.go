@@ -21,7 +21,7 @@ func TestRecoverOnlyAbandonedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := recoverLease(dir); err != nil {
+		if err := recoverLease(dir, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -33,7 +33,7 @@ func TestRecoverOnlyAbandonedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	if err := recoverLease(dir); err != nil {
+	if err := recoverLease(dir, func() error { return errors.New("scheduled cleanup for active session") }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(marker); err != nil {

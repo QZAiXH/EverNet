@@ -129,7 +129,11 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 	}
 	config.origin = endpoint
 	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
-	config.meshAdapter, _ = core.NewPlatformMeshAdapter()
+	adapter, err := core.NewPlatformMeshAdapter()
+	if err != nil {
+		reportMeshFailure("系统组网启动清理失败", err)
+	}
+	config.meshAdapter = adapter
 	bridge.s2Config = config
 	done := make(chan struct{})
 	go func() {

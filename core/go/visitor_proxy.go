@@ -11,7 +11,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -386,7 +388,14 @@ func (client *S2Client) dialVisitorService(ctx context.Context, resource, grant,
 	conn := &visitorConn{Conn: remote, ctx: route.lifetime}
 	conn.close = sync.OnceValue(func() error {
 		remote.SetDeadline(time.Now())
-		return errors.Join(remote.Close(), route.release())
+		// Filter expected mesh socket teardown before joining the independent
+		// forward release result. A closed socket can coincide with a failed release.
+		err := remote.Close()
+		if binding != nil && (errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) ||
+			errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)) {
+			err = nil
+		}
+		return errors.Join(err, route.release())
 	})
 	context.AfterFunc(route.lifetime, func() { conn.Close() })
 	deadline, _ := handshake.Deadline()

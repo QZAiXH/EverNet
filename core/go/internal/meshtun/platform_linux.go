@@ -109,4 +109,6 @@ func configure(uid int) (io.ReadWriteCloser, bool, error) {
 func cleanup() error { return ErrDenied }
 
 // Nonpersistent interfaces and link-scoped DNS expire with the kernel.
+func recoverPlatform() error { return nil }
+
 func recoveryInstalled() bool { return true }

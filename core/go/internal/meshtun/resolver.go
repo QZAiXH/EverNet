@@ -4,7 +4,12 @@ package meshtun
 
 import (
 	"errors"
+	"net"
 	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // macOS resolver ownership is proved by a second link in a root-only
@@ -44,4 +49,35 @@ func (r resolverLease) install() error {
 		return errors.Join(err, os.Remove(r.marker))
 	}
 	return nil
+}
+
+// Only signal demand. The unprivileged desktop supplies no paths or arguments
+// to the installed cleanup command, which rechecks ownership under the lock.
+func (r resolverLease) requestCleanup(socket string) error {
+	if _, err := os.Lstat(r.marker); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func (r resolverLease) lock() (*os.File, error) {
+	f, err := os.Open(filepath.Dir(r.path))
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = r.remove(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
