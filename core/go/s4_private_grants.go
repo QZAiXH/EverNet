@@ -132,13 +132,14 @@ func (c *S4Chat) acceptGrant(ctx context.Context, g *v1.S4FileGrant, device stri
 		return S4FileGrant{}, ErrHelperProtocol
 	}
 	if device == g.VisitorDeviceRef {
-		access := privateAccess{GrantID: g.GrantId, Visitor: device, Recipient: g.VisitorDeviceAgePub}
+		access := privateAccess{SpaceID: listing.GetSource().GetSpaceId(), GrantID: g.GrantId, Visitor: device, Recipient: g.VisitorDeviceAgePub}
 		var row struct{ Revoked bool }
 		if err := c.file(ctx, "get_key", ref, &row); err != nil {
 			return S4FileGrant{}, err
 		}
-		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, access) {
-			if err := c.tombstone(ctx, ref, g.ContentId); err != nil {
+		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
+			// A listing can contain a revoked predecessor alongside the current grant.
+			if err := c.revokeGrant(ctx, ref, g.ContentId, g.GrantId); err != nil {
 				return S4FileGrant{}, err
 			}
 			view.Status = "revoked"
@@ -169,7 +170,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	ref := S4SourceRef{g.ResourceRef, g.SourceId}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, access) {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
 		return errS4PermitRevoked
 	}
 	old, oldKey, err := c.load(ctx, ref)
@@ -178,6 +179,9 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 		if old.Manifest.GetSignature() != m.Signature || old.Access.Visitor != access.Visitor || old.Access.Recipient != access.Recipient {
 			return errS4PermitRevoked
 		}
+		if c.unresolved[ref] {
+			c.track(old)
+		}
 		if old.Access.GrantID == access.GrantID {
 			if old.HardExp != g.HardExp {
 				return errS4PermitRevoked
@@ -185,7 +189,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 			return nil
 		}
 		// Only natural expiry permits a new, independently unwrapped grant.
-		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref.SourceID, g.ContentId, old.Access) {
+		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, old.Access) {
 			return errS4PermitRevoked
 		}
 	} else if !errors.Is(err, errS4PermitRevoked) && !errors.Is(err, os.ErrNotExist) {
@@ -215,7 +219,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	index.CipherDigest = old.CipherDigest
 	index.Access = access
 	index.HardExp = g.HardExp
-	return c.savePrivateLocked(ctx, index, key)
+	return c.publishBoundIndexLocked(ctx, index, key)
 }
 
 func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
@@ -230,9 +234,9 @@ func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
 	return chatIndex{Manifest: m, Attachment: a}
 }
 
-func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []byte) error {
+func (c *S4Chat) publishBoundIndexLocked(ctx context.Context, index chatIndex, key []byte) error {
 	ref := index.ref()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, index.Attachment.Content, index.Access) {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	var row s4FileKeyRow
@@ -246,14 +250,89 @@ func (c *S4Chat) savePrivateLocked(ctx context.Context, index chatIndex, key []b
 	if row.Key != "" && (row.Key != encoded || row.Content != index.Attachment.Content) {
 		return ErrHelperProtocol
 	}
-	// The encrypted index must be discoverable before SQLCipher can commit.
-	// Keep watching even on RPC failure: the reply may have been lost.
+	// Stage both versions in one atomic rename before committing the key.
+	// Readers select by the SQL binding, including after a crash or lost reply.
+	if row.Key != "" {
+		previous, k, err := readChatIndex(c.cfg.CacheDir, ref, row)
+		clear(k)
+		if err != nil {
+			return err
+		}
+		index.Previous = &previous
+	}
 	if err := c.storeIndex(index, key); err != nil {
 		return err
 	}
+	if err := c.putBoundKey(ctx, index, key); err != nil {
+		// Never use the predecessor to decide a grant-specific tombstone
+		// while the transaction outcome is unknown.
+		c.unresolved[ref] = true
+		delete(c.access, ref)
+		return errors.Join(err, c.reconcileBindingLocked(context.WithoutCancel(ctx), ref))
+	}
 	c.track(index)
-	return c.file(ctx, "put_key", S4FileState{
+	return nil
+}
+
+func (c *S4Chat) revokeGrant(ctx context.Context, ref S4SourceRef, content, grant string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.reconcileBindingLocked(ctx, ref); err != nil {
+		return err
+	}
+	if grant == "" || c.access[ref].GrantID != grant {
+		return nil
+	}
+	return c.tombstoneLocked(ctx, ref, content)
+}
+
+func (c *S4Chat) reconcileBindingLocked(ctx context.Context, ref S4SourceRef) error {
+	if !c.unresolved[ref] {
+		return nil
+	}
+	var row s4FileKeyRow
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
+		return err
+	}
+	if row.Key == "" || row.Revoked {
+		return c.removeIndexLocked(ref)
+	}
+	committed, key, err := readChatIndex(c.cfg.CacheDir, ref, row)
+	clear(key)
+	if err != nil {
+		return err
+	}
+	c.track(committed)
+	return nil
+}
+
+func (c *S4Chat) putBoundKey(ctx context.Context, index chatIndex, key []byte) error {
+	return c.file(ctx, "put_key", index.boundKey(key), nil)
+}
+
+func (index chatIndex) boundAccess() map[string]string {
+	ref := index.ref()
+	access := map[string]string{"permit_id": index.Access.PermitID}
+	if ref.isChat() {
+		access["room_id"] = index.Room
+		access["recorded_seq"] = formatS4Cursor(index.Access.RecordedSeq)
+	} else {
+		grant, space := index.Access.GrantID, index.Access.SpaceID
+		if grant == "" && index.Target.valid() {
+			// Publisher keys predate visitor grants. Bind to the local publisher
+			// identity, which never represents a visitor authorization.
+			grant, space = publisherRef(ref.ResourceRef).SourceID, index.Target.SpaceID
+		}
+		access["grant_id"], access["space_id"] = grant, space
+	}
+	return access
+}
+
+func (index chatIndex) boundKey(key []byte) S4FileState {
+	ref := index.ref()
+	return S4FileState{
+		"access":       index.boundAccess(),
 		"resource_ref": ref.ResourceRef, "source_id": ref.SourceID,
-		"content_id": index.Attachment.Content, "age_key": encoded,
-	}, nil)
+		"content_id": index.Attachment.Content, "age_key": s2Base64(key),
+	}
 }

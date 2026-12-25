@@ -93,8 +93,9 @@ service S4FileService {
   }
 
   // Registers after proof verification, idempotent for the same device and content.
-  // Registration and snapshot share one atomic cut; the File Gate stays closed
-  // until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+  // Registration and content snapshot share the unified committed head.
+  // Keep this File Gate closed until persisted and the global feed catches up.
+  // A content snapshot alone never advances the global cursor.
   rpc RegisterSeeder(RegisterSeederRequest) returns (RegisterSeederResponse) {
     option (google.api.http) = {post: "/v1/s4/seeders" body: "*"};
   }
@@ -116,28 +117,6 @@ service S4FileService {
   rpc IssueFilePermit(IssueFilePermitRequest) returns (IssueFilePermitResponse) {
     option (google.api.http) = {post: "/v1/s4/filePermits" body: "*"};
   }
-}
-
-// Cursor and stream are independent from S2/S3. Refresh active Permit/Grant
-// holder Matrix master keys during both catch-up and watch. Deliver to seeders
-// serving the content and to the affected visitor devices.
-service S4FileRevocationService {
-  rpc GetContentRevocationSnapshot(GetContentRevocationSnapshotRequest) returns (GetContentRevocationSnapshotResponse) {
-    option (google.api.http) = {get: "/v1/s4/fileContents/{content_id}/revocationSnapshot"};
-  }
-
-  rpc ListFileRevocations(ListFileRevocationsRequest) returns (ListFileRevocationsResponse) {
-    option (google.api.http) = {get: "/v1/s4/fileRevocations"};
-  }
-
-  // SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
-  rpc WatchFileRevocations(WatchFileRevocationsRequest) returns (stream WatchFileRevocationsResponse) {
-    option (google.api.http) = {get: "/v1/s4/fileRevocations/sse"};
-  }
-
-  // GET /v1/s4/fileRevocations/ws signs afterCursor before the upgrade.
-  // Frames are ProtoJSON text; client application frames are prohibited.
-  rpc WatchFileRevocationsWebSocket(WatchFileRevocationsWebSocketRequest) returns (stream WatchFileRevocationsWebSocketResponse);
 }
 
 message S4FileEncryptionKeyBinding {
@@ -387,8 +366,6 @@ message DiscoverFileSeedersResponse {
 message IssueFilePermitRequest { string grant_id = 1; }
 message IssueFilePermitResponse { string file_permit = 1; }
 
-message GetContentRevocationSnapshotRequest { string content_id = 1; }
-message GetContentRevocationSnapshotResponse { S4ContentRevocationSnapshot snapshot = 1; }
 message S4ContentRevocationSnapshot {
   string content_id = 1;
   string snapshot_cursor = 2;
@@ -398,12 +375,8 @@ message S4ContentRevocationSnapshot {
   repeated string active_revoked_device_refs = 6;
   repeated string active_revoked_grant_ids = 7;
 }
-message ListFileRevocationsRequest {
-  // Exclusive canonical uint64 decimal cursor. Start at "0".
-  string after_cursor = 1;
-  // Maximum global entries scanned before visibility filtering, from 1 to 100.
-  optional uint32 limit = 2 [(openapi.v3.property) = {minimum: 1 maximum: 100 default: {number: 50}}];
-}
+// Transitional response types for core/go until ticket 03. No RPC bindings.
+message GetContentRevocationSnapshotResponse { S4ContentRevocationSnapshot snapshot = 1; }
 message ListFileRevocationsResponse { S4FileRevocationBatch batch = 1; }
 message S4FileRevocationBatch {
   option (openapi.v3.schema) = {required: ["events", "scannedThroughCursor", "headCursor"]};
@@ -422,9 +395,7 @@ message S4FileRevocationEvent {
   Reason reason = 7 [(openapi.v3.property) = {type: "string" format: "reason"}];
   string grant_id = 8;
 }
-message WatchFileRevocationsRequest { string after_cursor = 1; }
 message WatchFileRevocationsResponse { S4FileRevocationBatch batch = 1; }
-message WatchFileRevocationsWebSocketRequest { string after_cursor = 1; }
 message WatchFileRevocationsWebSocketResponse {
   option (openapi.v3.schema) = {
     one_of: [{schema: {required: "batch"}}, {schema: {required: "error"}}]

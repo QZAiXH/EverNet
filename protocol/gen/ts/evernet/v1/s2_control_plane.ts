@@ -5,7 +5,7 @@
 // source: evernet/v1/s2_control_plane.proto
 
 /* eslint-disable */
-import type { ErrorResponse, Reason } from "./reason";
+import type { Reason } from "./reason";
 
 export const protobufPackage = "evernet.v1";
 
@@ -181,6 +181,13 @@ export interface JoinSpaceResponse {
   space?: Space | undefined;
 }
 
+/** Each protocol applies to every listed port. No implicit defaults or ranges. */
+export interface ServiceAccess {
+  protocol: "TCP" | "UDP" | "TCP+UDP";
+  /** 1 to 16 distinct integers in [1,65535]. */
+  ports: number[];
+}
+
 export interface Service {
   resourceRef?: string | undefined;
   name?:
@@ -188,6 +195,8 @@ export interface Service {
     | undefined;
   /** The registered Provider device reference, expected as aud when connecting. */
   providerDeviceRef?: string | undefined;
+  access?: ServiceAccess | undefined;
+  alias?: string | undefined;
 }
 
 export interface DirectServiceEndpoint {
@@ -208,6 +217,9 @@ export interface ServiceEndpoints {
 }
 
 export interface PublishServiceRequest {
+  access: ServiceAccess;
+  /** Optional lowercase DNS label. The server allocates a unique label per source. */
+  alias?: string | undefined;
   name?:
     | string
     | undefined;
@@ -252,7 +264,15 @@ export interface Source {
   sourceId?: string | undefined;
   resourceRef?: string | undefined;
   kind?: SourceKind | undefined;
-  scope?: SourceScope | undefined;
+  scope?:
+    | SourceScope
+    | undefined;
+  /** Immutable copy of the published access. */
+  access?:
+    | ServiceAccess
+    | undefined;
+  /** Unique stable DNS label under .evernet.internal, keyed by source_id. */
+  meshLabel?: string | undefined;
 }
 
 export interface CreateSourceRequest {
@@ -283,10 +303,15 @@ export interface Grant {
     | GrantState
     | undefined;
   /** Present after approval and immutable for the lifetime of this grant. */
-  hardExp?: string | undefined;
+  hardExp?:
+    | string
+    | undefined;
+  /** Requested access while pending, immutable approved subset thereafter. */
+  access?: ServiceAccess | undefined;
 }
 
 export interface RequestGrantRequest {
+  access: ServiceAccess;
   sourceId?: string | undefined;
 }
 
@@ -308,6 +333,7 @@ export interface ApproveGrantRequest {
 }
 
 export interface GrantApproval {
+  access: ServiceAccess;
   /** Absolute deadline selected by the Provider, at whole Unix-second precision. */
   hardExp?: string | undefined;
 }
@@ -342,35 +368,14 @@ export interface DiscoverServiceResponse {
   endpoints?: ServiceEndpoints | undefined;
 }
 
-export interface ListRevocationsRequest {
-  /** Exclusive cursor, a canonical unsigned decimal string. Start at "0". */
-  afterCursor?:
-    | string
-    | undefined;
-  /** Maximum number of global log entries to scan, subject to the server bound. */
-  limit?: number | undefined;
-}
-
+/** Transitional message types for core/go until ticket 03. No RPC bindings. */
 export interface ListRevocationsResponse {
   batch?: RevocationBatch | undefined;
-}
-
-export interface WatchRevocationsRequest {
-  afterCursor?: string | undefined;
 }
 
 export interface WatchRevocationsResponse {
   batch?: RevocationBatch | undefined;
 }
-
-export interface WatchRevocationsWebSocketRequest {
-  /** Required exclusive cursor from the signed upgrade query, as an unsigned decimal string. */
-  afterCursor?: string | undefined;
-}
-
-export type WatchRevocationsWebSocketResponse =
-  | { batch: RevocationBatch; error?: never }
-  | { batch?: never; error: ErrorResponse };
 
 export interface RevocationEvent {
   cursor?:

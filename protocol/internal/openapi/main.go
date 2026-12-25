@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/QZAiXH/EverNet/protocol/internal/limits"
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -17,8 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const revocationsWebSocketPath = "/v1/s2/revocations/ws"
-const fileRevocationsWebSocketPath = "/v1/s4/fileRevocations/ws"
+const revocationsWebSocketPath = "/v1/s5/revocations/ws"
 
 func main() {
 	if err := generate(); err != nil {
@@ -32,7 +32,7 @@ func generate() error {
 	if err != nil {
 		return err
 	}
-	payload, err = bindWebSocketForOpenAPI(payload)
+	payload, err = bindStreamingRoutes(payload)
 	if err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func generate() error {
 	return err
 }
 
-func bindWebSocketForOpenAPI(payload []byte) ([]byte, error) {
+func bindStreamingRoutes(payload []byte) ([]byte, error) {
 	var request pluginpb.CodeGeneratorRequest
 	if err := proto.Unmarshal(payload, &request); err != nil {
 		return nil, err
@@ -76,21 +76,19 @@ func bindWebSocketForOpenAPI(payload []byte) ([]byte, error) {
 		}
 		for _, service := range file.GetService() {
 			for _, method := range service.GetMethod() {
-				var path string
+				var rule annotations.HttpRule
 				switch service.GetName() + "." + method.GetName() {
-				case "S2RevocationService.WatchRevocationsWebSocket":
-					path = revocationsWebSocketPath
-				case "S4FileRevocationService.WatchFileRevocationsWebSocket":
-					path = fileRevocationsWebSocketPath
+				case "UnifiedRevocationService.S5WatchRevocationsWebSocket":
+					rule.Pattern = &annotations.HttpRule_Get{Get: revocationsWebSocketPath}
+				case "DiagnosticService.UploadDiagnosticBundle":
+					rule.Pattern = &annotations.HttpRule_Post{Post: "/v1/s5/diagnostics"}
 				default:
 					continue
 				}
 				if method.Options == nil {
 					method.Options = new(descriptorpb.MethodOptions)
 				}
-				proto.SetExtension(method.Options, annotations.E_Http, &annotations.HttpRule{
-					Pattern: &annotations.HttpRule_Get{Get: path},
-				})
+				proto.SetExtension(method.Options, annotations.E_Http, &rule)
 				changed = true
 			}
 		}
@@ -123,7 +121,7 @@ func addProtoJSON(content string) (string, error) {
 			if responses == nil || responses.Kind != yaml.MappingNode {
 				continue
 			}
-			if strings.HasPrefix(name, "/v1/s2/") {
+			if strings.HasPrefix(name, "/v1/s2/") || strings.HasPrefix(name, "/v1/s5/") {
 				if err := amendS2Operation(name, operation, responses); err != nil {
 					return "", err
 				}
@@ -146,6 +144,16 @@ func addProtoJSON(content string) (string, error) {
 			return "", err
 		}
 	}
+	schemas := lookup(lookup(document.Content[0], "components"), "schemas")
+	if access := lookup(schemas, "ServiceAccess"); access != nil {
+		items := lookup(lookup(lookup(access, "properties"), "ports"), "items")
+		if err := appendField(items, "minimum", 1); err != nil {
+			return "", err
+		}
+		if err := appendField(items, "maximum", 65535); err != nil {
+			return "", err
+		}
+	}
 	encoded, err := yaml.Marshal(&document)
 	return string(encoded), err
 }
@@ -155,16 +163,21 @@ func amendS2Operation(path string, operation, responses *yaml.Node) error {
 		return err
 	}
 	switch path {
-	case "/v1/s2/permitSigningKeys", "/v1/s2/registrationChallenges", "/v1/s2/devices":
+	case "/v1/s5/login:resetPassword", "/v1/s2/permitSigningKeys", "/v1/s2/registrationChallenges", "/v1/s2/devices":
 	default:
 		if err := appendField(operation, "security", []map[string][]string{{"S2DeviceSignature": {}}}); err != nil {
 			return err
 		}
 	}
 	switch path {
-	case "/v1/s2/revocations", "/v1/s2/revocations/sse", revocationsWebSocketPath:
+	case "/v1/s5/diagnostics":
+		return diagnosticUpload(operation)
+	case "/v1/s5/revocations", "/v1/s5/revocations/sse", revocationsWebSocketPath:
 		if err := requireQueryParameter(operation, "afterCursor"); err != nil {
 			return err
+		}
+		if path == "/v1/s5/revocations" {
+			return amendS4PageLimit(path, operation)
 		}
 	case "/v1/s2/spaces/{spaceId}/rooms/{roomIdB64}":
 		return requireQueryParameter(operation, "bindingId")
@@ -176,7 +189,7 @@ func amendS2Operation(path string, operation, responses *yaml.Node) error {
 		}
 	}
 	switch path {
-	case "/v1/s2/revocations/sse", revocationsWebSocketPath:
+	case "/v1/s5/revocations/sse", revocationsWebSocketPath:
 		return amendRevocationStream(path, responses, path == revocationsWebSocketPath)
 	}
 	return nil
@@ -262,4 +275,18 @@ func lookup(node *yaml.Node, field string) *yaml.Node {
 		}
 	}
 	return nil
+}
+
+func diagnosticUpload(operation *yaml.Node) error {
+	if err := appendField(operation, "parameters", []map[string]any{{
+		"name": "Content-Length", "in": "header", "required": true,
+		"schema": map[string]any{"type": "integer", "minimum": 1, "maximum": limits.DiagnosticMaxBytes},
+	}}); err != nil {
+		return err
+	}
+	return appendField(operation, "requestBody", map[string]any{
+		"required": true, "content": map[string]any{
+			"application/zip": map[string]any{"schema": map[string]any{"type": "string", "format": "binary", "maxLength": limits.DiagnosticMaxBytes}},
+		},
+	})
 }

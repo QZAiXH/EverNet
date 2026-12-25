@@ -201,20 +201,20 @@ func TestS2ClientRegistrationSignedRequestsSSEAndFrozenAccount(t *testing.T) {
 			}
 			writer.WriteHeader(http.StatusConflict)
 			testWriteProto(t, writer, &v1.ErrorResponse{Code: 409, Reason: v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String()})
-		case "/v1/s2/revocations":
+		case "/v1/s5/revocations":
 			checkS2RequestSignature(t, request, body, rpc, &nonces)
 			if request.URL.Query().Get("afterCursor") != "0" {
 				t.Error("unexpected pull cursor")
 			}
-			testWriteProto(t, writer, &v1.ListRevocationsResponse{Batch: revocationBatch("4", "4")})
-		case "/v1/s2/revocations/sse":
+			testWriteProto(t, writer, &v1.S5ListRevocationsResponse{Batch: revocationBatch("4", "4")})
+		case "/v1/s5/revocations/sse":
 			checkS2RequestSignature(t, request, body, rpc, &nonces)
 			if request.URL.Query().Get("afterCursor") != "4" || !strings.Contains(request.Header.Get("Accept"), "text/event-stream") {
 				t.Error("wrong SSE request")
 			}
 			writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			fmt.Fprint(writer, ": comment\r\nevent: message\r\ndata: ")
-			testWriteProto(t, writer, &v1.WatchRevocationsResponse{Batch: revocationBatch("5", "5", &v1.RevocationEvent{Cursor: "5", PermitId: "revoked"})})
+			testWriteProto(t, writer, &v1.S5WatchRevocationsResponse{Batch: revocationBatch("5", "5", &v1.S5RevocationEvent{Domain: "network", SourceKind: "direct_share", SourceId: "source", Reason: v1.Reason_REASON_PERMIT_REVOKED, Seq: "5", PermitId: "revoked"})})
 			fmt.Fprint(writer, "\r\n\r\nevent: error\ndata: ")
 			testWriteProto(t, writer, &v1.ErrorResponse{Code: 400, Reason: v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String()})
 			fmt.Fprint(writer, "\n\n")
@@ -226,15 +226,15 @@ func TestS2ClientRegistrationSignedRequestsSSEAndFrozenAccount(t *testing.T) {
 	if permit, err := client.IssuePermit(t.Context(), "grant"); err != nil || permit != "fixture" {
 		t.Fatalf("automatic registration and signed Permit request: %q, %v", permit, err)
 	}
-	feed := s2RevocationFeed{client: client, deviceRef: "provider"}
-	if batch, err := feed.pull(t.Context(), 0); err != nil || batch.GetHeadCursor() != "4" {
+	feed := NewS4RevocationFeed(client, "provider")
+	if batch, err := feed.List(t.Context(), 0); err != nil || batch.Head != 4 {
 		t.Fatalf("revocation pull: %v, %v", batch, err)
 	}
-	var pushed *v1.RevocationBatch
-	err := feed.watch(t.Context(), 4, func(batch *v1.RevocationBatch) error { pushed = batch; return nil })
+	var pushed S4RevocationBatch
+	err := feed.WatchSSE(t.Context(), 4, func(batch S4RevocationBatch) error { pushed = batch; return nil })
 	var failure *HTTPError
 	if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String() ||
-		pushed.GetScannedThroughCursor() != "5" || len(pushed.GetEvents()) != 1 {
+		pushed.ScannedThrough != 5 || len(pushed.Events) != 1 {
 		t.Fatalf("SSE batch or terminal error: %v, %v", pushed, err)
 	}
 	frozen.Store(true)
@@ -340,12 +340,85 @@ func TestS2RevocationRejectsMissingEventList(t *testing.T) {
 		`{"batch":{"events":null,"scannedThroughCursor":"1","headCursor":"1"}}`,
 	} {
 		stream := strings.NewReader("event: message\ndata: " + data + "\n\n")
-		err := readRevocationEvents(stream, func(*v1.RevocationBatch) error {
+		err := readS4RevocationSSE(stream, 0, func(S4RevocationBatch) error {
 			t.Error("incomplete batch advanced the revocation cursor")
 			return nil
 		})
 		if !errors.Is(err, errInvalidRevocationBatch) {
 			t.Fatalf("unexpected stream result: %v", err)
 		}
+	}
+}
+
+func TestRegistrationSharesOneRevocationSubscription(t *testing.T) {
+	rpc := makeTestBusinessRPC("D", 7)
+	client := newTestS2Client(t, rpc, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/s5/revocations" {
+			testWriteProto(t, w, &v1.S5ListRevocationsResponse{Batch: revocationBatch("0", "0")})
+			return
+		}
+		<-r.Context().Done()
+	})
+	registerS3TestDevice(client, rpc.identity())
+	a, err := client.StartRevocationSync(t.Context(), "s3-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := client.StartRevocationSync(t.Context(), "s3-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if a != b {
+		t.Fatal("second subscriber started an independent watermark")
+	}
+	if err := a.awaitProof(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	client.recordDeviceError(client.registration.GetDevice(), &HTTPError{Kind: HTTPStatus, Reason: v1.Reason_REASON_ACCOUNT_KEY_FROZEN.String()})
+	select {
+	case <-a.Done():
+	case <-time.After(time.Second):
+		t.Fatal("freeze left signed stream active")
+	}
+}
+
+type restartRevocationRPC struct {
+	testBusinessRPC
+	strictS4RevocationRPC
+	revoked bool
+}
+
+func (h *restartRevocationRPC) Call(ctx context.Context, method string, in, out any) error {
+	if method == "file.revoke_key" {
+		if h.putCalls > 0 || in.(S4FileState)["source_id"] != "clip" {
+			return ErrHelperProtocol
+		}
+		h.revoked = true
+		return nil
+	}
+	return h.testBusinessRPC.Call(ctx, method, in, out)
+}
+func TestRestartRevokesBeforeOpeningChat(t *testing.T) {
+	rpc := &restartRevocationRPC{testBusinessRPC: makeTestBusinessRPC("D", 7)}
+	client := newTestS2Client(t, rpc, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/s5/revocations" {
+			testWriteProto(t, w, &v1.S5ListRevocationsResponse{Batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Seq: "1", Domain: "chat", SourceKind: "attachment", SourceId: "clip", Reason: v1.Reason_REASON_SOURCE_REVOKED})})
+			return
+		}
+		<-r.Context().Done()
+	})
+	registerS3TestDevice(client, rpc.identity())
+	state, err := client.StartRevocationSync(t.Context(), "s3-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	if err = state.awaitProof(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !rpc.revoked || rpc.putCalls != 1 {
+		t.Fatal("checkpoint committed before dormant key tombstone")
 	}
 }

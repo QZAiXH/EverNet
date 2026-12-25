@@ -15,12 +15,12 @@ import (
 )
 
 func TestS2WebSocketContract(t *testing.T) {
-	const basePath = "/v1/s2/revocations/ws"
+	const basePath = "/v1/s5/revocations/ws"
 	const query = "?afterCursor=" + contractCursor
 	const terminal = `{"error":{"code":403,"reason":"REASON_DEVICE_REVOKED","message":"test device revoked","metadata":{"deviceRef":"provider-device-1"}}}`
 	type authenticatedProvider struct{}
 	server := khttp.NewServer()
-	v1.RegisterS2RevocationsWebSocket(server,
+	v1.RegisterUnifiedRevocationsWebSocket(server,
 		func(ctx context.Context, request *http.Request) (context.Context, error) {
 			if request.Header.Get("Authorization") != "test-device-signature" {
 				return nil, v1.ErrorReasonDeviceAuthRequired("missing device signature")
@@ -30,7 +30,7 @@ func TestS2WebSocketContract(t *testing.T) {
 			}
 			return context.WithValue(ctx, authenticatedProvider{}, "provider-device-1"), nil
 		},
-		func(request *v1.WatchRevocationsWebSocketRequest, stream v1.S2RevocationsWebSocketStream) error {
+		func(request *v1.S5WatchRevocationsWebSocketRequest, stream v1.UnifiedRevocationsWebSocketStream) error {
 			provider, _ := stream.Context().Value(authenticatedProvider{}).(string)
 			if request.GetAfterCursor() != contractCursor || provider != "provider-device-1" {
 				return v1.ErrorReasonInternal("invalid subscription context")
@@ -94,7 +94,7 @@ func TestS2WebSocketContract(t *testing.T) {
 				t.Fatalf("expected JSON text frame, got kind %d and error %v", kind, err)
 			}
 			assertJSON(t, string(data), want)
-			if _, err := v1.DecodeWatchRevocationsWebSocketResponse(data); err != nil {
+			if _, err := v1.DecodeS5WatchRevocationsWebSocketResponse(data); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -106,9 +106,9 @@ func TestS2WebSocketContract(t *testing.T) {
 
 func TestS2WebSocketRejectsClientApplicationFrames(t *testing.T) {
 	server := khttp.NewServer()
-	v1.RegisterS2RevocationsWebSocket(server,
+	v1.RegisterUnifiedRevocationsWebSocket(server,
 		func(ctx context.Context, _ *http.Request) (context.Context, error) { return ctx, nil },
-		func(_ *v1.WatchRevocationsWebSocketRequest, stream v1.S2RevocationsWebSocketStream) error {
+		func(_ *v1.S5WatchRevocationsWebSocketRequest, stream v1.UnifiedRevocationsWebSocketStream) error {
 			<-stream.Context().Done()
 			return stream.Context().Err()
 		},
@@ -140,7 +140,7 @@ func s2WebSocketTestDialer(t *testing.T, handler http.Handler) (websocket.Dialer
 	endpoint := httptest.NewTestServer(t, handler)
 	transport := endpoint.Client().Transport.(*http.Transport)
 	dialer := websocket.Dialer{NetDialContext: transport.DialContext, HandshakeTimeout: 3 * time.Second}
-	return dialer, "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/v1/s2/revocations/ws"
+	return dialer, "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/v1/s5/revocations/ws"
 }
 
 func TestS2WebSocketResponseRejectsInvalidOutcomes(t *testing.T) {
@@ -152,7 +152,7 @@ func TestS2WebSocketResponseRejectsInvalidOutcomes(t *testing.T) {
 		`{"batch":{},"batch":{}}`,
 		`{"batch":{},"unknown":true}`,
 	} {
-		if _, err := v1.DecodeWatchRevocationsWebSocketResponse([]byte(data)); err == nil {
+		if _, err := v1.DecodeS5WatchRevocationsWebSocketResponse([]byte(data)); err == nil {
 			t.Errorf("accepted invalid frame %s", data)
 		}
 	}

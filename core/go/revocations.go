@@ -3,7 +3,7 @@ package core
 import (
 	"context"
 	"errors"
-	"sync"
+	"io"
 	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -15,138 +15,198 @@ const (
 )
 
 var (
-	errInvalidRevocationBatch = errors.New("invalid S2 revocation batch")
+	errInvalidRevocationBatch = errors.New("invalid unified revocation batch")
 	errRevocationsUnavailable = errors.New("S2 revocations not caught up")
 	errPermitRevoked          = errors.New("S2 Permit revoked")
 )
 
-type revocationFeed interface {
-	pull(context.Context, uint64) (*v1.RevocationBatch, error)
-	watch(context.Context, uint64, func(*v1.RevocationBatch) error) error
-}
-
-type RevocationSync struct {
-	deviceRef string
-	grace     time.Duration
-	cancel    context.CancelFunc
-	done      chan struct{}
-
-	mu         sync.Mutex
-	scanned    uint64
-	head       uint64
-	proofUntil time.Time
-	timer      *time.Timer
-	streamStop context.CancelFunc
-	wanted     uint64
-	changed    chan struct{}
-	revoked    map[string]struct{}
-	active     map[*gateFlow]struct{}
-	closed     bool
-}
+// RevocationSync owns the single signed subscription for a registration.
+type S4RevocationSynchronizer = RevocationSync
 
 type gateFlow struct {
-	permitID string
-	cancel   context.CancelFunc
+	claims v1.PermitClaims
+	cancel context.CancelFunc
 }
 
-func (client *S2Client) StartRevocationSync(ctx context.Context, deviceRef string) (*RevocationSync, error) {
-	if !validS2Ref(deviceRef) {
+func (f *gateFlow) Close() error { f.cancel(); return nil }
+
+func (s *RevocationSync) deniedLocked(c v1.PermitClaims) bool {
+	for key := range s.revoked {
+		e := key.event
+		if e.Domain == "network" && e.SourceID == c.SourceID && (e.ResourceRef == "" || e.ResourceRef == c.ResourceRef) &&
+			(e.PermitID == "" || e.PermitID == c.PermitID) && (e.GrantID == "" || e.GrantID == c.GrantID) &&
+			(e.VisitorDeviceRef == "" || e.VisitorDeviceRef == c.VisitorDeviceRef) {
+			return true
+		}
+	}
+	return false
+}
+
+func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*RevocationSync, error) {
+	return client.startRevocationSync(ctx, ctx, ref)
+}
+
+func (client *S2Client) startRevocationSync(ctx, lifetime context.Context, ref string) (*RevocationSync, error) {
+	if !validS2Ref(ref) {
 		return nil, errInvalidS2Reference
 	}
-	if _, err := client.registeredDevice(ctx, deviceRef); err != nil {
+	client.subscriptionMu.Lock()
+	defer client.subscriptionMu.Unlock()
+	device, err := client.registeredDevice(ctx, ref)
+	if err != nil {
 		return nil, err
 	}
-	return startRevocationSync(ctx, s2RevocationFeed{client: client, deviceRef: deviceRef}, deviceRef, revocationGrace), nil
-}
-
-func startRevocationSync(ctx context.Context, feed revocationFeed, deviceRef string, grace time.Duration) *RevocationSync {
-	ctx, cancel := context.WithCancel(ctx)
-	state := &RevocationSync{
-		deviceRef: deviceRef, grace: grace, cancel: cancel, done: make(chan struct{}),
-		changed: make(chan struct{}), revoked: make(map[string]struct{}), active: make(map[*gateFlow]struct{}),
+	if current := client.subscription; current != nil {
+		if current.ActiveFor(ref) {
+			return current, nil
+		}
+		current.Close()
 	}
-	go state.run(ctx, feed)
-	return state
+	cfg := S4RevocationConfig{Feed: NewS4RevocationFeed(client, ref)}
+	if helper, ok := client.rpc.(S4RevocationStateRPC); ok {
+		store := NewHelperS4RevocationStore(helper)
+		store.prefix = "s5:" + s2Digest([]byte(client.plane.baseURL+"\x00"+device.Mxid+"\x00"+ref)) + ":"
+		cfg.Store = store
+	}
+	state := NewS4RevocationSynchronizer(cfg)
+	if err := state.Restore(ctx, nil); err != nil {
+		return nil, err
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.registration.GetDevice() != device {
+		return nil, errS2RegistrationChanged
+	}
+	state.paused = client.AdmissionPaused
+	state.start(lifetime, ref)
+	client.stopSubscription = state.cancel
+	client.subscription = state
+	return state, nil
 }
 
-func (state *RevocationSync) Close() error {
-	state.cancel()
-	<-state.done
-	return nil
+func (s *RevocationSync) start(ctx context.Context, ref string) {
+	ctx, s.cancel = context.WithCancel(ctx)
+	s.deviceRef = ref
+	s.done = make(chan struct{})
+	go func() { defer close(s.done); s.failure = s.Run(ctx) }()
 }
 
-func (state *RevocationSync) run(ctx context.Context, feed revocationFeed) {
-	defer close(state.done)
-	defer func() {
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		state.closed = true
-		state.invalidateLocked()
-	}()
-	var waitBeforeWatch bool
+func (s *RevocationSync) ActiveFor(ref string) bool {
+	if s == nil || s.deviceRef != ref {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *RevocationSync) Done() <-chan struct{} { return s.done }
+func (s *RevocationSync) Err() error            { <-s.done; return s.failure }
+func (s *RevocationSync) DeviceRef() string     { return s.deviceRef }
+
+func (s *RevocationSync) Run(ctx context.Context) error {
+	s.mu.Lock()
+	if s.running || s.closed || s.feed == nil {
+		s.mu.Unlock()
+		return errRevocationsUnavailable
+	}
+	s.running = true
+	s.mu.Unlock()
+	defer s.shutdown()
+	rebuild := false
 	for ctx.Err() == nil {
-		state.mu.Lock()
-		cursor := state.scanned
-		wantedAtPull := state.wanted
-		state.mu.Unlock()
-		requestStarted := time.Now()
-		proofUntil := requestStarted.Add(state.grace)
-		request, stop := context.WithDeadline(ctx, proofUntil)
-		batch, err := feed.pull(request, cursor)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		cursor, requestID := s.cursor, s.requested
+		request, stop := context.WithTimeout(ctx, s.staleAfter)
+		s.pullStop = stop
+		s.mu.Unlock()
+		until := s.now().Add(s.staleAfter)
+		var b S4RevocationBatch
+		var err error
+		if rebuild {
+			var cut S4RevocationSnapshot
+			cut, err = s.feed.Snapshot(request, "")
+			b = S4RevocationBatch{Events: cut.Events, ScannedThrough: cut.SnapshotCursor, Head: cut.HeadCursor}
+		} else {
+			b, err = s.feed.List(request, cursor)
+		}
 		stop()
+		s.mu.Lock()
+		s.pullStop = nil
+		s.mu.Unlock()
 		if err == nil {
-			err = state.apply(batch, proofUntil)
-		}
-		if err != nil {
-			if state.handleFeedError(err) || !waitForRevocationRetry(ctx) {
-				return
+			err = s.commit(ctx, b, until, rebuild)
+			if errors.Is(err, errS4RevocationsUnavailable) {
+				return err
 			}
-			continue
-		}
-		state.mu.Lock()
-		scanned, head := state.scanned, state.head
-		state.mu.Unlock()
-		if scanned < head {
-			if cursor == scanned && !waitForRevocationRetry(ctx) {
-				return
+			if err == nil {
+				if rebuild {
+					rebuild = false
+					continue
+				}
+				remaining := until.Sub(s.now())
+				if remaining <= 0 {
+					continue
+				}
+				stream, cancel := context.WithTimeout(ctx, remaining/2)
+				s.mu.Lock()
+				if requestID != s.requested {
+					s.mu.Unlock()
+					cancel()
+					continue
+				}
+				if s.closed || b.ScannedThrough < b.Head || b.ScannedThrough < s.wantedLocked() {
+					s.mu.Unlock()
+					cancel()
+					if b.ScannedThrough == cursor && !waitForRevocationRetry(ctx) {
+						return ctx.Err()
+					}
+					continue
+				}
+				s.streamStop = cancel
+				if s.refreshed != requestID {
+					s.refreshed = requestID
+					s.signalLocked()
+				}
+				s.mu.Unlock()
+				started := time.Now()
+				err = s.feed.WatchSSE(stream, b.ScannedThrough, func(page S4RevocationBatch) error {
+					// A buffered push cannot prove a newer observation than the signed pull.
+					return s.commit(ctx, page, until, false)
+				})
+				early := stream.Err() == nil && time.Since(started) < revocationRetry
+				cancel()
+				s.mu.Lock()
+				s.streamStop = nil
+				s.mu.Unlock()
+				if !early && (err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+					continue
+				}
 			}
-			continue
 		}
-		if waitBeforeWatch {
-			waitBeforeWatch = false
-			if !waitForRevocationRetry(ctx) {
-				return
+		var failure *HTTPError
+		if errors.Is(err, errS2RegistrationChanged) || errors.Is(err, errS4RevocationsUnavailable) || errors.As(err, &failure) && s2DeviceInvalid(failure.Reason) {
+			return err
+		}
+		if isS4CursorInvalid(err) || errors.Is(err, errInvalidRevocationBatch) || errors.Is(err, errS4InvalidBatch) {
+			s.FailClosed()
+			if !rebuild {
+				rebuild = true
+				continue
 			}
 		}
-		now := time.Now()
-		if !now.Before(proofUntil) {
-			continue
+		if !waitForRevocationRetry(ctx) {
+			break
 		}
-		stream, stopStream := context.WithDeadline(ctx, now.Add(proofUntil.Sub(now)/2))
-		state.mu.Lock()
-		if state.wanted > wantedAtPull && state.scanned < state.wanted {
-			state.mu.Unlock()
-			stopStream()
-			continue
-		}
-		state.streamStop = stopStream
-		wanted := state.wanted
-		state.mu.Unlock()
-		started := time.Now()
-		err = feed.watch(stream, scanned, func(batch *v1.RevocationBatch) error {
-			return state.apply(batch, time.Time{})
-		})
-		endedEarly := stream.Err() == nil && time.Since(started) < revocationRetry
-		stopStream()
-		if state.handleFeedError(err) {
-			return
-		}
-		state.mu.Lock()
-		state.streamStop = nil
-		requestedPull := state.wanted != wanted
-		state.mu.Unlock()
-		waitBeforeWatch = !requestedPull && endedEarly
 	}
+	return ctx.Err()
 }
 
 func waitForRevocationRetry(ctx context.Context) bool {
@@ -160,134 +220,134 @@ func waitForRevocationRetry(ctx context.Context) bool {
 	}
 }
 
-func (state *RevocationSync) handleFeedError(err error) bool {
-	var failure *HTTPError
-	reset := errors.Is(err, errInvalidRevocationBatch)
-	if errors.As(err, &failure) {
-		if s2DeviceInvalid(failure.Reason) {
-			return true
+// Reconnect waits for a pull started after this request to reach the
+// current head. A buffered SSE event or pre-sleep proof cannot satisfy it.
+func (s *RevocationSync) Reconnect(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requested++
+	wanted := s.requested
+	if s.pullStop != nil {
+		s.pullStop()
+	}
+	if s.streamStop != nil {
+		s.streamStop()
+	}
+	for !s.closed {
+		if s.refreshed >= wanted && !s.writing && s.cursor >= s.head && s.now().Before(s.proofUntil) {
+			return nil
 		}
-		reset = reset || failure.Reason == v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String()
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
-	if reset {
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		state.resetLocked()
-	}
-	return errors.Is(err, errS2RegistrationChanged)
+	return errRevocationsUnavailable
 }
 
-func (state *RevocationSync) apply(batch *v1.RevocationBatch, proofUntil time.Time) error {
-	scanned, scanOK := parseS2Cursor(batch.GetScannedThroughCursor())
-	head, headOK := parseS2Cursor(batch.GetHeadCursor())
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if !scanOK || !headOK || scanned < state.scanned || head < state.head || scanned > head {
-		state.resetLocked()
-		return errInvalidRevocationBatch
-	}
-	previous := state.scanned
-	for _, event := range batch.GetEvents() {
-		cursor, valid := parseS2Cursor(event.GetCursor())
-		if !valid || cursor <= previous || cursor > scanned || event.GetPermitId() == "" {
-			state.resetLocked()
-			return errInvalidRevocationBatch
-		}
-		previous = cursor
-	}
-	for _, event := range batch.GetEvents() {
-		state.revoked[event.GetPermitId()] = struct{}{}
-	}
-	if len(batch.GetEvents()) != 0 {
-		for flow := range state.active {
-			if _, revoked := state.revoked[flow.permitID]; revoked {
-				flow.cancel()
-				delete(state.active, flow)
-			}
-		}
-	}
-	state.scanned, state.head = scanned, head
-	now := time.Now()
-	if scanned == head && scanned >= state.wanted && now.Before(proofUntil) {
-		if !now.Before(state.proofUntil) {
-			state.invalidateLocked()
-		}
-		state.proofUntil = proofUntil
-		if state.timer != nil {
-			state.timer.Stop()
-		}
-		state.timer = time.AfterFunc(time.Until(proofUntil), state.expireProof)
-	}
-	state.signalLocked()
-	return nil
+func (s *RevocationSync) admissionPaused() bool { return s.paused != nil && s.paused() }
+
+// GrantRevoked checks source and grant tombstones before requesting a permit.
+func (s *RevocationSync) GrantRevoked(g *v1.Grant) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deniedLocked(v1.PermitClaims{SourceID: g.SourceId, ResourceRef: g.ResourceRef, GrantID: g.GrantId, VisitorDeviceRef: g.VisitorDeviceRef})
 }
 
-func (state *RevocationSync) expireProof() {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if !time.Now().Before(state.proofUntil) {
-		state.invalidateLocked()
+func (s *RevocationSync) awaitProof(ctx context.Context) error {
+	for {
+		s.mu.Lock()
+		ready := !s.closed && !s.writing && s.cursor >= s.head && s.now().Before(s.proofUntil)
+		changed := s.changed
+		s.mu.Unlock()
+		if ready {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.done:
+			return s.Err()
+		case <-changed:
+		}
 	}
 }
 
-func (state *RevocationSync) resetLocked() {
-	state.scanned, state.head, state.wanted = 0, 0, 0
-	state.invalidateLocked()
+func (s *RevocationSync) wantedLocked() uint64 {
+	var wanted uint64
+	for version := range s.waiters {
+		wanted = max(wanted, version)
+	}
+	return wanted
 }
 
-func (state *RevocationSync) invalidateLocked() {
-	state.proofUntil = time.Time{}
-	if state.timer != nil {
-		state.timer.Stop()
-		state.timer = nil
+// Wait for one change with mu released. Recheck the permit under the same
+// lock on return, so a rollback cannot revive a pre-reset attempt.
+func (s *RevocationSync) waitVersionLocked(ctx context.Context, version uint64, remaining time.Duration, unavailable error) error {
+	epoch := s.epoch
+	if version > s.wantedLocked() && s.streamStop != nil {
+		s.streamStop()
 	}
-	for flow := range state.active {
-		flow.cancel()
+	s.waiters[version]++
+	changed := s.changed
+	s.mu.Unlock()
+	timer := time.NewTimer(remaining)
+	var err error
+	select {
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-timer.C:
+		err = unavailable
+	case <-changed:
 	}
-	clear(state.active)
-	state.signalLocked()
-}
-
-func (state *RevocationSync) signalLocked() {
-	close(state.changed)
-	state.changed = make(chan struct{})
+	timer.Stop()
+	s.mu.Lock()
+	if epoch != s.epoch {
+		return unavailable
+	}
+	s.waiters[version]--
+	if s.waiters[version] == 0 {
+		delete(s.waiters, version)
+		if err != nil {
+			s.signalLocked()
+		}
+	}
+	return err
 }
 
 func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, flow *gateFlow) error {
 	version, _ := parseS2Cursor(claims.StateVersion)
+	state.mu.Lock()
 	for {
-		state.mu.Lock()
-		_, revoked := state.revoked[claims.PermitID]
-		now := time.Now()
+		revoked := state.deniedLocked(claims)
+		now := state.now()
 		if revoked {
 			state.mu.Unlock()
 			return errPermitRevoked
 		}
-		if state.closed || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
+		if state.admissionPaused() || state.closed || state.writing || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
 			state.mu.Unlock()
 			return errRevocationsUnavailable
 		}
-		if state.scanned >= version {
-			if state.scanned < state.head || state.scanned < state.wanted {
+		if state.cursor >= version {
+			if state.cursor < state.head || state.cursor < state.wantedLocked() {
 				state.mu.Unlock()
 				return errRevocationsUnavailable
 			}
+			flow.claims = claims
 			state.active[flow] = struct{}{}
 			state.mu.Unlock()
 			return nil
 		}
-		if version > state.wanted {
-			state.wanted = version
-			if state.streamStop != nil {
-				state.streamStop()
-			}
-		}
-		changed := state.changed
-		state.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
+		if err := state.waitVersionLocked(ctx, version, time.Unix(claims.Exp, 0).Sub(now), errRevocationsUnavailable); err != nil {
+			state.mu.Unlock()
+			return err
 		}
 	}
 }

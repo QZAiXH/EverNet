@@ -22,7 +22,7 @@ S2 生成适配位于 `internal/s2gen`。安装 `shared-ts` 已锁定的开发�
 
 ## S2 设备授权与联机（`protocol/v0.3.0`）
 
-[`s2_control_plane.proto`](proto/evernet/v1/s2_control_plane.proto) 定义 `/v1/s2/` 的独立 REST 路由和撤销流。Go 使用 `RegisterS2ControlPlaneServiceHTTPServer` 注册 REST，使用 `RegisterS2RevocationServiceHTTPServer` 注册 SSE，使用 `RegisterS2RevocationsWebSocket` 注册 WS。`/v1/health`、`/v1/bootstrap`、`ControlPlaneService` 及 OpenAPI 的引导版本 `0.2.0` 保持兼容。
+Go 使用 `RegisterS2ControlPlaneServiceHTTPServer` 注册设备及联机 REST。统一撤权订阅见下文 S5 契约。
 
 REST 的 `application/json` 与 `application/protojson` 均使用 ProtoJSON 映射。JSON 使用生成的 lowerCamelCase 字段和枚举名称，普通业务时间使用 UTC RFC 3339。以字符串表示的游标和登记到期秒数使用规范十进制，零写作 `"0"`，其他值无前导零。游标按无符号 64 位整数比较。Kratos 服务可在创建时加入 `S2HTTPJSONOptions()`，让两个媒体类型复用 S2 的 ProtoJSON 编解码，并在空撤销页序列化 `events: []` 和两个水位。生成的 Go 客户端使用默认的 `application/protojson`。用于 URL 路径的公开引用是非空的 URL 安全标识，字符集为 `[A-Za-z0-9_-]`。同名路径参数由 URL 决定，生成的请求体只包含为该路由绑定的字段。
 
@@ -108,15 +108,35 @@ B64(challenge_nonce)
 B64(SHA-256(permit_ascii))
 ```
 
-### 撤销水位与推送
+### S5 统一撤权与跨仓验收（`protocol/v0.6.0`）
 
-Provider 从已应用且持久化的游标继续，或从 `"0"` 重建。`GET /v1/s2/revocations?afterCursor=0` 从指定游标之后开始扫描全局日志。服务端为每份受影响且仍可能有活跃连接的 Permit 写入对应 Provider 可见的事件，包含已过 `exp` 且尚未到 `hard_exp` 的 Permit。响应 `batch.events` 只含该 Provider 可见的事件，按游标递增。`scannedThroughCursor` 表示已覆盖的全局位置，包含不可见条目，`headCursor` 是同一数据库视图中的已提交日志水位。水位发布后，后续提交的事件必须位于该水位之后。即使无可见事件，也返回两个水位。下一次请求以已应用的 `scannedThroughCursor` 为 `afterCursor`。每批水位均满足 `afterCursor ≤ scannedThroughCursor ≤ headCursor`。当尚未追平时，服务端继续推进扫描水位。格式错误或超出已提交日志水位的游标返回 `REASON_REVOCATION_CURSOR_INVALID`。
+[`s5.proto`](proto/evernet/v1/s5.proto) 和 [共享向量](testdata/s5-vectors.json) 供两仓复用，Go 通过 `protocol.LoadS5Vectors()` 读取。向量的 `valid` 表示对应字段的线缆校验结果。下列事务、身份和生命周期样例供服务端与客户端共同验收。
 
-- `GET /v1/s2/revocations/sse?afterCursor=0` 使用 `text/event-stream`。`event: message` 的 `data` 固定使用 `WatchRevocationsResponse` 的 ProtoJSON 格式。推送和心跳都携带 `batch`，空批次也包含 `events: []` 和两个字符串水位。`Accept` 无论单项还是混合，帧格式一致。推送启动后，终止错误用 `event: error` 发送 `ErrorResponse` 并关闭。生成的 Go SSE 客户端固定发送 `Accept: text/event-stream, application/protojson`，普通批次和终止错误均按 ProtoJSON 解码。
-- `GET /v1/s2/revocations/ws?afterCursor=0` 在验证查询和设备签名后升级。客户端在签名 GET 中提供且只提供一个 `afterCursor`，升级后直接接收推送。服务端发送 `WatchRevocationsWebSocketResponse` ProtoJSON 文本帧，顶层必须恰好包含一个非空分支。`batch` 用于推送和心跳，`error` 携带结构化终止原因并紧接关闭帧。任何客户端应用层帧均视为协议错误。
-- 推送初始数据先从请求游标补拉，再持续发送后续数据和相同语义的心跳。Gate 只有在已应用的扫描水位同时覆盖该批的 `headCursor` 和 Permit 的 `state_version` 时才接受新连接。断线立即补拉，连续 30 秒无法证明追平时拒绝新连接并断开活跃连接。无效游标或收到 `REASON_REVOCATION_CURSOR_INVALID` 时立即拒连和断流，再从零重建。Provider 收到本设备资格失效的终止错误时立即拒连和断流。
+#### 补拉、快照和推送
 
-注册 Go WS 路由时，`authorize` 回调对原始 HTTP 请求验签并检查 Provider 业务资格，失败以 HTTP `ErrorResponse` 返回。回调将认证身份写入返回的 context。升级后，`watch` 只接收已签名的游标和携带该身份的流，使用 `Send` 推送批次并在流 context 取消时退出。`watch` 返回的业务错误通过 WS 的 `error` 分支结束推送。Go 客户端可用 `DecodeWatchRevocationsWebSocketResponse` 校验每个文本帧的分支。
+使用 `S2HTTPJSONOptions`、`RegisterUnifiedRevocationServiceHTTPServer` 和 `RegisterUnifiedRevocationsWebSocket`。所有 GET 都校验原始请求设备签名，按登记身份过滤。控制面刷新活跃持有者的 Matrix 主密钥，向受影响的设备、服务提供方及对应内容做种端投递各自可见的事件。查询参数禁止指定其他身份、重复值或未知字段。游标均为规范 uint64 十进制字符串，事件 seq 从 1 起，禁止前导零、负数和溢出。未提交事务不能在已发布水位之前补写事件。
+
+- `GET /v1/s5/revocations?afterCursor=40&limit=2` 独占起点 40，按全局记录数扫描，limit 默认 50、范围 1–100。若 41、42 均不可见且已提交至 45，返回 `{"batch":{"events":[],"scannedThroughCursor":"42","headCursor":"45"}}`。持久化后从 42 继续。配置 `S4HTTPPageClientOptions` 的分页客户端遇到超过 64 KiB 的页，从相同起点减半并重新签名。起点超过已提交水位或失效返回 400 `REASON_REVOCATION_CURSOR_INVALID`，重新抓取快照。
+- `GET /v1/s5/revocations/snapshot` 无参数。一次原子读取所有可见有效墓碑与已提交 head。完整快照响应上限为 16 MiB，超限时拒绝整份快照并保持闭闸。仅接受 `snapshotCursor == batch.scannedThroughCursor == batch.headCursor`，完整校验后原子替换并从该 head 继续。新登记做种返回的内容快照只初始化该内容，必须等统一流追平该 cut 才开闸。
+- `GET /v1/s5/revocations/sse?afterCursor=42` 或 `GET /v1/s5/revocations/ws?afterCursor=42` 二选一，仅允许一个签名 afterCursor。SSE 的 `message` 携带 ProtoJSON `S5WatchRevocationsResponse`，终止时 `error` 携带 ErrorResponse。WS 升级前验签，升级后只接收服务端 ProtoJSON 文本帧，恰含 batch 或终止 error，拒绝客户端应用帧。
+- 票 03 将两个同步器切为单一协调器。旧消息类型仅供过渡期编译。启动、身份切换或游标失效时闭闸，按控制面 origin、账号和登记 deviceRef 隔离状态。每次先用 `ValidateAfter` 校验已持久化起点、严格递增的 seq 和 `afterCursor ≤ scannedThroughCursor ≤ headCursor`，再原子应用和持久化。允许可见序号跳跃。空心跳必含 `events: []` 和两项水位。仅追平后续期，30 秒未能证明追平则拒新并断开文件和服务流。重连不延长 hard_exp。
+
+#### 来源和身份
+
+- 按 (domain, sourceKind, sourceId) 与所有非空限定字段取交集。sourceId 标识不可复用的授权实例。file 要求 64 位小写十六进制 contentId。撤回附件 A 同事务写 chat/attachment 和 file/attachment，清密并写墓碑；同密文来源 B 保留。关闭文件版本或服务时逐来源展开，包含已过 exp 仍未到 hard_exp 的连接。
+- 空间 A 移出成员时，同事务撤销该成员在 A 的双向文件、服务、关联房间和附件权限。成员级事件带 spaceId 和目标登记 deviceRef，逐授权事件还带 grantId。终止相应预览、传输、回环和 TUN 连接并撤下映射。空间 B、独立群和直接分享保持有效。重新加入使用新授权实例。
+- `@a:test` 签名撤销 Matrix 设备 D，仅定位该账号 D 的当前登记。保留同账号 E 和 `@b:test` 的 D。RevokeDevice 原子撤销所有业务与做种并写入统一流后，才调用 Matrix devices.delete；第二步失败只重试第二步。主密钥换根冻结按账号展开至各登记，换恢复密钥不触发。新登记不继承旧授权。
+
+#### 服务与许可
+
+发布 `access={"protocol":"TCP+UDP","ports":[443,7777]}` 后，Source 继承该范围。协议限定 TCP、UDP、TCP+UDP，端口为 1–16 个互异的 1–65535 整数。拒绝省略、通配、范围、重复和越界。可选 alias 为 1–63 位小写 DNS 标签，首尾字母或数字。服务端按 sourceId 分配稳定唯一 meshLabel，本地使用 `<meshLabel>.evernet.internal` 和按来源确定的 `100.118.0.0/16` 地址，保留原端口。两个来源共享服务时仍各自独立寻址。
+
+申请和审批都必须携带 access，逐级用 `Includes` 校验子集。S5 Permit 在上文签名载荷中必含 `grant_id`、`visitor_device_ref` 和批准的 `access`。对来源 S、设备 D、授权 G 仅批准 UDP 7777 时，拒绝 TCP 7777、UDP 443、其他来源、同账号其他设备及缺失绑定。Gate 核对签名、受众、设备持钥证明、水位、授权和绝对截止，再按 `Allows` 放行具体协议与端口。撤销 G 立即断开该授权的回环和系统组网流，其他有效授权继续。
+
+#### 登录恢复与诊断
+
+- 公开 `POST /v1/s5/login:resetPassword` 仅接受 JSON 请求体。短时口令绑定精确 MXID，默认 15–30 分钟有效。错误账号、到期、重放统一返回 400 `REASON_LOGIN_RECOVERY_INVALID`，弱密码在消费前拒绝。并发消费至多一次成功。原子校验消费后调用 Synapse 改密。省略 signOutOtherDevices 或 false 保留其他设备；true 先提交该账号全部设备业务撤权及事件，再登出其他 Matrix 会话。禁止记录口令或密码。
+- 独立流式 `POST /v1/s5/diagnostics`，设备签名覆盖实际 ZIP 字节摘要。拒绝匿名或签名错误 401、已撤销 403、冻结 409。只接受 application/zip，要求 Content-Length 与实收长度一致，超过 5242880 字节立即中止并返回 413。伪造魔数、损坏结构返回 400。默认同一 MXID 跨设备合计每小时第 6 次返回 429 `REASON_RATE_LIMITED`。用户同意后上传脱敏包，独立卷存储，返回短 reportId、retentionDays 和 UTC expiresAt，默认 7 天后清理。
 
 ### 桌面 Bridge
 

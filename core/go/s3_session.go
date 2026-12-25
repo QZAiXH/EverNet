@@ -164,12 +164,73 @@ func (core *S3Core) ObserveHelperNotification(generation uint64, notification He
 	session.requestRefresh()
 }
 
+// BindRevocations wakes membership reconciliation even before the file
+// service opens. A stale generation cannot signal a replacement session.
+func (core *S3Core) BindRevocations(generation uint64, s *RevocationSync) {
+	core.mu.Lock()
+	defer core.mu.Unlock()
+	session := core.session
+	if session == nil || session.generation != generation {
+		return
+	}
+	s.mu.Lock()
+	s.onRoom = func() {
+		session.requestRefresh()
+		core.signalSession(session)
+	}
+	s.mu.Unlock()
+}
+
 func (core *S3Core) Refresh(generation uint64) {
 	core.mu.Lock()
 	defer core.mu.Unlock()
 	if session := core.session; session != nil && session.generation == generation {
 		session.requestRefresh()
 	}
+}
+
+// RefreshAndWait reconciles the current generation after reconnect. A
+// background notification or a refresh started before restore cannot satisfy it.
+func (core *S3Core) RefreshAndWait(ctx context.Context, generation uint64) error {
+	core.mu.Lock()
+	session := core.session
+	core.mu.Unlock()
+	if session == nil || session.generation != generation {
+		return errS3StaleSession
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(session.ctx, cancel)
+	defer stop()
+
+	var cursor string
+	for {
+		// Each page can require an additional member RPC per room. Bound
+		// that work independently of earlier pages and the departure pass.
+		page, finish := context.WithTimeout(ctx, s3RequestTimeout+s3DirectConfirmationPageSize*s3RPCTimeout)
+		next, _, err := session.refreshDirectConfirmations(page, cursor)
+		if err == nil {
+			err = page.Err()
+		}
+		finish()
+		if err != nil {
+			if s3SessionInvalid(err) {
+				core.EndSession(generation)
+			}
+			return err
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	departures, finish := context.WithTimeout(ctx, s3RequestTimeout)
+	defer finish()
+	core.refreshDepartures(departures, session)
+	if session.ctx.Err() != nil {
+		return errS3StaleSession
+	}
+	return departures.Err()
 }
 
 func (core *S3Core) Watch(generation uint64) (S3Version, <-chan struct{}, bool) {

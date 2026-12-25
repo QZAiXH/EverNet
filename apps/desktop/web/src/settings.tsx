@@ -1,12 +1,14 @@
+import { DiagnosticPanel } from './lifecycle'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
 import type { SecurityActions } from './device-verification'
-import { SecurityCredentialDialog } from './recovery'
+import { devicePasswordRequired } from './bridge'
+import { RecoveryDetail, SecurityCredentialDialog } from './recovery'
 import type { RecoveryKeyMode } from './recovery'
 import { Button, Dialog, Switch, Tabs } from './ui'
 import { TransferSettings } from './s4-transfer-settings'
-import { gameConnectionHint, type Transfers } from './workspace-popovers'
+import { MeshControl, type Transfers } from './workspace-popovers'
 
 const themeOptions: Record<Theme, string> = { system: '跟随系统', dark: '深色', light: '浅色' }
 const deviceRefreshMillis = 5000
@@ -14,7 +16,7 @@ const deviceRefreshMillis = 5000
 export type SettingsTab = 'general' | 'account' | 'security' | 'network'
 export type SignOutStatus = 'idle' | 'pending' | 'failed'
 
-export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions, active: boolean) {
+export function useDeviceList({ bridge, run, devicesRevision, canSignOutDevices, pendingSignOuts }: SecurityActions, active: boolean) {
   const [list, setList] = useState<{
     devices?: DeviceInfo[]; readStatus: 'checking' | 'ready' | 'failed' | 'retrying' | 'retry-succeeded'
   }>({ readStatus: 'checking' })
@@ -81,27 +83,34 @@ export function useDeviceList({ bridge, run, devicesRevision }: SecurityActions,
     loader.current.refresh?.()
   }, [devicesRevision])
 
-  async function remove(deviceId: string, password: string) {
+  const [signingOutId, setSigningOutId] = useState<string>()
+  async function remove(deviceId: string, password?: string) {
+    if (!canSignOutDevices) throw new Error('请使用推荐服务的已验证设备。')
     await run(async () => {
       const state = loader.current
+      setSigningOutId(deviceId)
       state.deleting = true
       state.version++
       try {
-        const devices = await bridge.deleteDevice(deviceId, password)
+        const devices = password === undefined
+          ? await bridge.retryDeviceSignOut(deviceId)
+          : await bridge.deleteDevice(deviceId, password)
         setList({ devices: devices ?? [], readStatus: 'ready' })
       } finally {
+        setSigningOutId(undefined)
         state.deleting = false
         state.refresh?.()
       }
     })
   }
 
-  return { ...list, retry: () => loader.current.retry?.(), remove }
+  return { ...list, signingOutId, canSignOutDevices, pendingSignOuts, retry: () => loader.current.retry?.(), remove }
 }
 
-export function Settings({ transfers, account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
+export function Settings({ mesh, transfers, account, clientVersion, connection, preferences, onChange, onClose, tab, onTabChange, security, openRecovery,
   deviceList, signOutStatus, onSignOut, onCancelSignOut }: {
   transfers?: Transfers
+  mesh: import('./s2').S2Workspace['mesh']
   account: Account; clientVersion: string; connection: ConnectionState; preferences: Preferences; onChange(value: Preferences): void
   onClose(): void; tab: SettingsTab; onTabChange(value: SettingsTab): void
   security: SecurityActions; openRecovery(mode: RecoveryKeyMode): void; deviceList: ReturnType<typeof useDeviceList>
@@ -161,6 +170,7 @@ export function Settings({ transfers, account, clientVersion, connection, prefer
             {Object.entries(themeOptions).map(([value, name]) => <option value={value} key={value}>{name}</option>)}
           </select>
         </label>
+        <DiagnosticPanel settings />
         <div className="settings-row"><span>快速跳转频道或私聊</span><kbd>⌘K / Ctrl+K</kbd></div>
         <div className="settings-row"><span>收起或展开右侧面板</span><kbd>⌘. / Ctrl+.</kbd></div>
         <div className="settings-row"><span>发送聊天消息</span><kbd>Enter</kbd></div>
@@ -189,8 +199,7 @@ export function Settings({ transfers, account, clientVersion, connection, prefer
       </Tabs.Content>
       <Tabs.Content className="settings-panel" value="network">
         <h3>联机与传输</h3>
-        <Switch label="允许游戏客户端联机" description={gameConnectionHint} checked={preferences.allowGameConnections}
-          aria-disabled={connection !== 'online'} onChange={(allowGameConnections) => onChange({ ...preferences, allowGameConnections })} />
+        <MeshControl mesh={mesh} />
         {transfers ? <TransferSettings key={transfers.session.generation} transfers={transfers} /> : <>
           <div className="settings-row"><span>文件保存位置</span><span>~/Downloads/EverNet</span></div>
           <p className="settings-note">文件传输功能将于后续版本开放</p>
@@ -215,12 +224,13 @@ const backupCopy = {
 function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   account: Account; busy: boolean; deviceList: ReturnType<typeof useDeviceList>; openRecovery(mode: RecoveryKeyMode): void
 }) {
-  const { devices, readStatus, retry, remove } = deviceList
-  const [selected, setSelected] = useState<DeviceInfo>()
+  const { devices, readStatus, retry, remove, signingOutId, canSignOutDevices, pendingSignOuts } = deviceList
+  const pending = canSignOutDevices ? pendingSignOuts.filter(id => id !== account.deviceId) : []
+  const [selected, setSelected] = useState<{ deviceId: string; displayName?: string; challenge: boolean }>()
   const [feedback, setFeedback] = useState('')
   const deviceHeading = useRef<HTMLHeadingElement>(null)
   const revokeTrigger = useRef<HTMLButtonElement>(null)
-  const detachedAction = useRef<HTMLButtonElement>(null)
+  const detachedAction = useRef<HTMLElement>(null)
   const backupHeading = useId()
   const deviceHeadingId = useId()
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
@@ -231,19 +241,43 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   const listReady = readStatus === 'ready' || retrySucceeded
   const revokeUnavailable = busy || !listReady
   const retryFeedback = retrying ? '正在重试读取设备…' : retrySucceeded ? '设备清单已更新。' : ''
-  const deviceStatus = retryFeedback || feedback || (readStatus === 'checking' ? '正在读取设备…' : '')
+  const deviceStatus = signingOutId ? '正在注销设备…' : feedback || retryFeedback || (readStatus === 'checking' ? '正在读取设备…' : '')
 
-  const trackDeviceAction = useCallback((button: HTMLButtonElement | null) => {
-    if (!button) return
+  async function retryChat(deviceId: string, trigger: HTMLButtonElement) {
+    if (busy) return
+    setFeedback('')
+    trigger.focus()
+    try {
+      await remove(deviceId)
+      setFeedback('设备已注销。')
+    } catch (error) {
+      if (!devicePasswordRequired(error)) {
+        setFeedback('暂时无法确认聊天会话是否已注销，请稍后重试。')
+        return
+      }
+      if (trigger.ownerDocument.activeElement !== trigger) {
+        setFeedback('注销聊天会话需要重新验证。请再次点击重试并输入登录密码。')
+        return
+      }
+      revokeTrigger.current = trigger
+      setSelected({ deviceId, challenge: true })
+    }
+  }
+
+  const trackDeviceAction = useCallback((action: HTMLElement | null) => {
+    if (!action) return
     return () => {
-      if (button.ownerDocument.activeElement === button) detachedAction.current = button
+      if (action.ownerDocument.activeElement === action) detachedAction.current = action
     }
   }, [])
 
   useLayoutEffect(() => {
     const action = detachedAction.current
     detachedAction.current = null
-    if (selected) return
+    if (selected) {
+      if (!canSignOutDevices || (!busy && pending.includes(selected.deviceId) !== selected.challenge)) setSelected(undefined)
+      return
+    }
     const trigger = revokeTrigger.current
     if (trigger) {
       revokeTrigger.current = null
@@ -267,7 +301,7 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
           event.currentTarget.focus()
           openRecovery(rotating ? 'rotate' : 'setup')
         }}>
-        {rotating ? '轮换恢复密钥' : '设置恢复密钥'}
+        {rotating ? '更换恢复密钥' : '设置恢复密钥'}
       </Button></div>
     </section>
     <section className="security-steps" aria-labelledby={deviceHeadingId}>
@@ -281,7 +315,15 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
           retry()
         }}>重试读取设备</Button>
       </div> :
-        listReady && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+        listReady && !pending.length && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
+      {pending.map(id => <div key={id} className="security-steps">
+        <p role="status">设备 <span className="wrap-anywhere" translate="no">{id}</span> 已撤销联机和文件权限，聊天会话仍需注销。请重试。</p>
+        <RecoveryDetail code="DEVICE_SIGN_OUT_PENDING" summaryRef={trackDeviceAction} />
+        <div className="security-actions">
+          <Button ref={trackDeviceAction} aria-disabled={busy} aria-label={`重试注销聊天会话 ${id}`}
+            onClick={event => void retryChat(id, event.currentTarget)}>重试注销聊天会话</Button>
+        </div>
+      </div>)}
       {!!devices?.length && <ul className="security-device-list">
         {devices.map((device) => {
           const current = device.isCurrent || device.deviceId === account.deviceId
@@ -293,21 +335,25 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
               <span className="dialog-note">{current ? '当前设备 · ' : ''}{(current ? account.verificationState === 'verified' : device.verified) ? '已验证' : '未验证'}</span>
             </div>
             {current ? <span className="dialog-note">在账号栏退出</span> :
-              <Button ref={trackDeviceAction} variant="danger" aria-disabled={revokeUnavailable} aria-label={`注销设备 ${name}（${device.deviceId}）`}
+              canSignOutDevices && !pending.includes(device.deviceId) && <Button ref={trackDeviceAction} variant="danger" aria-disabled={revokeUnavailable} aria-label={`注销遗失设备 ${name}（${device.deviceId}）`}
                 onClick={(event) => {
                   if (revokeUnavailable) return
                   revokeTrigger.current = event.currentTarget
                   event.currentTarget.focus()
-                  setSelected(device)
+                  setSelected({ ...device, challenge: false })
                   setFeedback('')
-                }}>注销设备</Button>}
+                }}>注销遗失设备</Button>}
           </li>
         })}
       </ul>}
     </section>
-    {selected && <SecurityCredentialDialog action="delete" title="注销其他设备" continueLabel="继续注销"
-      description={<>将注销设备 <strong>{selected.displayName || selected.deviceId}</strong>（{selected.deviceId}）。该设备需要重新登录。</>}
-      submitLabel="确认注销设备" failureCopy="无法注销该设备，请检查 Matrix 密码后重试。"
+    {selected && <SecurityCredentialDialog action="delete" title="注销其他设备" continueLabel={selected.challenge ? undefined : '继续注销'}
+      description={selected.challenge
+        ? <>设备 <span translate="no">{selected.deviceId}</span> 的联机和文件权限已撤销，聊天会话仍未确认注销。请再次输入登录密码完成注销。</>
+        : <>将注销设备 <strong translate="no">{selected.displayName || selected.deviceId}</strong>（<span translate="no">{selected.deviceId}</span>）。将先撤销联机、文件访问和做种权限，再退出聊天。</>}
+      passwordChallenge={selected.challenge}
+      submitLabel="确认注销设备"
+      failureCopy={selected.challenge ? '无法确认聊天会话是否已注销，请核对密码或稍后重试。' : '无法注销该设备，联机和文件权限可能仍然有效。请核对密码并重试，若仍失败请联系管理员。'}
       onClose={() => setSelected(undefined)} onSubmit={async (password) => {
         await remove(selected.deviceId, password)
         setFeedback('设备已注销。')

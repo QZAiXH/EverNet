@@ -4,8 +4,8 @@
 openapi: 3.0.3
 info:
     title: ControlPlaneService API
-    description: EverNet bootstrap and S2 device authorization over REST, SSE and WebSocket.
-    version: 0.2.0
+    description: EverNet bootstrap, device authorization, unified revocation, recovery and diagnostics.
+    version: 0.6.0
 paths:
     /v1/bootstrap:
         get:
@@ -109,7 +109,9 @@ paths:
             description: |-
                 Uses the caller's authenticated account and target Matrix device ID to find the
                  current active business registration. Lookup, revocation of the registration and
-                 both sides of its authorizations, and recording revocation events are atomic.
+                 both sides of its authorizations, seeding and revocation events are atomic.
+                 Only after commit may the caller delete the Matrix device. Retry Matrix
+                 failure separately. The committed business revocations are irreversible.
             operationId: S2ControlPlaneService_RevokeDevice
             parameters:
                 - name: deviceIdB64
@@ -373,110 +375,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/ErrorResponse'
                     description: Control plane error
-    /v1/s2/revocations:
-        get:
-            tags:
-                - S2ControlPlaneService
-            operationId: S2ControlPlaneService_ListRevocations
-            parameters:
-                - name: afterCursor
-                  in: query
-                  description: Exclusive cursor, a canonical unsigned decimal string. Start at "0".
-                  schema:
-                    type: string
-                  required: true
-                - name: limit
-                  in: query
-                  description: Maximum number of global log entries to scan, subject to the server bound.
-                  schema:
-                    type: integer
-                    format: uint32
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ListRevocationsResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ListRevocationsResponse'
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
-    /v1/s2/revocations/sse:
-        get:
-            tags:
-                - S2RevocationService
-            description: SSE message events carry WatchRevocationsResponse in ProtoJSON regardless of Accept.
-            operationId: S2RevocationService_WatchRevocations
-            parameters:
-                - name: afterCursor
-                  in: query
-                  schema:
-                    type: string
-                  required: true
-            responses:
-                "200":
-                    content:
-                        text/event-stream:
-                            schema:
-                                type: string
-                            x-error-schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                            x-message-schema:
-                                $ref: '#/components/schemas/WatchRevocationsResponse'
-                    description: Revocation stream with message and terminal error events
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
-    /v1/s2/revocations/ws:
-        get:
-            tags:
-                - S2RevocationService
-            description: |-
-                GET /v1/s2/revocations/ws authenticates before upgrade. The signed afterCursor
-                 query is the sole subscription input. The server sends ProtoJSON text frames.
-            operationId: S2RevocationService_WatchRevocationsWebSocket
-            parameters:
-                - name: afterCursor
-                  in: query
-                  description: Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
-                  schema:
-                    type: string
-                  required: true
-            responses:
-                "101":
-                    description: Switching Protocols
-                    x-message-schema:
-                        $ref: '#/components/schemas/WatchRevocationsWebSocketResponse'
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
     /v1/s2/services:
         get:
             tags:
@@ -1548,38 +1446,6 @@ paths:
                     description: Control plane error
             security:
                 - S2DeviceSignature: []
-    /v1/s4/fileContents/{contentId}/revocationSnapshot:
-        get:
-            tags:
-                - S4FileRevocationService
-            operationId: S4FileRevocationService_GetContentRevocationSnapshot
-            parameters:
-                - name: contentId
-                  in: path
-                  required: true
-                  schema:
-                    type: string
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/GetContentRevocationSnapshotResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/GetContentRevocationSnapshotResponse'
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
     /v1/s4/fileGrants:
         post:
             tags:
@@ -1717,112 +1583,6 @@ paths:
                         application/protojson:
                             schema:
                                 $ref: '#/components/schemas/IssueFilePermitResponse'
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
-    /v1/s4/fileRevocations:
-        get:
-            tags:
-                - S4FileRevocationService
-            operationId: S4FileRevocationService_ListFileRevocations
-            parameters:
-                - name: afterCursor
-                  in: query
-                  description: Exclusive canonical uint64 decimal cursor. Start at "0".
-                  schema:
-                    type: string
-                  required: true
-                - name: limit
-                  in: query
-                  description: Maximum global entries scanned before visibility filtering, from 1 to 100.
-                  schema:
-                    type: integer
-                    format: uint32
-                    minimum: 1
-                    maximum: 100
-                    default: 50
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ListFileRevocationsResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ListFileRevocationsResponse'
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
-    /v1/s4/fileRevocations/sse:
-        get:
-            tags:
-                - S4FileRevocationService
-            description: SSE message events carry ProtoJSON; terminal errors carry ErrorResponse.
-            operationId: S4FileRevocationService_WatchFileRevocations
-            parameters:
-                - name: afterCursor
-                  in: query
-                  schema:
-                    type: string
-                  required: true
-            responses:
-                "200":
-                    content:
-                        text/event-stream:
-                            schema:
-                                type: string
-                            x-error-schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                            x-message-schema:
-                                $ref: '#/components/schemas/WatchFileRevocationsResponse'
-                    description: Revocation stream with message and terminal error events
-                default:
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                        application/protojson:
-                            schema:
-                                $ref: '#/components/schemas/ErrorResponse'
-                    description: Control plane error
-            security:
-                - S2DeviceSignature: []
-    /v1/s4/fileRevocations/ws:
-        get:
-            tags:
-                - S4FileRevocationService
-            description: |-
-                GET /v1/s4/fileRevocations/ws signs afterCursor before the upgrade.
-                 Frames are ProtoJSON text; client application frames are prohibited.
-            operationId: S4FileRevocationService_WatchFileRevocationsWebSocket
-            parameters:
-                - name: afterCursor
-                  in: query
-                  schema:
-                    type: string
-                  required: true
-            responses:
-                "101":
-                    description: Switching Protocols
-                    x-message-schema:
-                        $ref: '#/components/schemas/WatchFileRevocationsWebSocketResponse'
                 default:
                     content:
                         application/json:
@@ -2056,8 +1816,9 @@ paths:
                 - S4FileService
             description: |-
                 Registers after proof verification, idempotent for the same device and content.
-                 Registration and snapshot share one atomic cut; the File Gate stays closed
-                 until the snapshot is persisted and max(snapshot_cursor, head_cursor) is reached.
+                 Registration and content snapshot share the unified committed head.
+                 Keep this File Gate closed until persisted and the global feed catches up.
+                 A content snapshot alone never advances the global cursor.
             operationId: S4FileService_RegisterSeeder
             requestBody:
                 content:
@@ -2231,6 +1992,226 @@ paths:
                         application/protojson:
                             schema:
                                 $ref: '#/components/schemas/ListSpaceFilesResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s5/diagnostics:
+        post:
+            tags:
+                - DiagnosticService
+            description: |-
+                POST /v1/s5/diagnostics streams a raw redacted ZIP on a dedicated route.
+                 Authenticate the active device and sign B64(SHA-256(zip)) as the S2 body
+                 digest. Require exact length, ZIP magic and valid structure. Limit to five
+                 uploads per MXID per hour by default. Expire after seven days by default.
+            operationId: DiagnosticService_UploadDiagnosticBundle
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/UploadDiagnosticBundleResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/UploadDiagnosticBundleResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+            parameters:
+                - in: header
+                  name: Content-Length
+                  required: true
+                  schema:
+                    maximum: 5242880
+                    minimum: 1
+                    type: integer
+            requestBody:
+                content:
+                    application/zip:
+                        schema:
+                            format: binary
+                            maxLength: 5242880
+                            type: string
+                required: true
+    /v1/s5/login:resetPassword:
+        post:
+            tags:
+                - LoginRecoveryService
+            description: |-
+                Public. Atomically validate and consume the one-time token for this MXID
+                 before resetting via Synapse. Reject expired, replayed or mismatched tokens
+                 identically. Rate limit by account and caller. Never log credentials.
+            operationId: LoginRecoveryService_ResetLoginPassword
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/ResetLoginPasswordRequest'
+                    application/protojson:
+                        schema:
+                            $ref: '#/components/schemas/ResetLoginPasswordRequest'
+                required: true
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ResetLoginPasswordResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ResetLoginPasswordResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+    /v1/s5/revocations:
+        get:
+            tags:
+                - UnifiedRevocationService
+            operationId: UnifiedRevocationService_S5ListRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  description: Exclusive cursor, a canonical unsigned decimal string. Start at "0".
+                  schema:
+                    type: string
+                  required: true
+                - name: limit
+                  in: query
+                  description: Maximum number of global log entries to scan, subject to the server bound.
+                  schema:
+                    type: integer
+                    format: uint32
+                    minimum: 1
+                    maximum: 100
+                    default: 50
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/S5ListRevocationsResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/S5ListRevocationsResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s5/revocations/snapshot:
+        get:
+            tags:
+                - UnifiedRevocationService
+            description: |-
+                Read all applicable tombstones and their committed head atomically.
+                 Replace state only after complete validation, then resume after that head.
+            operationId: UnifiedRevocationService_GetRevocationSnapshot
+            responses:
+                "200":
+                    description: OK
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/GetRevocationSnapshotResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/GetRevocationSnapshotResponse'
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s5/revocations/sse:
+        get:
+            tags:
+                - UnifiedRevocationService
+            description: SSE message events carry S5WatchRevocationsResponse in ProtoJSON regardless of Accept.
+            operationId: UnifiedRevocationService_S5WatchRevocations
+            parameters:
+                - name: afterCursor
+                  in: query
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "200":
+                    content:
+                        text/event-stream:
+                            schema:
+                                type: string
+                            x-error-schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                            x-message-schema:
+                                $ref: '#/components/schemas/S5WatchRevocationsResponse'
+                    description: Revocation stream with message and terminal error events
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                        application/protojson:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Control plane error
+            security:
+                - S2DeviceSignature: []
+    /v1/s5/revocations/ws:
+        get:
+            tags:
+                - UnifiedRevocationService
+            description: |-
+                GET /v1/s5/revocations/ws authenticates before upgrade. The signed afterCursor
+                 query is the sole subscription input. The server sends ProtoJSON text frames.
+            operationId: UnifiedRevocationService_S5WatchRevocationsWebSocket
+            parameters:
+                - name: afterCursor
+                  in: query
+                  description: Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
+                  schema:
+                    type: string
+                  required: true
+            responses:
+                "101":
+                    description: Switching Protocols
+                    x-message-schema:
+                        $ref: '#/components/schemas/S5WatchRevocationsWebSocketResponse'
                 default:
                     content:
                         application/json:
@@ -2578,11 +2559,6 @@ components:
                 accountRecoveryGuidance:
                     type: string
                     description: Instructions for recovering an account with this service.
-        GetContentRevocationSnapshotResponse:
-            type: object
-            properties:
-                snapshot:
-                    $ref: '#/components/schemas/S4ContentRevocationSnapshot'
         GetDeviceFileEncryptionKeyResponse:
             type: object
             properties:
@@ -2613,6 +2589,18 @@ components:
                     type: array
                     items:
                         $ref: '#/components/schemas/PermitSigningKey'
+        GetRevocationSnapshotResponse:
+            required:
+                - batch
+                - snapshotCursor
+            type: object
+            properties:
+                snapshotCursor:
+                    type: string
+                batch:
+                    allOf:
+                        - $ref: '#/components/schemas/S5RevocationBatch'
+                    description: Complete visible set at scannedThroughCursor == headCursor.
         Grant:
             type: object
             properties:
@@ -2636,9 +2624,18 @@ components:
                     type: string
                     description: Present after approval and immutable for the lifetime of this grant.
                     format: date-time
+                access:
+                    allOf:
+                        - $ref: '#/components/schemas/ServiceAccess'
+                    description: Requested access while pending, immutable approved subset thereafter.
         GrantApproval:
+            required:
+                - access
+                - hardExp
             type: object
             properties:
+                access:
+                    $ref: '#/components/schemas/ServiceAccess'
                 hardExp:
                     type: string
                     description: Absolute deadline selected by the Provider, at whole Unix-second precision.
@@ -2709,11 +2706,6 @@ components:
                         $ref: '#/components/schemas/S4FileGrant'
                 nextCursor:
                     type: string
-        ListFileRevocationsResponse:
-            type: object
-            properties:
-                batch:
-                    $ref: '#/components/schemas/S4FileRevocationBatch'
         ListGrantsResponse:
             type: object
             properties:
@@ -2721,11 +2713,6 @@ components:
                     type: array
                     items:
                         $ref: '#/components/schemas/Grant'
-        ListRevocationsResponse:
-            type: object
-            properties:
-                batch:
-                    $ref: '#/components/schemas/RevocationBatch'
         ListServicesResponse:
             type: object
             properties:
@@ -2811,8 +2798,16 @@ components:
                 manifest:
                     $ref: '#/components/schemas/S4PrivateFileManifest'
         PublishServiceRequest:
+            required:
+                - access
             type: object
             properties:
+                access:
+                    $ref: '#/components/schemas/ServiceAccess'
+                alias:
+                    pattern: ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+                    type: string
+                    description: Optional lowercase DNS label. The server allocates a unique label per source.
                 name:
                     type: string
                 endpoints:
@@ -2929,8 +2924,13 @@ components:
                 grant:
                     $ref: '#/components/schemas/S4FileGrant'
         RequestGrantRequest:
+            required:
+                - access
+                - sourceId
             type: object
             properties:
+                access:
+                    $ref: '#/components/schemas/ServiceAccess'
                 sourceId:
                     type: string
         RequestGrantResponse:
@@ -2938,35 +2938,31 @@ components:
             properties:
                 grant:
                     $ref: '#/components/schemas/Grant'
-        RevocationBatch:
+        ResetLoginPasswordRequest:
             required:
-                - events
-                - scannedThroughCursor
-                - headCursor
+                - mxid
+                - recoveryToken
+                - newPassword
             type: object
             properties:
-                events:
-                    type: array
-                    items:
-                        $ref: '#/components/schemas/RevocationEvent'
-                    description: Visible events ordered by increasing cursor, possibly empty.
-                scannedThroughCursor:
+                mxid:
                     type: string
-                    description: Highest global position scanned, including entries invisible to this Provider.
-                headCursor:
+                recoveryToken:
+                    minLength: 1
                     type: string
-                    description: Committed log waterline from the same snapshot as the scan.
-        RevocationEvent:
+                    format: password
+                newPassword:
+                    minLength: 1
+                    type: string
+                    format: password
+                signOutOtherDevices:
+                    type: boolean
+                    description: |-
+                        Default false. True commits all control-plane device revocations before
+                         terminating other Matrix sessions. Never roll back committed revocations.
+        ResetLoginPasswordResponse:
             type: object
-            properties:
-                cursor:
-                    type: string
-                permitId:
-                    type: string
-                    description: An invalidated Permit, visible only to its Provider audience.
-                reason:
-                    type: string
-                    format: reason
+            properties: {}
         RevokeChatAttachmentSourceResponse:
             type: object
             properties: {}
@@ -3172,42 +3168,6 @@ components:
                     $ref: '#/components/schemas/S4PrivateFileManifest'
                 source:
                     $ref: '#/components/schemas/S4FileSource'
-        S4FileRevocationBatch:
-            required:
-                - events
-                - scannedThroughCursor
-                - headCursor
-            type: object
-            properties:
-                events:
-                    type: array
-                    items:
-                        $ref: '#/components/schemas/S4FileRevocationEvent'
-                    description: Visible events ordered by cursor, possibly empty even while advancing.
-                scannedThroughCursor:
-                    type: string
-                headCursor:
-                    type: string
-        S4FileRevocationEvent:
-            type: object
-            properties:
-                cursor:
-                    type: string
-                contentId:
-                    type: string
-                sourceId:
-                    type: string
-                resourceRef:
-                    type: string
-                permitId:
-                    type: string
-                visitorDeviceRef:
-                    type: string
-                reason:
-                    type: string
-                    format: reason
-                grantId:
-                    type: string
         S4FileSource:
             type: object
             oneOf:
@@ -3298,6 +3258,92 @@ components:
                     description: |-
                         B64 32-byte siblings from leaf to root. Direction comes from block_index.
                          Use BEP 52 zero hashes for leaves beyond the end of the file.
+        S5ListRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S5RevocationBatch'
+        S5RevocationBatch:
+            required:
+                - events
+                - scannedThroughCursor
+                - headCursor
+            type: object
+            properties:
+                events:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/S5RevocationEvent'
+                    description: Visible events ordered by increasing cursor, possibly empty.
+                scannedThroughCursor:
+                    type: string
+                    description: Highest global position scanned, including entries invisible to this registration.
+                headCursor:
+                    type: string
+                    description: Committed log waterline from the same snapshot as the scan.
+        S5RevocationEvent:
+            required:
+                - seq
+                - domain
+                - sourceKind
+                - sourceId
+                - reason
+            type: object
+            properties:
+                seq:
+                    type: string
+                domain:
+                    enum:
+                        - chat
+                        - file
+                        - network
+                    type: string
+                sourceKind:
+                    type: string
+                    description: |-
+                        chat: room or attachment. file: attachment or private_file.
+                         network: space_service or direct_share (both loopback and system mesh).
+                sourceId:
+                    type: string
+                grantId:
+                    type: string
+                deviceRef:
+                    type: string
+                    description: Affected registration, never a Matrix device ID or account wildcard.
+                contentId:
+                    type: string
+                    description: Required for file events. Lowercase hex BEP 52 digest.
+                reason:
+                    type: string
+                    format: reason
+                permitId:
+                    type: string
+                resourceRef:
+                    type: string
+                spaceId:
+                    type: string
+            description: |-
+                seq is a positive canonical uint64 decimal string. Scope is the intersection
+                 of the source and every nonempty qualifier. Never match by content alone.
+        S5WatchRevocationsResponse:
+            type: object
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S5RevocationBatch'
+        S5WatchRevocationsWebSocketResponse:
+            type: object
+            oneOf:
+                - required:
+                    - batch
+                - required:
+                    - error
+            properties:
+                batch:
+                    $ref: '#/components/schemas/S5RevocationBatch'
+                error:
+                    allOf:
+                        - $ref: '#/components/schemas/ErrorResponse'
+                    description: Terminal structured error when the connection has already been upgraded.
         Service:
             type: object
             properties:
@@ -3308,6 +3354,34 @@ components:
                 providerDeviceRef:
                     type: string
                     description: The registered Provider device reference, expected as aud when connecting.
+                access:
+                    $ref: '#/components/schemas/ServiceAccess'
+                alias:
+                    type: string
+        ServiceAccess:
+            required:
+                - protocol
+                - ports
+            type: object
+            properties:
+                protocol:
+                    enum:
+                        - TCP
+                        - UDP
+                        - TCP+UDP
+                    type: string
+                ports:
+                    maxItems: 16
+                    minItems: 1
+                    uniqueItems: true
+                    type: array
+                    items:
+                        type: integer
+                        format: uint32
+                        minimum: 1
+                        maximum: 65535
+                    description: 1 to 16 distinct integers in [1,65535].
+            description: Each protocol applies to every listed port. No implicit defaults or ranges.
         ServiceEndpoints:
             type: object
             properties:
@@ -3340,6 +3414,13 @@ components:
                     format: source-kind
                 scope:
                     $ref: '#/components/schemas/SourceScope'
+                access:
+                    allOf:
+                        - $ref: '#/components/schemas/ServiceAccess'
+                    description: Immutable copy of the published access.
+                meshLabel:
+                    type: string
+                    description: Unique stable DNS label under .evernet.internal, keyed by source_id.
         SourceScope:
             type: object
             oneOf:
@@ -3464,42 +3545,23 @@ components:
         UnregisterSeederResponse:
             type: object
             properties: {}
-        WatchFileRevocationsResponse:
+        UploadDiagnosticBundleResponse:
+            required:
+                - reportId
+                - retentionDays
+                - expiresAt
             type: object
             properties:
-                batch:
-                    $ref: '#/components/schemas/S4FileRevocationBatch'
-        WatchFileRevocationsWebSocketResponse:
-            type: object
-            oneOf:
-                - required:
-                    - batch
-                - required:
-                    - error
-            properties:
-                batch:
-                    $ref: '#/components/schemas/S4FileRevocationBatch'
-                error:
-                    $ref: '#/components/schemas/ErrorResponse'
-        WatchRevocationsResponse:
-            type: object
-            properties:
-                batch:
-                    $ref: '#/components/schemas/RevocationBatch'
-        WatchRevocationsWebSocketResponse:
-            type: object
-            oneOf:
-                - required:
-                    - batch
-                - required:
-                    - error
-            properties:
-                batch:
-                    $ref: '#/components/schemas/RevocationBatch'
-                error:
-                    allOf:
-                        - $ref: '#/components/schemas/ErrorResponse'
-                    description: Terminal structured error when the connection has already been upgraded.
+                reportId:
+                    pattern: ^[A-Za-z0-9_-]{1,32}$
+                    type: string
+                retentionDays:
+                    minimum: !!float 1
+                    type: integer
+                    format: uint32
+                expiresAt:
+                    type: string
+                    format: date-time
     securitySchemes:
         S2DeviceSignature:
             type: apiKey
@@ -3521,22 +3583,21 @@ tags:
       description: |-
         Public HTTP endpoints used before a client obtains an access permit.
          Errors carry the HTTP status as code, a stable reason, a message, and optional metadata.
+    - name: DiagnosticService
+    - name: LoginRecoveryService
     - name: S2ControlPlaneService
       description: |-
         S2 uses ProtoJSON for REST bodies and requires device request signatures
          except for key discovery and the two registration calls. See protocol/README.md.
-    - name: S2RevocationService
-      description: Both streams deliver the same batches and cursor semantics as ListRevocations.
     - name: S3SpaceService
       description: |-
         HTTP-only space administration. Every operation requires the EverNet-S2
          device signature and a refreshed Matrix master key.
-    - name: S4FileRevocationService
-      description: |-
-        Cursor and stream are independent from S2/S3. Refresh active Permit/Grant
-         holder Matrix master keys during both catch-up and watch. Deliver to seeders
-         serving the content and to the affected visitor devices.
     - name: S4FileService
       description: |-
         HTTP only. Every operation requires an EverNet-S2 device signature and
          freshly checked Matrix master key. Hashes and keys marked B64 use unpadded Base64url.
+    - name: UnifiedRevocationService
+      description: |-
+        One signed, registration-filtered global log. Apply and persist before
+         advancing. Only caught-up batches renew the shared 30-second freshness bound.

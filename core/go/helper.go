@@ -86,7 +86,7 @@ func (err *HelperRPCError) Error() string { return fmt.Sprintf("Matrix RPC faile
 var helperMethods = []string{
 	pingMethod, capabilityMethod, shutdownMethod,
 	"auth.probe_homeserver", "auth.restore_session", "auth.login", "auth.register", "auth.logout",
-	"session.status", "devices.list", "devices.delete",
+	"session.status", "devices.list", "devices.confirm_password", "devices.delete", "devices.retry_delete",
 	"verification.request_self", "verification.accept", "verification.start_sas",
 	"verification.confirm_sas", "verification.mismatch_sas", "verification.cancel",
 	"recovery.setup", "recovery.reset_key", "recovery.claim_one_time_key",
@@ -259,7 +259,7 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
 		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
 		(len(result.BusinessMethods) != 0 && !slices.Equal(result.BusinessMethods, helperBusinessMethods)) ||
-		(result.SecretStore != "macos-keychain" && result.SecretStore != "unsupported" && result.SecretStore != "linux-fixture-vault") ||
+		!slices.Contains([]string{"macos-keychain", "linux-secret-service", "unsupported", "linux-fixture-vault"}, result.SecretStore) ||
 		(len(result.FileMethods) != 0 && !slices.Equal(result.FileMethods, s4HelperMethods)) {
 		return HelperCapabilities{}, ErrHelperProtocol
 	}

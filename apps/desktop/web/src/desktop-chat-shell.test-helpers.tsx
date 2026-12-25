@@ -6,7 +6,7 @@ import type { S4Bridge, S4AttachmentCard, S4TransferSnapshot } from '@evernet/sh
 
 export const recommended = 'https://matrix.example'
 export const account: Account = {
-  mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
+  homeserverUrl: recommended, mxid: '@xiaoming:matrix.example', deviceId: 'DEVICE', displayName: '小明', verificationState: 'verified',
   isFirstDevice: false, crossSigningReady: true, recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: false,
 }
 export const ready: Snapshot = {
@@ -155,6 +155,8 @@ export function mockBridge(initial: Partial<Snapshot> = {}) {
     recoverWithKey: vi.fn(),
     resetCryptoIdentity: vi.fn(),
     listDevices: vi.fn(async (): Promise<DeviceInfo[]> => []),
+    resetLoginPassword: vi.fn<BootstrapBridge['resetLoginPassword']>(),
+    retryDeviceSignOut: vi.fn<BootstrapBridge['retryDeviceSignOut']>(),
     deleteDevice: vi.fn(),
   } satisfies BootstrapBridge
 }
@@ -173,6 +175,8 @@ export function mockS2Bridge() {
     ...mockBridge({ account }),
     getS2Registration: vi.fn<S2Bridge['getS2Registration']>().mockResolvedValue(ok({ state: 'registered', deviceRef: 'this-device' })),
     registerS2Device: vi.fn<S2Bridge['registerS2Device']>(unimplemented),
+    getSystemMesh: vi.fn<S2Bridge['getSystemMesh']>().mockResolvedValue(ok({ state: 'off', dns: false, addresses: {} })),
+    setSystemMesh: vi.fn<S2Bridge['setSystemMesh']>(unimplemented),
     getNetworkStatus: vi.fn<S2Bridge['getNetworkStatus']>().mockResolvedValue(ok({ state: 'online', relayUrl: null })),
     listSpaces: vi.fn<S2Bridge['listSpaces']>().mockResolvedValue(ok([])),
     listServices: vi.fn<S2Bridge['listServices']>().mockResolvedValue(ok([])),

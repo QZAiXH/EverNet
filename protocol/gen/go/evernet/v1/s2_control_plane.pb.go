@@ -1329,19 +1329,75 @@ func (x *JoinSpaceResponse) GetSpace() *Space {
 	return nil
 }
 
+// Each protocol applies to every listed port. No implicit defaults or ranges.
+type ServiceAccess struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Protocol string                 `protobuf:"bytes,1,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	// 1 to 16 distinct integers in [1,65535].
+	Ports         []uint32 `protobuf:"varint,2,rep,packed,name=ports,proto3" json:"ports,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ServiceAccess) Reset() {
+	*x = ServiceAccess{}
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ServiceAccess) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ServiceAccess) ProtoMessage() {}
+
+func (x *ServiceAccess) ProtoReflect() protoreflect.Message {
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ServiceAccess.ProtoReflect.Descriptor instead.
+func (*ServiceAccess) Descriptor() ([]byte, []int) {
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ServiceAccess) GetProtocol() string {
+	if x != nil {
+		return x.Protocol
+	}
+	return ""
+}
+
+func (x *ServiceAccess) GetPorts() []uint32 {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
 type Service struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	ResourceRef string                 `protobuf:"bytes,1,opt,name=resource_ref,json=resourceRef,proto3" json:"resource_ref,omitempty"`
 	Name        string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// The registered Provider device reference, expected as aud when connecting.
-	ProviderDeviceRef string `protobuf:"bytes,3,opt,name=provider_device_ref,json=providerDeviceRef,proto3" json:"provider_device_ref,omitempty"`
+	ProviderDeviceRef string         `protobuf:"bytes,3,opt,name=provider_device_ref,json=providerDeviceRef,proto3" json:"provider_device_ref,omitempty"`
+	Access            *ServiceAccess `protobuf:"bytes,4,opt,name=access,proto3" json:"access,omitempty"`
+	Alias             *string        `protobuf:"bytes,5,opt,name=alias,proto3,oneof" json:"alias,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Service) Reset() {
 	*x = Service{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[22]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1353,7 +1409,7 @@ func (x *Service) String() string {
 func (*Service) ProtoMessage() {}
 
 func (x *Service) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[22]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1366,7 +1422,7 @@ func (x *Service) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Service.ProtoReflect.Descriptor instead.
 func (*Service) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{22}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Service) GetResourceRef() string {
@@ -1390,6 +1446,20 @@ func (x *Service) GetProviderDeviceRef() string {
 	return ""
 }
 
+func (x *Service) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
+}
+
+func (x *Service) GetAlias() string {
+	if x != nil && x.Alias != nil {
+		return *x.Alias
+	}
+	return ""
+}
+
 type DirectServiceEndpoint struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Gate host and port. TLS 1.3 is mandatory for this route.
@@ -1402,7 +1472,7 @@ type DirectServiceEndpoint struct {
 
 func (x *DirectServiceEndpoint) Reset() {
 	*x = DirectServiceEndpoint{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[23]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1414,7 +1484,7 @@ func (x *DirectServiceEndpoint) String() string {
 func (*DirectServiceEndpoint) ProtoMessage() {}
 
 func (x *DirectServiceEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[23]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1427,7 +1497,7 @@ func (x *DirectServiceEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectServiceEndpoint.ProtoReflect.Descriptor instead.
 func (*DirectServiceEndpoint) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{23}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *DirectServiceEndpoint) GetGateAddress() string {
@@ -1455,7 +1525,7 @@ type ServiceEndpoints struct {
 
 func (x *ServiceEndpoints) Reset() {
 	*x = ServiceEndpoints{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[24]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1467,7 +1537,7 @@ func (x *ServiceEndpoints) String() string {
 func (*ServiceEndpoints) ProtoMessage() {}
 
 func (x *ServiceEndpoints) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[24]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1480,7 +1550,7 @@ func (x *ServiceEndpoints) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceEndpoints.ProtoReflect.Descriptor instead.
 func (*ServiceEndpoints) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{24}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ServiceEndpoints) GetDirect() *DirectServiceEndpoint {
@@ -1498,8 +1568,11 @@ func (x *ServiceEndpoints) GetEasyTierGateAddress() string {
 }
 
 type PublishServiceRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Access *ServiceAccess         `protobuf:"bytes,3,opt,name=access,proto3" json:"access,omitempty"`
+	// Optional lowercase DNS label. The server allocates a unique label per source.
+	Alias *string `protobuf:"bytes,4,opt,name=alias,proto3,oneof" json:"alias,omitempty"`
+	Name  string  `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// At least one Gate route is required.
 	Endpoints     *ServiceEndpoints `protobuf:"bytes,2,opt,name=endpoints,proto3" json:"endpoints,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1508,7 +1581,7 @@ type PublishServiceRequest struct {
 
 func (x *PublishServiceRequest) Reset() {
 	*x = PublishServiceRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[25]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1520,7 +1593,7 @@ func (x *PublishServiceRequest) String() string {
 func (*PublishServiceRequest) ProtoMessage() {}
 
 func (x *PublishServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[25]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1533,7 +1606,21 @@ func (x *PublishServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishServiceRequest.ProtoReflect.Descriptor instead.
 func (*PublishServiceRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{25}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *PublishServiceRequest) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
+}
+
+func (x *PublishServiceRequest) GetAlias() string {
+	if x != nil && x.Alias != nil {
+		return *x.Alias
+	}
+	return ""
 }
 
 func (x *PublishServiceRequest) GetName() string {
@@ -1559,7 +1646,7 @@ type PublishServiceResponse struct {
 
 func (x *PublishServiceResponse) Reset() {
 	*x = PublishServiceResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[26]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1571,7 +1658,7 @@ func (x *PublishServiceResponse) String() string {
 func (*PublishServiceResponse) ProtoMessage() {}
 
 func (x *PublishServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[26]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1584,7 +1671,7 @@ func (x *PublishServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishServiceResponse.ProtoReflect.Descriptor instead.
 func (*PublishServiceResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{26}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *PublishServiceResponse) GetService() *Service {
@@ -1605,7 +1692,7 @@ type ListServicesRequest struct {
 
 func (x *ListServicesRequest) Reset() {
 	*x = ListServicesRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[27]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1617,7 +1704,7 @@ func (x *ListServicesRequest) String() string {
 func (*ListServicesRequest) ProtoMessage() {}
 
 func (x *ListServicesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[27]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1630,7 +1717,7 @@ func (x *ListServicesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListServicesRequest.ProtoReflect.Descriptor instead.
 func (*ListServicesRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{27}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ListServicesRequest) GetSpaceId() string {
@@ -1650,7 +1737,7 @@ type ServiceListing struct {
 
 func (x *ServiceListing) Reset() {
 	*x = ServiceListing{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[28]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1662,7 +1749,7 @@ func (x *ServiceListing) String() string {
 func (*ServiceListing) ProtoMessage() {}
 
 func (x *ServiceListing) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[28]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1675,7 +1762,7 @@ func (x *ServiceListing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceListing.ProtoReflect.Descriptor instead.
 func (*ServiceListing) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{28}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ServiceListing) GetService() *Service {
@@ -1701,7 +1788,7 @@ type ListServicesResponse struct {
 
 func (x *ListServicesResponse) Reset() {
 	*x = ListServicesResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[29]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1713,7 +1800,7 @@ func (x *ListServicesResponse) String() string {
 func (*ListServicesResponse) ProtoMessage() {}
 
 func (x *ListServicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[29]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1726,7 +1813,7 @@ func (x *ListServicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListServicesResponse.ProtoReflect.Descriptor instead.
 func (*ListServicesResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{29}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ListServicesResponse) GetServices() []*ServiceListing {
@@ -1745,7 +1832,7 @@ type CloseServiceRequest struct {
 
 func (x *CloseServiceRequest) Reset() {
 	*x = CloseServiceRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[30]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1757,7 +1844,7 @@ func (x *CloseServiceRequest) String() string {
 func (*CloseServiceRequest) ProtoMessage() {}
 
 func (x *CloseServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[30]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1770,7 +1857,7 @@ func (x *CloseServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseServiceRequest.ProtoReflect.Descriptor instead.
 func (*CloseServiceRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{30}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *CloseServiceRequest) GetResourceRef() string {
@@ -1788,7 +1875,7 @@ type CloseServiceResponse struct {
 
 func (x *CloseServiceResponse) Reset() {
 	*x = CloseServiceResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[31]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1800,7 +1887,7 @@ func (x *CloseServiceResponse) String() string {
 func (*CloseServiceResponse) ProtoMessage() {}
 
 func (x *CloseServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[31]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1813,7 +1900,7 @@ func (x *CloseServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseServiceResponse.ProtoReflect.Descriptor instead.
 func (*CloseServiceResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{31}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{32}
 }
 
 type SourceScope struct {
@@ -1829,7 +1916,7 @@ type SourceScope struct {
 
 func (x *SourceScope) Reset() {
 	*x = SourceScope{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[32]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1841,7 +1928,7 @@ func (x *SourceScope) String() string {
 func (*SourceScope) ProtoMessage() {}
 
 func (x *SourceScope) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[32]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1854,7 +1941,7 @@ func (x *SourceScope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SourceScope.ProtoReflect.Descriptor instead.
 func (*SourceScope) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{32}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SourceScope) GetScope() isSourceScope_Scope {
@@ -1899,18 +1986,22 @@ func (*SourceScope_SpaceId) isSourceScope_Scope() {}
 func (*SourceScope_VisitorDeviceRef) isSourceScope_Scope() {}
 
 type Source struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SourceId      string                 `protobuf:"bytes,1,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
-	ResourceRef   string                 `protobuf:"bytes,2,opt,name=resource_ref,json=resourceRef,proto3" json:"resource_ref,omitempty"`
-	Kind          SourceKind             `protobuf:"varint,3,opt,name=kind,proto3,enum=evernet.v1.SourceKind" json:"kind,omitempty"`
-	Scope         *SourceScope           `protobuf:"bytes,4,opt,name=scope,proto3" json:"scope,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	SourceId    string                 `protobuf:"bytes,1,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
+	ResourceRef string                 `protobuf:"bytes,2,opt,name=resource_ref,json=resourceRef,proto3" json:"resource_ref,omitempty"`
+	Kind        SourceKind             `protobuf:"varint,3,opt,name=kind,proto3,enum=evernet.v1.SourceKind" json:"kind,omitempty"`
+	Scope       *SourceScope           `protobuf:"bytes,4,opt,name=scope,proto3" json:"scope,omitempty"`
+	// Immutable copy of the published access.
+	Access *ServiceAccess `protobuf:"bytes,5,opt,name=access,proto3" json:"access,omitempty"`
+	// Unique stable DNS label under .evernet.internal, keyed by source_id.
+	MeshLabel     string `protobuf:"bytes,6,opt,name=mesh_label,json=meshLabel,proto3" json:"mesh_label,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Source) Reset() {
 	*x = Source{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[33]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1922,7 +2013,7 @@ func (x *Source) String() string {
 func (*Source) ProtoMessage() {}
 
 func (x *Source) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[33]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1935,7 +2026,7 @@ func (x *Source) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Source.ProtoReflect.Descriptor instead.
 func (*Source) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{33}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *Source) GetSourceId() string {
@@ -1966,6 +2057,20 @@ func (x *Source) GetScope() *SourceScope {
 	return nil
 }
 
+func (x *Source) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
+}
+
+func (x *Source) GetMeshLabel() string {
+	if x != nil {
+		return x.MeshLabel
+	}
+	return ""
+}
+
 type CreateSourceRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	ResourceRef string                 `protobuf:"bytes,1,opt,name=resource_ref,json=resourceRef,proto3" json:"resource_ref,omitempty"`
@@ -1977,7 +2082,7 @@ type CreateSourceRequest struct {
 
 func (x *CreateSourceRequest) Reset() {
 	*x = CreateSourceRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[34]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1989,7 +2094,7 @@ func (x *CreateSourceRequest) String() string {
 func (*CreateSourceRequest) ProtoMessage() {}
 
 func (x *CreateSourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[34]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2002,7 +2107,7 @@ func (x *CreateSourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSourceRequest.ProtoReflect.Descriptor instead.
 func (*CreateSourceRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{34}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *CreateSourceRequest) GetResourceRef() string {
@@ -2028,7 +2133,7 @@ type CreateSourceResponse struct {
 
 func (x *CreateSourceResponse) Reset() {
 	*x = CreateSourceResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[35]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2040,7 +2145,7 @@ func (x *CreateSourceResponse) String() string {
 func (*CreateSourceResponse) ProtoMessage() {}
 
 func (x *CreateSourceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[35]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2053,7 +2158,7 @@ func (x *CreateSourceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSourceResponse.ProtoReflect.Descriptor instead.
 func (*CreateSourceResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{35}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *CreateSourceResponse) GetSource() *Source {
@@ -2072,7 +2177,7 @@ type RevokeSourceRequest struct {
 
 func (x *RevokeSourceRequest) Reset() {
 	*x = RevokeSourceRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[36]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2084,7 +2189,7 @@ func (x *RevokeSourceRequest) String() string {
 func (*RevokeSourceRequest) ProtoMessage() {}
 
 func (x *RevokeSourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[36]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2097,7 +2202,7 @@ func (x *RevokeSourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeSourceRequest.ProtoReflect.Descriptor instead.
 func (*RevokeSourceRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{36}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *RevokeSourceRequest) GetSourceId() string {
@@ -2115,7 +2220,7 @@ type RevokeSourceResponse struct {
 
 func (x *RevokeSourceResponse) Reset() {
 	*x = RevokeSourceResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[37]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2127,7 +2232,7 @@ func (x *RevokeSourceResponse) String() string {
 func (*RevokeSourceResponse) ProtoMessage() {}
 
 func (x *RevokeSourceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[37]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2140,7 +2245,7 @@ func (x *RevokeSourceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeSourceResponse.ProtoReflect.Descriptor instead.
 func (*RevokeSourceResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{37}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{38}
 }
 
 type Grant struct {
@@ -2151,14 +2256,16 @@ type Grant struct {
 	VisitorDeviceRef string                 `protobuf:"bytes,4,opt,name=visitor_device_ref,json=visitorDeviceRef,proto3" json:"visitor_device_ref,omitempty"`
 	State            GrantState             `protobuf:"varint,5,opt,name=state,proto3,enum=evernet.v1.GrantState" json:"state,omitempty"`
 	// Present after approval and immutable for the lifetime of this grant.
-	HardExp       *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=hard_exp,json=hardExp,proto3" json:"hard_exp,omitempty"`
+	HardExp *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=hard_exp,json=hardExp,proto3" json:"hard_exp,omitempty"`
+	// Requested access while pending, immutable approved subset thereafter.
+	Access        *ServiceAccess `protobuf:"bytes,7,opt,name=access,proto3" json:"access,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Grant) Reset() {
 	*x = Grant{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[38]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2170,7 +2277,7 @@ func (x *Grant) String() string {
 func (*Grant) ProtoMessage() {}
 
 func (x *Grant) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[38]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2183,7 +2290,7 @@ func (x *Grant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Grant.ProtoReflect.Descriptor instead.
 func (*Grant) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{38}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *Grant) GetGrantId() string {
@@ -2228,8 +2335,16 @@ func (x *Grant) GetHardExp() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Grant) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
+}
+
 type RequestGrantRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Access        *ServiceAccess         `protobuf:"bytes,2,opt,name=access,proto3" json:"access,omitempty"`
 	SourceId      string                 `protobuf:"bytes,1,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2237,7 +2352,7 @@ type RequestGrantRequest struct {
 
 func (x *RequestGrantRequest) Reset() {
 	*x = RequestGrantRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[39]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2249,7 +2364,7 @@ func (x *RequestGrantRequest) String() string {
 func (*RequestGrantRequest) ProtoMessage() {}
 
 func (x *RequestGrantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[39]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2262,7 +2377,14 @@ func (x *RequestGrantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestGrantRequest.ProtoReflect.Descriptor instead.
 func (*RequestGrantRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{39}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *RequestGrantRequest) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
 }
 
 func (x *RequestGrantRequest) GetSourceId() string {
@@ -2281,7 +2403,7 @@ type RequestGrantResponse struct {
 
 func (x *RequestGrantResponse) Reset() {
 	*x = RequestGrantResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[40]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2293,7 +2415,7 @@ func (x *RequestGrantResponse) String() string {
 func (*RequestGrantResponse) ProtoMessage() {}
 
 func (x *RequestGrantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[40]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2306,7 +2428,7 @@ func (x *RequestGrantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestGrantResponse.ProtoReflect.Descriptor instead.
 func (*RequestGrantResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{40}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *RequestGrantResponse) GetGrant() *Grant {
@@ -2325,7 +2447,7 @@ type ListGrantsRequest struct {
 
 func (x *ListGrantsRequest) Reset() {
 	*x = ListGrantsRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[41]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2337,7 +2459,7 @@ func (x *ListGrantsRequest) String() string {
 func (*ListGrantsRequest) ProtoMessage() {}
 
 func (x *ListGrantsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[41]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2350,7 +2472,7 @@ func (x *ListGrantsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListGrantsRequest.ProtoReflect.Descriptor instead.
 func (*ListGrantsRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{41}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ListGrantsRequest) GetResourceRef() string {
@@ -2369,7 +2491,7 @@ type ListGrantsResponse struct {
 
 func (x *ListGrantsResponse) Reset() {
 	*x = ListGrantsResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[42]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2381,7 +2503,7 @@ func (x *ListGrantsResponse) String() string {
 func (*ListGrantsResponse) ProtoMessage() {}
 
 func (x *ListGrantsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[42]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2394,7 +2516,7 @@ func (x *ListGrantsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListGrantsResponse.ProtoReflect.Descriptor instead.
 func (*ListGrantsResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{42}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ListGrantsResponse) GetGrants() []*Grant {
@@ -2414,7 +2536,7 @@ type ApproveGrantRequest struct {
 
 func (x *ApproveGrantRequest) Reset() {
 	*x = ApproveGrantRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[43]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2426,7 +2548,7 @@ func (x *ApproveGrantRequest) String() string {
 func (*ApproveGrantRequest) ProtoMessage() {}
 
 func (x *ApproveGrantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[43]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2439,7 +2561,7 @@ func (x *ApproveGrantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveGrantRequest.ProtoReflect.Descriptor instead.
 func (*ApproveGrantRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{43}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ApproveGrantRequest) GetGrantId() string {
@@ -2457,7 +2579,8 @@ func (x *ApproveGrantRequest) GetApproval() *GrantApproval {
 }
 
 type GrantApproval struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Access *ServiceAccess         `protobuf:"bytes,2,opt,name=access,proto3" json:"access,omitempty"`
 	// Absolute deadline selected by the Provider, at whole Unix-second precision.
 	HardExp       *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=hard_exp,json=hardExp,proto3" json:"hard_exp,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -2466,7 +2589,7 @@ type GrantApproval struct {
 
 func (x *GrantApproval) Reset() {
 	*x = GrantApproval{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[44]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2478,7 +2601,7 @@ func (x *GrantApproval) String() string {
 func (*GrantApproval) ProtoMessage() {}
 
 func (x *GrantApproval) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[44]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2491,7 +2614,14 @@ func (x *GrantApproval) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrantApproval.ProtoReflect.Descriptor instead.
 func (*GrantApproval) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{44}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *GrantApproval) GetAccess() *ServiceAccess {
+	if x != nil {
+		return x.Access
+	}
+	return nil
 }
 
 func (x *GrantApproval) GetHardExp() *timestamppb.Timestamp {
@@ -2510,7 +2640,7 @@ type ApproveGrantResponse struct {
 
 func (x *ApproveGrantResponse) Reset() {
 	*x = ApproveGrantResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[45]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2522,7 +2652,7 @@ func (x *ApproveGrantResponse) String() string {
 func (*ApproveGrantResponse) ProtoMessage() {}
 
 func (x *ApproveGrantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[45]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2535,7 +2665,7 @@ func (x *ApproveGrantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveGrantResponse.ProtoReflect.Descriptor instead.
 func (*ApproveGrantResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{45}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ApproveGrantResponse) GetGrant() *Grant {
@@ -2554,7 +2684,7 @@ type RevokeGrantRequest struct {
 
 func (x *RevokeGrantRequest) Reset() {
 	*x = RevokeGrantRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[46]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2566,7 +2696,7 @@ func (x *RevokeGrantRequest) String() string {
 func (*RevokeGrantRequest) ProtoMessage() {}
 
 func (x *RevokeGrantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[46]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2579,7 +2709,7 @@ func (x *RevokeGrantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeGrantRequest.ProtoReflect.Descriptor instead.
 func (*RevokeGrantRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{46}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *RevokeGrantRequest) GetGrantId() string {
@@ -2597,7 +2727,7 @@ type RevokeGrantResponse struct {
 
 func (x *RevokeGrantResponse) Reset() {
 	*x = RevokeGrantResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[47]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2609,7 +2739,7 @@ func (x *RevokeGrantResponse) String() string {
 func (*RevokeGrantResponse) ProtoMessage() {}
 
 func (x *RevokeGrantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[47]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2622,7 +2752,7 @@ func (x *RevokeGrantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeGrantResponse.ProtoReflect.Descriptor instead.
 func (*RevokeGrantResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{47}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{48}
 }
 
 type IssuePermitRequest struct {
@@ -2634,7 +2764,7 @@ type IssuePermitRequest struct {
 
 func (x *IssuePermitRequest) Reset() {
 	*x = IssuePermitRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[48]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2646,7 +2776,7 @@ func (x *IssuePermitRequest) String() string {
 func (*IssuePermitRequest) ProtoMessage() {}
 
 func (x *IssuePermitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[48]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2659,7 +2789,7 @@ func (x *IssuePermitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssuePermitRequest.ProtoReflect.Descriptor instead.
 func (*IssuePermitRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{48}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *IssuePermitRequest) GetGrantId() string {
@@ -2679,7 +2809,7 @@ type IssuePermitResponse struct {
 
 func (x *IssuePermitResponse) Reset() {
 	*x = IssuePermitResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[49]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2691,7 +2821,7 @@ func (x *IssuePermitResponse) String() string {
 func (*IssuePermitResponse) ProtoMessage() {}
 
 func (x *IssuePermitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[49]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2704,7 +2834,7 @@ func (x *IssuePermitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssuePermitResponse.ProtoReflect.Descriptor instead.
 func (*IssuePermitResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{49}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *IssuePermitResponse) GetPermit() string {
@@ -2724,7 +2854,7 @@ type DiscoverServiceRequest struct {
 
 func (x *DiscoverServiceRequest) Reset() {
 	*x = DiscoverServiceRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[50]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2736,7 +2866,7 @@ func (x *DiscoverServiceRequest) String() string {
 func (*DiscoverServiceRequest) ProtoMessage() {}
 
 func (x *DiscoverServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[50]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2749,7 +2879,7 @@ func (x *DiscoverServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiscoverServiceRequest.ProtoReflect.Descriptor instead.
 func (*DiscoverServiceRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{50}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *DiscoverServiceRequest) GetResourceRef() string {
@@ -2776,7 +2906,7 @@ type DiscoverServiceResponse struct {
 
 func (x *DiscoverServiceResponse) Reset() {
 	*x = DiscoverServiceResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[51]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2788,7 +2918,7 @@ func (x *DiscoverServiceResponse) String() string {
 func (*DiscoverServiceResponse) ProtoMessage() {}
 
 func (x *DiscoverServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[51]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2801,7 +2931,7 @@ func (x *DiscoverServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiscoverServiceResponse.ProtoReflect.Descriptor instead.
 func (*DiscoverServiceResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{51}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *DiscoverServiceResponse) GetService() *Service {
@@ -2818,60 +2948,7 @@ func (x *DiscoverServiceResponse) GetEndpoints() *ServiceEndpoints {
 	return nil
 }
 
-type ListRevocationsRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Exclusive cursor, a canonical unsigned decimal string. Start at "0".
-	AfterCursor string `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	// Maximum number of global log entries to scan, subject to the server bound.
-	Limit         *uint32 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListRevocationsRequest) Reset() {
-	*x = ListRevocationsRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[52]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListRevocationsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListRevocationsRequest) ProtoMessage() {}
-
-func (x *ListRevocationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[52]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListRevocationsRequest.ProtoReflect.Descriptor instead.
-func (*ListRevocationsRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{52}
-}
-
-func (x *ListRevocationsRequest) GetAfterCursor() string {
-	if x != nil {
-		return x.AfterCursor
-	}
-	return ""
-}
-
-func (x *ListRevocationsRequest) GetLimit() uint32 {
-	if x != nil && x.Limit != nil {
-		return *x.Limit
-	}
-	return 0
-}
-
+// Transitional message types for core/go until ticket 03. No RPC bindings.
 type ListRevocationsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Batch         *RevocationBatch       `protobuf:"bytes,1,opt,name=batch,proto3" json:"batch,omitempty"`
@@ -2916,50 +2993,6 @@ func (x *ListRevocationsResponse) GetBatch() *RevocationBatch {
 	return nil
 }
 
-type WatchRevocationsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	AfterCursor   string                 `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WatchRevocationsRequest) Reset() {
-	*x = WatchRevocationsRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[54]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchRevocationsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchRevocationsRequest) ProtoMessage() {}
-
-func (x *WatchRevocationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[54]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchRevocationsRequest.ProtoReflect.Descriptor instead.
-func (*WatchRevocationsRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{54}
-}
-
-func (x *WatchRevocationsRequest) GetAfterCursor() string {
-	if x != nil {
-		return x.AfterCursor
-	}
-	return ""
-}
-
 type WatchRevocationsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Batch         *RevocationBatch       `protobuf:"bytes,1,opt,name=batch,proto3" json:"batch,omitempty"`
@@ -2969,7 +3002,7 @@ type WatchRevocationsResponse struct {
 
 func (x *WatchRevocationsResponse) Reset() {
 	*x = WatchRevocationsResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[55]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2981,7 +3014,7 @@ func (x *WatchRevocationsResponse) String() string {
 func (*WatchRevocationsResponse) ProtoMessage() {}
 
 func (x *WatchRevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[55]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2994,7 +3027,7 @@ func (x *WatchRevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchRevocationsResponse.ProtoReflect.Descriptor instead.
 func (*WatchRevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{55}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *WatchRevocationsResponse) GetBatch() *RevocationBatch {
@@ -3003,134 +3036,6 @@ func (x *WatchRevocationsResponse) GetBatch() *RevocationBatch {
 	}
 	return nil
 }
-
-type WatchRevocationsWebSocketRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
-	AfterCursor   string `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WatchRevocationsWebSocketRequest) Reset() {
-	*x = WatchRevocationsWebSocketRequest{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[56]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchRevocationsWebSocketRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchRevocationsWebSocketRequest) ProtoMessage() {}
-
-func (x *WatchRevocationsWebSocketRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[56]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchRevocationsWebSocketRequest.ProtoReflect.Descriptor instead.
-func (*WatchRevocationsWebSocketRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{56}
-}
-
-func (x *WatchRevocationsWebSocketRequest) GetAfterCursor() string {
-	if x != nil {
-		return x.AfterCursor
-	}
-	return ""
-}
-
-type WatchRevocationsWebSocketResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Outcome:
-	//
-	//	*WatchRevocationsWebSocketResponse_Batch
-	//	*WatchRevocationsWebSocketResponse_Error
-	Outcome       isWatchRevocationsWebSocketResponse_Outcome `protobuf_oneof:"outcome"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WatchRevocationsWebSocketResponse) Reset() {
-	*x = WatchRevocationsWebSocketResponse{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[57]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchRevocationsWebSocketResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchRevocationsWebSocketResponse) ProtoMessage() {}
-
-func (x *WatchRevocationsWebSocketResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[57]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchRevocationsWebSocketResponse.ProtoReflect.Descriptor instead.
-func (*WatchRevocationsWebSocketResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{57}
-}
-
-func (x *WatchRevocationsWebSocketResponse) GetOutcome() isWatchRevocationsWebSocketResponse_Outcome {
-	if x != nil {
-		return x.Outcome
-	}
-	return nil
-}
-
-func (x *WatchRevocationsWebSocketResponse) GetBatch() *RevocationBatch {
-	if x != nil {
-		if x, ok := x.Outcome.(*WatchRevocationsWebSocketResponse_Batch); ok {
-			return x.Batch
-		}
-	}
-	return nil
-}
-
-func (x *WatchRevocationsWebSocketResponse) GetError() *ErrorResponse {
-	if x != nil {
-		if x, ok := x.Outcome.(*WatchRevocationsWebSocketResponse_Error); ok {
-			return x.Error
-		}
-	}
-	return nil
-}
-
-type isWatchRevocationsWebSocketResponse_Outcome interface {
-	isWatchRevocationsWebSocketResponse_Outcome()
-}
-
-type WatchRevocationsWebSocketResponse_Batch struct {
-	Batch *RevocationBatch `protobuf:"bytes,1,opt,name=batch,proto3,oneof"`
-}
-
-type WatchRevocationsWebSocketResponse_Error struct {
-	// Terminal structured error when the connection has already been upgraded.
-	Error *ErrorResponse `protobuf:"bytes,2,opt,name=error,proto3,oneof"`
-}
-
-func (*WatchRevocationsWebSocketResponse_Batch) isWatchRevocationsWebSocketResponse_Outcome() {}
-
-func (*WatchRevocationsWebSocketResponse_Error) isWatchRevocationsWebSocketResponse_Outcome() {}
 
 type RevocationEvent struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
@@ -3144,7 +3049,7 @@ type RevocationEvent struct {
 
 func (x *RevocationEvent) Reset() {
 	*x = RevocationEvent{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[58]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3156,7 +3061,7 @@ func (x *RevocationEvent) String() string {
 func (*RevocationEvent) ProtoMessage() {}
 
 func (x *RevocationEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[58]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3169,7 +3074,7 @@ func (x *RevocationEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationEvent.ProtoReflect.Descriptor instead.
 func (*RevocationEvent) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{58}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *RevocationEvent) GetCursor() string {
@@ -3207,7 +3112,7 @@ type RevocationBatch struct {
 
 func (x *RevocationBatch) Reset() {
 	*x = RevocationBatch{}
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[59]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3219,7 +3124,7 @@ func (x *RevocationBatch) String() string {
 func (*RevocationBatch) ProtoMessage() {}
 
 func (x *RevocationBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[59]
+	mi := &file_evernet_v1_s2_control_plane_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3232,7 +3137,7 @@ func (x *RevocationBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationBatch.ProtoReflect.Descriptor instead.
 func (*RevocationBatch) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{59}
+	return file_evernet_v1_s2_control_plane_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RevocationBatch) GetEvents() []*RevocationEvent {
@@ -3342,21 +3247,30 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\x10JoinSpaceRequest\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\"<\n" +
 	"\x11JoinSpaceResponse\x12'\n" +
-	"\x05space\x18\x01 \x01(\v2\x11.evernet.v1.SpaceR\x05space\"p\n" +
+	"\x05space\x18\x01 \x01(\v2\x11.evernet.v1.SpaceR\x05space\"\x91\x01\n" +
+	"\rServiceAccess\x12D\n" +
+	"\bprotocol\x18\x01 \x01(\tB(\xbaG%\xc2\x01\x05\x12\x03TCP\xc2\x01\x05\x12\x03UDP\xc2\x01\t\x12\aTCP+UDP\xca\x01\x06stringR\bprotocol\x12\"\n" +
+	"\x05ports\x18\x02 \x03(\rB\f\xbaG\t\x90\x01\x10\x98\x01\x01\xa0\x01\x01R\x05ports:\x16\xbaG\x13\xba\x01\bprotocol\xba\x01\x05ports\"\xc8\x01\n" +
 	"\aService\x12!\n" +
 	"\fresource_ref\x18\x01 \x01(\tR\vresourceRef\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12.\n" +
-	"\x13provider_device_ref\x18\x03 \x01(\tR\x11providerDeviceRef\"b\n" +
+	"\x13provider_device_ref\x18\x03 \x01(\tR\x11providerDeviceRef\x121\n" +
+	"\x06access\x18\x04 \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\x12\x19\n" +
+	"\x05alias\x18\x05 \x01(\tH\x00R\x05alias\x88\x01\x01B\b\n" +
+	"\x06_alias\"b\n" +
 	"\x15DirectServiceEndpoint\x12!\n" +
 	"\fgate_address\x18\x01 \x01(\tR\vgateAddress\x12&\n" +
 	"\x0ftls_spki_sha256\x18\x02 \x01(\tR\rtlsSpkiSha256\"\xa2\x01\n" +
 	"\x10ServiceEndpoints\x129\n" +
 	"\x06direct\x18\x01 \x01(\v2!.evernet.v1.DirectServiceEndpointR\x06direct\x128\n" +
 	"\x16easy_tier_gate_address\x18\x02 \x01(\tH\x00R\x13easyTierGateAddress\x88\x01\x01B\x19\n" +
-	"\x17_easy_tier_gate_address\"g\n" +
-	"\x15PublishServiceRequest\x12\x12\n" +
+	"\x17_easy_tier_gate_address\"\xf9\x01\n" +
+	"\x15PublishServiceRequest\x121\n" +
+	"\x06access\x18\x03 \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\x12E\n" +
+	"\x05alias\x18\x04 \x01(\tB*\xbaG'\x8a\x01$^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$H\x00R\x05alias\x88\x01\x01\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12:\n" +
-	"\tendpoints\x18\x02 \x01(\v2\x1c.evernet.v1.ServiceEndpointsR\tendpoints\"G\n" +
+	"\tendpoints\x18\x02 \x01(\v2\x1c.evernet.v1.ServiceEndpointsR\tendpoints:\f\xbaG\t\xba\x01\x06accessB\b\n" +
+	"\x06_alias\"G\n" +
 	"\x16PublishServiceResponse\x12-\n" +
 	"\aservice\x18\x01 \x01(\v2\x13.evernet.v1.ServiceR\aservice\"B\n" +
 	"\x13ListServicesRequest\x12\x1e\n" +
@@ -3376,12 +3290,15 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\n" +
 	"\xba\x01\aspaceId\xda\x01\x15\n" +
 	"\x13\xba\x01\x10visitorDeviceRefB\a\n" +
-	"\x05scope\"\xfb\x01\n" +
+	"\x05scope\"\xcd\x02\n" +
 	"\x06Source\x12\x1b\n" +
 	"\tsource_id\x18\x01 \x01(\tR\bsourceId\x12!\n" +
 	"\fresource_ref\x18\x02 \x01(\tR\vresourceRef\x12\x81\x01\n" +
 	"\x04kind\x18\x03 \x01(\x0e2\x16.evernet.v1.SourceKindBU\xbaGR\xc2\x01\x1b\x12\x19SOURCE_KIND_SPACE_SERVICE\xc2\x01\x1a\x12\x18SOURCE_KIND_DIRECT_SHARE\xca\x01\x06string\x9a\x02\vsource-kindR\x04kind\x12-\n" +
-	"\x05scope\x18\x04 \x01(\v2\x17.evernet.v1.SourceScopeR\x05scope\"g\n" +
+	"\x05scope\x18\x04 \x01(\v2\x17.evernet.v1.SourceScopeR\x05scope\x121\n" +
+	"\x06access\x18\x05 \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\x12\x1d\n" +
+	"\n" +
+	"mesh_label\x18\x06 \x01(\tR\tmeshLabel\"g\n" +
 	"\x13CreateSourceRequest\x12!\n" +
 	"\fresource_ref\x18\x01 \x01(\tR\vresourceRef\x12-\n" +
 	"\x05scope\x18\x02 \x01(\v2\x17.evernet.v1.SourceScopeR\x05scope\"B\n" +
@@ -3389,16 +3306,18 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\x06source\x18\x01 \x01(\v2\x12.evernet.v1.SourceR\x06source\"2\n" +
 	"\x13RevokeSourceRequest\x12\x1b\n" +
 	"\tsource_id\x18\x01 \x01(\tR\bsourceId\"\x16\n" +
-	"\x14RevokeSourceResponse\"\xf3\x02\n" +
+	"\x14RevokeSourceResponse\"\xa6\x03\n" +
 	"\x05Grant\x12\x19\n" +
 	"\bgrant_id\x18\x01 \x01(\tR\agrantId\x12\x1b\n" +
 	"\tsource_id\x18\x02 \x01(\tR\bsourceId\x12!\n" +
 	"\fresource_ref\x18\x03 \x01(\tR\vresourceRef\x12,\n" +
 	"\x12visitor_device_ref\x18\x04 \x01(\tR\x10visitorDeviceRef\x12\xa9\x01\n" +
 	"\x05state\x18\x05 \x01(\x0e2\x16.evernet.v1.GrantStateB{\xbaGx\xc2\x01\x15\x12\x13GRANT_STATE_PENDING\xc2\x01\x16\x12\x14GRANT_STATE_APPROVED\xc2\x01\x15\x12\x13GRANT_STATE_REVOKED\xc2\x01\x15\x12\x13GRANT_STATE_EXPIRED\xca\x01\x06string\x9a\x02\vgrant-stateR\x05state\x125\n" +
-	"\bhard_exp\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\ahardExp\"2\n" +
-	"\x13RequestGrantRequest\x12\x1b\n" +
-	"\tsource_id\x18\x01 \x01(\tR\bsourceId\"?\n" +
+	"\bhard_exp\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\ahardExp\x121\n" +
+	"\x06access\x18\a \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\"~\n" +
+	"\x13RequestGrantRequest\x121\n" +
+	"\x06access\x18\x02 \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\x12\x1b\n" +
+	"\tsource_id\x18\x01 \x01(\tR\bsourceId:\x17\xbaG\x14\xba\x01\x06access\xba\x01\bsourceId\"?\n" +
 	"\x14RequestGrantResponse\x12'\n" +
 	"\x05grant\x18\x01 \x01(\v2\x11.evernet.v1.GrantR\x05grant\"L\n" +
 	"\x11ListGrantsRequest\x12&\n" +
@@ -3408,9 +3327,10 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\x06grants\x18\x01 \x03(\v2\x11.evernet.v1.GrantR\x06grants\"g\n" +
 	"\x13ApproveGrantRequest\x12\x19\n" +
 	"\bgrant_id\x18\x01 \x01(\tR\agrantId\x125\n" +
-	"\bapproval\x18\x02 \x01(\v2\x19.evernet.v1.GrantApprovalR\bapproval\"F\n" +
-	"\rGrantApproval\x125\n" +
-	"\bhard_exp\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\ahardExp\"?\n" +
+	"\bapproval\x18\x02 \x01(\v2\x19.evernet.v1.GrantApprovalR\bapproval\"\x91\x01\n" +
+	"\rGrantApproval\x121\n" +
+	"\x06access\x18\x02 \x01(\v2\x19.evernet.v1.ServiceAccessR\x06access\x125\n" +
+	"\bhard_exp\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\ahardExp:\x16\xbaG\x13\xba\x01\x06access\xba\x01\ahardExp\"?\n" +
 	"\x14ApproveGrantResponse\x12'\n" +
 	"\x05grant\x18\x01 \x01(\v2\x11.evernet.v1.GrantR\x05grant\"/\n" +
 	"\x12RevokeGrantRequest\x12\x19\n" +
@@ -3425,27 +3345,11 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\bgrant_id\x18\x02 \x01(\tR\agrantId\"\x84\x01\n" +
 	"\x17DiscoverServiceResponse\x12-\n" +
 	"\aservice\x18\x01 \x01(\v2\x13.evernet.v1.ServiceR\aservice\x12:\n" +
-	"\tendpoints\x18\x02 \x01(\v2\x1c.evernet.v1.ServiceEndpointsR\tendpoints\"`\n" +
-	"\x16ListRevocationsRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\x12\x19\n" +
-	"\x05limit\x18\x02 \x01(\rH\x00R\x05limit\x88\x01\x01B\b\n" +
-	"\x06_limit\"L\n" +
+	"\tendpoints\x18\x02 \x01(\v2\x1c.evernet.v1.ServiceEndpointsR\tendpoints\"L\n" +
 	"\x17ListRevocationsResponse\x121\n" +
-	"\x05batch\x18\x01 \x01(\v2\x1b.evernet.v1.RevocationBatchR\x05batch\"<\n" +
-	"\x17WatchRevocationsRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\"M\n" +
+	"\x05batch\x18\x01 \x01(\v2\x1b.evernet.v1.RevocationBatchR\x05batch\"M\n" +
 	"\x18WatchRevocationsResponse\x121\n" +
-	"\x05batch\x18\x01 \x01(\v2\x1b.evernet.v1.RevocationBatchR\x05batch\"E\n" +
-	" WatchRevocationsWebSocketRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\"\xb5\x01\n" +
-	"!WatchRevocationsWebSocketResponse\x123\n" +
-	"\x05batch\x18\x01 \x01(\v2\x1b.evernet.v1.RevocationBatchH\x00R\x05batch\x121\n" +
-	"\x05error\x18\x02 \x01(\v2\x19.evernet.v1.ErrorResponseH\x00R\x05error:\x1d\xbaG\x1a\xda\x01\n" +
-	"\n" +
-	"\b\xba\x01\x05batch\xda\x01\n" +
-	"\n" +
-	"\b\xba\x01\x05errorB\t\n" +
-	"\aoutcome\"\x89\x01\n" +
+	"\x05batch\x18\x01 \x01(\v2\x1b.evernet.v1.RevocationBatchR\x05batch\"\x89\x01\n" +
 	"\x0fRevocationEvent\x12\x16\n" +
 	"\x06cursor\x18\x01 \x01(\tR\x06cursor\x12\x1b\n" +
 	"\tpermit_id\x18\x02 \x01(\tR\bpermitId\x12A\n" +
@@ -3467,7 +3371,7 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\x13GRANT_STATE_PENDING\x10\x01\x12\x18\n" +
 	"\x14GRANT_STATE_APPROVED\x10\x02\x12\x17\n" +
 	"\x13GRANT_STATE_REVOKED\x10\x03\x12\x17\n" +
-	"\x13GRANT_STATE_EXPIRED\x10\x042\xa6\x13\n" +
+	"\x13GRANT_STATE_EXPIRED\x10\x042\xae\x12\n" +
 	"\x15S2ControlPlaneService\x12\x8b\x01\n" +
 	"\x14GetPermitSigningKeys\x12'.evernet.v1.GetPermitSigningKeysRequest\x1a(.evernet.v1.GetPermitSigningKeysResponse\" \x82\xd3\xe4\x93\x02\x1a\x12\x18/v1/s2/permitSigningKeys\x12\xa8\x01\n" +
 	"\x1bCreateRegistrationChallenge\x12..evernet.v1.CreateRegistrationChallengeRequest\x1a/.evernet.v1.CreateRegistrationChallengeResponse\"(\x82\xd3\xe4\x93\x02\":\x01*\"\x1d/v1/s2/registrationChallenges\x12r\n" +
@@ -3489,12 +3393,8 @@ const file_evernet_v1_s2_control_plane_proto_rawDesc = "" +
 	"\fApproveGrant\x12\x1f.evernet.v1.ApproveGrantRequest\x1a .evernet.v1.ApproveGrantResponse\"2\x82\xd3\xe4\x93\x02,:\bapproval\" /v1/s2/grants/{grant_id}:approve\x12p\n" +
 	"\vRevokeGrant\x12\x1e.evernet.v1.RevokeGrantRequest\x1a\x1f.evernet.v1.RevokeGrantResponse\" \x82\xd3\xe4\x93\x02\x1a*\x18/v1/s2/grants/{grant_id}\x12i\n" +
 	"\vIssuePermit\x12\x1e.evernet.v1.IssuePermitRequest\x1a\x1f.evernet.v1.IssuePermitResponse\"\x19\x82\xd3\xe4\x93\x02\x13:\x01*\"\x0e/v1/s2/permits\x12\x8b\x01\n" +
-	"\x0fDiscoverService\x12\".evernet.v1.DiscoverServiceRequest\x1a#.evernet.v1.DiscoverServiceResponse\"/\x82\xd3\xe4\x93\x02)\x12'/v1/s2/services/{resource_ref}:discover\x12v\n" +
-	"\x0fListRevocations\x12\".evernet.v1.ListRevocationsRequest\x1a#.evernet.v1.ListRevocationsResponse\"\x1a\x82\xd3\xe4\x93\x02\x14\x12\x12/v1/s2/revocations2\x92\x02\n" +
-	"\x13S2RevocationService\x12\x7f\n" +
-	"\x10WatchRevocations\x12#.evernet.v1.WatchRevocationsRequest\x1a$.evernet.v1.WatchRevocationsResponse\"\x1e\x82\xd3\xe4\x93\x02\x18\x12\x16/v1/s2/revocations/sse0\x01\x12z\n" +
-	"\x19WatchRevocationsWebSocket\x12,.evernet.v1.WatchRevocationsWebSocketRequest\x1a-.evernet.v1.WatchRevocationsWebSocketResponse0\x01B\xdf\x02\xbaG\xa2\x02\x12f\n" +
-	"\x17ControlPlaneService API\x12KEverNet bootstrap and S2 device authorization over REST, SSE and WebSocket.*\xb7\x01:\xb4\x01\n" +
+	"\x0fDiscoverService\x12\".evernet.v1.DiscoverServiceRequest\x1a#.evernet.v1.DiscoverServiceResponse\"/\x82\xd3\xe4\x93\x02)\x12'/v1/s2/services/{resource_ref}:discoverB\xea\x02\xbaG\xad\x02\x12q\n" +
+	"\x17ControlPlaneService API\x12VEverNet bootstrap, device authorization, unified revocation, recovery and diagnostics.*\xb7\x01:\xb4\x01\n" +
 	"\xb1\x01\n" +
 	"\x11S2DeviceSignature\x12\x9b\x01\n" +
 	"\x98\x01\n" +
@@ -3513,7 +3413,7 @@ func file_evernet_v1_s2_control_plane_proto_rawDescGZIP() []byte {
 }
 
 var file_evernet_v1_s2_control_plane_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_evernet_v1_s2_control_plane_proto_msgTypes = make([]protoimpl.MessageInfo, 60)
+var file_evernet_v1_s2_control_plane_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
 var file_evernet_v1_s2_control_plane_proto_goTypes = []any{
 	(SourceKind)(0),                             // 0: evernet.v1.SourceKind
 	(GrantState)(0),                             // 1: evernet.v1.GrantState
@@ -3539,133 +3439,127 @@ var file_evernet_v1_s2_control_plane_proto_goTypes = []any{
 	(*CreateSpaceInviteResponse)(nil),           // 21: evernet.v1.CreateSpaceInviteResponse
 	(*JoinSpaceRequest)(nil),                    // 22: evernet.v1.JoinSpaceRequest
 	(*JoinSpaceResponse)(nil),                   // 23: evernet.v1.JoinSpaceResponse
-	(*Service)(nil),                             // 24: evernet.v1.Service
-	(*DirectServiceEndpoint)(nil),               // 25: evernet.v1.DirectServiceEndpoint
-	(*ServiceEndpoints)(nil),                    // 26: evernet.v1.ServiceEndpoints
-	(*PublishServiceRequest)(nil),               // 27: evernet.v1.PublishServiceRequest
-	(*PublishServiceResponse)(nil),              // 28: evernet.v1.PublishServiceResponse
-	(*ListServicesRequest)(nil),                 // 29: evernet.v1.ListServicesRequest
-	(*ServiceListing)(nil),                      // 30: evernet.v1.ServiceListing
-	(*ListServicesResponse)(nil),                // 31: evernet.v1.ListServicesResponse
-	(*CloseServiceRequest)(nil),                 // 32: evernet.v1.CloseServiceRequest
-	(*CloseServiceResponse)(nil),                // 33: evernet.v1.CloseServiceResponse
-	(*SourceScope)(nil),                         // 34: evernet.v1.SourceScope
-	(*Source)(nil),                              // 35: evernet.v1.Source
-	(*CreateSourceRequest)(nil),                 // 36: evernet.v1.CreateSourceRequest
-	(*CreateSourceResponse)(nil),                // 37: evernet.v1.CreateSourceResponse
-	(*RevokeSourceRequest)(nil),                 // 38: evernet.v1.RevokeSourceRequest
-	(*RevokeSourceResponse)(nil),                // 39: evernet.v1.RevokeSourceResponse
-	(*Grant)(nil),                               // 40: evernet.v1.Grant
-	(*RequestGrantRequest)(nil),                 // 41: evernet.v1.RequestGrantRequest
-	(*RequestGrantResponse)(nil),                // 42: evernet.v1.RequestGrantResponse
-	(*ListGrantsRequest)(nil),                   // 43: evernet.v1.ListGrantsRequest
-	(*ListGrantsResponse)(nil),                  // 44: evernet.v1.ListGrantsResponse
-	(*ApproveGrantRequest)(nil),                 // 45: evernet.v1.ApproveGrantRequest
-	(*GrantApproval)(nil),                       // 46: evernet.v1.GrantApproval
-	(*ApproveGrantResponse)(nil),                // 47: evernet.v1.ApproveGrantResponse
-	(*RevokeGrantRequest)(nil),                  // 48: evernet.v1.RevokeGrantRequest
-	(*RevokeGrantResponse)(nil),                 // 49: evernet.v1.RevokeGrantResponse
-	(*IssuePermitRequest)(nil),                  // 50: evernet.v1.IssuePermitRequest
-	(*IssuePermitResponse)(nil),                 // 51: evernet.v1.IssuePermitResponse
-	(*DiscoverServiceRequest)(nil),              // 52: evernet.v1.DiscoverServiceRequest
-	(*DiscoverServiceResponse)(nil),             // 53: evernet.v1.DiscoverServiceResponse
-	(*ListRevocationsRequest)(nil),              // 54: evernet.v1.ListRevocationsRequest
+	(*ServiceAccess)(nil),                       // 24: evernet.v1.ServiceAccess
+	(*Service)(nil),                             // 25: evernet.v1.Service
+	(*DirectServiceEndpoint)(nil),               // 26: evernet.v1.DirectServiceEndpoint
+	(*ServiceEndpoints)(nil),                    // 27: evernet.v1.ServiceEndpoints
+	(*PublishServiceRequest)(nil),               // 28: evernet.v1.PublishServiceRequest
+	(*PublishServiceResponse)(nil),              // 29: evernet.v1.PublishServiceResponse
+	(*ListServicesRequest)(nil),                 // 30: evernet.v1.ListServicesRequest
+	(*ServiceListing)(nil),                      // 31: evernet.v1.ServiceListing
+	(*ListServicesResponse)(nil),                // 32: evernet.v1.ListServicesResponse
+	(*CloseServiceRequest)(nil),                 // 33: evernet.v1.CloseServiceRequest
+	(*CloseServiceResponse)(nil),                // 34: evernet.v1.CloseServiceResponse
+	(*SourceScope)(nil),                         // 35: evernet.v1.SourceScope
+	(*Source)(nil),                              // 36: evernet.v1.Source
+	(*CreateSourceRequest)(nil),                 // 37: evernet.v1.CreateSourceRequest
+	(*CreateSourceResponse)(nil),                // 38: evernet.v1.CreateSourceResponse
+	(*RevokeSourceRequest)(nil),                 // 39: evernet.v1.RevokeSourceRequest
+	(*RevokeSourceResponse)(nil),                // 40: evernet.v1.RevokeSourceResponse
+	(*Grant)(nil),                               // 41: evernet.v1.Grant
+	(*RequestGrantRequest)(nil),                 // 42: evernet.v1.RequestGrantRequest
+	(*RequestGrantResponse)(nil),                // 43: evernet.v1.RequestGrantResponse
+	(*ListGrantsRequest)(nil),                   // 44: evernet.v1.ListGrantsRequest
+	(*ListGrantsResponse)(nil),                  // 45: evernet.v1.ListGrantsResponse
+	(*ApproveGrantRequest)(nil),                 // 46: evernet.v1.ApproveGrantRequest
+	(*GrantApproval)(nil),                       // 47: evernet.v1.GrantApproval
+	(*ApproveGrantResponse)(nil),                // 48: evernet.v1.ApproveGrantResponse
+	(*RevokeGrantRequest)(nil),                  // 49: evernet.v1.RevokeGrantRequest
+	(*RevokeGrantResponse)(nil),                 // 50: evernet.v1.RevokeGrantResponse
+	(*IssuePermitRequest)(nil),                  // 51: evernet.v1.IssuePermitRequest
+	(*IssuePermitResponse)(nil),                 // 52: evernet.v1.IssuePermitResponse
+	(*DiscoverServiceRequest)(nil),              // 53: evernet.v1.DiscoverServiceRequest
+	(*DiscoverServiceResponse)(nil),             // 54: evernet.v1.DiscoverServiceResponse
 	(*ListRevocationsResponse)(nil),             // 55: evernet.v1.ListRevocationsResponse
-	(*WatchRevocationsRequest)(nil),             // 56: evernet.v1.WatchRevocationsRequest
-	(*WatchRevocationsResponse)(nil),            // 57: evernet.v1.WatchRevocationsResponse
-	(*WatchRevocationsWebSocketRequest)(nil),    // 58: evernet.v1.WatchRevocationsWebSocketRequest
-	(*WatchRevocationsWebSocketResponse)(nil),   // 59: evernet.v1.WatchRevocationsWebSocketResponse
-	(*RevocationEvent)(nil),                     // 60: evernet.v1.RevocationEvent
-	(*RevocationBatch)(nil),                     // 61: evernet.v1.RevocationBatch
-	(Reason)(0),                                 // 62: evernet.v1.Reason
-	(*timestamppb.Timestamp)(nil),               // 63: google.protobuf.Timestamp
-	(*ErrorResponse)(nil),                       // 64: evernet.v1.ErrorResponse
+	(*WatchRevocationsResponse)(nil),            // 56: evernet.v1.WatchRevocationsResponse
+	(*RevocationEvent)(nil),                     // 57: evernet.v1.RevocationEvent
+	(*RevocationBatch)(nil),                     // 58: evernet.v1.RevocationBatch
+	(Reason)(0),                                 // 59: evernet.v1.Reason
+	(*timestamppb.Timestamp)(nil),               // 60: google.protobuf.Timestamp
 }
 var file_evernet_v1_s2_control_plane_proto_depIdxs = []int32{
 	4,  // 0: evernet.v1.GetPermitSigningKeysResponse.keys:type_name -> evernet.v1.PermitSigningKey
 	7,  // 1: evernet.v1.CreateRegistrationChallengeResponse.challenge:type_name -> evernet.v1.RegistrationChallenge
-	62, // 2: evernet.v1.AccountKeyFrozen.reason:type_name -> evernet.v1.Reason
+	59, // 2: evernet.v1.AccountKeyFrozen.reason:type_name -> evernet.v1.Reason
 	9,  // 3: evernet.v1.RegisterDeviceResponse.device:type_name -> evernet.v1.RegisteredDevice
 	10, // 4: evernet.v1.RegisterDeviceResponse.frozen:type_name -> evernet.v1.AccountKeyFrozen
 	14, // 5: evernet.v1.ListSpacesResponse.spaces:type_name -> evernet.v1.Space
 	14, // 6: evernet.v1.CreateSpaceResponse.space:type_name -> evernet.v1.Space
 	20, // 7: evernet.v1.CreateSpaceInviteRequest.options:type_name -> evernet.v1.SpaceInviteOptions
-	63, // 8: evernet.v1.CreateSpaceInviteResponse.expires_at:type_name -> google.protobuf.Timestamp
+	60, // 8: evernet.v1.CreateSpaceInviteResponse.expires_at:type_name -> google.protobuf.Timestamp
 	14, // 9: evernet.v1.JoinSpaceResponse.space:type_name -> evernet.v1.Space
-	25, // 10: evernet.v1.ServiceEndpoints.direct:type_name -> evernet.v1.DirectServiceEndpoint
-	26, // 11: evernet.v1.PublishServiceRequest.endpoints:type_name -> evernet.v1.ServiceEndpoints
-	24, // 12: evernet.v1.PublishServiceResponse.service:type_name -> evernet.v1.Service
-	24, // 13: evernet.v1.ServiceListing.service:type_name -> evernet.v1.Service
-	35, // 14: evernet.v1.ServiceListing.sources:type_name -> evernet.v1.Source
-	30, // 15: evernet.v1.ListServicesResponse.services:type_name -> evernet.v1.ServiceListing
-	0,  // 16: evernet.v1.Source.kind:type_name -> evernet.v1.SourceKind
-	34, // 17: evernet.v1.Source.scope:type_name -> evernet.v1.SourceScope
-	34, // 18: evernet.v1.CreateSourceRequest.scope:type_name -> evernet.v1.SourceScope
-	35, // 19: evernet.v1.CreateSourceResponse.source:type_name -> evernet.v1.Source
-	1,  // 20: evernet.v1.Grant.state:type_name -> evernet.v1.GrantState
-	63, // 21: evernet.v1.Grant.hard_exp:type_name -> google.protobuf.Timestamp
-	40, // 22: evernet.v1.RequestGrantResponse.grant:type_name -> evernet.v1.Grant
-	40, // 23: evernet.v1.ListGrantsResponse.grants:type_name -> evernet.v1.Grant
-	46, // 24: evernet.v1.ApproveGrantRequest.approval:type_name -> evernet.v1.GrantApproval
-	63, // 25: evernet.v1.GrantApproval.hard_exp:type_name -> google.protobuf.Timestamp
-	40, // 26: evernet.v1.ApproveGrantResponse.grant:type_name -> evernet.v1.Grant
-	24, // 27: evernet.v1.DiscoverServiceResponse.service:type_name -> evernet.v1.Service
-	26, // 28: evernet.v1.DiscoverServiceResponse.endpoints:type_name -> evernet.v1.ServiceEndpoints
-	61, // 29: evernet.v1.ListRevocationsResponse.batch:type_name -> evernet.v1.RevocationBatch
-	61, // 30: evernet.v1.WatchRevocationsResponse.batch:type_name -> evernet.v1.RevocationBatch
-	61, // 31: evernet.v1.WatchRevocationsWebSocketResponse.batch:type_name -> evernet.v1.RevocationBatch
-	64, // 32: evernet.v1.WatchRevocationsWebSocketResponse.error:type_name -> evernet.v1.ErrorResponse
-	62, // 33: evernet.v1.RevocationEvent.reason:type_name -> evernet.v1.Reason
-	60, // 34: evernet.v1.RevocationBatch.events:type_name -> evernet.v1.RevocationEvent
-	2,  // 35: evernet.v1.S2ControlPlaneService.GetPermitSigningKeys:input_type -> evernet.v1.GetPermitSigningKeysRequest
-	5,  // 36: evernet.v1.S2ControlPlaneService.CreateRegistrationChallenge:input_type -> evernet.v1.CreateRegistrationChallengeRequest
-	8,  // 37: evernet.v1.S2ControlPlaneService.RegisterDevice:input_type -> evernet.v1.RegisterDeviceRequest
-	12, // 38: evernet.v1.S2ControlPlaneService.RevokeDevice:input_type -> evernet.v1.RevokeDeviceRequest
-	15, // 39: evernet.v1.S2ControlPlaneService.ListSpaces:input_type -> evernet.v1.ListSpacesRequest
-	17, // 40: evernet.v1.S2ControlPlaneService.CreateSpace:input_type -> evernet.v1.CreateSpaceRequest
-	19, // 41: evernet.v1.S2ControlPlaneService.CreateSpaceInvite:input_type -> evernet.v1.CreateSpaceInviteRequest
-	22, // 42: evernet.v1.S2ControlPlaneService.JoinSpace:input_type -> evernet.v1.JoinSpaceRequest
-	27, // 43: evernet.v1.S2ControlPlaneService.PublishService:input_type -> evernet.v1.PublishServiceRequest
-	29, // 44: evernet.v1.S2ControlPlaneService.ListServices:input_type -> evernet.v1.ListServicesRequest
-	32, // 45: evernet.v1.S2ControlPlaneService.CloseService:input_type -> evernet.v1.CloseServiceRequest
-	36, // 46: evernet.v1.S2ControlPlaneService.CreateSource:input_type -> evernet.v1.CreateSourceRequest
-	38, // 47: evernet.v1.S2ControlPlaneService.RevokeSource:input_type -> evernet.v1.RevokeSourceRequest
-	41, // 48: evernet.v1.S2ControlPlaneService.RequestGrant:input_type -> evernet.v1.RequestGrantRequest
-	43, // 49: evernet.v1.S2ControlPlaneService.ListGrants:input_type -> evernet.v1.ListGrantsRequest
-	45, // 50: evernet.v1.S2ControlPlaneService.ApproveGrant:input_type -> evernet.v1.ApproveGrantRequest
-	48, // 51: evernet.v1.S2ControlPlaneService.RevokeGrant:input_type -> evernet.v1.RevokeGrantRequest
-	50, // 52: evernet.v1.S2ControlPlaneService.IssuePermit:input_type -> evernet.v1.IssuePermitRequest
-	52, // 53: evernet.v1.S2ControlPlaneService.DiscoverService:input_type -> evernet.v1.DiscoverServiceRequest
-	54, // 54: evernet.v1.S2ControlPlaneService.ListRevocations:input_type -> evernet.v1.ListRevocationsRequest
-	56, // 55: evernet.v1.S2RevocationService.WatchRevocations:input_type -> evernet.v1.WatchRevocationsRequest
-	58, // 56: evernet.v1.S2RevocationService.WatchRevocationsWebSocket:input_type -> evernet.v1.WatchRevocationsWebSocketRequest
-	3,  // 57: evernet.v1.S2ControlPlaneService.GetPermitSigningKeys:output_type -> evernet.v1.GetPermitSigningKeysResponse
-	6,  // 58: evernet.v1.S2ControlPlaneService.CreateRegistrationChallenge:output_type -> evernet.v1.CreateRegistrationChallengeResponse
-	11, // 59: evernet.v1.S2ControlPlaneService.RegisterDevice:output_type -> evernet.v1.RegisterDeviceResponse
-	13, // 60: evernet.v1.S2ControlPlaneService.RevokeDevice:output_type -> evernet.v1.RevokeDeviceResponse
-	16, // 61: evernet.v1.S2ControlPlaneService.ListSpaces:output_type -> evernet.v1.ListSpacesResponse
-	18, // 62: evernet.v1.S2ControlPlaneService.CreateSpace:output_type -> evernet.v1.CreateSpaceResponse
-	21, // 63: evernet.v1.S2ControlPlaneService.CreateSpaceInvite:output_type -> evernet.v1.CreateSpaceInviteResponse
-	23, // 64: evernet.v1.S2ControlPlaneService.JoinSpace:output_type -> evernet.v1.JoinSpaceResponse
-	28, // 65: evernet.v1.S2ControlPlaneService.PublishService:output_type -> evernet.v1.PublishServiceResponse
-	31, // 66: evernet.v1.S2ControlPlaneService.ListServices:output_type -> evernet.v1.ListServicesResponse
-	33, // 67: evernet.v1.S2ControlPlaneService.CloseService:output_type -> evernet.v1.CloseServiceResponse
-	37, // 68: evernet.v1.S2ControlPlaneService.CreateSource:output_type -> evernet.v1.CreateSourceResponse
-	39, // 69: evernet.v1.S2ControlPlaneService.RevokeSource:output_type -> evernet.v1.RevokeSourceResponse
-	42, // 70: evernet.v1.S2ControlPlaneService.RequestGrant:output_type -> evernet.v1.RequestGrantResponse
-	44, // 71: evernet.v1.S2ControlPlaneService.ListGrants:output_type -> evernet.v1.ListGrantsResponse
-	47, // 72: evernet.v1.S2ControlPlaneService.ApproveGrant:output_type -> evernet.v1.ApproveGrantResponse
-	49, // 73: evernet.v1.S2ControlPlaneService.RevokeGrant:output_type -> evernet.v1.RevokeGrantResponse
-	51, // 74: evernet.v1.S2ControlPlaneService.IssuePermit:output_type -> evernet.v1.IssuePermitResponse
-	53, // 75: evernet.v1.S2ControlPlaneService.DiscoverService:output_type -> evernet.v1.DiscoverServiceResponse
-	55, // 76: evernet.v1.S2ControlPlaneService.ListRevocations:output_type -> evernet.v1.ListRevocationsResponse
-	57, // 77: evernet.v1.S2RevocationService.WatchRevocations:output_type -> evernet.v1.WatchRevocationsResponse
-	59, // 78: evernet.v1.S2RevocationService.WatchRevocationsWebSocket:output_type -> evernet.v1.WatchRevocationsWebSocketResponse
-	57, // [57:79] is the sub-list for method output_type
-	35, // [35:57] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	24, // 10: evernet.v1.Service.access:type_name -> evernet.v1.ServiceAccess
+	26, // 11: evernet.v1.ServiceEndpoints.direct:type_name -> evernet.v1.DirectServiceEndpoint
+	24, // 12: evernet.v1.PublishServiceRequest.access:type_name -> evernet.v1.ServiceAccess
+	27, // 13: evernet.v1.PublishServiceRequest.endpoints:type_name -> evernet.v1.ServiceEndpoints
+	25, // 14: evernet.v1.PublishServiceResponse.service:type_name -> evernet.v1.Service
+	25, // 15: evernet.v1.ServiceListing.service:type_name -> evernet.v1.Service
+	36, // 16: evernet.v1.ServiceListing.sources:type_name -> evernet.v1.Source
+	31, // 17: evernet.v1.ListServicesResponse.services:type_name -> evernet.v1.ServiceListing
+	0,  // 18: evernet.v1.Source.kind:type_name -> evernet.v1.SourceKind
+	35, // 19: evernet.v1.Source.scope:type_name -> evernet.v1.SourceScope
+	24, // 20: evernet.v1.Source.access:type_name -> evernet.v1.ServiceAccess
+	35, // 21: evernet.v1.CreateSourceRequest.scope:type_name -> evernet.v1.SourceScope
+	36, // 22: evernet.v1.CreateSourceResponse.source:type_name -> evernet.v1.Source
+	1,  // 23: evernet.v1.Grant.state:type_name -> evernet.v1.GrantState
+	60, // 24: evernet.v1.Grant.hard_exp:type_name -> google.protobuf.Timestamp
+	24, // 25: evernet.v1.Grant.access:type_name -> evernet.v1.ServiceAccess
+	24, // 26: evernet.v1.RequestGrantRequest.access:type_name -> evernet.v1.ServiceAccess
+	41, // 27: evernet.v1.RequestGrantResponse.grant:type_name -> evernet.v1.Grant
+	41, // 28: evernet.v1.ListGrantsResponse.grants:type_name -> evernet.v1.Grant
+	47, // 29: evernet.v1.ApproveGrantRequest.approval:type_name -> evernet.v1.GrantApproval
+	24, // 30: evernet.v1.GrantApproval.access:type_name -> evernet.v1.ServiceAccess
+	60, // 31: evernet.v1.GrantApproval.hard_exp:type_name -> google.protobuf.Timestamp
+	41, // 32: evernet.v1.ApproveGrantResponse.grant:type_name -> evernet.v1.Grant
+	25, // 33: evernet.v1.DiscoverServiceResponse.service:type_name -> evernet.v1.Service
+	27, // 34: evernet.v1.DiscoverServiceResponse.endpoints:type_name -> evernet.v1.ServiceEndpoints
+	58, // 35: evernet.v1.ListRevocationsResponse.batch:type_name -> evernet.v1.RevocationBatch
+	58, // 36: evernet.v1.WatchRevocationsResponse.batch:type_name -> evernet.v1.RevocationBatch
+	59, // 37: evernet.v1.RevocationEvent.reason:type_name -> evernet.v1.Reason
+	57, // 38: evernet.v1.RevocationBatch.events:type_name -> evernet.v1.RevocationEvent
+	2,  // 39: evernet.v1.S2ControlPlaneService.GetPermitSigningKeys:input_type -> evernet.v1.GetPermitSigningKeysRequest
+	5,  // 40: evernet.v1.S2ControlPlaneService.CreateRegistrationChallenge:input_type -> evernet.v1.CreateRegistrationChallengeRequest
+	8,  // 41: evernet.v1.S2ControlPlaneService.RegisterDevice:input_type -> evernet.v1.RegisterDeviceRequest
+	12, // 42: evernet.v1.S2ControlPlaneService.RevokeDevice:input_type -> evernet.v1.RevokeDeviceRequest
+	15, // 43: evernet.v1.S2ControlPlaneService.ListSpaces:input_type -> evernet.v1.ListSpacesRequest
+	17, // 44: evernet.v1.S2ControlPlaneService.CreateSpace:input_type -> evernet.v1.CreateSpaceRequest
+	19, // 45: evernet.v1.S2ControlPlaneService.CreateSpaceInvite:input_type -> evernet.v1.CreateSpaceInviteRequest
+	22, // 46: evernet.v1.S2ControlPlaneService.JoinSpace:input_type -> evernet.v1.JoinSpaceRequest
+	28, // 47: evernet.v1.S2ControlPlaneService.PublishService:input_type -> evernet.v1.PublishServiceRequest
+	30, // 48: evernet.v1.S2ControlPlaneService.ListServices:input_type -> evernet.v1.ListServicesRequest
+	33, // 49: evernet.v1.S2ControlPlaneService.CloseService:input_type -> evernet.v1.CloseServiceRequest
+	37, // 50: evernet.v1.S2ControlPlaneService.CreateSource:input_type -> evernet.v1.CreateSourceRequest
+	39, // 51: evernet.v1.S2ControlPlaneService.RevokeSource:input_type -> evernet.v1.RevokeSourceRequest
+	42, // 52: evernet.v1.S2ControlPlaneService.RequestGrant:input_type -> evernet.v1.RequestGrantRequest
+	44, // 53: evernet.v1.S2ControlPlaneService.ListGrants:input_type -> evernet.v1.ListGrantsRequest
+	46, // 54: evernet.v1.S2ControlPlaneService.ApproveGrant:input_type -> evernet.v1.ApproveGrantRequest
+	49, // 55: evernet.v1.S2ControlPlaneService.RevokeGrant:input_type -> evernet.v1.RevokeGrantRequest
+	51, // 56: evernet.v1.S2ControlPlaneService.IssuePermit:input_type -> evernet.v1.IssuePermitRequest
+	53, // 57: evernet.v1.S2ControlPlaneService.DiscoverService:input_type -> evernet.v1.DiscoverServiceRequest
+	3,  // 58: evernet.v1.S2ControlPlaneService.GetPermitSigningKeys:output_type -> evernet.v1.GetPermitSigningKeysResponse
+	6,  // 59: evernet.v1.S2ControlPlaneService.CreateRegistrationChallenge:output_type -> evernet.v1.CreateRegistrationChallengeResponse
+	11, // 60: evernet.v1.S2ControlPlaneService.RegisterDevice:output_type -> evernet.v1.RegisterDeviceResponse
+	13, // 61: evernet.v1.S2ControlPlaneService.RevokeDevice:output_type -> evernet.v1.RevokeDeviceResponse
+	16, // 62: evernet.v1.S2ControlPlaneService.ListSpaces:output_type -> evernet.v1.ListSpacesResponse
+	18, // 63: evernet.v1.S2ControlPlaneService.CreateSpace:output_type -> evernet.v1.CreateSpaceResponse
+	21, // 64: evernet.v1.S2ControlPlaneService.CreateSpaceInvite:output_type -> evernet.v1.CreateSpaceInviteResponse
+	23, // 65: evernet.v1.S2ControlPlaneService.JoinSpace:output_type -> evernet.v1.JoinSpaceResponse
+	29, // 66: evernet.v1.S2ControlPlaneService.PublishService:output_type -> evernet.v1.PublishServiceResponse
+	32, // 67: evernet.v1.S2ControlPlaneService.ListServices:output_type -> evernet.v1.ListServicesResponse
+	34, // 68: evernet.v1.S2ControlPlaneService.CloseService:output_type -> evernet.v1.CloseServiceResponse
+	38, // 69: evernet.v1.S2ControlPlaneService.CreateSource:output_type -> evernet.v1.CreateSourceResponse
+	40, // 70: evernet.v1.S2ControlPlaneService.RevokeSource:output_type -> evernet.v1.RevokeSourceResponse
+	43, // 71: evernet.v1.S2ControlPlaneService.RequestGrant:output_type -> evernet.v1.RequestGrantResponse
+	45, // 72: evernet.v1.S2ControlPlaneService.ListGrants:output_type -> evernet.v1.ListGrantsResponse
+	48, // 73: evernet.v1.S2ControlPlaneService.ApproveGrant:output_type -> evernet.v1.ApproveGrantResponse
+	50, // 74: evernet.v1.S2ControlPlaneService.RevokeGrant:output_type -> evernet.v1.RevokeGrantResponse
+	52, // 75: evernet.v1.S2ControlPlaneService.IssuePermit:output_type -> evernet.v1.IssuePermitResponse
+	54, // 76: evernet.v1.S2ControlPlaneService.DiscoverService:output_type -> evernet.v1.DiscoverServiceResponse
+	58, // [58:77] is the sub-list for method output_type
+	39, // [39:58] is the sub-list for method input_type
+	39, // [39:39] is the sub-list for extension type_name
+	39, // [39:39] is the sub-list for extension extendee
+	0,  // [0:39] is the sub-list for field type_name
 }
 
 func init() { file_evernet_v1_s2_control_plane_proto_init() }
@@ -3680,27 +3574,24 @@ func file_evernet_v1_s2_control_plane_proto_init() {
 	}
 	file_evernet_v1_s2_control_plane_proto_msgTypes[12].OneofWrappers = []any{}
 	file_evernet_v1_s2_control_plane_proto_msgTypes[18].OneofWrappers = []any{}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[24].OneofWrappers = []any{}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[27].OneofWrappers = []any{}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[32].OneofWrappers = []any{
+	file_evernet_v1_s2_control_plane_proto_msgTypes[23].OneofWrappers = []any{}
+	file_evernet_v1_s2_control_plane_proto_msgTypes[25].OneofWrappers = []any{}
+	file_evernet_v1_s2_control_plane_proto_msgTypes[26].OneofWrappers = []any{}
+	file_evernet_v1_s2_control_plane_proto_msgTypes[28].OneofWrappers = []any{}
+	file_evernet_v1_s2_control_plane_proto_msgTypes[33].OneofWrappers = []any{
 		(*SourceScope_SpaceId)(nil),
 		(*SourceScope_VisitorDeviceRef)(nil),
 	}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[41].OneofWrappers = []any{}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[52].OneofWrappers = []any{}
-	file_evernet_v1_s2_control_plane_proto_msgTypes[57].OneofWrappers = []any{
-		(*WatchRevocationsWebSocketResponse_Batch)(nil),
-		(*WatchRevocationsWebSocketResponse_Error)(nil),
-	}
+	file_evernet_v1_s2_control_plane_proto_msgTypes[42].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_evernet_v1_s2_control_plane_proto_rawDesc), len(file_evernet_v1_s2_control_plane_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   60,
+			NumMessages:   57,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   1,
 		},
 		GoTypes:           file_evernet_v1_s2_control_plane_proto_goTypes,
 		DependencyIndexes: file_evernet_v1_s2_control_plane_proto_depIdxs,

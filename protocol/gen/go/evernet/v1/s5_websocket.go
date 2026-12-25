@@ -6,38 +6,36 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/gorilla/websocket"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
-const S2RevocationsWebSocketPath = "/v1/s2/revocations/ws"
+const UnifiedRevocationsWebSocketPath = "/v1/s5/revocations/ws"
 
 const websocketWriteTimeout = 5 * time.Second
 
-type S2RevocationsWebSocketStream interface {
+type UnifiedRevocationsWebSocketStream interface {
 	Context() context.Context
-	Send(*RevocationBatch) error
+	Send(*S5RevocationBatch) error
 }
 
-func RegisterS2RevocationsWebSocket(
+func RegisterUnifiedRevocationsWebSocket(
 	server *khttp.Server,
 	authorize func(context.Context, *http.Request) (context.Context, error),
-	watch func(*WatchRevocationsWebSocketRequest, S2RevocationsWebSocketStream) error,
+	watch func(*S5WatchRevocationsWebSocketRequest, UnifiedRevocationsWebSocketStream) error,
 ) {
 	if authorize == nil || watch == nil {
-		panic("S2 revocation WebSocket requires authorization and watch handlers")
+		panic("unified revocation WebSocket requires authorization and watch handlers")
 	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: websocketWriteTimeout, Error: writeWebSocketUpgradeError}
-	server.Route("/").GET(S2RevocationsWebSocketPath, func(ctx khttp.Context) error {
+	server.Route("/").GET(UnifiedRevocationsWebSocketPath, func(ctx khttp.Context) error {
 		request := ctx.Request()
 		query, err := url.ParseQuery(request.URL.RawQuery)
 		cursors := query["afterCursor"]
-		if err != nil || len(query) != 1 || len(cursors) != 1 || !validWebSocketCursor(cursors[0]) {
+		if err != nil || len(query) != 1 || len(cursors) != 1 || !validCursor(cursors[0]) {
 			return ErrorReasonRevocationCursorInvalid("invalid afterCursor")
 		}
 		authorized, err := authorize(request.Context(), request)
@@ -62,8 +60,8 @@ func RegisterS2RevocationsWebSocket(
 			}
 			cancel(err)
 		}()
-		stream := &s2RevocationsWebSocketStream{context: streamContext, conn: conn}
-		err = watch(&WatchRevocationsWebSocketRequest{AfterCursor: cursors[0]}, stream)
+		stream := &unifiedRevocationsWebSocketStream{context: streamContext, conn: conn}
+		err = watch(&S5WatchRevocationsWebSocketRequest{AfterCursor: cursors[0]}, stream)
 		if cause := context.Cause(streamContext); cause != nil {
 			if cause != clientFrameError {
 				return nil
@@ -72,7 +70,7 @@ func RegisterS2RevocationsWebSocket(
 		}
 		if err != nil {
 			failure := publicWebSocketError(err)
-			_ = stream.write(&WatchRevocationsWebSocketResponse{Outcome: &WatchRevocationsWebSocketResponse_Error{
+			_ = stream.write(&S5WatchRevocationsWebSocketResponse{Outcome: &S5WatchRevocationsWebSocketResponse_Error{
 				Error: &ErrorResponse{Code: failure.Code, Reason: failure.Reason, Message: failure.Message, Metadata: failure.Metadata},
 			}})
 		}
@@ -82,13 +80,8 @@ func RegisterS2RevocationsWebSocket(
 	})
 }
 
-func validWebSocketCursor(cursor string) bool {
-	value, err := strconv.ParseUint(cursor, 10, 64)
-	return err == nil && strconv.FormatUint(value, 10) == cursor
-}
-
 func publicWebSocketError(err error) *kerrors.Error {
-	failure := kerrors.FromError(legacyHTTPError(err, false))
+	failure := kerrors.FromError(err)
 	reason := Reason(Reason_value[failure.Reason])
 	if reason == Reason_REASON_UNSPECIFIED {
 		return ErrorReasonInternal("revocation stream failed")
@@ -107,27 +100,30 @@ func writeWebSocketUpgradeError(writer http.ResponseWriter, request *http.Reques
 	khttp.DefaultErrorEncoder(writer, request, failure)
 }
 
-type s2RevocationsWebSocketStream struct {
+type unifiedRevocationsWebSocketStream struct {
 	context context.Context
 	conn    *websocket.Conn
 }
 
-func (stream *s2RevocationsWebSocketStream) Context() context.Context { return stream.context }
+func (stream *unifiedRevocationsWebSocketStream) Context() context.Context { return stream.context }
 
-func (stream *s2RevocationsWebSocketStream) Send(batch *RevocationBatch) error {
+func (stream *unifiedRevocationsWebSocketStream) Send(batch *S5RevocationBatch) error {
 	if err := stream.context.Err(); err != nil {
 		return err
 	}
-	if batch == nil {
-		return ErrorReasonInternal("missing revocation batch")
+	if err := batch.ValidateAfter("0", false); err != nil {
+		return err
 	}
-	return stream.write(&WatchRevocationsWebSocketResponse{Outcome: &WatchRevocationsWebSocketResponse_Batch{Batch: projectLegacyBatch(batch)}})
+	return stream.write(&S5WatchRevocationsWebSocketResponse{Outcome: &S5WatchRevocationsWebSocketResponse_Batch{Batch: batch}})
 }
 
-func (stream *s2RevocationsWebSocketStream) write(message *WatchRevocationsWebSocketResponse) error {
+func (stream *unifiedRevocationsWebSocketStream) write(message *S5WatchRevocationsWebSocketResponse) error {
 	data, err := marshalHTTPJSON.Marshal(message)
 	if err != nil {
 		return err
+	}
+	if len(data) > S4PageMaxBytes {
+		return ErrorReasonRevocationNotCaughtUp("revocation frame too large")
 	}
 	if err := stream.conn.SetWriteDeadline(time.Now().Add(websocketWriteTimeout)); err != nil {
 		return err
@@ -135,7 +131,10 @@ func (stream *s2RevocationsWebSocketStream) write(message *WatchRevocationsWebSo
 	return stream.conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func DecodeWatchRevocationsWebSocketResponse(data []byte) (*WatchRevocationsWebSocketResponse, error) {
+func DecodeS5WatchRevocationsWebSocketResponse(data []byte) (*S5WatchRevocationsWebSocketResponse, error) {
+	if len(data) > S4PageMaxBytes {
+		return nil, ErrS4PageTooLarge
+	}
 	var branches map[string]json.RawMessage
 	if err := json.Unmarshal(data, &branches); err != nil {
 		return nil, err
@@ -143,12 +142,9 @@ func DecodeWatchRevocationsWebSocketResponse(data []byte) (*WatchRevocationsWebS
 	if len(branches) != 1 {
 		return nil, fmt.Errorf("revocation WebSocket message must contain exactly one outcome")
 	}
-	var response WatchRevocationsWebSocketResponse
-	if err := protojson.Unmarshal(data, &response); err != nil {
+	var response S5WatchRevocationsWebSocketResponse
+	if err := decodeRevocations(data, &response, "0"); err != nil {
 		return nil, err
-	}
-	if response.GetOutcome() == nil {
-		return nil, fmt.Errorf("revocation WebSocket message is missing its outcome")
 	}
 	return &response, nil
 }

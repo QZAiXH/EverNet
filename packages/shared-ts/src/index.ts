@@ -1,4 +1,7 @@
-import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
+import { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
+
+import type { ServiceAccess } from './s5-contract'
+export * from './s5-contract'
 
 export type ConnectionState = 'online' | 'connecting' | 'offline' | 'core-error'
 export type ProbeStatus = 'healthy' | 'degraded' | 'error' | 'unconfigured'
@@ -18,6 +21,8 @@ export interface Snapshot extends Diagnostics {
   sessionGeneration?: number
   sessionRevision?: number
   snapshotSequence?: number
+  pendingMatrixSignOuts?: string[]
+  pendingIdentityResetReason?: string
   devicesRevision?: number
   homeserver: Homeserver
   activeVerification: VerificationState | null
@@ -81,7 +86,42 @@ export interface Diagnostics extends Readiness {
   protocolVersion?: string
 }
 
+export interface HostState {
+  keyring: 'ready' | 'awaiting_unlock' | 'probing_keyring'
+  trayUnavailable: boolean
+  quitOnClose: boolean
+  diagnosticGeneration: number
+  autoUpload: boolean
+  crashReport: string
+  confirmation: string
+  draining: boolean
+  transfers: boolean
+  services: boolean
+  systemMesh: boolean
+  reconnecting: boolean
+}
+
+export function diagnosticReason(reason: string, fallback: string) {
+  if (reason === 'stale_session') return reason
+  return typeof reason === 'string' && reason.startsWith('REASON_') && reason !== 'REASON_UNSPECIFIED'
+    && Object.hasOwn(Reason, reason) ? reason : fallback
+}
+
+export type DiagnosticResult = { ok: true; value?: string } | { ok: false; reason: string }
+
+export interface DesktopHost {
+  getHostState(): Promise<HostState>
+  onHostState(refresh: () => void): (() => void) | undefined
+  setQuitOnClose(enabled: boolean): Promise<boolean>
+  setCrashUpload(input: S3SessionInput, enabled: boolean): Promise<boolean>
+  resolveQuit(confirmation: string, accept: boolean): Promise<boolean>
+  retryUnlock(): Promise<HostState>
+  exportDiagnosticBundle(input: S3SessionInput): Promise<DiagnosticResult>
+  uploadDiagnosticBundle(input: S3SessionInput): Promise<DiagnosticResult>
+}
+
 export interface BootstrapBridge {
+  host?: DesktopHost
   getSnapshot(): Promise<Snapshot>
   retry(): Promise<Snapshot>
   getSanitizedDiagnostics(): Promise<Diagnostics>
@@ -91,6 +131,7 @@ export interface BootstrapBridge {
   signIn(username: string, password: string, homeserver: string): Promise<Account>
   signUp(username: string, password: string, displayName: string, homeserver: string): Promise<Account>
   signUpWithToken(username: string, password: string, displayName: string, token: string, homeserver: string): Promise<Account>
+  resetLoginPassword(mxid: string, token: string, newPassword: string, signOutOtherDevices: boolean): Promise<void>
   signOut(): Promise<void>
   requestSelfVerification(): Promise<VerificationState>
   acceptVerification(flowId: string): Promise<VerificationState>
@@ -105,11 +146,13 @@ export interface BootstrapBridge {
   recoverWithKey(recoveryKey: string): Promise<Account>
   resetCryptoIdentity(password: string): Promise<Account>
   listDevices(): Promise<DeviceInfo[] | null>
+  retryDeviceSignOut(deviceId: string): Promise<DeviceInfo[] | null>
   deleteDevice(deviceId: string, password: string): Promise<DeviceInfo[] | null>
 }
 
+export type S5Reason = Extract<`${Reason}`, 'REASON_LOGIN_RECOVERY_INVALID' | 'REASON_RATE_LIMITED' | 'REASON_DIAGNOSTIC_TOO_LARGE'>
 export type S4Reason = Extract<`${Reason}`, `REASON_FILE_${string}`>
-export type S2Reason = Exclude<`${Reason}`, 'REASON_UNSPECIFIED' | 'UNRECOGNIZED' | 'REASON_SPACE_MEMBERSHIP_REVOKED' | S4Reason>
+export type S2Reason = Exclude<`${Reason}`, 'REASON_UNSPECIFIED' | 'UNRECOGNIZED' | 'REASON_SPACE_MEMBERSHIP_REVOKED' | S4Reason | S5Reason>
 
 export type S2Result<Value> =
   | { ok: true; value: Value }
@@ -143,7 +186,25 @@ export type S2SourceScope =
 
 export type S2Source = S2SourceScope & { sourceId: string; resourceRef: string }
 
+export interface MeshAddress {
+  sourceId: string
+  ip: string
+  hostname?: string
+  access: ServiceAccess
+  hardExp: string
+}
+
+export interface MeshStatus {
+  state: 'off' | 'starting' | 'on' | 'paused' | 'failed'
+  dns: boolean
+  detail?: string
+  addresses: Record<string, MeshAddress>
+}
+
+export type MeshResult = S2Result<MeshStatus> | { ok: false; reason: 'stale_session' }
+
 export interface S2Service {
+  access?: ServiceAccess
   resourceRef: string
   name: string
   providerDeviceRef: string
@@ -151,6 +212,7 @@ export interface S2Service {
 }
 
 interface S2GrantIdentity {
+  access?: ServiceAccess
   grantId: string
   sourceId: string
   resourceRef: string
@@ -180,6 +242,8 @@ export interface S2ServiceConnection {
 }
 
 export interface S2Bridge extends BootstrapBridge {
+  getSystemMesh(input: S3SessionInput): Promise<MeshResult>
+  setSystemMesh(input: S3SessionInput<{ enabled: boolean }>): Promise<MeshResult>
   getS2Registration(): Promise<S2Result<S2Registration>>
   registerS2Device(): Promise<S2Result<S2Registration>>
   revokeS2Device(deviceId: DeviceInfo['deviceId']): Promise<S2Result<null>>
@@ -188,7 +252,7 @@ export interface S2Bridge extends BootstrapBridge {
   createSpaceInvite(spaceId: string, options?: { maxUses?: number; ttlSeconds?: number }): Promise<S2Result<S2SpaceInvite>>
   joinSpace(code: string): Promise<S2Result<S2Space>>
   listServices(spaceId?: string): Promise<S2Result<S2Service[]>>
-  publishService(input: { name: string; localTarget: string }): Promise<S2Result<S2Service>>
+  publishService(input: { name: string; localTarget: string; access?: ServiceAccess }): Promise<S2Result<S2Service>>
   closeService(resourceRef: string): Promise<S2Result<null>>
   createSource(resourceRef: string, scope: S2SourceScope): Promise<S2Result<S2Source>>
   revokeSource(sourceId: string): Promise<S2Result<null>>
@@ -606,7 +670,6 @@ export interface WorkspaceData {
 
 export interface Preferences {
   theme: Theme
-  allowGameConnections: boolean
   downloadNotifications: boolean
 }
 

@@ -104,7 +104,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   // Keep the selected drawer tab while another dialog owns the top layer.
   const visibleDrawer = overlay && modal !== null ? null : activeDrawer
   const overlayOpen = overlay && visibleDrawer !== null
-  const s2 = useS2(s2Bridge, s2SpaceId, visibleDrawer === 'services', verifyKeySession, isVerifiedSession)
+  const s2 = useS2(s2Bridge, s2SpaceId, visibleDrawer === 'services', verifyKeySession, isVerifiedSession, sessionGeneration, connected)
   const s2Space = s2.spaces.find(({ spaceId }) => spaceId === s2SpaceId)
   const access = room?.kind === 'space_room' ? messaging?.spaceAccess(room, account.mxid) : undefined
   const binding = spaceBindings.value && access?.binding
@@ -352,8 +352,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           <Button className="rail-add rail-tip" variant="icon" aria-label="创建或加入空间" data-tip="创建或加入空间"
             onClick={(event) => openModal('space', event.currentTarget)}><Plus aria-hidden /></Button>
           <div className="rail-capsules">
-            <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} checked={preferences.allowGameConnections}
-              setChecked={(allowGameConnections) => setPreferences({ ...preferences, allowGameConnections })} blocked={overlayOpen || modal !== null} />
+            <ConnectionPopover s2={s2} connection={connection} statusLabel={statusLabel} latencyMillis={latencyMillis} blocked={overlayOpen || modal !== null} />
             <TransfersPopover transfers={transfers} tasks={data.transfers ?? []} blocked={overlayOpen || modal !== null} />
             <Button ref={settingsOpener} className="rail-capsule rail-tip" variant="icon" data-capsule="settings" data-tip="设置" aria-label="设置"
               aria-haspopup="dialog" onClick={(event) => openModal('settings', event.currentTarget)}><SettingsIcon aria-hidden /></Button>
@@ -419,7 +418,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           {connection !== 'online' && <ConnectionBanner state={connection} invalidConfig={invalidConfig} statusLabel={statusLabel}
             description={connectionDescription} retry={retry} bridge={bridge} returnFocus={drawerToggle} />}
           <div className="workspace-security">
-            <RegistrationNotice s2={s2} openDetails={openFrozen} />
+            <RegistrationNotice returnFocus={chatHeading} pendingReset={security.pendingIdentityReset} s2={s2} openDetails={openFrozen} />
             <DeviceVerification flow={flow} security={security} surface="workspace" returnFocus={chatHeading} />
             {account.needsRecoveryPrompt && <section className="security-notice" aria-label="首次设置恢复密钥">
               <h2>设置恢复密钥</h2>
@@ -483,7 +482,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
           privateFiles={privateFiles} messagingMembers={messagingMembers} files={files} connection={connection} statusLabel={statusLabel} s2={s2} space={s2Space} openFrozen={openFrozen} />
       </aside>)}
     </div>
-    {modal === 'settings' && <Settings transfers={transfers} account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
+    {modal === 'settings' && <Settings mesh={s2.mesh} transfers={transfers} account={account} clientVersion={clientVersion} connection={connection} preferences={preferences}
       onChange={setPreferences} onClose={closeModal} tab={settingsTab} onTabChange={setSettingsTab} security={security} openRecovery={openRecovery}
       deviceList={deviceList} signOutStatus={signOutStatus} onSignOut={() => void confirmSignOut()} onCancelSignOut={() => setSignOutStatus('idle')} />}
     {modal === 'quick' && <QuickJump destinations={destinations} onClose={closeModal} />}

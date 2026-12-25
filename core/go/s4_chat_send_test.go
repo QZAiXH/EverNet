@@ -44,6 +44,7 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 			}
 			var uploaded, publishAttempted, enqueued atomic.Bool
 			var key any
+			var revision atomic.Uint64
 			client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == s4FileContentsPath:
@@ -81,6 +82,8 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 				switch method {
 				case "file.get_policy", "file.list_cache", "file.list_transfers":
 					return emptyTransferReply(method, out)
+				case "rooms.list":
+					return chatRoomReply(out, revision.Add(1), "joined")
 				case "file.put_key":
 					key = input
 				case "file.get_key":
@@ -88,7 +91,7 @@ func TestS4SendRequiresDelivery(t *testing.T) {
 				case "file.put_cache":
 				case "message.enqueue":
 					enqueued.Store(true)
-					return s3SessionTestReply(out, 1, map[string]any{
+					return s3SessionTestReply(out, revision.Add(1), map[string]any{
 						"operation_id": "send", "txn_id": "send", "room_id": "!chat:test",
 						"state": "sending", "action": map[string]string{"kind": "attachment"},
 					})
@@ -183,6 +186,8 @@ func TestS4SendPreviewSaveAndRevoke(t *testing.T) {
 		switch method {
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
 			return emptyTransferReply(method, result)
+		case "rooms.list":
+			return chatRoomReply(result, revision.Add(1), "joined")
 		case "file.put_key":
 			key = p
 		case "file.get_key":
@@ -344,7 +349,7 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 				case "file.get_policy", "file.list_cache", "file.list_transfers":
 					return emptyTransferReply(method, out)
 				case "file.get_key":
-					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID})
+					return s3TestReply(out, S4FileState{"age_key": s2Base64(key), "content_id": obj.ContentID, "access": map[string]string{"room_id": "!chat:test", "recorded_seq": "0", "permit_id": ""}})
 				}
 				return &HelperRPCError{Code: -32001}
 			})
@@ -357,7 +362,7 @@ func TestS4ChatPreviewLimit(t *testing.T) {
 			defer chat.Close()
 			ref := chatRef("sample")
 			a := chatAttachment{Source: ref.SourceID, Kind: tc.kind, MIME: tc.mime, Size: int64(tc.size), Digest: s2Digest(plain), Content: obj.ContentID, CipherSize: int64(len(data))}
-			if err := chat.storeIndex(chatIndex{Attachment: a, CipherDigest: s2Digest(data)}, key); err != nil {
+			if err := chat.storeIndex(chatIndex{Attachment: a, Room: "!chat:test", CipherDigest: s2Digest(data)}, key); err != nil {
 				t.Fatal(err)
 			}
 			if tc.size > limit {

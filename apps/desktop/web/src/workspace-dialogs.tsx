@@ -1,9 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { FormEvent, KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FormEvent, KeyboardEvent, RefObject } from 'react'
 import type { S2Space, S2SpaceInvite } from '@evernet/shared-ts'
 import { atDeadline, formatDeadline, s2Error, useS2Feedback } from './s2'
 import type { S2Workspace } from './s2'
 import { Button, Dialog, Field, submitOnEnter, Tabs } from './ui'
+import { writeClipboard } from './connection-banner'
 import { QrInput, spaceInviteCode } from './s3-invitations'
 
 export interface Destination {
@@ -222,11 +223,24 @@ export function S2Feedback({ feedback }: Pick<ReturnType<typeof useS2Feedback>, 
   </>
 }
 
-export function RegistrationNotice({ s2, openDetails }: { s2: S2Workspace; openDetails(control: HTMLElement): void }) {
+export function RegistrationNotice({ s2, openDetails, pendingReset, returnFocus }: {
+  pendingReset?: boolean; s2: S2Workspace; openDetails(control: HTMLElement): void
+  returnFocus: RefObject<HTMLHeadingElement | null>
+}) {
+  const trackRefresh = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return
+    return () => {
+      if (document.activeElement === button) returnFocus.current?.focus()
+    }
+  }, [returnFocus])
   const { feedback, act } = useS2Feedback()
   if (s2.registration?.state === 'frozen') return <section className="security-notice" aria-label="联机账号冻结">
-    <p role="status">{s2Error(s2.registration.reason)} 等待管理员确认。</p>
+    <p role="status">安全身份已重置，请联系管理员确认后再恢复联机和文件访问。</p>
     <div><Button onClick={(event) => openDetails(event.currentTarget)}>查看冻结详情</Button></div>
+  </section>
+  if (pendingReset && s2.registration?.state !== 'registered') return <section className="security-notice" aria-label="等待核对安全身份">
+    <p role="status">安全身份已重置，暂时无法获取核对指纹。请联网后重新检查。</p>
+    <div><Button ref={trackRefresh} onClick={s2.refresh}>重新检查登记状态</Button></div>
   </section>
   if (s2.registration?.state !== 'unregistered' && !s2.registrationError) return null
   return <section className="security-notice" aria-label="联机设备登记">
@@ -237,7 +251,7 @@ export function RegistrationNotice({ s2, openDetails }: { s2: S2Workspace; openD
           const device = await s2.register()
           if (device.state === 'unregistered') throw new Error('设备还未登记，请重试。')
         })
-      }}>登记设备</Button> : <Button onClick={s2.refresh}>重新检查登记状态</Button>}</div>
+      }}>登记设备</Button> : <Button ref={trackRefresh} onClick={s2.refresh}>重新检查登记状态</Button>}</div>
     <S2Feedback feedback={feedback} />
   </section>
 }
@@ -252,12 +266,19 @@ export function FrozenAccountDialog({ s2, onClose }: { s2: S2Workspace; onClose(
   return <Dialog title="账号主密钥变更" className="space-dialog" onClose={onClose}>
     <div className="space-form">
       {status?.state === 'frozen' && <>
-        <p>{s2Error(status.reason)}</p>
+        <p>安全身份已重置，联机和文件访问已暂停。</p>
         <p><strong>等待管理员确认</strong></p>
         <dl className="s2-fingerprints">
           <dt>旧指纹</dt><dd><code>{status.previousFingerprint ?? '等待获取'}</code></dd>
           <dt>新指纹</dt><dd><code>{status.currentFingerprint ?? '等待获取'}</code></dd>
         </dl>
+        {status.previousFingerprint && status.currentFingerprint && <div>
+          <Button onClick={() => void act(async () => {
+            try {
+              await writeClipboard(Promise.resolve(`旧指纹：${status.previousFingerprint}\n新指纹：${status.currentFingerprint}`))
+            } catch { throw new Error('复制失败，请手动选择并复制指纹。') }
+          }, '已复制新旧指纹。')}>复制新旧指纹</Button>
+        </div>}
         <p>请联系管理员核对指纹。确认后可重试登记，原有授权需要重新申请。</p>
       </>}
       <div><Button variant="primary" aria-disabled={s2.busy} onClick={() => {

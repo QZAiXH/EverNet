@@ -37,19 +37,21 @@ type S2Source struct {
 }
 
 type S2Service struct {
-	ResourceRef       string     `json:"resourceRef"`
-	Name              string     `json:"name"`
-	ProviderDeviceRef string     `json:"providerDeviceRef"`
-	Sources           []S2Source `json:"sources"`
+	Access            *v1.ServiceAccess `json:"access,omitempty"`
+	ResourceRef       string            `json:"resourceRef"`
+	Name              string            `json:"name"`
+	ProviderDeviceRef string            `json:"providerDeviceRef"`
+	Sources           []S2Source        `json:"sources"`
 }
 
 type S2Grant struct {
-	GrantID          string `json:"grantId"`
-	SourceID         string `json:"sourceId"`
-	ResourceRef      string `json:"resourceRef"`
-	VisitorDeviceRef string `json:"visitorDeviceRef"`
-	State            string `json:"state"`
-	HardExp          string `json:"hardExp,omitempty"`
+	Access           *v1.ServiceAccess `json:"access,omitempty"`
+	GrantID          string            `json:"grantId"`
+	SourceID         string            `json:"sourceId"`
+	ResourceRef      string            `json:"resourceRef"`
+	VisitorDeviceRef string            `json:"visitorDeviceRef"`
+	State            string            `json:"state"`
+	HardExp          string            `json:"hardExp,omitempty"`
 }
 
 func spaceView(space *v1.Space) S2Space {
@@ -69,6 +71,7 @@ func sourceView(source *v1.Source) S2Source {
 
 func serviceView(service *v1.Service, sources []*v1.Source) S2Service {
 	view := S2Service{
+		Access:      service.GetAccess(),
 		ResourceRef: service.GetResourceRef(), Name: service.GetName(), ProviderDeviceRef: service.GetProviderDeviceRef(),
 		Sources: make([]S2Source, 0, len(sources)),
 	}
@@ -80,6 +83,7 @@ func serviceView(service *v1.Service, sources []*v1.Source) S2Service {
 
 func grantView(grant *v1.Grant) (S2Grant, error) {
 	view := S2Grant{
+		Access:  grant.GetAccess(),
 		GrantID: grant.GetGrantId(), SourceID: grant.GetSourceId(), ResourceRef: grant.GetResourceRef(),
 		VisitorDeviceRef: grant.GetVisitorDeviceRef(),
 	}
@@ -191,6 +195,7 @@ func (b *BootstrapBridge) ListGrants(resourceRef string) S2Result[[]S2Grant] {
 		}
 		if resourceRef == "" {
 			session.pruneVisitors(reply.GetGrants())
+			session.syncMesh(reply.GetGrants())
 		}
 		grants := make([]S2Grant, 0, len(reply.GetGrants()))
 		for _, grant := range reply.GetGrants() {
@@ -204,9 +209,44 @@ func (b *BootstrapBridge) ListGrants(resourceRef string) S2Result[[]S2Grant] {
 	})
 }
 
+func (session *s2Session) sourceAccess(sourceID string) (*v1.ServiceAccess, error) {
+	lookup := func(spaceID string) (*v1.ServiceAccess, error) {
+		list, err := session.client.ListServices(session.ctx, spaceID)
+		if err != nil {
+			return nil, err
+		}
+		for _, listing := range list.Services {
+			for _, source := range listing.Sources {
+				if source.SourceId == sourceID && source.Access.Validate() == nil {
+					return source.Access, nil
+				}
+			}
+		}
+		return nil, nil
+	}
+	if access, err := lookup(""); access != nil || err != nil {
+		return access, err
+	}
+	// The default service listing excludes shares made through spaces.
+	spaces, err := session.client.ListSpaces(session.ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, space := range spaces.Spaces {
+		if access, err := lookup(space.SpaceId); access != nil || err != nil {
+			return access, err
+		}
+	}
+	return nil, s2Failure(v1.Reason_REASON_FORBIDDEN)
+}
+
 func (b *BootstrapBridge) RequestGrant(sourceID string) S2Result[S2Grant] {
 	return s2Call(b, true, func(session *s2Session) (S2Grant, error) {
-		reply, err := session.client.RequestGrant(session.ctx, &v1.RequestGrantRequest{SourceId: sourceID})
+		access, err := session.sourceAccess(sourceID)
+		if err != nil {
+			return S2Grant{}, err
+		}
+		reply, err := session.client.RequestGrant(session.ctx, &v1.RequestGrantRequest{SourceId: sourceID, Access: access})
 		if err != nil {
 			return S2Grant{}, err
 		}
@@ -220,7 +260,20 @@ func (b *BootstrapBridge) ApproveGrant(grantID, hardExp string) S2Result[S2Grant
 		if err != nil || expiry.Nanosecond() != 0 || !expiry.After(time.Now()) {
 			return S2Grant{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 		}
-		reply, err := session.client.ApproveGrant(session.ctx, grantID, &v1.GrantApproval{HardExp: timestamppb.New(expiry)})
+		list, err := session.client.ListGrants(session.ctx, "")
+		if err != nil {
+			return S2Grant{}, err
+		}
+		var access *v1.ServiceAccess
+		for _, grant := range list.Grants {
+			if grant.GrantId == grantID && grant.Access.Validate() == nil {
+				access = grant.Access
+			}
+		}
+		if access == nil {
+			return S2Grant{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
+		}
+		reply, err := session.client.ApproveGrant(session.ctx, grantID, &v1.GrantApproval{Access: access, HardExp: timestamppb.New(expiry)})
 		if err != nil {
 			return S2Grant{}, err
 		}

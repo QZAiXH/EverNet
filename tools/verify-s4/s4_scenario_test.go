@@ -110,7 +110,7 @@ func TestS4GateTransportAndRevocationScenario(t *testing.T) {
 	if err != nil || flow == nil || len(replay) != 32 {
 		t.Fatalf("valid encrypted transport was not admitted: %v", err)
 	}
-	if err := syncer.ApplyBatch(core.S4RevocationBatch{Events: []core.S4RevocationEvent{{Cursor: 1, ContentID: object.ContentID, VisitorDeviceRef: "device-ref-s4-0"}}, ScannedThrough: 1, Head: 1}); err != nil {
+	if err := syncer.ApplyBatch(core.S4RevocationBatch{Events: []core.S4RevocationEvent{{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: claims.SourceID, Reason: v1.Reason_REASON_DEVICE_REVOKED, ContentID: object.ContentID, VisitorDeviceRef: "device-ref-s4-0"}}, ScannedThrough: 1, Head: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if !closer.isClosed() {

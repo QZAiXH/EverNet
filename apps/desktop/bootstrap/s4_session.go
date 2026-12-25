@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	core "github.com/QZAiXH/EverNet/core/go"
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
@@ -46,14 +48,46 @@ func filePermitKey(ctx context.Context, origin string) (string, ed25519.PublicKe
 }
 
 type fileService struct {
-	ctx  context.Context
-	chat *core.S4Chat
-	done chan struct{}
+	snapshotMu  sync.Mutex
+	starting    atomic.Int32
+	downloading atomic.Bool
+	ctx         context.Context
+	tier        *core.EasyTier
+	chat        *core.S4Chat
+	done        chan struct{}
+}
+
+// Serialize sampling and publication so a delayed watcher cannot overwrite
+// the snapshot taken at the end of a start or resume.
+func (s *fileService) observeDownloads() <-chan struct{} {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	snapshot, changed := s.chat.WatchTransfers()
+	s.downloading.Store(snapshot.Capsule.Active > 0)
+	return changed
+}
+
+// S4 persists the active row under its snapshot lock before notifying watchers.
+// Keep the start visible to Quit until a fresh snapshot takes over.
+func (s *fileService) trackDownload() func() {
+	s.starting.Add(1)
+	return func() {
+		s.observeDownloads()
+		s.starting.Add(-1)
+	}
+}
+
+func fileCacheDir(origin, mxid, device string) string {
+	profile := customHomeserverPath()
+	if !filepath.IsAbs(profile) {
+		return ""
+	}
+	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + origin + "\x00" + mxid + "\x00" + device))
+	return filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id))
 }
 
 func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, caller matrixCaller, identity core.S3SessionIdentity, generation uint64) (*fileService, error) {
-	profile := customHomeserverPath()
-	if !filepath.IsAbs(profile) {
+	if session.fileCacheDir == "" {
 		return nil, core.ErrHelperProtocol
 	}
 	registration, err := session.client.EnsureRegistered(ctx)
@@ -74,71 +108,99 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if err != nil {
 		return nil, err
 	}
-	feed := core.NewS4RevocationFeed(session.client, device.DeviceRef)
-	helper, ok := caller.(core.S4RevocationStateRPC)
-	if !ok {
+	if _, ok := caller.(core.S4RevocationStateRPC); !ok {
 		return nil, core.ErrHelperProtocol
 	}
-	syncer := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed, Store: core.NewHelperS4RevocationStore(helper)})
-	if err := syncer.Restore(ctx, nil); err != nil {
+	session.mu.Lock()
+	syncer, err := session.ensureRevocations(device.DeviceRef)
+	session.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	id := sha256.Sum256([]byte(filepath.Base(profile) + "\x00" + config.origin + "\x00" + identity.MXID + "\x00" + identity.DeviceID))
-	cfg := core.S4ChatConfig{CacheDir: filepath.Join(filepath.Dir(profile), "files", fmt.Sprintf("%x", id)), PermitKey: key, Sync: syncer}
+	cfg := core.S4ChatConfig{PauseInterrupted: true, CacheDir: session.fileCacheDir, PermitKey: key, Sync: syncer}
+	cfg.PowerStateProvider = b.host.onBattery
+	cfg.NetworkMeteredProvider = b.host.metered
 	lifetime, stop := context.WithCancel(ctx)
 	gate := fileGate{stop: stop, ctx: lifetime}
 	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, err
 	}
 	chat, err := b.s3Core.OpenS4Chat(lifetime, generation, cfg)
 	if err != nil {
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, err
 	}
-	service := &fileService{ctx: lifetime, chat: chat, done: make(chan struct{})}
+	service := &fileService{ctx: lifetime, tier: cfg.Tier, chat: chat, done: make(chan struct{})}
+	// Include restored tasks before publishing this session to the host.
+	changed := service.observeDownloads()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if ctx.Err() != nil || b.activeS3Locked() != generation {
 		chat.Close()
 		gate.shutdown()
-		_ = syncer.Close()
 		return nil, context.Canceled
 	}
+	b.host.files.Store(service)
+	b.s2Sessions.Go(func() {
+		defer b.host.files.CompareAndSwap(service, nil)
+		for lifetime.Err() == nil {
+			select {
+			case <-lifetime.Done():
+				return
+			case <-changed:
+				changed = service.observeDownloads()
+			}
+		}
+	})
 	b.s2Sessions.Go(func() {
 		defer close(service.done)
 		// A terminal sync error must close every reader and force a fresh restore.
-		reportFileWorkerError(lifetime, "sync_revocations", syncer.Run(lifetime))
+		select {
+		case <-lifetime.Done():
+		case <-syncer.Done():
+			reportFileWorkerError(lifetime, "sync_revocations", syncer.Err())
+		}
 		stop()
 		chat.Close()
-		_ = syncer.Close()
 		gate.shutdown()
 	})
 	return service, nil
 }
 
 func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(context.Context, *desktopFiles, *core.S4Chat, I) (any, error)) S2Result[any] {
-	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
-		f.init.Lock()
-		var err error
-		if f.service != nil && f.service.ctx.Err() != nil {
-			<-f.service.done
-			f.service = nil
-		}
-		if f.service == nil && ctx.Err() == nil {
-			f.service, err = f.open(ctx)
-		}
-		service := f.service
-		f.init.Unlock()
+	return serviceCall(b, raw, func(s *fileService, f *desktopFiles, in I) (any, error) {
+		return call(s.ctx, f, s.chat, in)
+	})
+}
+
+func (f *desktopFiles) ensureService(ctx context.Context) (*fileService, error) {
+	f.init.Lock()
+	defer f.init.Unlock()
+	if f.service != nil && f.service.ctx.Err() != nil {
+		<-f.service.done
+		f.service = nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if f.service == nil {
+		service, err := f.open(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if service == nil {
-			return nil, context.Canceled
+		f.service = service
+	}
+	return f.service, nil
+}
+
+func serviceCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(*fileService, *desktopFiles, I) (any, error)) S2Result[any] {
+	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
+		service, err := f.ensureService(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return call(service.ctx, f, service.chat, in)
+		return call(service, f, in)
 	})
 }
 

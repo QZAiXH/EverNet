@@ -28,6 +28,7 @@ type S4RevocationStateRPC interface {
 // truth after a process restart.
 type HelperS4RevocationStore struct {
 	helper S4RevocationStateRPC
+	prefix string
 
 	mu    sync.Mutex
 	putMu sync.Mutex
@@ -47,11 +48,16 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 	if err != nil {
 		return err
 	}
-	stream := canonical["stream"].(string)
+	reset := value["authoritative_reset"] == true
+	if reset && (canonical["stream"] != "global" || canonical["cursor"] != canonical["snapshot_cursor"] || canonical["cursor"] != canonical["head_cursor"]) {
+		return errInvalidS4RevocationState
+	}
+	stream := s.prefix + canonical["stream"].(string)
+	canonical["stream"] = stream
 
 	s.mu.Lock()
 	previous := cloneS4State(s.cache[stream])
-	if previous != nil {
+	if previous != nil && !reset {
 		cmp, err := compareS4RevocationState(previous, canonical)
 		if err != nil {
 			s.mu.Unlock()
@@ -75,10 +81,23 @@ func (s *HelperS4RevocationStore) Put(ctx context.Context, value S4FileState) er
 	if s.helper == nil {
 		return ErrHelperProtocol
 	}
-	if err := s.helper.PutS4RevocationState(ctx, canonical); err != nil {
+	wire := canonical
+	if reset {
+		wire = maps.Clone(canonical)
+		wire["authoritative_reset"] = true
+	}
+	if err := s.helper.PutS4RevocationState(ctx, wire); err != nil {
 		return err
 	}
 	s.mu.Lock()
+	if reset {
+		head := stateCursor(canonical, "head_cursor")
+		for name, state := range s.cache {
+			if strings.HasPrefix(name, s.prefix+"content:") && stateCursor(state, "head_cursor") > head {
+				delete(s.cache, name)
+			}
+		}
+	}
 	s.cache[stream] = cloneS4State(canonical)
 	s.mu.Unlock()
 	return nil
@@ -100,6 +119,7 @@ func (s *HelperS4RevocationStore) Load(ctx context.Context, query S4FileState) (
 	if s.helper == nil {
 		return nil, false, ErrHelperProtocol
 	}
+	stream = s.prefix + stream
 	state, err := s.helper.GetS4RevocationState(ctx, S4FileState{"stream": stream})
 	if err != nil {
 		return nil, false, err
@@ -124,10 +144,11 @@ func (s *HelperS4RevocationStore) Load(ctx context.Context, query S4FileState) (
 }
 
 type s4RevocationSnapshotWire struct {
-	ActiveRevokedPermitIDs  []string `json:"active_revoked_permit_ids"`
-	ActiveRevokedSourceIDs  []string `json:"active_revoked_source_ids"`
-	ActiveRevokedGrantIDs   []string `json:"active_revoked_grant_ids"`
-	ActiveRevokedDeviceRefs []string `json:"active_revoked_device_refs"`
+	Events                  []S4RevocationEvent `json:"events,omitempty"`
+	ActiveRevokedPermitIDs  []string            `json:"active_revoked_permit_ids"`
+	ActiveRevokedSourceIDs  []string            `json:"active_revoked_source_ids"`
+	ActiveRevokedGrantIDs   []string            `json:"active_revoked_grant_ids"`
+	ActiveRevokedDeviceRefs []string            `json:"active_revoked_device_refs"`
 }
 
 func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
@@ -157,8 +178,11 @@ func canonicalS4RevocationState(value S4FileState) (S4FileState, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(snapshot.Events) > 0 && (S4RevocationBatch{Events: snapshot.Events, ScannedThrough: cursorValue, Head: headCursorValue}).validate(0, false) != nil {
+		return nil, errInvalidS4RevocationState
+	}
 	encoded, err := marshalS4Snapshot(snapshot)
-	if err != nil || len(encoded) > maxS4RevocationSnapshotBytes {
+	if err != nil || len(encoded) > maxUnifiedSnapshotBytes {
 		return nil, errInvalidS4RevocationState
 	}
 	return S4FileState{
@@ -180,6 +204,13 @@ func canonicalS4Snapshot(value any) (s4RevocationSnapshotWire, error) {
 	default:
 		return s4RevocationSnapshotWire{}, errInvalidS4RevocationState
 	}
+	var events []S4RevocationEvent
+	if raw, ok := input["events"]; ok {
+		data, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(data, &events) != nil {
+			return s4RevocationSnapshotWire{}, errInvalidS4RevocationState
+		}
+	}
 	permitIDs, err := canonicalS4StringSlice(input["active_revoked_permit_ids"])
 	if err != nil {
 		return s4RevocationSnapshotWire{}, err
@@ -197,7 +228,7 @@ func canonicalS4Snapshot(value any) (s4RevocationSnapshotWire, error) {
 		return s4RevocationSnapshotWire{}, err
 	}
 	return s4RevocationSnapshotWire{
-		ActiveRevokedPermitIDs: permitIDs, ActiveRevokedSourceIDs: sourceIDs,
+		Events: events, ActiveRevokedPermitIDs: permitIDs, ActiveRevokedSourceIDs: sourceIDs,
 		ActiveRevokedGrantIDs: grantIDs, ActiveRevokedDeviceRefs: deviceRefs,
 	}, nil
 }

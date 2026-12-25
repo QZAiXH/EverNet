@@ -192,6 +192,11 @@ impl MatrixStorage {
         &self.base_client
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_swap_base_client(&mut self, other: &mut BaseClient) {
+        std::mem::swap(&mut self.base_client, other);
+    }
+
     pub(crate) async fn olm_machine(&self) -> Option<matrix_sdk_crypto::OlmMachine> {
         self.base_client.olm_machine().await.clone()
     }
@@ -415,17 +420,29 @@ mod file_tests {
                 )
                 .unwrap();
             local.file_state("file.put_key",&scope,&json!({
-                "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+                "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,"access":{"grant_id":"G","permit_id":"","space_id":""},
             })).unwrap();
             std::process::exit(77);
         }
 
         let directory = rpc_profile_root();
         let path = directory.path().canonicalize().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit"])
-            .env(CHILD,&path).status().unwrap();
-        assert_eq!(status.code(), Some(77));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::file_tests::file_database_and_wal_are_opaque_and_recover_after_unclean_exit",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        if output.status.code() != Some(77) {
+            panic!(
+                "expected exit code 77, got {}\nstdout:\n| {}\nstderr:\n| {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).replace('\n', "\n| "),
+                String::from_utf8_lossy(&output.stderr).replace('\n', "\n| "),
+            );
+        }
         let scan = |bytes: &[u8], seed: &[u8; 32]| {
             assert!(!bytes.is_empty());
             for plaintext in [
@@ -494,7 +511,7 @@ mod file_tests {
             true
         );
         assert!(reopened.file_state("file.put_key",&scope,&json!({
-            "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,
+            "resource_ref":"priv:wal","source_id":"wal","content_id":"ab".repeat(32),"age_key":AGE_KEY,"access":{"grant_id":"G","permit_id":"","space_id":""},
         })).is_err());
     }
 }

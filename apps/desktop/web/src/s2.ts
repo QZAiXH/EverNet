@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { S2Bridge, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Result, S2Service, S2ServiceConnection, S2Space, S2SpaceInvite } from '@evernet/shared-ts'
+import type { MeshStatus, S2Bridge, S2Grant, S2NetworkStatus, S2Reason, S2Registration, S2Result, S2Service, S2ServiceConnection, S2Source, S2Space, S2SpaceInvite } from '@evernet/shared-ts'
 import { writeClipboard } from './connection-banner'
 
 const reasonCopy: Partial<Record<S2Reason, string>> = {
@@ -14,9 +14,9 @@ const reasonCopy: Partial<Record<S2Reason, string>> = {
   REASON_NOT_FOUND: '该项目已不存在，请刷新列表。',
   REASON_INVALID_REQUEST: '请检查输入后重试。',
   REASON_SERVICE_CLOSED: '服务已关闭。',
-  REASON_SOURCE_REVOKED: '此共享来源已撤销。',
+  REASON_SOURCE_REVOKED: '访问权限已失效，如需继续请重新申请',
   REASON_GRANT_PENDING: '申请正在等待服务开放者批准。',
-  REASON_GRANT_REVOKED: '此授权已撤销。',
+  REASON_GRANT_REVOKED: '访问权限已失效，如需继续请重新申请',
   REASON_GRANT_EXPIRED: '此授权已到固定截止时间。',
   REASON_REGISTRATION_CHALLENGE_EXPIRED: '登记已超时，请重试。',
   REASON_REVOCATION_NOT_CAUGHT_UP: '正在同步授权状态，请稍后重试。',
@@ -91,6 +91,124 @@ export function useS2Feedback() {
 type Registration = S2Registration | { state: 'frozen'; reason: 'REASON_ACCOUNT_KEY_FROZEN'; previousFingerprint?: undefined; currentFingerprint?: undefined }
 type RegistrationEvidence = { deviceRef?: string; failure?: string }
 type ServiceList = { spaceId?: string; items?: S2Service[]; error?: string; loading: boolean }
+
+export function visibleSource(source: S2Source, deviceRef?: string, spaceId?: string) {
+  return source.kind === 'space_service' ? source.spaceId === spaceId : source.visitorDeviceRef === deviceRef
+}
+
+type VisitorAccess = { source?: { spaceId?: string; visible: boolean }; grant?: S2Grant; lost: boolean }
+
+function visitorKey(item: S2Grant | S2Source) {
+  return JSON.stringify([item.sourceId, item.resourceRef])
+}
+
+function lossDeadline({ lost, grant }: VisitorAccess) {
+  return lost && grant && 'hardExp' in grant && grant.hardExp ? Date.parse(grant.hardExp) : Infinity
+}
+
+function revokedAccess(grant: S2Grant) {
+  return grant.state === 'revoked' && (!grant.hardExp || Date.parse(grant.hardExp) > Date.now())
+}
+
+export function activeVisitorGrant(grant: S2Grant) {
+  return ['pending', 'approved'].includes(grantState(grant))
+}
+
+export function visitorGrants(grants: S2Grant[], previousId?: string) {
+  const active = grants.filter(activeVisitorGrant)
+  if (active.length) return active
+  // Grants arrive in opaque ID order. Prefer the actual approval over unrelated history.
+  const terminal = previousId
+    ? grants.find((grant) => grant.grantId === previousId)
+    : grants.find(revokedAccess) ?? grants.at(-1)
+  return terminal ? [terminal] : []
+}
+
+function useVisitorAccess(bridge: S2Bridge | undefined, generation: number | undefined,
+  deviceRef: string | undefined, spaceId: string | undefined,
+  services: ServiceList | undefined, grants: S2Grant[] | undefined, registrationVersion: number) {
+  const [access, setAccess] = useState(new Map<string, VisitorAccess>())
+  const session = useRef({ bridge, generation })
+  useLayoutEffect(() => {
+    setAccess(new Map())
+  }, [registrationVersion, deviceRef])
+
+  useLayoutEffect(() => {
+    // On a session change this render still holds the previous poll results.
+    if (session.current.bridge !== bridge || session.current.generation !== generation) {
+      session.current = { bridge, generation }
+      setAccess(new Map())
+      return
+    }
+    if (!deviceRef) return
+    const grouped = new Map<string, S2Grant[]>()
+    for (const grant of grants ?? []) {
+      if (grant.visitorDeviceRef !== deviceRef) continue
+      const key = visitorKey(grant)
+      const items = grouped.get(key) ?? []
+      items.push(grant)
+      grouped.set(key, items)
+    }
+    const listed = services && !services.loading && !services.error ? services.items : undefined
+    const visible = new Map<string, { spaceId?: string }>()
+    if (listed) {
+      for (const service of listed) {
+        if (service.providerDeviceRef === deviceRef) continue
+        for (const source of service.sources) {
+          if (visibleSource(source, deviceRef, spaceId)) {
+            visible.set(visitorKey(source), { spaceId: source.kind === 'space_service' ? source.spaceId : undefined })
+          }
+        }
+      }
+    }
+    setAccess((previous) => {
+      const next = new Map<string, VisitorAccess>()
+      for (const key of new Set([...previous.keys(), ...visible.keys(), ...grouped.keys()])) {
+        const prior = previous.get(key)
+        const shown = visible.get(key)
+        const known = prior?.source
+        const disappeared = listed && known?.visible && (!known.spaceId || known.spaceId === spaceId) && !shown
+        let source = known
+        if (shown) source = { ...shown, visible: true }
+        else if (disappeared) source = { ...known, visible: false }
+
+        const [current] = visitorGrants(grouped.get(key) ?? [], prior?.grant?.grantId)
+        const grant = current ?? prior?.grant
+        let lost = false
+        if (grant && prior?.grant?.grantId === grant.grantId) {
+          const approved = grantState(prior.grant) === 'approved'
+          if (grantState(grant) === 'approved') {
+            lost = prior.lost || Boolean(disappeared || (grants && !current))
+          } else if (revokedAccess(grant)) {
+            lost = prior.lost || approved
+          }
+        }
+        if (shown && current && revokedAccess(current)) lost = true
+        next.set(key, { source, grant, lost })
+      }
+      return next
+    })
+  }, [bridge, generation, deviceRef, spaceId, services, grants])
+
+  useEffect(() => {
+    let deadline = Infinity
+    for (const entry of access.values()) deadline = Math.min(deadline, lossDeadline(entry))
+    if (!Number.isFinite(deadline)) return
+    return atDeadline(deadline, () => setAccess((previous) => {
+      const next = new Map(previous)
+      for (const [key, entry] of previous) {
+        if (lossDeadline(entry) <= Date.now()) {
+          next.set(key, { ...entry, lost: false })
+        }
+      }
+      return next
+    }))
+  }, [access])
+
+  const lostAccess = [...access.values()].some(({ lost, source }) => lost && (!source?.spaceId || source.spaceId === spaceId))
+  return { previousGrantId: (source: S2Source) => access.get(visitorKey(source))?.grant?.grantId, lostAccess }
+}
+
 type ReceiptCheck<Value> = 'device' | { registration(value: Value): S2Registration }
 
 async function read<Value>(operation: () => Promise<S2Result<Value>>) {
@@ -109,8 +227,85 @@ function sameRegistration(expected: Registration | undefined, observed: Registra
   return expected?.state === observed.state
 }
 
+export function eligibleMeshAddress(status: MeshStatus, grant: S2Grant) {
+  const entry = status.addresses[grant.grantId]
+  if (status.state !== 'on' || grantState(grant) !== 'approved' || entry?.sourceId !== grant.sourceId ||
+      !(Date.parse(entry.hardExp) > Date.now())) return
+  return status.dns ? entry : { ...entry, hostname: undefined }
+}
+
+const meshOff: MeshStatus = { state: 'off', dns: false, addresses: {} }
+
+function useMesh(host: S2Bridge | undefined, generation: number | undefined, device: string | undefined,
+  online: boolean, revision: number) {
+  const [status, setStatus] = useState(meshOff)
+  const latest = useRef(status)
+  useLayoutEffect(() => { latest.current = status }, [status])
+  const [unavailable, setUnavailable] = useState(false)
+  const [pending, setPending] = useState(false)
+  const sequence = useRef(0)
+  const scope = { session_generation: generation ?? 0 }
+  const available = Boolean(host && generation && device)
+  const disabled = !available || unavailable || pending || status.state === 'starting' || status.state === 'paused' ||
+    (!online && status.state !== 'on')
+
+  useLayoutEffect(() => {
+    setStatus(meshOff)
+    setUnavailable(false)
+    setPending(false)
+    return () => { sequence.current++ }
+  }, [host, generation, device])
+
+  useEffect(() => {
+    if (!host || !available || pending || status.state === 'failed') return
+    let disposed = false
+    let loading = false
+    async function poll() {
+      if (loading) return
+      loading = true
+      const started = sequence.current
+      const result = await host!.getSystemMesh(scope).catch(() => undefined)
+      loading = false
+      if (!disposed && started === sequence.current) {
+        const stale = result?.ok === false && result.reason === 'stale_session'
+        setUnavailable(!result?.ok && !stale)
+        if (result?.ok) setStatus(result.value)
+        else if (stale) setStatus(meshOff)
+        else setStatus((last) => ({ ...last, addresses: {} }))
+      }
+    }
+    void poll()
+    const timer = setInterval(poll, status.state === 'starting' ? 400 : 3000)
+    return () => { disposed = true; clearInterval(timer) }
+  }, [host, available, generation, device, revision, pending, status.state])
+
+  async function toggle(enabled: boolean) {
+    if (!host || disabled) return
+    const started = ++sequence.current
+    setPending(true)
+    if (enabled) setStatus({ ...meshOff, state: 'starting' })
+    const result = await host.setSystemMesh({ ...scope, enabled }).catch(() => undefined)
+    if (sequence.current !== started) return
+    setPending(false)
+    if (result?.ok) setStatus(result.value)
+    else if (result?.reason === 'stale_session') setStatus(meshOff)
+    else if (!enabled) setUnavailable(true)
+    else setStatus({ ...meshOff, state: 'failed', detail: result?.reason ?? 'mesh_unavailable' })
+  }
+
+  useEffect(() => {
+    const addresses = Object.entries(status.addresses)
+    if (!addresses.length) return
+    return atDeadline(Math.min(...addresses.map(([, entry]) => Date.parse(entry.hardExp))), () => {
+      setStatus({ ...status, addresses: Object.fromEntries(addresses.filter(([, entry]) => Date.parse(entry.hardExp) > Date.now())) })
+    })
+  }, [status])
+
+  return { status, disabled, toggle, sequence, unavailable, latest }
+}
+
 export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | undefined, servicesOpen: boolean,
-  verifySession: () => Promise<boolean>, isVerifiedSession: () => boolean) {
+  verifySession: () => Promise<boolean>, isVerifiedSession: () => boolean, generation?: number, online = false) {
   const [registration, setRegistration] = useState<Registration>()
   const [registrationFailure, setRegistrationFailure] = useState<{ message: string; readFailed?: true }>()
   const [network, setNetwork] = useState<S2NetworkStatus>()
@@ -143,8 +338,14 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
 
   useLayoutEffect(() => {
     lifetime.current = {}
+    active.current = undefined
+    setBusy(false)
+    publishGrants(undefined)
+    setServiceList(undefined)
     return () => { lifetime.current = undefined }
-  }, [])
+  }, [bridge, generation])
+
+  const mesh = useMesh(bridge, generation, deviceRef, online, revision)
 
   function publishGrants(items: S2Grant[] | undefined) {
     currentGrants.current = items
@@ -237,7 +438,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     void poll()
     const timer = setInterval(() => void poll(), 3000)
     return () => { disposed = true; clearInterval(timer) }
-  }, [bridge, registrationRevision])
+  }, [bridge, generation, registrationRevision])
 
   useEffect(() => {
     const host = bridge
@@ -313,7 +514,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     poll()
     const timer = setInterval(poll, 3000)
     return () => { disposed = true; clearInterval(timer) }
-  }, [bridge, revision, servicesOpen, spaceId, deviceRef, registrationState])
+  }, [bridge, generation, revision, servicesOpen, spaceId, deviceRef, registrationState])
 
   useEffect(() => {
     if (!connections.length) return
@@ -412,8 +613,8 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
       }
       return accept()
     } finally {
-      active.current = undefined
       if (session === lifetime.current) {
+        active.current = undefined
         writeRevision.current++
         setBusy(false)
         setRevision((value) => value + 1)
@@ -436,6 +637,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
   }
 
   const serviceView = serviceList?.spaceId === spaceId ? serviceList : undefined
+  const visitor = useVisitorAccess(bridge, generation, deviceRef, spaceId, serviceView, grants, renderedRegistrationVersion)
   const usableConnections = registrationFailure ? [] : connections.filter((entry) => isUsableConnection(entry, grants, deviceRef) &&
     (entry.path === 'direct' || (!networkError && network?.state === 'online')))
 
@@ -492,7 +694,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     })
   }
 
-  async function copy(check: () => string, evidence: object = renderedEvidence) {
+  async function copy(check: () => string, evidence: object = renderedEvidence, confirm?: () => Promise<void>) {
     const host = bridge
     const session = lifetime.current
     const device = current.current
@@ -507,6 +709,7 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     checkText()
     await copyS2Text((async () => {
       await confirmSession(session)
+      await confirm?.()
       return withConfirmedRegistration(host, session, version, device, checkText)
     })(), checkText)
   }
@@ -517,12 +720,37 @@ export function useS2(bridge: S2Bridge | undefined, selectedSpaceId: string | un
     registrationEvidence: renderedEvidence,
     registrationCheckError: registrationFailure?.message,
     registrationError: registrationFailure?.readFailed && !registration ? '' : registrationFailure?.message ?? '',
-    network, networkError, spaces, spacesError, serviceView, grants, grantsError, busy, connections, usableConnections,
+    network, networkError, spaces, spacesError, serviceView, visitor, grants, grantsError, busy, connections, usableConnections,
     refresh: () => {
       setRegistrationRevision((value) => value + 1)
       setRevision((value) => value + 1)
     },
-    change, copy,
+    change, copy, mesh,
+    copyMesh(grant: S2Grant, field: 'ip' | 'hostname', value: string, control: HTMLElement) {
+      const started = mesh.sequence.current
+      const changed = '连接地址已更新，请刷新后重试。'
+      let confirmed: MeshStatus | undefined
+      function validate(status: MeshStatus, currentGrant: S2Grant) {
+        const address = eligibleMeshAddress(status, currentGrant)
+        if (address && field === 'hostname' && !status.dns) {
+          throw new Error('本地域名暂不可用，请复制虚拟 IP 或稍后重试。')
+        }
+        if (address?.[field] !== value) throw new Error(changed)
+      }
+      return copy(() => {
+        // Only the visitor grant tracker owns revocation notices.
+        const currentGrant = currentGrants.current?.find((item) => item.grantId === grant.grantId &&
+          item.visitorDeviceRef === deviceRef && item.sourceId === grant.sourceId && item.resourceRef === grant.resourceRef)
+        if (!currentGrant || !control.isConnected || started !== mesh.sequence.current) throw new Error(changed)
+        validate(mesh.latest.current, currentGrant)
+        if (confirmed) validate(confirmed, currentGrant)
+        return value
+      }, renderedEvidence, async () => {
+        const reply = await bridge?.getSystemMesh({ session_generation: generation! }).catch(() => undefined)
+        if (!reply?.ok) throw new Error('暂时无法读取系统组网状态，请稍后重试。')
+        confirmed = reply.value
+      })
+    },
     rememberGrant, editServices,
     register: (onRegistered?: (evidence: object) => void) => change((host) => host.registerS2Device(), (value) => {
       if (value.state === 'registered') onRegistered?.(registrationEvidence.current)

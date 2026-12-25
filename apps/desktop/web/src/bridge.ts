@@ -3,6 +3,31 @@ import type { Account, DeviceInfo, Diagnostics, RecoveryRevealTicket, S3Bridge, 
 // MyGo v0.11.1 injects window.mygo before the application script runs.
 const runtime = (window as Window & { mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> } }).mygo
 
+// These Go methods reject with plain errors. Keep the exact host fallbacks
+// here so unrecognized failures never imply a confirmed outcome.
+function hostMessage(error: unknown) {
+  return error && typeof error === 'object' && 'message' in error ? error.message : error
+}
+
+export function loginRecoveryReason(error: unknown) {
+  const reason = error && typeof error === 'object' && 'reason' in error ? error.reason : hostMessage(error)
+  switch (reason) {
+    case '登录恢复口令无效，请核对账号和口令或联系管理员重新获取':
+    case 'REASON_LOGIN_RECOVERY_INVALID':
+      return 'REASON_LOGIN_RECOVERY_INVALID'
+    case 'REASON_INVALID_REQUEST':
+    case 'REASON_RATE_LIMITED':
+    case 'REASON_UNAVAILABLE':
+      return reason
+    default:
+      return 'LOGIN_RESET_UNCONFIRMED'
+  }
+}
+
+export function devicePasswordRequired(error: unknown) {
+  return hostMessage(error) === '聊天服务器要求重新验证，请输入密码完成注销'
+}
+
 type PreviewRevocation = { session_generation: number; token: string; source_id: string }
 
 export function onPreviewRevoked(listener: (event: PreviewRevocation) => void) {
@@ -18,18 +43,19 @@ export interface DesktopCacheBridge {
   clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<CacheCounts> & { value?: CacheCounts }>
 }
 
-type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
+type Method = 'GetHostState' | 'SetQuitOnClose' | 'SetCrashUpload' | 'ResolveQuit' | 'RetryUnlock' |
+  'ExportDiagnosticBundle' | 'UploadDiagnosticBundle' | 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
   'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
   'MismatchSasVerification' | 'CancelVerification' | 'DismissFirstDeviceRecoveryPrompt' |
   'SetupRecoveryKey' | 'ResetRecoveryKey' | 'ClaimOneTimeRecoveryKey' | 'RecoverWithKey' |
-  'ResetCryptoIdentity' | 'ListDevices' | 'DeleteDevice' |
+  'ResetLoginPassword' | 'RetryDeviceSignOut' | 'ResetCryptoIdentity' | 'ListDevices' | 'DeleteDevice' |
   'GetS2Registration' | 'RegisterS2Device' | 'RevokeS2Device' |
   'ListSpaces' | 'CreateSpace' | 'CreateSpaceInvite' | 'JoinSpace' |
   'ListServices' | 'PublishService' | 'CloseService' | 'CreateSource' | 'RevokeSource' |
   'ListGrants' | 'RequestGrant' | 'ApproveGrant' | 'RevokeGrant' | 'ConnectService' | 'DisconnectService' |
-  'GetNetworkStatus' | 'SetRelay'
+  'GetNetworkStatus' | 'SetRelay' | 'GetSystemMesh' | 'SetSystemMesh'
 
 const messagingMethods = [
   'listRooms', 'listRoomMembers', 'listTimeline', 'markReadPrivately',
@@ -62,6 +88,19 @@ const messaging = Object.fromEntries(messagingMethods.map((name) => [
 export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   clearS4TransferCache: runtime && ((input) => call('ClearS4TransferCache', input)),
   ...messaging,
+  host: {
+    getHostState: () => call('GetHostState'),
+    onHostState: (refresh) => {
+      const native = window as Window & { mygo?: { on?(name: string, handler: () => void): () => void } }
+      return native.mygo?.on?.('host:state', refresh)
+    },
+    setQuitOnClose: enabled => call('SetQuitOnClose', enabled),
+    setCrashUpload: (input, enabled) => call('SetCrashUpload', input, enabled),
+    resolveQuit: (confirmation, accept) => call('ResolveQuit', confirmation, accept),
+    retryUnlock: () => call('RetryUnlock'),
+    exportDiagnosticBundle: input => call('ExportDiagnosticBundle', input),
+    uploadDiagnosticBundle: input => call('UploadDiagnosticBundle', input),
+  },
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),
   getSanitizedDiagnostics: () => call<Diagnostics>('GetSanitizedDiagnostics'),
@@ -87,6 +126,8 @@ export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   recoverWithKey: (recoveryKey) => call<Account>('RecoverWithKey', recoveryKey),
   resetCryptoIdentity: (password) => call<Account>('ResetCryptoIdentity', password),
   listDevices: () => call<DeviceInfo[] | null>('ListDevices'),
+  resetLoginPassword: (mxid, token, password, signOut) => call<void>('ResetLoginPassword', mxid, token, password, signOut),
+  retryDeviceSignOut: (deviceId) => call<DeviceInfo[] | null>('RetryDeviceSignOut', deviceId),
   deleteDevice: (deviceId, password) => call<DeviceInfo[] | null>('DeleteDevice', deviceId, password),
   getS2Registration: () => call('GetS2Registration'),
   registerS2Device: () => call('RegisterS2Device'),
@@ -106,6 +147,8 @@ export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   revokeGrant: (grantId) => call('RevokeGrant', grantId),
   connectService: (grantId) => call('ConnectService', grantId),
   disconnectService: (grantId) => call('DisconnectService', grantId),
+  getSystemMesh: (input) => call('GetSystemMesh', input),
+  setSystemMesh: (input) => call('SetSystemMesh', input),
   getNetworkStatus: () => call('GetNetworkStatus'),
   setRelay: (relayUrl) => call('SetRelay', relayUrl),
 }

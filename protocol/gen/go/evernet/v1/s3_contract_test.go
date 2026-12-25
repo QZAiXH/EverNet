@@ -27,10 +27,10 @@ const s3SpacePath = "/v1/s2/spaces/space-1"
 
 func TestS3SpaceServiceIsIndependent(t *testing.T) {
 	for name, count := range map[string]int{
-		"evernet.v1.ControlPlaneService":   2,
-		"evernet.v1.S2ControlPlaneService": 20,
-		"evernet.v1.S2RevocationService":   2,
-		"evernet.v1.S3SpaceService":        12,
+		"evernet.v1.ControlPlaneService":      2,
+		"evernet.v1.S2ControlPlaneService":    19,
+		"evernet.v1.UnifiedRevocationService": 4,
+		"evernet.v1.S3SpaceService":           12,
 	} {
 		service, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
 		if err != nil {
@@ -194,7 +194,7 @@ func TestS3GeneratedHTTPBindings(t *testing.T) {
 				server := khttp.NewServer(options...)
 				v1.RegisterControlPlaneServiceHTTPServer(server, controlPlane{})
 				v1.RegisterS2ControlPlaneServiceHTTPServer(server, s2ContractService{})
-				v1.RegisterS2RevocationServiceHTTPServer(server, s2ContractService{})
+				v1.RegisterUnifiedRevocationServiceHTTPServer(server, s2ContractService{})
 				v1.RegisterS3SpaceServiceHTTPServer(server, s3ContractService{})
 				transport := s2RoundTripper(func(request *http.Request) (*http.Response, error) {
 					calls++

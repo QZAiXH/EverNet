@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,7 +188,7 @@ type dataPath struct {
 }
 
 func startDataPath(t *testing.T, ctx context.Context, name, bundle string, gateClient *core.S2Client,
-	deviceRef string, publish func(*v1.ServiceEndpoints) string) (*dataPath, string) {
+	deviceRef string, publish func(*v1.ServiceEndpoints, uint32) string) (*dataPath, string) {
 	t.Helper()
 	path := &dataPath{name: name, target: startEcho(t, ctx), audience: deviceRef}
 	keys, err := gateClient.PermitSigningKeys(ctx)
@@ -227,7 +228,7 @@ func startDataPath(t *testing.T, ctx context.Context, name, bundle string, gateC
 			return gate.ServeOverlay(ctx, listener, path.provider)
 		}
 	}
-	resource := publish(path.endpoints)
+	resource := publish(path.endpoints, uint32(netip.MustParseAddrPort(path.target.address).Port()))
 	state, err := gateClient.StartRevocationSync(ctx, deviceRef)
 	require(t, "start Gate revocation sync", err)
 	t.Cleanup(func() { require(t, "stop Gate revocation sync", state.Close()) })

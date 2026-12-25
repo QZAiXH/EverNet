@@ -1,11 +1,12 @@
+import { DiagnosticPanel } from './lifecycle'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, Ref } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
-import type { Account, ConnectionState, Homeserver, VerificationState } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, ConnectionState, Homeserver, VerificationState } from '@evernet/shared-ts'
 import { writeClipboard } from './connection-banner'
 import { DeviceVerification, isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
-import { SecurityCredentialDialog } from './recovery'
+import { LoginRecovery, managedServer, SecurityCredentialDialog } from './recovery'
 import { Button, configurationErrorCopy, Field, MountainMark, Status, submitOnEnter } from './ui'
 
 type AuthMode = 'login' | 'open' | 'token'
@@ -26,12 +27,14 @@ function WelcomeScreen({ state, title, switchTheme, children, heading }: {
 }
 
 export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, switchTheme, homeserver, sessionReady, busy,
-  retry, probeRegistration, changeHomeserver, authenticate }: {
+  retry, probeRegistration, changeHomeserver, resetPassword, authenticate }: {
   connection: ConnectionState; invalidConfig: boolean; serverConfigInvalid: boolean; switchTheme(): void
   homeserver?: Homeserver; sessionReady: boolean; busy: boolean
   retry(): void; probeRegistration(homeserver: string): Promise<void>; changeHomeserver(url: string): Promise<void>
   authenticate: Authenticate
+  resetPassword: BootstrapBridge['resetLoginPassword']
 }) {
+  const [recoveryRound, setRecoveryRound] = useState(0)
   const [signup, setSignup] = useState(false)
   const [probing, setProbing] = useState(false)
   const probePending = useRef(false)
@@ -113,6 +116,15 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
       key={JSON.stringify([target, signup, signup ? mode : 'login'])}
       mode={signup && allowsRegistration ? mode : 'login'} canSubmit={canUseService && !busy}
       homeserver={target} authenticate={authenticate} usernameInput={registerUsername} />}
+    {!signup && <Button variant="link" aria-disabled={busy} onClick={(event) => {
+      if (busy) return
+      event.currentTarget.focus()
+      usernameInput.current?.form?.reset()
+      setRecoveryRound(round => round + 1)
+    }}>忘记登录密码</Button>}
+    {recoveryRound > 0 && <LoginRecovery key={JSON.stringify([target, recoveryRound])} resetPassword={resetPassword} busy={busy}
+      managed={managedServer(target, homeserver?.defaultUrl)} guidance={homeserver?.accountRecoveryGuidance}
+      onClose={() => setRecoveryRound(0)} />}
     <footer className="welcome-foot">
       <span role="status"><Status state={connection} label={invalidConfig || serverConfigInvalid ? configurationErrorCopy.label : undefined} /></span>
       <Button variant="link" disabled={busy} onClick={() => {
@@ -121,6 +133,7 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
         setSignup(!signup)
       }}>{signup ? '已有账号？去登录' : '创建新账号'}</Button>
     </footer>
+    <DiagnosticPanel />
     <HomeserverSettings homeserver={homeserver} busy={busy || invalidConfig || !sessionReady} changeHomeserver={changeHomeserver}
       registrationMessage={signup ? '' : registrationMessage} probe={canUseService ? checkRegistration : undefined} />
   </WelcomeScreen>
@@ -288,11 +301,11 @@ export function SessionGate(props: { switchTheme(): void } | {
   const { bridge, busy, run } = security
   return <WelcomeScreen state="verification-required" title="需要验证此设备" switchTheme={switchTheme}>
     <p className="homeserver-address">{account.mxid} · {account.deviceId}</p>
-    <p>设备通过验证后即可打开工作区。</p>
+    <p>验证后即可打开工作区。新设备需重新申请私有文件和联机授权。</p>
     <DeviceVerification flow={flow} security={security} surface="gate" />
     {!isActiveVerification(flow) && <div className="security-actions">
-      <Button disabled={busy} onClick={(event) => { event.currentTarget.focus(); setDialog('recover') }}>使用恢复密钥</Button>
-      <Button disabled={busy} variant="link" onClick={(event) => { event.currentTarget.focus(); setDialog('reset') }}>重置加密身份</Button>
+      <Button disabled={busy} onClick={(event) => { event.currentTarget.focus(); setDialog('recover') }}>用恢复密钥恢复聊天记录</Button>
+      <Button disabled={busy} variant="link" onClick={(event) => { event.currentTarget.focus(); setDialog('reset') }}>忘记全部密钥并重置身份</Button>
     </div>}
     <div className="welcome-actions">
       <Button variant="danger" disabled={busy} onClick={async () => {
@@ -308,8 +321,8 @@ export function SessionGate(props: { switchTheme(): void } | {
       }}>复制诊断</Button>
     </div>
     <p className={feedback ? 'session-feedback' : 'sr-only'} role="status">{feedback}</p>
-    {dialog === 'recover' && <SecurityCredentialDialog action="recover" title="使用恢复密钥" submitLabel="验证恢复密钥"
-      description="输入之前保存的单把恢复密钥，验证这台设备。"
+    {dialog === 'recover' && <SecurityCredentialDialog action="recover" title="用恢复密钥恢复聊天记录" submitLabel="验证恢复密钥"
+      description="请输入之前保存的恢复密钥，验证这台设备并恢复已备份的聊天记录。"
       failureCopy="无法用这把密钥恢复，请检查完整密钥后重试。" onClose={() => setDialog(null)}
       onSubmit={async (value) => {
         await run(() => bridge.recoverWithKey(value))
@@ -317,8 +330,8 @@ export function SessionGate(props: { switchTheme(): void } | {
       }} />}
     {dialog === 'reset' && <SecurityCredentialDialog action="reset" title="重置加密身份" continueLabel="继续重置"
       submitLabel="确认重置加密身份"
-      description="重置会让旧恢复密钥和备份失效。以前的加密消息可能再也无法恢复。"
-      failureCopy="无法重置加密身份，请检查 Matrix 密码后重试。" onClose={() => setDialog(null)}
+      description="重置会使旧密钥和备份失效，旧聊天记录将无法解密。联机和文件访问将暂时冻结，需联系管理员核对指纹。"
+      failureCopy="无法重置加密身份，请检查登录密码后重试。" onClose={() => setDialog(null)}
       onSubmit={async (value) => {
         await run(() => bridge.resetCryptoIdentity(value))
         setFeedback('已提交加密身份重置，正在等待设备状态更新。')

@@ -380,14 +380,6 @@ export interface IssueFilePermitResponse {
   filePermit?: string | undefined;
 }
 
-export interface GetContentRevocationSnapshotRequest {
-  contentId?: string | undefined;
-}
-
-export interface GetContentRevocationSnapshotResponse {
-  snapshot?: S4ContentRevocationSnapshot | undefined;
-}
-
 export interface S4ContentRevocationSnapshot {
   contentId?: string | undefined;
   snapshotCursor?: string | undefined;
@@ -398,13 +390,9 @@ export interface S4ContentRevocationSnapshot {
   activeRevokedGrantIds?: string[] | undefined;
 }
 
-export interface ListFileRevocationsRequest {
-  /** Exclusive canonical uint64 decimal cursor. Start at "0". */
-  afterCursor?:
-    | string
-    | undefined;
-  /** Maximum global entries scanned before visibility filtering, from 1 to 100. */
-  limit?: number | undefined;
+/** Transitional response types for core/go until ticket 03. No RPC bindings. */
+export interface GetContentRevocationSnapshotResponse {
+  snapshot?: S4ContentRevocationSnapshot | undefined;
 }
 
 export interface ListFileRevocationsResponse {
@@ -429,16 +417,8 @@ export interface S4FileRevocationEvent {
   grantId?: string | undefined;
 }
 
-export interface WatchFileRevocationsRequest {
-  afterCursor?: string | undefined;
-}
-
 export interface WatchFileRevocationsResponse {
   batch?: S4FileRevocationBatch | undefined;
-}
-
-export interface WatchFileRevocationsWebSocketRequest {
-  afterCursor?: string | undefined;
 }
 
 export type WatchFileRevocationsWebSocketResponse =

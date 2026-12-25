@@ -28,8 +28,10 @@ const (
 	matrixNoSession            = -32002
 	matrixAuthenticationFailed = -32004
 	matrixLogoutCleanupPending = -32014
+	matrixKeyringLocked        = -32022
 )
 
+var errKeyringLocked = errors.New("暂时无法读取登录信息，请解锁电脑后重试。")
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
 var errHomeserverChanged = errors.New("Matrix 服务地址已变更，请确认后重试")
 var errVerificationChanged = errors.New("Matrix 验证流程已变更")
@@ -279,7 +281,7 @@ func (b *BootstrapBridge) SignOut() error {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	needsRestore := b.logout == logoutNeedsRestore
+	needsRestore := b.logout == logoutNeedsRestore && !b.host.locked.Load()
 	b.mu.Unlock()
 	var restoreErr error
 	if needsRestore {
@@ -344,9 +346,15 @@ func (b *BootstrapBridge) SignOut() error {
 	b.cancelS2Locked()
 	b.mu.Unlock()
 	if ended {
+		b.finishUnlock()
 		var closeErr error
 		if closeServices != nil {
 			closeErr = closeServices()
+			if closeErr == nil && preparationErr == nil {
+				for _, resource := range withdrawal.resources {
+					acknowledgeWithdrawal(withdrawal.cache, withdrawal.deviceRef, resource)
+				}
+			}
 		}
 		if preparationErr != nil || closeErr != nil {
 			slog.Warn("退出已确认，部分已发布服务未确认关闭")
@@ -371,17 +379,24 @@ func (b *BootstrapBridge) restoreSession() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.restoring = false
-	var rpc *core.HelperRPCError
+	rpc, _ := errors.AsType[*core.HelperRPCError](err)
 	switch {
 	case err == nil:
 		if b.setAccountLocked(account) {
 			b.logout = logoutIdle
 			b.startS3Locked()
 		}
-	case errors.As(err, &rpc) && rpc.Code == matrixLogoutCleanupPending:
+	case errors.Is(err, errKeyringLocked):
+		// The helper still owns the profile, pending login and any live session.
+	case rpc != nil && rpc.Code == matrixLogoutCleanupPending:
 		b.logout = logoutCleanupPending
 		b.endedGeneration = max(b.endedGeneration, b.generation)
 		b.setAccountLocked(nil)
+	case b.host.admissionPaused() && b.logout == logoutIdle && b.account != nil &&
+		b.account.VerificationState == "verified" &&
+		(rpc == nil || (rpc.Code != matrixNoSession && rpc.Code != matrixAuthenticationFailed)):
+		// An inconclusive unlock or reconnect probe leaves admission paused. Keep the
+		// session that owns the mesh until the helper confirms its state.
 	default:
 		b.logout = logoutNeedsRestore
 		b.endS3Locked()
@@ -391,10 +406,6 @@ func (b *BootstrapBridge) restoreSession() error {
 
 func (b *BootstrapBridge) ListDevices() ([]DeviceInfo, error) {
 	return bridgeCall[[]DeviceInfo](b, "devices.list", nil)
-}
-
-func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo, error) {
-	return bridgeCall[[]DeviceInfo](b, "devices.delete", map[string]string{"deviceId": deviceID, "password": password})
 }
 
 func (b *BootstrapBridge) RequestSelfVerification() (VerificationState, error) {
@@ -584,6 +595,21 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	if !b.setAccountLocked(&account) {
 		return Account{}, errMatrixSessionEnded
 	}
+	if resetting && account.VerificationState == "verified" && managedS3Homeserver(account.HomeserverURL, b.homeserver.DefaultURL) {
+		// Resolve the new master key before restarting business sessions. If the
+		// service is unavailable, registration reads retry the unresolved reset.
+		revision = b.sessionRevision
+		b.blockS3Locked()
+		b.mu.Unlock()
+		registration := s2CallLocked(b, false, &revision, b.registerS2Device)
+		b.mu.Lock()
+		if b.sessionRevision != revision || b.logout != logoutIdle {
+			return Account{}, errMatrixSessionEnded
+		}
+		if !registration.OK {
+			b.pendingIdentityResetReason = registration.Reason
+		}
+	}
 	account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 	return account.Account, nil
 }
@@ -600,7 +626,15 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
 	defer cancel()
-	return matrix.Call(ctx, method, params, result)
+	if b.host.locked.Load() && method != "auth.restore_session" && method != "auth.logout" {
+		return errors.New("请先解锁电脑，再重试。")
+	}
+	err := matrix.Call(ctx, method, params, result)
+	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixKeyringLocked {
+		b.setKeyring("awaiting_unlock")
+		return errKeyringLocked
+	}
+	return err
 }
 
 func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
@@ -615,6 +649,8 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	if newSession || trustChanged || (account == nil && b.account != nil) {
 		b.cancelS2Locked()
 		b.s2Withdrawal = nil
+		b.pendingMatrixSignOuts = nil
+		b.pendingIdentityResetReason = ""
 		b.sessionRevision++
 	}
 	if account == nil || newSession {

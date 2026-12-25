@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,7 @@ func (r S4SourceRef) id() string {
 
 type S4ChatConfig struct {
 	Seeds                  *S4SeedPool
+	PauseInterrupted       bool
 	PowerStateProvider     PowerStateProvider
 	NetworkMeteredProvider NetworkMeteredProvider
 	// CacheDir belongs to one local account and device.
@@ -87,9 +89,10 @@ type S4Chat struct {
 	awaiting             map[S4SourceRef]chatSend
 	wake                 chan struct{}
 
-	listings map[S4SourceRef]*v1.S4FileListing
-	grants   map[string]*v1.S4FileGrant
-	access   map[S4SourceRef]privateAccess
+	listings   map[S4SourceRef]*v1.S4FileListing
+	grants     map[string]*v1.S4FileGrant
+	access     map[S4SourceRef]privateAccess
+	unresolved map[S4SourceRef]bool
 
 	pool     transferCache
 	policy   S4TransferPolicy
@@ -129,6 +132,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	c.listings = make(map[S4SourceRef]*v1.S4FileListing)
 	c.grants = make(map[string]*v1.S4FileGrant)
 	c.access = make(map[S4SourceRef]privateAccess)
+	c.unresolved = make(map[S4SourceRef]bool)
 	c.awaiting = make(map[S4SourceRef]chatSend)
 	c.contents = make(map[S4SourceRef]string)
 	c.pending = make(map[S4SourceRef]string)
@@ -136,6 +140,10 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	if err := c.restorePolicy(ctx); err != nil {
 		cancel()
 		return nil, err
+	}
+	if cfg.Sync != nil {
+		cfg.Sync.reset.RLock()
+		defer cfg.Sync.reset.RUnlock()
 	}
 	if err := c.restoreAttachments(ctx); err != nil {
 		cancel()
@@ -147,6 +155,18 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		cancel()
 		return nil, err
 	}
+	if cfg.Sync != nil {
+		core.BindRevocations(generation, cfg.Sync)
+		s.client.mu.Lock()
+		ref := s.client.registration.GetDevice().GetDeviceRef()
+		s.client.mu.Unlock()
+		cfg.Sync.mu.Lock()
+		if cfg.Sync.deviceRef == "" {
+			cfg.Sync.deviceRef = ref
+		}
+		cfg.Sync.chats[c] = struct{}{}
+		cfg.Sync.mu.Unlock()
+	}
 	context.AfterFunc(lifetime, c.Close)
 	go c.watchRevocations()
 	go c.watchPolicy()
@@ -154,6 +174,11 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 }
 
 func (c *S4Chat) Close() {
+	if syncer := c.cfg.Sync; syncer != nil {
+		syncer.mu.Lock()
+		delete(syncer.chats, c)
+		syncer.mu.Unlock()
+	}
 	c.cancel()
 	c.mu.Lock()
 	c.clearRecordingLocked()
@@ -230,6 +255,8 @@ func (index chatIndex) ref() S4SourceRef {
 // Only the helper persists the key. The encrypted index lets a restarted
 // transfer recover its Matrix metadata or signed manifest and grant deadline.
 type chatIndex struct {
+	// During a binding change SQLCipher selects the committed version.
+	Previous                               *chatIndex `json:",omitempty"`
 	Manifest                               *v1.S4PrivateFileManifest
 	Access                                 privateAccess
 	Target                                 S4PrivateFileTarget
@@ -283,8 +310,9 @@ func (c *S4Chat) storeIndex(index chatIndex, key []byte) error {
 }
 
 type s4FileKeyRow struct {
-	Key     string `json:"age_key"`
-	Content string `json:"content_id"`
+	Access  map[string]string `json:"access"`
+	Key     string            `json:"age_key"`
+	Content string            `json:"content_id"`
 	Revoked bool
 }
 
@@ -297,17 +325,43 @@ func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, 
 	if err := c.file(ctx, "get_key", ref, &row); err != nil {
 		return index, nil, err
 	}
+	return readChatIndex(c.cfg.CacheDir, ref, row)
+}
+
+func readChatIndex(dir string, ref S4SourceRef, row s4FileKeyRow) (chatIndex, []byte, error) {
+	var index chatIndex
 	key, ok := decodeS2Bytes(row.Key, 32)
 	if row.Revoked || !ok || !validContentID(row.Content) {
 		return index, nil, errS4PermitRevoked
 	}
-	encrypted, err := os.ReadFile(c.path(ref.metadataName()))
+	encrypted, err := os.ReadFile(filepath.Join(dir, ref.metadataName()))
 	if err != nil {
 		return index, nil, err
 	}
 	data, err := DecryptS4Content(encrypted, key)
 	defer clear(data)
-	if err != nil || json.Unmarshal(data, &index) != nil || index.Attachment.Content != row.Content || index.ref() != ref {
+	if err != nil || json.Unmarshal(data, &index) != nil {
+		clear(key)
+		return chatIndex{}, nil, errS4Content
+	}
+	if ref.isChat() {
+		// A global reset clamps SQL sequences without rewriting encrypted metadata.
+		seq, ok := parseS2Cursor(row.Access["recorded_seq"])
+		if !ok {
+			clear(key)
+			return chatIndex{}, nil, errS4Content
+		}
+		index.Access.RecordedSeq = seq
+		if index.Previous != nil {
+			index.Previous.Access.RecordedSeq = seq
+		}
+	}
+	if index.Previous != nil && !maps.Equal(index.boundAccess(), row.Access) {
+		index = *index.Previous
+	}
+	index.Previous = nil
+	if !maps.Equal(index.boundAccess(), row.Access) || index.Attachment.Content != row.Content || index.ref() != ref {
+		clear(key)
 		return index, nil, errS4Content
 	}
 	if index.Manifest != nil {
@@ -317,32 +371,133 @@ func (c *S4Chat) load(ctx context.Context, ref S4SourceRef) (chatIndex, []byte, 
 			return chatIndex{}, nil, fileDenial(v1.Reason_REASON_FILE_MANIFEST_INVALID)
 		}
 	}
+	if ref.isChat() {
+		index.Access.RoomID = index.Room
+	}
 	return index, key, nil
 }
 
 func (c *S4Chat) rememberAttachment(ctx context.Context, index chatIndex) error {
+	return c.rememberOnPage(ctx, index, &attachmentHistory{})
+}
+
+// Reuse one signed cut across a page, only within the same join interval.
+// A device may have advanced past invisible withdrawals while it was away.
+type attachmentHistory struct {
+	departure uint64
+	withdrawn map[string]bool
+}
+
+func (h *attachmentHistory) reconcile(ctx context.Context, s *RevocationSync, room string, departure, cursor uint64) error {
+	if h.departure == departure {
+		return nil
+	}
+	if s.feed == nil {
+		return errS4RevocationsUnavailable
+	}
+	cut, err := s.feed.Snapshot(ctx, "")
+	if err != nil {
+		return err
+	}
+	if cut.SnapshotCursor != cut.HeadCursor || cut.SnapshotCursor < cursor {
+		return errS4RevocationsUnavailable
+	}
+	withdrawn := make(map[string]bool)
+	for _, e := range cut.Events {
+		if e.SourceKind == "room" && e.ResourceRef == room && e.appliesToReader(s.deviceRef) && e.Cursor > cursor {
+			return errS4PermitRevoked
+		}
+		if e.SourceKind == "attachment" && e.PermitID == "" && e.VisitorDeviceRef == "" && e.Reason == v1.Reason_REASON_SOURCE_REVOKED {
+			withdrawn[e.SourceID] = true
+		}
+	}
+	h.departure, h.withdrawn = departure, withdrawn
+	return nil
+}
+
+func (c *S4Chat) rememberOnPage(ctx context.Context, index chatIndex, history *attachmentHistory) error {
 	a := index.Attachment
 	ref := chatRef(a.Source)
 	key, ok := decodeS2Bytes(a.Key, 32)
 	if !ok || !ref.isChat() || !validContentID(a.Content) {
 		return errS4Content
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.revoked[ref] {
+	defer clear(key)
+	index.Access.RoomID = index.Room
+	if !acquireS3(ctx, c.session.serial) {
+		return ctx.Err()
+	}
+	defer func() { <-c.session.serial }()
+	// A joined reply may already be stale when it arrives. Bind it to the
+	// pre-query cursor so the checks under c.mu fence a concurrent departure.
+	if c.cfg.Sync != nil {
+		c.cfg.Sync.reset.RLock()
+		defer c.cfg.Sync.reset.RUnlock()
+	}
+	cursor, departure := c.cfg.Sync.attachmentObservation(index.Room)
+	index.Access.RecordedSeq = cursor
+	room, err := c.session.findRoom(ctx, index.Room)
+	if errors.Is(err, errS3NotFound) || err == nil && room.Membership != "joined" {
 		return errS4PermitRevoked
 	}
-	if err := c.file(ctx, "put_key", S4FileState{"resource_ref": ref.ResourceRef, "source_id": a.Source, "content_id": a.Content, "age_key": a.Key}, nil); err != nil {
+	if err != nil {
 		return err
 	}
-	if old, _, err := c.load(ctx, ref); err == nil {
-		if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
+	c.mu.Lock()
+	if c.access[ref].RecordedSeq < departure && index.Event != "" && index.OperationID == "" {
+		c.mu.Unlock()
+		if err := history.reconcile(ctx, c.cfg.Sync, index.Room, departure, cursor); err != nil {
+			return err
+		}
+		if history.withdrawn[a.Source] {
+			if err := c.tombstone(ctx, ref, a.Content); err != nil {
+				return err
+			}
+			return errS4PermitRevoked
+		}
+		c.mu.Lock()
+	}
+	defer c.mu.Unlock()
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
+		return errS4PermitRevoked
+	}
+	var row s4FileKeyRow
+	if err := c.file(ctx, "get_key", ref, &row); err != nil {
+		return err
+	}
+	if row.Revoked {
+		return errS4PermitRevoked
+	}
+	if row.Key != "" {
+		if row.Key != a.Key || row.Content != a.Content {
 			return errS4Content
 		}
-		index.OperationID = old.OperationID
-		index.HardExp = old.HardExp
-		index.CipherDigest = old.CipherDigest
-	} else if !os.IsNotExist(err) {
+		// A crash can leave only the committed key. Timeline replay must
+		// retain the original sequence even after the feed has advanced.
+		seq, ok := parseS2Cursor(row.Access["recorded_seq"])
+		if !ok || row.Access["room_id"] != index.Room {
+			return errS4Content
+		}
+		index.Access.RecordedSeq = seq
+		index.Access.PermitID = row.Access["permit_id"]
+		old, oldKey, err := readChatIndex(c.cfg.CacheDir, ref, row)
+		clear(oldKey)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil {
+			if old.Room != index.Room || old.Event != "" && old.Event != index.Event {
+				return errS4Content
+			}
+			index.OperationID = old.OperationID
+			index.HardExp = old.HardExp
+			index.CipherDigest = old.CipherDigest
+		}
+	}
+	if c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
+		return errS4PermitRevoked
+	}
+	if err := c.putBoundKey(ctx, index, key); err != nil {
 		return err
 	}
 	if err := c.storeIndex(index, key); err != nil {
@@ -516,6 +671,9 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 		}
 		index, _, err := c.load(ctx, ref)
 		if errors.Is(err, errS4PermitRevoked) {
+			if err := os.Remove(c.path(name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			continue
 		}
 		if err != nil {
@@ -528,9 +686,8 @@ func (c *S4Chat) restoreAttachments(ctx context.Context) error {
 
 func (c *S4Chat) track(index chatIndex) {
 	ref := index.ref()
-	if index.Manifest != nil {
-		c.access[ref] = index.Access
-	}
+	delete(c.unresolved, ref)
+	c.access[ref] = index.Access
 	id := index.Attachment.Content
 	if old := c.contents[ref]; old != "" && old != id {
 		c.pool.uncertain[old] = true

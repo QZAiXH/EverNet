@@ -50,6 +50,7 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 		return result, ErrHelperProtocol
 	}
 	result.NextCursor = page.NextCursor
+	var history attachmentHistory
 	for _, item := range page.Items {
 		if item.Kind == "redacted" {
 			if err := c.ApplyChatRedaction(ctx, room, item.Event); err != nil {
@@ -66,14 +67,18 @@ func (c *S4Chat) ListAttachmentCards(ctx context.Context, room string, q S3PageR
 			return result, ErrHelperProtocol
 		}
 		access := "available"
-		if item.Revoked || c.sourceRevoked(ref, a.Content) {
+		if item.Revoked || c.permanentlyRevoked(ref, a.Content) {
 			if err := c.tombstone(ctx, ref, a.Content); err != nil {
 				return result, err
 			}
 			access = "revoked"
 			a.Thumbnail = ""
-		} else if err := c.rememberAttachment(ctx, chatIndex{Attachment: a, Room: room, Event: item.Event}); err != nil {
-			return result, err
+		} else if err := c.rememberOnPage(ctx, chatIndex{Attachment: a, Room: room, Event: item.Event}, &history); err != nil {
+			if !IsS4PermitRevoked(err) {
+				return result, err
+			}
+			access = "revoked"
+			a.Thumbnail = ""
 		}
 		result.Items = append(result.Items, S4AttachmentCard{ref, item.Event, a.Filename, a.MIME, a.Size, access, a.Kind, a.Thumbnail, a.Duration})
 	}
@@ -158,12 +163,23 @@ func (c *S4Chat) confirmedEvent(ctx context.Context, ref S4SourceRef, send chatS
 	return status.Event, nil
 }
 
+// A room departure or a single permit loss must never become a source tombstone.
+func (c *S4Chat) permanentlyRevoked(ref S4SourceRef, content string) bool {
+	if ref.private() {
+		return c.sourceRevoked(ref, content)
+	}
+	c.mu.Lock()
+	revoked := c.revoked[ref]
+	c.mu.Unlock()
+	return revoked || c.cfg.Sync.fileAccessRevoked(ref, content, privateAccess{})
+}
+
 func (c *S4Chat) sourceRevoked(ref S4SourceRef, content string) bool {
 	c.mu.Lock()
 	revoked := c.revoked[ref]
 	access := c.access[ref]
 	c.mu.Unlock()
-	return revoked || c.cfg.Sync.fileAccessRevoked(ref.SourceID, content, access)
+	return revoked || c.cfg.Sync.fileAccessRevoked(ref, content, access)
 }
 
 type transferStage string
@@ -303,6 +319,13 @@ func (c *S4Chat) restore(ctx context.Context) error {
 				c.pool.uncertain[index.Attachment.Content] = true
 			}
 			t.filename = index.Attachment.Filename
+			// Commit crash recovery before starting seed or download workers.
+			if c.cfg.PauseInterrupted && (r.Status == "active" || r.Status == "queued") {
+				t.row.Status = "paused"
+				if err := c.file(ctx, "put_transfer", t.row, nil); err != nil {
+					return err
+				}
+			}
 
 		}
 		if page.Next == "" {
@@ -356,6 +379,9 @@ func (c *S4Chat) resetDeadline(index chatIndex, key []byte) error {
 func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string, error) {
 	c.actions.Lock()
 	defer c.actions.Unlock()
+	if ready, _ := c.cfg.Sync.readerReady(); !ready {
+		return "", errS4RevocationsUnavailable
+	}
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
 		return "", err
@@ -441,6 +467,9 @@ func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read f
 		}
 		row := task.row
 		c.mu.Unlock()
+		if ready, _ := c.cfg.Sync.readerReady(); !ready {
+			return errS4RevocationsUnavailable
+		}
 		switch row.Status {
 		case "completed":
 			return read()
@@ -478,6 +507,15 @@ func (c *S4Chat) launchLocked(t *chatTask) {
 		var err error
 		c.mu.Lock()
 		for ctx.Err() == nil && t.row.Status == "active" {
+			if ready, proof := c.cfg.Sync.readerReady(); !ready {
+				c.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-proof:
+				}
+				c.mu.Lock()
+				continue
+			}
 			if c.blockedDownloadLocked(row) {
 				changed := c.changed
 				c.mu.Unlock()
@@ -564,6 +602,10 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		return errS3NotFound
 	}
 	r := t.row
+	if ready, _ := c.cfg.Sync.readerReady(); !ready && (action == "retry" || action == "resume") {
+		c.mu.Unlock()
+		return errS4RevocationsUnavailable
+	}
 	if action == "verify" && r.Status == "completed" && !t.missing {
 		c.mu.Unlock()
 		reader, err := c.open(ctx, r.S4SourceRef, false)
@@ -572,7 +614,7 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 		}
 		return reader.Close()
 	}
-	if c.revoked[r.S4SourceRef] || c.cfg.Sync.fileAccessRevoked(r.SourceID, r.Content, c.access[r.S4SourceRef]) {
+	if c.revoked[r.S4SourceRef] || c.cfg.Sync.fileAccessRevoked(r.S4SourceRef, r.Content, c.access[r.S4SourceRef]) {
 		c.mu.Unlock()
 		return errS4PermitRevoked
 	}
@@ -648,11 +690,18 @@ func (c *S4Chat) watchRevocations() {
 			if c.ctx.Err() != nil {
 				return
 			}
-			if c.sourceRevoked(ref, content) {
-				if err := c.tombstone(c.ctx, ref, content); err != nil && retry == nil {
+			// Match and erase under the same lock as grant replacement.
+			c.mu.Lock()
+			access := c.access[ref]
+			if ref.isChat() {
+				access = privateAccess{}
+			}
+			if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, content, access) {
+				if err := c.tombstoneLocked(c.ctx, ref, content); err != nil && retry == nil {
 					retry = time.After(250 * time.Millisecond)
 				}
 			}
+			c.mu.Unlock()
 		}
 		select {
 		case <-c.ctx.Done():
@@ -680,4 +729,59 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 		}
 	}
 	c.notifyLocked()
+}
+
+func (c *S4Chat) applyRevocations(batch S4RevocationBatch, snapshot bool) error {
+	s := c.cfg.Sync
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ref := range c.unresolved {
+		if err := c.reconcileBindingLocked(c.ctx, ref); err != nil && c.ctx.Err() == nil {
+			return err
+		}
+	}
+	if snapshot {
+		for ref, access := range c.access {
+			if ref.isChat() && access.RecordedSeq > batch.Head {
+				access.RecordedSeq = batch.Head
+				c.access[ref] = access
+			}
+		}
+	}
+	for _, e := range batch.Events {
+		if !e.appliesToReader(s.deviceRef) {
+			continue
+		}
+		clearOnly := e.SourceKind == "room" || e.SourceKind == "attachment" && e.PermitID != ""
+		for ref, content := range c.contents {
+			if !eventKey(e).matches(s.reader(ref, content, c.access[ref])) {
+				continue
+			}
+			if clearOnly {
+				c.stopReadersLocked(ref)
+				if s.keyRPC == nil {
+					if err := c.file(c.ctx, "revoke_key", e.keyEvent(), nil); err != nil && c.ctx.Err() == nil {
+						return err
+					}
+				}
+				delete(c.tasks, ref.id())
+				c.notifyLocked()
+				if err := c.removeIndexLocked(ref); err != nil {
+					return err
+				}
+			} else if err := c.tombstoneLocked(c.ctx, ref, content); err != nil && c.ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *S4Chat) pauseReaders() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p := range c.previews {
+		p.closeLocked()
+	}
+	c.interruptDownloadsLocked(true)
 }

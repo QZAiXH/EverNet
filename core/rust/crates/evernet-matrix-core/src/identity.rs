@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use crate::{
     Events, Frame, INVALID_PARAMS, OUTPUT_STALLED, RpcError, RpcResult,
     profile::{Profile, ProfileError},
-    secrets::{MacOsKeychainStore, SecretStore},
+    secrets::SecretStore,
     session_runtime::SessionRuntime,
     storage::MatrixStorage,
 };
@@ -48,7 +48,14 @@ const UNSUPPORTED_STORAGE: RpcError = (-32011, "Native secure storage is unavail
 const REGISTRATION_TOKEN_REQUIRED: RpcError = (-32012, "Matrix registration token is required");
 const REGISTRATION_DISABLED: RpcError = (-32013, "Matrix registration is disabled");
 const LOGOUT_CLEANUP_PENDING: RpcError = (-32014, "Local logout cleanup is pending");
+const KEYRING_LOCKED: RpcError = (-32022, "KEYRING_LOCKED");
 const FIRST_DEVICE_KEY: &[u8] = b"evernet.first-device";
+
+enum DeviceOperation {
+    ConfirmPassword,
+    DeleteWithPassword,
+    RetryWithSession,
+}
 
 pub struct MatrixService {
     events: Events,
@@ -56,6 +63,7 @@ pub struct MatrixService {
     data_dir: Option<PathBuf>,
     secrets: Result<Box<dyn SecretStore>, RpcError>,
     storage: Option<MatrixStorage>,
+    pending_login: Option<auth::PendingLogin>,
     account: Option<Arc<AccountIdentity>>,
     runtime: SessionRuntime,
     reveal: recovery::OneTimeRecoverySlot,
@@ -74,6 +82,7 @@ pub enum SessionCleanupError {
 
 enum LogoutState {
     Idle,
+    RestoreLocked,
     Pending(Instant),
     Complete,
 }
@@ -95,7 +104,12 @@ struct AccountIdentity {
 
 impl MatrixService {
     pub fn from_env(output: mpsc::Sender<Frame>) -> Self {
-        let secrets = MacOsKeychainStore::from_env()
+        #[cfg(target_os = "linux")]
+        use crate::secrets::LinuxSecretServiceStore as NativeStore;
+        #[cfg(not(target_os = "linux"))]
+        use crate::secrets::MacOsKeychainStore as NativeStore;
+
+        let secrets = NativeStore::from_env()
             .map(|store| Box::new(store) as Box<dyn SecretStore>)
             .map_err(|_| UNSUPPORTED_STORAGE);
         Self::with_environment_profile(output, secrets)
@@ -132,6 +146,7 @@ impl MatrixService {
             data_dir,
             secrets,
             storage: None,
+            pending_login: None,
             account: None,
             runtime: SessionRuntime::default(),
             reveal: recovery::OneTimeRecoverySlot::default(),
@@ -193,6 +208,7 @@ impl MatrixService {
     }
 
     async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
+        self.pending_login = None;
         self.messaging = None;
         if let Some(storage) = self.storage.as_ref() {
             storage
@@ -236,12 +252,32 @@ impl MatrixService {
     pub(crate) async fn call(&mut self, method: &str, params: &Value, empty: bool) -> RpcResult {
         let result = match method {
             "auth.probe_homeserver" => auth::probe(required(params, "homeserverUrl", 8192)?).await,
-            "auth.restore_session" if empty => self.restore().await,
+            "auth.restore_session" if empty => {
+                let result = self.restore().await;
+                if result == Err(KEYRING_LOCKED)
+                    && self.storage.is_none()
+                    && matches!(self.logout, LogoutState::Idle)
+                {
+                    self.logout = LogoutState::RestoreLocked;
+                }
+                result
+            }
             "auth.login" | "auth.register" => self.authenticate(method, params).await,
             "auth.logout" if empty => self.logout().await,
             "session.status" if empty => Ok(self.status().await),
             "devices.list" if empty => self.devices().await,
-            "devices.delete" => self.delete_device(params).await,
+            "devices.confirm_password" => {
+                self.device_operation(params, DeviceOperation::ConfirmPassword)
+                    .await
+            }
+            "devices.delete" => {
+                self.device_operation(params, DeviceOperation::DeleteWithPassword)
+                    .await
+            }
+            "devices.retry_delete" => {
+                self.device_operation(params, DeviceOperation::RetryWithSession)
+                    .await
+            }
             "business.getPublicKey" if empty => self.business_public_key().await,
             "business.signRegistrationChallenge" => self.sign_registration_challenge(params).await,
             "business.sign" => self.sign_business_request(params).await,
@@ -279,8 +315,7 @@ impl MatrixService {
         if empty
             && matches!(method, "auth.restore_session" | "auth.logout")
             && matches!(self.logout, LogoutState::Pending(_))
-            && result.is_err()
-            && result != Err(OUTPUT_STALLED)
+            && matches!(result, Err(error) if !matches!(error, OUTPUT_STALLED | KEYRING_LOCKED | UNSUPPORTED_STORAGE))
         {
             return Err(LOGOUT_CLEANUP_PENDING);
         }
@@ -309,13 +344,13 @@ impl MatrixService {
             backup_error: AtomicBool::new(false),
             needs_validation: AtomicBool::new(!online),
         });
-        self.account = Some(account.clone());
-        self.start_messaging(generation).await?;
-        self.install_verification_handler(&client, &mxid);
+        let messaging = self.prepare_messaging(account.clone()).await?;
         let initial = account_status(&client, &account, online).await;
         self.events
             .send_bounded("event.session_changed", initial.clone())
             .await?;
+        self.start_messaging(messaging.clone());
+        self.install_verification_handler(&client, &mxid);
         self.runtime.spawn(
             generation,
             project_session(client.clone(), account, self.events.clone()),
@@ -328,7 +363,6 @@ impl MatrixService {
         );
         self.runtime.spawn(generation, self.reveal.clone().expire());
         let revoked = self.revocations.0.clone();
-        let messaging = self.messaging.clone().ok_or(NO_SESSION)?;
         self.runtime.spawn(generation, async move {
             let settings = loop {
                 match crate::matrix_transport::sdk_sync_settings(&client).await {
@@ -398,20 +432,42 @@ impl MatrixService {
         Ok(json!(devices))
     }
 
-    async fn delete_device(&self, params: &Value) -> RpcResult {
+    async fn device_operation(&self, params: &Value, operation: DeviceOperation) -> RpcResult {
+        if let Some(generation) = params.get("sessionGeneration")
+            && !self.is_current_generation(generation.as_u64().ok_or(INVALID_PARAMS)?)
+        {
+            return Err(NO_SESSION);
+        }
         let device: OwnedDeviceId = required(params, "deviceId", 255)?.into();
-        let password = secret(params, "password")?;
         let client = self.client()?;
         let meta = client.session_meta().ok_or(NO_SESSION)?;
         if device == meta.device_id {
             return Err(INVALID_PARAMS);
         }
-        let auth = auth::device_deletion_auth(client, &password).await?;
-        let devices = [device];
-        client
-            .delete_devices(&devices, Some(auth))
-            .await
-            .map_err(auth::password_request_error)?;
+        let auth = match operation {
+            DeviceOperation::RetryWithSession => {
+                if params.get("sessionGeneration").is_none() || params.get("password").is_some() {
+                    return Err(INVALID_PARAMS);
+                }
+                None
+            }
+            DeviceOperation::ConfirmPassword | DeviceOperation::DeleteWithPassword => {
+                let password = secret(params, "password")?;
+                let auth = auth::device_deletion_auth(client, &password).await?;
+                if matches!(operation, DeviceOperation::ConfirmPassword) {
+                    return Ok(json!(true));
+                }
+                Some(auth)
+            }
+        };
+        if let Err(error) = client.delete_devices(&[device], auth).await {
+            if matches!(operation, DeviceOperation::RetryWithSession) {
+                let challenge = error.as_uiaa_response().ok_or(MATRIX_ERROR)?;
+                password_session(challenge)?;
+                return Err(AUTH_ERROR);
+            }
+            return Err(auth::password_request_error(error));
+        }
         self.events
             .send_bounded("event.devices_changed", json!({}))
             .await?;
@@ -530,6 +586,10 @@ fn password_auth(
     challenge: &uiaa::UiaaInfo,
     password: &str,
 ) -> Result<uiaa::AuthData, RpcError> {
+    direct_password_auth(client, password, Some(password_session(challenge)?))
+}
+
+fn password_session(challenge: &uiaa::UiaaInfo) -> Result<&str, RpcError> {
     if challenge.completed.contains(&uiaa::AuthType::Password)
         || challenge.auth_error.is_some()
         || !challenge
@@ -539,12 +599,11 @@ fn password_auth(
     {
         return Err(UNSUPPORTED_AUTH);
     }
-    let session = challenge
+    challenge
         .session
         .as_deref()
         .filter(|session| !session.is_empty())
-        .ok_or(UNSUPPORTED_AUTH)?;
-    direct_password_auth(client, password, Some(session))
+        .ok_or(UNSUPPORTED_AUTH)
 }
 
 fn direct_password_auth(

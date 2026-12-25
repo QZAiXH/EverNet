@@ -22,13 +22,19 @@ import (
 var errS2RegistrationChanged = errors.New("S2 device registration changed")
 
 type S2Client struct {
-	plane *ControlPlaneClient
-	rpc   BusinessRPC
+	// AdmissionPaused is configured before first use. It never interrupts
+	// existing flows or the revocation subscription.
+	AdmissionPaused func() bool
+	plane           *ControlPlaneClient
+	rpc             BusinessRPC
 
-	mu           sync.Mutex
-	identity     businessIdentity
-	registration *v1.RegisterDeviceResponse
-	blocked      string
+	subscriptionMu   sync.Mutex
+	subscription     *RevocationSync
+	mu               sync.Mutex
+	identity         businessIdentity
+	registration     *v1.RegisterDeviceResponse
+	blocked          string
+	stopSubscription context.CancelFunc
 
 	// The origin is immutable for the lifetime of this client.
 	bindingSerial   chan struct{}
@@ -48,7 +54,14 @@ func NewS2Client(origin string, rpc BusinessRPC, timeout time.Duration) (*S2Clie
 	return &S2Client{plane: plane, rpc: rpc, bindingSerial: make(chan struct{}, 1)}, nil
 }
 
-func (client *S2Client) Close() { client.plane.Close() }
+func (client *S2Client) Close() {
+	client.subscriptionMu.Lock()
+	defer client.subscriptionMu.Unlock()
+	if client.subscription != nil {
+		client.subscription.Close()
+	}
+	client.plane.Close()
+}
 
 func (client *S2Client) EnsureRegistered(ctx context.Context) (*v1.RegisterDeviceResponse, error) {
 	return client.register(ctx, false)
@@ -68,6 +81,9 @@ func (client *S2Client) register(ctx context.Context, refresh bool) (*v1.Registe
 		return nil, err
 	}
 	if identity != client.identity {
+		if client.stopSubscription != nil {
+			client.stopSubscription()
+		}
 		client.boundDeviceRef = ""
 		client.identity, client.registration, client.blocked = identity, nil, ""
 	}
@@ -84,6 +100,9 @@ func (client *S2Client) register(ctx context.Context, refresh bool) (*v1.Registe
 		return nil, err
 	}
 	client.boundDeviceRef = ""
+	if client.registration.GetDevice().GetDeviceRef() != registration.GetDevice().GetDeviceRef() && client.stopSubscription != nil {
+		client.stopSubscription()
+	}
 	client.registration, client.blocked = registration, ""
 	return proto.CloneOf(registration), nil
 }
@@ -204,6 +223,9 @@ func (client *S2Client) recordDeviceError(device *v1.RegisteredDevice, failure e
 	if current := client.registration.GetDevice(); current.GetDeviceRef() == device.GetDeviceRef() &&
 		current.GetDevicePub() == device.GetDevicePub() {
 		client.registration, client.blocked = nil, httpFailure.Reason
+		if client.stopSubscription != nil {
+			client.stopSubscription()
+		}
 	}
 }
 
@@ -254,7 +276,7 @@ func (client *S2Client) doRequest(request *http.Request, output proto.Message, d
 	if len(data) > limit {
 		return &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode}
 	}
-	if err := decodeS2Response(data, output); err != nil {
+	if err := protojson.Unmarshal(data, output); err != nil {
 		return &HTTPError{Kind: HTTPInvalidResponse, StatusCode: response.StatusCode, cause: err}
 	}
 	return nil

@@ -32,6 +32,7 @@ import (
 // Exercise the desktop session and real S4Chat with local substitutes for
 // the external control plane, Matrix helper and user dialog choices.
 type feedFixture struct {
+	start         func(*BootstrapBridge)
 	binding       *v1.S4FileEncryptionKeyBinding
 	permitPub     string
 	handle        func(http.ResponseWriter, *http.Request) bool
@@ -105,7 +106,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			}
 		case "/v1/s4/chatAttachmentSources":
 			fmt.Fprintf(w, `{"sourceId":"src%d","sourceSecret":"%s","uploadTicket":"ticket"}`, sources.Add(1), pub)
-		case "/v1/s4/fileRevocations/sse":
+		case "/v1/s5/revocations/sse":
 			w.Header().Set("Content-Type", "text/event-stream")
 			if feed.failed.Load() {
 				<-r.Context().Done()
@@ -115,7 +116,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			case <-feed.fail:
 			case <-r.Context().Done():
 			}
-		case "/v1/s4/fileRevocations":
+		case "/v1/s5/revocations":
 			select {
 			case <-feed.fail:
 				if !feed.failed.Load() {
@@ -175,6 +176,9 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 	t.Setenv("SSL_CERT_FILE", cert)
 	b := newBootstrapBridge(t.Context(), true)
 	b.s2Config = S2Config{origin: server.URL, DirectListenIP: "127.0.0.1"}
+	if feed.start != nil {
+		feed.start(b)
+	}
 	b.homeserver.DefaultURL = "https://matrix.example"
 	b.s3Capable = true
 	b.s4Open = func() (string, error) { return <-choices, nil }
@@ -240,7 +244,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 			}
 			reply["items"] = page
 		case "rooms.list":
-			reply["items"] = []any{}
+			reply["items"] = []any{map[string]any{"room_id": "!room:test", "membership": "joined"}}
 		case "file.put_key":
 			keys[p["source_id"].(string)] = p
 		case "file.get_key":
@@ -256,7 +260,7 @@ func fileTestSession(t *testing.T, feed *feedFixture) (*BootstrapBridge, string,
 		case "file.delete_transfer":
 			delete(transfers, p["transfer_id"].(string))
 		case "file.put_revocation_state":
-			if p["stream"] == "global" && p["cursor"] == "1" {
+			if feed.fail != nil && strings.HasSuffix(p["stream"].(string), ":global") && p["cursor"] == "1" {
 				feed.failed.Store(true)
 				return core.ErrHelperProtocol
 			}

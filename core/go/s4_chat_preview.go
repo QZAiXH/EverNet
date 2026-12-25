@@ -89,7 +89,10 @@ func (p *S4Preview) Revoked() <-chan struct{} { return p.revoked }
 func (p *S4Preview) ReadAt(dst []byte, offset int64) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.cfg.Sync.fileAccessRevoked(p.ref.SourceID, p.content, p.access) {
+	if ready, _ := p.chat.cfg.Sync.readerReady(); !ready {
+		return 0, errS4RevocationsUnavailable
+	}
+	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.cfg.Sync.fileAccessRevoked(p.ref, p.content, p.access) {
 		return 0, errS4PermitRevoked
 	}
 	return p.reader.ReadAt(dst, offset)
@@ -122,6 +125,9 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	}()
 	if c.sourceRevoked(ref, content) {
 		return nil, errS4PermitRevoked
+	}
+	if ready, _ := c.cfg.Sync.readerReady(); !ready {
+		return nil, errS4RevocationsUnavailable
 	}
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
@@ -167,8 +173,11 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref.SourceID, a.Content, index.Access) || ctx.Err() != nil || c.ctx.Err() != nil {
+	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) || ctx.Err() != nil || c.ctx.Err() != nil {
 		return nil, errS4PermitRevoked
+	}
+	if ready, _ := c.cfg.Sync.readerReady(); !ready {
+		return nil, errS4RevocationsUnavailable
 	}
 	p := &S4Preview{access: index.Access, ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
 	if row, ok := c.pool.entries[a.Content]; ok && !c.pool.uncertain[a.Content] {
@@ -234,6 +243,21 @@ func (c *S4Chat) RevokeChatAttachment(ctx context.Context, ref S4SourceRef, room
 func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.tombstoneLocked(ctx, ref, content)
+}
+
+func (c *S4Chat) stopReadersLocked(ref S4SourceRef) {
+	for p, r := range c.previews {
+		if r == ref {
+			p.closeLocked()
+		}
+	}
+	if task := c.tasks[ref.id()]; task != nil && task.stop != nil {
+		task.stop()
+	}
+}
+
+func (c *S4Chat) tombstoneLocked(ctx context.Context, ref S4SourceRef, content string) error {
 	if c.revoked[ref] {
 		if _, pending := c.pending[ref]; !pending {
 			return nil
@@ -246,11 +270,7 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 		content = c.contents[ref]
 	}
 	c.pending[ref] = content
-	for p, r := range c.previews {
-		if r == ref {
-			p.closeLocked()
-		}
-	}
+	c.stopReadersLocked(ref)
 	if content == "" {
 		var row struct {
 			Content string `json:"content_id"`
@@ -267,9 +287,6 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 		return err
 	}
 	if t := c.tasks[ref.id()]; t != nil {
-		if t.stop != nil {
-			t.stop()
-		}
 		t.row.Status = "revoked"
 		t.row.Failure = nil
 		c.notifyLocked()
@@ -277,9 +294,15 @@ func (c *S4Chat) tombstone(ctx context.Context, ref S4SourceRef, content string)
 			return err
 		}
 	}
+	return c.removeIndexLocked(ref)
+}
+
+func (c *S4Chat) removeIndexLocked(ref S4SourceRef) error {
 	if err := os.Remove(c.path(ref.metadataName())); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	delete(c.unresolved, ref)
+	delete(c.access, ref)
 	delete(c.awaiting, ref)
 	delete(c.pending, ref)
 	delete(c.pool.owners, ref)

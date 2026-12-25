@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +19,9 @@ import (
 )
 
 type S2PublishInput struct {
-	Name        string `json:"name"`
-	LocalTarget string `json:"localTarget"`
+	Access      *v1.ServiceAccess `json:"access,omitempty"`
+	Name        string            `json:"name"`
+	LocalTarget string            `json:"localTarget"`
 }
 
 type S2NetworkStatus struct {
@@ -47,6 +50,7 @@ type publishedGate struct {
 }
 
 type s2ServiceWithdrawal struct {
+	cache     string
 	client    *core.S2Client
 	deviceRef string
 	resources []string
@@ -68,7 +72,7 @@ func (session *s2Session) serviceWithdrawal() *s2ServiceWithdrawal {
 			resources = append(resources, resource)
 		}
 	}
-	return &s2ServiceWithdrawal{client: session.client, deviceRef: session.registration.DeviceRef, resources: resources}
+	return &s2ServiceWithdrawal{cache: session.fileCacheDir, client: session.client, deviceRef: session.registration.DeviceRef, resources: resources}
 }
 
 func (gate *publishedGate) close() {
@@ -92,11 +96,15 @@ func (gate *publishedGate) closeOverlay() {
 }
 
 func (session *s2Session) stopNetworking() {
+	if err := session.stopMesh(); err != nil {
+		reportMeshStop(err)
+	}
 	session.stopRelay()
 	for resource, gate := range session.gates {
 		gate.close()
 		delete(session.gates, resource)
 	}
+	session.published.Store(false)
 	for grantID := range session.visitors {
 		session.closeVisitor(grantID)
 	}
@@ -110,6 +118,11 @@ func (session *s2Session) withdrawServices() {
 	for resource := range session.gates {
 		session.closing[resource] = struct{}{}
 	}
+	for resource := range session.closing {
+		if err := session.recordWithdrawal(resource); err != nil {
+			slog.Warn("未能保存待关闭服务记录")
+		}
+	}
 	session.stopNetworking()
 	if session.registration.State != "registered" {
 		return
@@ -120,13 +133,21 @@ func (session *s2Session) withdrawServices() {
 		if ctx.Err() != nil {
 			break
 		}
-		_ = session.client.CloseService(ctx, resource)
+		if session.client.CloseService(ctx, resource) == nil {
+			acknowledgeWithdrawal(session.fileCacheDir, session.registration.DeviceRef, resource)
+		}
+	}
+}
+
+func closeVisitorProxy(proxy *core.VisitorProxy) {
+	if err := proxy.Close(); err != nil {
+		slog.Warn("未能关闭访问代理", "reason", s2Reason(err).String())
 	}
 }
 
 func (session *s2Session) closeVisitor(grantID string) {
 	if proxy := session.visitors[grantID]; proxy != nil {
-		_ = proxy.Close()
+		closeVisitorProxy(proxy)
 		delete(session.visitors, grantID)
 	}
 }
@@ -178,7 +199,14 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	if err := session.approved(grant, time.Now()); err != nil {
 		return S2ServiceConnection{}, err
 	}
+	if grant.Access.Validate() != nil || grant.Access.Protocol == "UDP" {
+		return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_FORBIDDEN)
+	}
 	if err := session.ensureRelay(); err != nil {
+		return S2ServiceConnection{}, err
+	}
+	_, err := session.ensureRevocations(session.registration.DeviceRef)
+	if err != nil {
 		return S2ServiceConnection{}, err
 	}
 	grantID, resource := grant.GetGrantId(), grant.GetResourceRef()
@@ -187,15 +215,19 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 	if session.tier != nil {
 		path = "relay"
 	}
-	if proxy != nil && (!proxy.HardExp().After(time.Now()) || (proxy.Path() == "easytier") != (path == "relay")) {
+	if proxy != nil && (proxy.Closed() || !proxy.HardExp().After(time.Now()) || (proxy.Path() == "easytier") != (path == "relay")) {
 		session.closeVisitor(grantID)
 		proxy = nil
 	}
 	if proxy == nil {
 		var err error
-		proxy, err = session.client.OpenVisitorProxy(session.ctx, resource, grantID, session.tier)
+		proxy, err = session.client.OpenVisitorProxyForPort(session.ctx, resource, grantID, session.tier, uint16(grant.Access.Ports[0]))
 		if err != nil {
 			return S2ServiceConnection{}, err
+		}
+		if proxy.HardExp().After(grant.HardExp.AsTime()) {
+			closeVisitorProxy(proxy)
+			return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_GRANT_EXPIRED)
 		}
 		session.visitors[grantID] = proxy
 	}
@@ -225,6 +257,13 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		name == "" || len(name) > 200 || strings.ContainsFunc(name, unicode.IsControl) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
 	}
+	access := input.Access
+	if access == nil {
+		access = &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{uint32(target.Port())}}
+	}
+	if access.Validate() != nil || !slices.Contains(access.Ports, uint32(target.Port())) || target.Addr().Unmap() == netip.MustParseAddr("127.255.255.255") {
+		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
+	}
 	overlay := session.config.NetworkName != "" && session.config.NetworkSecret != ""
 	if session.config.DirectListenIP == "" && (!overlay || session.config.Relay == "") {
 		return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
@@ -236,13 +275,9 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	if err != nil {
 		return S2Service{}, err
 	}
-	if session.revocations == nil {
-		session.revocations, err = session.client.StartRevocationSync(session.ctx, session.registration.DeviceRef)
-		if err != nil {
-			return S2Service{}, err
-		}
+	if _, err = session.ensureRevocations(session.registration.DeviceRef); err != nil {
+		return S2Service{}, err
 	}
-	defer session.stopUnusedRevocations()
 	gateCtx, cancel := context.WithCancel(session.ctx)
 	gate := &publishedGate{ctx: gateCtx, cancel: cancel, done: make(chan struct{})}
 	var listener net.Listener
@@ -264,7 +299,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	endpoints := &v1.ServiceEndpoints{}
 	var certificate tls.Certificate
 	if session.config.DirectListenIP != "" {
-		listener, certificate, endpoints.Direct, err = listenDirectGate(gateCtx, session.config.DirectListenIP, target)
+		listener, certificate, endpoints.Direct, err = listenDirectGate(gateCtx, session.config.DirectListenIP, target, access.Ports...)
 		if err != nil {
 			return S2Service{}, err
 		}
@@ -274,7 +309,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		if err != nil {
 			return S2Service{}, err
 		}
-		if target.Addr().Unmap() == netip.MustParseAddr("127.0.0.1") && target.Port() == gate.overlay.Port() {
+		if target.Addr().Unmap() == netip.MustParseAddr("127.0.0.1") && slices.Contains(access.Ports, uint32(gate.overlay.Port())) {
 			return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 		}
 		gate.virtualIP = overlayIP()
@@ -287,7 +322,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 			}
 		}
 	}
-	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints})
+	reply, err := session.client.PublishService(session.ctx, &v1.PublishServiceRequest{Name: name, Endpoints: endpoints, Access: access})
 	if err != nil {
 		return S2Service{}, err
 	}
@@ -296,7 +331,13 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 		return S2Service{}, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 	}
 	resource = service.GetResourceRef()
-	gate.runtime, err = core.NewTCPGate(session.revocations, keys, resource, input.LocalTarget)
+	if err := session.recordWithdrawal(resource); err != nil {
+		return S2Service{}, err
+	}
+	if !service.Access.Includes(access) || !access.Includes(service.Access) {
+		return S2Service{}, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
+	}
+	gate.runtime, err = core.NewServiceGate(session.revocations, keys, resource, input.LocalTarget, access)
 	if err != nil {
 		return S2Service{}, err
 	}
@@ -314,7 +355,7 @@ func (session *s2Session) publish(input S2PublishInput) (S2Service, error) {
 	return serviceView(service, nil), nil
 }
 
-func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort) (net.Listener, tls.Certificate, *v1.DirectServiceEndpoint, error) {
+func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort, ports ...uint32) (net.Listener, tls.Certificate, *v1.DirectServiceEndpoint, error) {
 	ip, err := netip.ParseAddr(bindIP)
 	if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, tls.Certificate{}, nil, s2Failure(v1.Reason_REASON_INVALID_REQUEST)
@@ -332,18 +373,29 @@ func listenDirectGate(ctx context.Context, bindIP string, target netip.AddrPort)
 		return nil, tls.Certificate{}, nil, err
 	}
 	bound := listener.Addr().(*net.TCPAddr).AddrPort()
-	if bound.Addr().Unmap() == target.Addr().Unmap() && bound.Port() == target.Port() {
+	if bound.Addr().Unmap() == target.Addr().Unmap() && (bound.Port() == target.Port() || slices.Contains(ports, uint32(bound.Port()))) {
 		_ = listener.Close()
 		return nil, tls.Certificate{}, nil, s2Failure(v1.Reason_REASON_UNAVAILABLE)
 	}
 	return listener, certificate, &v1.DirectServiceEndpoint{GateAddress: bound.String(), TlsSpkiSha256: fingerprint}, nil
 }
 
-func (session *s2Session) stopUnusedRevocations() {
-	if len(session.gates) == 0 && session.revocations != nil {
-		_ = session.revocations.Close()
-		session.revocations = nil
+// The registration owns the stream across service and file lifetimes.
+// Caller holds session.mu.
+func (session *s2Session) ensureRevocations(ref string) (*core.RevocationSync, error) {
+	session.replayWithdrawals(ref)
+	if current := session.revocations; current != nil {
+		if current.ActiveFor(ref) {
+			return current, nil
+		}
+		session.stopNetworking()
 	}
+	state, err := session.client.StartRevocationSync(session.ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	session.revocations = state
+	return state, nil
 }
 
 func (b *BootstrapBridge) CloseService(resourceRef string) S2Result[any] {
@@ -351,8 +403,8 @@ func (b *BootstrapBridge) CloseService(resourceRef string) S2Result[any] {
 		if gate := session.gates[resourceRef]; gate != nil {
 			gate.close()
 			delete(session.gates, resourceRef)
+			session.published.Store(len(session.gates) > 0)
 			session.closing[resourceRef] = struct{}{}
-			session.stopUnusedRevocations()
 		}
 		return nil, session.withdrawService(resourceRef)
 	})
@@ -362,6 +414,7 @@ func (session *s2Session) withdrawService(resourceRef string) error {
 	err := session.client.CloseService(session.ctx, resourceRef)
 	if err == nil {
 		delete(session.closing, resourceRef)
+		acknowledgeWithdrawal(session.fileCacheDir, session.registration.DeviceRef, resourceRef)
 	}
 	return err
 }
@@ -375,10 +428,19 @@ func overlayIP() netip.Addr {
 }
 
 func (session *s2Session) startTier(ctx context.Context, relay string, ip netip.Addr, gates ...*core.OverlayGateListener) (*core.EasyTier, error) {
-	return core.StartEasyTier(ctx, core.EasyTierConfig{
+	tier, err := core.StartEasyTier(ctx, core.EasyTierConfig{
 		CorePath: session.config.CorePath, NetworkName: session.config.NetworkName,
 		NetworkSecret: session.config.NetworkSecret, Relay: relay, VirtualIPv4: netip.PrefixFrom(ip, 8).String(), Gates: gates,
 	})
+	if session.events != nil {
+		if err != nil {
+			session.events.EasyTier("error")
+		} else {
+			session.events.EasyTier("ready")
+			context.AfterFunc(ctx, func() { session.events.EasyTier("stopped") })
+		}
+	}
+	return tier, err
 }
 
 func (gate *publishedGate) serveOverlay() {
@@ -400,6 +462,7 @@ func (gate *publishedGate) serveOverlay() {
 
 func (session *s2Session) stopRelay() {
 	if session.tier != nil {
+		session.mesh.setTier(nil)
 		_ = session.tier.Close()
 		session.tier = nil
 	}
@@ -442,6 +505,7 @@ func (session *s2Session) setRelay(relay string) error {
 			return err
 		}
 		session.tier = tier
+		session.mesh.setTier(tier)
 		for _, gate := range session.gates {
 			if gate.overlay == nil {
 				continue

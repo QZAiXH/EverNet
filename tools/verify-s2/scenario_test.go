@@ -65,6 +65,7 @@ func TestS2TCP(t *testing.T) {
 }
 
 type scenario struct {
+	access           *v1.ServiceAccess
 	t                *testing.T
 	ctx              context.Context
 	path             *dataPath
@@ -99,8 +100,9 @@ func runMode(t *testing.T, parent context.Context, stack *stack, matrix *matrixS
 		regA.GetDevicePub() == regB.GetDevicePub() {
 		t.Fatal("expected distinct and independently verified devices A/B on one Matrix account")
 	}
-	s.path, s.resource = startDataPath(t, ctx, mode, bundle, s.provider, providerRef, func(endpoints *v1.ServiceEndpoints) string {
-		response, err := s.provider.PublishService(ctx, &v1.PublishServiceRequest{Name: "S2 TCP echo " + mode, Endpoints: endpoints})
+	s.path, s.resource = startDataPath(t, ctx, mode, bundle, s.provider, providerRef, func(endpoints *v1.ServiceEndpoints, port uint32) string {
+		s.access = &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{port}}
+		response, err := s.provider.PublishService(ctx, &v1.PublishServiceRequest{Access: s.access, Name: "S2 TCP echo " + mode, Endpoints: endpoints})
 		require(t, "publish the S2 echo service", err)
 		return response.GetService().GetResourceRef()
 	})
@@ -143,7 +145,7 @@ func deviceScope(ref string) *v1.SourceScope {
 
 func (s *scenario) request(visitor *core.S2Client, source string) string {
 	s.t.Helper()
-	reply, err := visitor.RequestGrant(s.ctx, &v1.RequestGrantRequest{SourceId: source})
+	reply, err := visitor.RequestGrant(s.ctx, &v1.RequestGrantRequest{Access: s.access, SourceId: source})
 	require(s.t, "request Grant", err)
 	if reply.GetGrant().GetGrantId() == "" || reply.GetGrant().GetState() != v1.GrantState_GRANT_STATE_PENDING {
 		s.t.Fatal("new Grant is missing or did not start pending")
@@ -153,7 +155,7 @@ func (s *scenario) request(visitor *core.S2Client, source string) string {
 
 func (s *scenario) approve(grant string, deadline time.Time) {
 	s.t.Helper()
-	reply, err := s.provider.ApproveGrant(s.ctx, grant, &v1.GrantApproval{HardExp: timestamppb.New(deadline)})
+	reply, err := s.provider.ApproveGrant(s.ctx, grant, &v1.GrantApproval{Access: s.access, HardExp: timestamppb.New(deadline)})
 	require(s.t, "approve Grant", err)
 	if reply.GetGrant().GetState() != v1.GrantState_GRANT_STATE_APPROVED ||
 		!reply.GetGrant().GetHardExp().AsTime().Equal(deadline) {
@@ -287,17 +289,32 @@ func (s *scenario) checkDeviceRevocation(survivingGrant string) {
 	defer aConn.Close()
 	bConn := requireEcho(s.t, s.ctx, b)
 	defer bConn.Close()
-	original := s.bSigner.proof.Load()
+	permit, err := s.b.IssuePermit(s.ctx, grant)
+	require(s.t, "issue device B Gate probe Permit", err)
+	dial, release := s.path.gateDialer(s.t, s.ctx)
+	defer release()
 	start := time.Now()
 	require(s.t, "revoke device B from the same account's device A", s.a.RevokeDevice(s.ctx, s.bSigner.ID))
 	at := expectClose(s.t, bConn, start.Add(revocationBudget))
-	s.deniedWithSamePermit(b, s.bSigner, original)
-	_, err := s.b.IssuePermit(s.ctx, grant)
+	eventually(s.t, s.ctx, revocationBudget, "revoked device listener closed", func() error {
+		if !b.Closed() {
+			return errors.New("still listening")
+		}
+		return nil
+	})
+	probe, err := dial(s.ctx)
+	require(s.t, "connect directly to Gate after device revocation", err)
+	defer probe.Close()
+	deadline := time.Now().Add(revocationBudget)
+	require(s.t, "bound revoked device proof", probe.SetDeadline(deadline))
+	s.path.sendGateProof(s.t, probe, s.bSigner, permit, s.resource)
+	expectClose(s.t, probe, deadline)
+	_, err = s.b.IssuePermit(s.ctx, grant)
 	reason(s.t, "revoked B cannot obtain a fresh Permit", err, v1.Reason_REASON_DEVICE_REVOKED)
 	require(s.t, "device A's existing TCP stream survives device B revocation", echo(aConn))
 	require(s.t, "close A's device revocation proxy", a.Close())
 	require(s.t, "close B's device revocation proxy", b.Close())
-	s.t.Logf("PASS device B disconnected after %s; same Permit denied on a fresh challenge; device A still echoed", at.Sub(start).Round(time.Millisecond))
+	s.t.Logf("PASS device B disconnected after %s; pre-revocation Permit denied on a fresh challenge; device A still echoed", at.Sub(start).Round(time.Millisecond))
 }
 
 func (s *scenario) checkAbsoluteExpiry() {
@@ -316,7 +333,7 @@ func (s *scenario) checkAbsoluteExpiry() {
 		proof.Nonce == next.Nonce {
 		s.t.Fatal("TCP reconnect did not reuse the original Permit on a fresh challenge")
 	}
-	_, err := s.provider.ApproveGrant(s.ctx, grant, &v1.GrantApproval{HardExp: timestamppb.New(deadline.Add(time.Minute))})
+	_, err := s.provider.ApproveGrant(s.ctx, grant, &v1.GrantApproval{Access: s.access, HardExp: timestamppb.New(deadline.Add(time.Minute))})
 	reason(s.t, "approval cannot extend the deadline after the first connection", err, v1.Reason_REASON_INVALID_REQUEST)
 	fresh := s.proxy(s.a, grant, s.path.a)
 	if !initial.HardExp().Equal(deadline) || !fresh.HardExp().Equal(deadline) {
@@ -414,7 +431,8 @@ func checkSensitiveRequest(t *testing.T, ctx context.Context, stack *stack, matr
 	require(t, "create fixture endpoint certificate", err)
 	pin, err := core.GateTLSFingerprint(cert)
 	require(t, "get fixture endpoint fingerprint", err)
-	service, err := s.provider.PublishService(ctx, &v1.PublishServiceRequest{
+	s.access = &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{443}}
+	service, err := s.provider.PublishService(ctx, &v1.PublishServiceRequest{Access: s.access,
 		Name: "S2 sensitive request isolation",
 		Endpoints: &v1.ServiceEndpoints{Direct: &v1.DirectServiceEndpoint{
 			GateAddress: endpoint.Addr().String(), TlsSpkiSha256: pin,

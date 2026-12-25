@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
@@ -11,6 +12,7 @@ import (
 )
 
 type S2Config struct {
+	meshAdapter    core.MeshSystemAdapter
 	CorePath       string
 	NetworkName    string
 	NetworkSecret  string
@@ -34,14 +36,20 @@ type S2Registration struct {
 }
 
 type s2Session struct {
+	events       *core.DiagnosticEvents
+	meshAdapter  core.MeshSystemAdapter
+	mesh         *desktopMesh
 	mu           sync.Mutex
 	ctx          context.Context
 	cancel       context.CancelFunc
 	config       S2Config
 	matrixID     string
+	fileCacheDir string
+	replayed     string
 	client       *core.S2Client
 	registration S2Registration
 	blocked      v1.Reason
+	published    atomic.Bool
 	gates        map[string]*publishedGate
 	closing      map[string]struct{}
 	visitors     map[string]*core.VisitorProxy
@@ -55,6 +63,7 @@ func (b *BootstrapBridge) cancelS2Locked() {
 	b.s3Blocked = false
 	if b.s2 != nil {
 		b.s2.cancel()
+		b.host.network.Store(nil)
 		b.s2 = nil
 	}
 }
@@ -75,7 +84,7 @@ func (b *BootstrapBridge) stopS2() {
 }
 
 func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
-	if b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
+	if b.host.admissionPaused() || b.host.draining.Load() || b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
 		b.logout != logoutIdle || b.s2LogoutUnknown {
 		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_REQUIRED)
 	}
@@ -89,13 +98,16 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.AdmissionPaused = b.host.admissionPaused
 	ctx, cancel := context.WithCancel(b.ctx)
 	session := &s2Session{
-		ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
+		events: &b.events, meshAdapter: b.s2Config.meshAdapter, ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
+		fileCacheDir: fileCacheDir(b.s2Config.origin, b.account.MXID, b.account.DeviceID),
 		registration: S2Registration{State: "unregistered"},
 		gates:        make(map[string]*publishedGate), closing: make(map[string]struct{}), visitors: make(map[string]*core.VisitorProxy),
 	}
 	b.s2 = session
+	b.host.network.Store(session)
 	b.s2Sessions.Go(func() {
 		<-ctx.Done()
 		session.mu.Lock()
@@ -127,7 +139,16 @@ func s2Reason(err error) v1.Reason {
 func s2Call[Value any](b *BootstrapBridge, registered bool, action func(*s2Session) (Value, error)) S2Result[Value] {
 	b.operations.Lock()
 	defer b.operations.Unlock()
+	return s2CallLocked(b, registered, nil, action)
+}
+
+// Caller holds operations across the full desktop action.
+func s2CallLocked[Value any](b *BootstrapBridge, registered bool, revision *uint64, action func(*s2Session) (Value, error)) S2Result[Value] {
 	b.mu.Lock()
+	if revision != nil && b.sessionRevision != *revision {
+		b.mu.Unlock()
+		return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
+	}
 	session, err := b.s2SessionLocked()
 	b.mu.Unlock()
 	if err != nil {
@@ -142,6 +163,7 @@ func s2Call[Value any](b *BootstrapBridge, registered bool, action func(*s2Sessi
 		return S2Result[Value]{Reason: session.registrationFailure().String()}
 	}
 	value, err := action(session)
+	session.published.Store(len(session.gates) > 0)
 	if session.ctx.Err() != nil {
 		return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
 	}
@@ -159,18 +181,25 @@ func s2Call[Value any](b *BootstrapBridge, registered bool, action func(*s2Sessi
 			return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
 		}
 		reason := s2Reason(err)
-		switch reason {
-		case v1.Reason_REASON_ACCOUNT_KEY_FROZEN, v1.Reason_REASON_DEVICE_AUTH_INVALID, v1.Reason_REASON_DEVICE_REVOKED:
-			b.mu.Lock()
-			if b.s2 == session {
-				b.blockS3Locked()
-			}
-			b.mu.Unlock()
-		}
+		b.blockChatOnIdentityFailure(session, reason)
 		session.recordFailure(reason)
 		return S2Result[Value]{Reason: reason.String()}
 	}
 	return S2Result[Value]{OK: true, Value: &value}
+}
+
+// Caller holds session.mu. Only terminal identity failures also end chat.
+func (b *BootstrapBridge) blockChatOnIdentityFailure(session *s2Session, reason v1.Reason) bool {
+	switch reason {
+	case v1.Reason_REASON_ACCOUNT_KEY_FROZEN, v1.Reason_REASON_DEVICE_AUTH_INVALID, v1.Reason_REASON_DEVICE_REVOKED:
+		b.mu.Lock()
+		if b.s2 == session {
+			b.blockS3Locked()
+		}
+		b.mu.Unlock()
+		return true
+	}
+	return false
 }
 
 func (session *s2Session) registrationFailure() v1.Reason {
@@ -208,6 +237,12 @@ func registrationView(reply *v1.RegisterDeviceResponse) S2Registration {
 
 func (b *BootstrapBridge) GetS2Registration() S2Result[S2Registration] {
 	return s2Call(b, false, func(session *s2Session) (S2Registration, error) {
+		b.mu.Lock()
+		retryReset := b.s2 == session && b.pendingIdentityResetReason != ""
+		b.mu.Unlock()
+		if retryReset {
+			return b.registerS2Device(session)
+		}
 		if session.registration.State == "registered" {
 			if _, err := session.client.ListSpaces(session.ctx); err != nil {
 				return S2Registration{}, err
@@ -238,7 +273,7 @@ func (b *BootstrapBridge) GetS2Registration() S2Result[S2Registration] {
 }
 
 func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S2Registration, explicit bool) {
-	if session.registration != registration {
+	if session.registration != registration && (session.revocations == nil || session.revocations.DeviceRef() != registration.DeviceRef || registration.State != "registered") {
 		session.stopNetworking()
 	}
 	session.blocked = v1.Reason_REASON_UNSPECIFIED
@@ -246,11 +281,15 @@ func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S
 		session.blocked = v1.Reason_REASON_ACCOUNT_KEY_FROZEN
 	}
 	session.registration = registration
+	if registration.State == "registered" {
+		session.replayWithdrawals(registration.DeviceRef)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.s2 != session {
 		return
 	}
+	b.pendingIdentityResetReason = ""
 	b.activeS3Locked()
 	if registration.State == "frozen" {
 		b.blockS3Locked()
@@ -261,15 +300,17 @@ func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S
 }
 
 func (b *BootstrapBridge) RegisterS2Device() S2Result[S2Registration] {
-	return s2Call(b, false, func(session *s2Session) (S2Registration, error) {
-		reply, err := session.client.RegisterDevice(session.ctx)
-		if err != nil {
-			return S2Registration{}, err
-		}
-		registration := registrationView(reply)
-		b.applyS2Registration(session, registration, true)
-		return registration, nil
-	})
+	return s2Call(b, false, b.registerS2Device)
+}
+
+func (b *BootstrapBridge) registerS2Device(session *s2Session) (S2Registration, error) {
+	reply, err := session.client.RegisterDevice(session.ctx)
+	if err != nil {
+		return S2Registration{}, err
+	}
+	registration := registrationView(reply)
+	b.applyS2Registration(session, registration, true)
+	return registration, nil
 }
 
 func (b *BootstrapBridge) RevokeS2Device(deviceID string) S2Result[any] {

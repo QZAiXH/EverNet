@@ -1,14 +1,13 @@
 package verifys3
 
 import (
-	"archive/tar"
 	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
-	"io"
+
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +23,7 @@ import (
 var (
 	desktopDir     = flag.String("verify-s3-desktop", "", "checkout with the S3 native bridge and built Web bundle")
 	nativeRun      = flag.String("verify-s3-native-run", "^TestS3NativeWebView$", "native test or subtest pattern")
-	fixtureCompile = flag.Bool("verify-s3-compile-fixtures", false, "compile frozen cross-repository fixtures without external services")
+	fixtureCompile = flag.Bool("verify-s3-compile-fixtures", false, "compile current cross-repository fixtures without external services")
 	testName       = regexp.MustCompile(`^Test[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*$`)
 )
 
@@ -43,13 +42,12 @@ func TestS3ServerAndLegacy(t *testing.T) {
 	require(t, "resolve fixture Helper", err)
 
 	scratch := t.TempDir()
-	legacy, decoder, clientTest := buildCompatibilityFixtures(t, ctx, server, client, scratch)
+	tcpTest, clientTest := buildCompatibilityFixtures(t, ctx, server, client, scratch)
 
 	live.env["GOWORK"] = "off"
 	live.env["EVERNET_TEST_DATABASE_URL"] = live.postgres
 	live.env["EVERNET_TEST_MATRIX_ENTRY_URL"] = live.matrix
 	live.env["EVERNET_TEST_COMPOSE_PROJECT"] = live.project
-	live.env["EVERNET_TEST_LEGACY_DECODER"] = decoder
 	live.env["EVERNET_TEST_S3_GO_CLIENT"] = clientTest
 	live.env["EVERNET_TEST_S3_LIST_CLIENT"] = clientTest
 	live.env["EVERNET_TEST_S3_HELPER"] = trackChildren(t, live.env, helperPath)
@@ -78,7 +76,7 @@ func TestS3ServerAndLegacy(t *testing.T) {
 	t.Run("wire_contract", func(t *testing.T) {
 		executed = true
 		reusedGo(t, ctx, server, live.env, "./app/control-plane/internal/s2", []string{
-			"TestS3LegacyDepartureWire", "TestS3DepartureIntentRecovery", "TestS3BoundedDepartureRecovery",
+			"TestS3DepartureWireBounds", "TestUnifiedSnapshotVectors", "TestS3DepartureIntentRecovery", "TestS3BoundedDepartureRecovery",
 			"TestS3SpaceListsReadWholeSnapshot", "TestS3SpaceListByteLimit", "TestS3SpaceListWire", "TestS3DepartureRotatingClient",
 		})
 	})
@@ -90,9 +88,9 @@ func TestS3ServerAndLegacy(t *testing.T) {
 	})
 	t.Run("legacy_tcp", func(t *testing.T) {
 		executed = true
-		command := childCommand(ctx, live.env["EVERNET_S3_TEST_LAUNCHER"], decoder, "-test.run=^TestLegacyS3DepartureTCP$", "-test.v", "-test.timeout=5m",
+		command := childCommand(ctx, live.env["EVERNET_S3_TEST_LAUNCHER"], tcpTest, "-test.run=^TestS3DepartureTCP$", "-test.v", "-test.timeout=5m",
 			"-verify-s2", "-verify-s2-server", server, "-verify-s2-image", *image)
-		command.Dir = legacy
+		command.Dir = client
 		command.Env = overlayEnv(live.env)
 		raw, err := command.Output()
 		lines := strings.Split(string(raw), "\n")
@@ -102,12 +100,12 @@ func TestS3ServerAndLegacy(t *testing.T) {
 				logChildDiagnostic(t, line)
 			}
 		}
-		requireChildExit(t, "unchanged v0.3 TCP/REST/WS/SSE fixture", err)
-		check(t, slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, "--- PASS: TestLegacyS3DepartureTCP (") }),
-			"legacy TCP fixture did not execute")
+		requireChildExit(t, "unified TCP/REST/WS/SSE fixture", err)
+		check(t, slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, "--- PASS: TestS3DepartureTCP (") }),
+			"unified TCP fixture did not execute")
 		check(t, !slices.ContainsFunc(lines, func(line string) bool {
 			return strings.HasPrefix(strings.TrimSpace(line), "--- SKIP:")
-		}), "legacy TCP fixture skipped a selected case")
+		}), "unified TCP fixture skipped a selected case")
 	})
 	check(t, executed, "server and legacy filter selected no subtests")
 }
@@ -127,24 +125,27 @@ func TestS3FixtureCompile(t *testing.T) {
 	overlay := postgresOverlay(t, server, client, scratch)
 	build(t, ctx, server, "test", "-mod=readonly", "-overlay", overlay, "-c", "-o",
 		filepath.Join(scratch, "postgres.test"), "./app/control-plane/internal/data")
-	t.Log("compiled the archived v0.3 client, signed Go fixtures and PostgreSQL integration packages")
+	t.Log("compiled the unified TCP client, signed Go fixtures and PostgreSQL integration packages")
 }
 
-func buildCompatibilityFixtures(t *testing.T, ctx context.Context, server, client, scratch string) (string, string, string) {
+func buildCompatibilityFixtures(t *testing.T, ctx context.Context, server, client, scratch string) (string, string) {
 	t.Helper()
-	legacy := filepath.Join(scratch, "legacy")
-	require(t, "create legacy staging directory", os.Mkdir(legacy, 0700))
-	extractLegacy(t, ctx, client, legacy)
-	legacyStack := filepath.Join(legacy, "tools/verify-s2/stack_test.go")
-	stageSynapseRates(t, legacyStack, legacyStack, true)
-	stageGateListener(t, filepath.Join(legacy, "tools/verify-s2/transport_test.go"))
-	stageLegacyTCP(t, filepath.Join(server, "app/control-plane/internal/data/testdata/s3_legacy_tcp_test.go"),
-		filepath.Join(legacy, "tools/verify-s2/s3_legacy_tcp_test.go"))
-	extraLegacy, err := os.ReadFile(filepath.Join(client, "tools/verify-s3/testdata/legacy_ordinary_test.go"))
-	require(t, "read ordinary membership TCP fixture", err)
-	require(t, "stage ordinary membership TCP fixture", os.WriteFile(filepath.Join(legacy, "tools/verify-s2/s3_ordinary_test.go"), extraLegacy, 0600))
-	decoder := filepath.Join(scratch, "legacy.test")
-	build(t, ctx, legacy, "test", "-mod=readonly", "-c", "-o", decoder, "./tools/verify-s2")
+	suite := filepath.Join(client, "tools/verify-s2")
+	stack := filepath.Join(scratch, "stack_test.go")
+	transport := filepath.Join(scratch, "transport_test.go")
+	stageSynapseRates(t, filepath.Join(suite, "stack_test.go"), stack, true)
+	stageGateListener(t, filepath.Join(suite, "transport_test.go"), transport)
+	tcpOverlay, err := json.Marshal(object{"Replace": map[string]string{
+		filepath.Join(suite, "stack_test.go"):       stack,
+		filepath.Join(suite, "transport_test.go"):   transport,
+		filepath.Join(suite, "s3_tcp_test.go"):      filepath.Join(client, "tools/verify-s3/testdata/s3_tcp_test.go"),
+		filepath.Join(suite, "s3_ordinary_test.go"): filepath.Join(client, "tools/verify-s3/testdata/s3_ordinary_test.go"),
+	}})
+	require(t, "encode TCP fixture overlay", err)
+	tcpPath := filepath.Join(scratch, "tcp-overlay.json")
+	require(t, "write TCP fixture overlay", os.WriteFile(tcpPath, tcpOverlay, 0600))
+	tcpTest := filepath.Join(scratch, "tcp.test")
+	build(t, ctx, client, "test", "-mod=readonly", "-overlay", tcpPath, "-c", "-o", tcpTest, "./tools/verify-s2")
 
 	overlayPath := filepath.Join(scratch, "go-overlay.json")
 	replacements := map[string]string{}
@@ -157,22 +158,22 @@ func buildCompatibilityFixtures(t *testing.T, ctx context.Context, server, clien
 	require(t, "write Go compatibility overlay", os.WriteFile(overlayPath, overlay, 0600))
 	clientTest := filepath.Join(scratch, "client.test")
 	build(t, ctx, client, "test", "-mod=readonly", "-overlay", overlayPath, "-c", "-o", clientTest, "./core/go")
-	return legacy, decoder, clientTest
+	return tcpTest, clientTest
 }
 
-func stageSynapseRates(t *testing.T, source, destination string, legacy bool) {
+func stageSynapseRates(t *testing.T, source, destination string, escaped bool) {
 	t.Helper()
 	raw, err := os.ReadFile(source)
 	require(t, "read child Synapse configuration", err)
 	const anchor = "delete_stale_devices_after: null"
 	check(t, bytes.Count(raw, []byte(anchor)) == 1, "ambiguous child Synapse configuration")
 	rates := "rc_message: {per_second: 0.2, burst_count: 32}\nrc_invites: {per_user: {per_second: 0.003, burst_count: 10}}\n"
-	if legacy {
+	if escaped {
 		rates = strings.ReplaceAll(rates, "\n", `\n`)
 	}
 	require(t, "stage isolated child Synapse configuration",
 		os.WriteFile(destination, bytes.Replace(raw, []byte(anchor), []byte(rates+anchor), 1), 0600))
-	t.Logf("isolated child Synapse legacy=%t message burst=32 invite per_user burst=10", legacy)
+	t.Logf("isolated child Synapse escaped=%t message burst=32 invite per_user burst=10", escaped)
 }
 
 func postgresOverlay(t *testing.T, server, client, scratch string) string {
@@ -277,7 +278,7 @@ func stageS3Postgres(t *testing.T, source, destination string) {
 	require(t, "stage extended PostgreSQL fixture", os.WriteFile(destination, []byte(fixture), 0600))
 }
 
-var timingEvidence = regexp.MustCompile(`^\s*s3_legacy_tcp_test\.go:\d+: (` +
+var timingEvidence = regexp.MustCompile(`^\s*s3_tcp_test\.go:\d+: (` +
 	`(push|pull) commit start=[0-9TZ:.+-]+ ack=[0-9TZ:.+-]+ batch=[0-9TZ:.+-]+ Gate close=[0-9TZ:.+-]+ peer close=[0-9TZ:.+-]+ cursor=\d+ scanned=\d+ head=\d+|` +
 	`recovery new REST proof=[0-9TZ:.+-]+ scanned=\d+ head=\d+|` +
 	`(push|pull) commit acknowledged=[0-9TZ:.+-]+ batch forwarded=[0-9TZ:.+-]+ Gate applied by peer close=[0-9TZ:.+-]+|` +
@@ -285,7 +286,7 @@ var timingEvidence = regexp.MustCompile(`^\s*s3_legacy_tcp_test\.go:\d+: (` +
 	`recovery REST watermark=[0-9]+ denied prior Permits=[0-9]+ using fresh challenges independent stream echo=true|` +
 	`last REST proof=[0-9TZ:.+-]+ hard_exp flow closed=[0-9TZ:.+-]+ all flows closed=[0-9TZ:.+-]+ invalid cursor and silent rotation disconnected)$`)
 
-var scenarioEvidence = regexp.MustCompile(`^\s*(?:s3_(?:ordinary|legacy_tcp|integration)_test|(?:verify_s3_)?n1_test)\.go:\d+: (` +
+var scenarioEvidence = regexp.MustCompile(`^\s*(?:s3_(?:ordinary|tcp|integration)_test|(?:verify_s3_)?n1_test)\.go:\d+: (` +
 	`N1 waiters=[12] upstream before drain=0 after drain=1 recovered sends=2 offline rotation=true|` +
 	`N1 room associated=(?:true|false) operation=(?:leave|kick) space and independent streams echo=true|` +
 	`N1 mode=(?:concurrent|self_leave|kick) admission HTTP=503, changed=[01] stale=[01] generations=\d+/\d+ remaining device decrypted=true former device old key=true new key=false|` +
@@ -293,51 +294,10 @@ var scenarioEvidence = regexp.MustCompile(`^\s*(?:s3_(?:ordinary|legacy_tcp|inte
 	`B6 own-room proof stayed usable after rejecting another room, shared creators and disabled kicking|` +
 	`B7 late signed room receipt remained scoped to the original confirmed membership)$`)
 
-func extractLegacy(t *testing.T, ctx context.Context, directory, target string) {
-	t.Helper()
-	command := childCommand(ctx, "git", "-C", directory, "archive", "ace14a01",
-		"go.mod", "go.sum", "core/go", "protocol", "tools/verify-s2")
-	stream, err := command.StdoutPipe()
-	require(t, "open archive stream for frozen S2 client", err)
-	require(t, "start frozen S2 archive", command.Start())
-	defer func() {
-		_ = stream.Close()
-		if command.ProcessState == nil {
-			_ = command.Wait()
-		}
-	}()
-	archive := tar.NewReader(stream)
-	for {
-		file, err := archive.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		require(t, "read frozen S2 archive", err)
-		check(t, filepath.IsLocal(file.Name), "frozen S2 archive contains a nonlocal path")
-		path := filepath.Join(target, file.Name)
-		switch file.Typeflag {
-		case tar.TypeDir:
-			require(t, "create archived S2 directory", os.MkdirAll(path, 0700))
-		case tar.TypeReg:
-			require(t, "create archived S2 parent", os.MkdirAll(filepath.Dir(path), 0700))
-			out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			require(t, "stage immutable S2 source file", err)
-			_, err = io.Copy(out, archive)
-			require(t, "copy immutable S2 source file", errors.Join(err, out.Close()))
-		case tar.TypeXGlobalHeader:
-		default:
-			t.Fatal("unexpected entry in frozen S2 archive")
-		}
-	}
-	_, err = io.Copy(io.Discard, stream)
-	require(t, "read remaining frozen S2 archive", err)
-	require(t, "finish frozen S2 archive", command.Wait())
-}
-
-func stageGateListener(t *testing.T, source string) {
+func stageGateListener(t *testing.T, source, destination string) {
 	t.Helper()
 	input, err := os.ReadFile(source)
-	require(t, "read the archived TCP test listener", err)
+	require(t, "read the TCP test listener", err)
 	fixture := string(input)
 	for _, change := range []struct{ from, to string }{
 		{"type dataPath struct {", "type dataPath struct {\n\tobserved *observedGateListener"},
@@ -347,136 +307,7 @@ func stageGateListener(t *testing.T, source string) {
 		check(t, strings.Count(fixture, change.from) == 1, "ambiguous TCP test listener observation point")
 		fixture = strings.Replace(fixture, change.from, change.to, 1)
 	}
-	require(t, "stage TCP test listener outside the checkout", os.WriteFile(source, []byte(fixture), 0600))
-}
-
-func stageLegacyTCP(t *testing.T, source, target string) {
-	t.Helper()
-	input, err := os.ReadFile(source)
-	require(t, "read repository compatibility fixture", err)
-	fixture := string(input)
-	for _, change := range []struct{ from, to string }{
-		{"\"sync/atomic\"", "\"sync\"\n\t\"sync/atomic\""},
-		{"eventTime *atomic.Int64", "eventTime *atomic.Int64\n\twantedPermit *atomic.Pointer[string]\n\tmatch *atomic.Uint64"},
-		{"event.Reason == v1.Reason_REASON_PERMIT_REVOKED && event.PermitId != \"\"",
-			"event.Reason == v1.Reason_REASON_PERMIT_REVOKED && observer.wantedPermit != nil && observer.wantedPermit.Load() != nil && event.PermitId == *observer.wantedPermit.Load()"},
-		{"observer.eventTime.Store(time.Now().UnixNano())", `matched, err := strconv.ParseUint(event.Cursor, 10, 64)
-			if err == nil && matched > 0 && matched <= cursor {
-				observer.match.Store(matched)
-				observer.eventTime.CompareAndSwap(0, time.Now().UnixNano())
-			}`},
-		{"var pushCursor, pullCursor atomic.Uint64", "var pushCursor, pullCursor, pushMatch, pullMatch atomic.Uint64\n\tvar issued sync.Map\n\tvar wantedPermit atomic.Pointer[string]"},
-		{"switch request.URL.Path {\n\t\tcase \"/v1/s2/revocations/sse\":", `switch request.URL.Path {
-		case "/v1/s2/permits":
-			if request.Method == http.MethodPost {
-				writer = &issuedPermitMonitor{ResponseWriter: writer, ledger: &issued}
-			}
-		case "/v1/s2/revocations/sse":`},
-		{"eventTime: &pushed, through: &pushCursor", "eventTime: &pushed, through: &pushCursor, wantedPermit: &wantedPermit, match: &pushMatch"},
-		{"eventTime: &pulled, through: &pullCursor", "eventTime: &pulled, through: &pullCursor, wantedPermit: &wantedPermit, match: &pullMatch"},
-		{"flow := waitForEcho(t, ctx, proxy)", `priorFlow := test.path.observed.latest.Load()
-		flow := waitForEcho(t, ctx, proxy)
-		gateFlow := test.path.observed.latest.Load()
-		if gateFlow == nil || gateFlow == priorFlow || gateFlow.closed.Load() != 0 {
-			t.Fatal("no distinct active direct Gate flow for this Permit")
-		}`},
-		{
-			"for _, account := range []*device{provider, visitor} {",
-			"roots := make(map[string]string)\n\tfor _, account := range []*device{provider, visitor} {",
-		},
-		{
-			"matrix.crossSign(t, ctx, account)",
-			"roots[account.MXID] = matrix.crossSign(t, ctx, account)",
-		},
-		{
-			"original := guest.proof.Load()",
-			`verifyOrdinaryLegacyTCP(t, ctx, matrix, origin, id, owner, guest, roots, func() {
-			require(t, "same space TCP flow after ordinary room exit", echo(flow))
-			require(t, "independent TCP flow after ordinary room exit", echo(alive))
-		})
-		original := guest.proof.Load()
-		if original == nil {
-			t.Fatal("space stream did not use a signed Permit")
-		}
-		matched, ok := issued.Load(original.PermitHash)
-		if !ok {
-			t.Fatal("space stream Permit did not match the actual issuance response")
-		}
-		claims := matched.(v1.PermitClaims)
-		pulled.Store(0)
-		pushed.Store(0)
-		pullMatch.Store(0)
-		pushMatch.Store(0)
-		wantedPermit.Store(&claims.PermitID)`,
-		},
-		{
-			"var revokedGrant string",
-			`var revokedGrant string
-	var assertPriorPermit []func()`,
-		},
-		{
-			"test.deniedWithSamePermit(proxy, guest, original)",
-			`gateClose := time.Unix(0, gateFlow.closed.Load())
-		cursor, scanned := pullMatch.Load(), pullCursor.Load()
-		if mode == "push" {
-			cursor, scanned = pushMatch.Load(), pushCursor.Load()
-		}
-		if cursor == 0 || cursor > scanned || gateClose.Before(delivered) || gateClose.After(closed) ||
-			gateClose.After(before.Add(revocationBudget)) || claims.HardExp <= closed.Unix() {
-			t.Fatal("Gate cancellation was not bounded by the selected batch and peer disconnect")
-		}
-		t.Logf("%s commit start=%s ack=%s batch=%s Gate close=%s peer close=%s cursor=%d scanned=%d head=%d",
-			mode, before.Format(time.RFC3339Nano), ack.Format(time.RFC3339Nano), delivered.Format(time.RFC3339Nano),
-			gateClose.Format(time.RFC3339Nano), closed.Format(time.RFC3339Nano), cursor, scanned, scanned)
-		test.deniedWithSamePermit(proxy, guest, original)
-		denied := guest.proof.Load()
-		assertPriorPermit = append(assertPriorPermit, func() {
-			if time.Now().Unix() >= claims.Exp {
-				t.Fatal("original Permit expired before the recovered Gate was challenged")
-			}
-			test.deniedWithSamePermit(proxy, guest, original)
-			if recovered := guest.proof.Load(); denied == nil || recovered.Nonce == denied.Nonce {
-				t.Fatal("recovered Gate did not issue a new challenge for the prior Permit")
-			}
-		})
-		require(t, "independent echo during ordinary revocation", echo(alive))
-		watermark := pullCursor.Load()
-		if mode == "push" {
-			watermark = pushCursor.Load()
-		}
-		if watermark == 0 {
-			t.Fatal("revocation transport did not show a nonzero complete watermark")
-		}
-		t.Logf("%s proved watermark=%d independent stream echo=true", mode, watermark)`,
-		},
-		{
-			"offline.Store(false)\n\trecovered := waitForEcho(t, ctx, independent)",
-			`previousWatermark := pullCursor.Load()
-	resume := time.Now()
-	offline.Store(false)
-	eventually(t, ctx, revocationBudget, "new REST proof after complete disconnection", func() error {
-		if lastPull.Load() <= resume.UnixNano() || pullCursor.Load() < previousWatermark || pullCursor.Load() < pullMatch.Load() {
-			return errors.New("no fresh REST catch-up for the recovered Gate")
-		}
-		return nil
-	})
-	t.Logf("recovery new REST proof=%s scanned=%d head=%d", time.Unix(0, lastPull.Load()).Format(time.RFC3339Nano), pullCursor.Load(), pullCursor.Load())
-	recovered := waitForEcho(t, ctx, independent)
-	if len(assertPriorPermit) != 2 {
-		t.Fatal("recovery must challenge both original Permits")
-	}
-	for _, deny := range assertPriorPermit {
-		deny()
-		require(t, "independent TCP flow after recovered Gate denied the old Permit", echo(recovered))
-	}
-	t.Logf("recovery REST watermark=%d denied prior Permits=%d using fresh challenges independent stream echo=true",
-		pullCursor.Load(), len(assertPriorPermit))`,
-		},
-	} {
-		check(t, strings.Count(fixture, change.from) == 1, "frozen TCP test fixture no longer contains a unique verification anchor")
-		fixture = strings.Replace(fixture, change.from, change.to, 1)
-	}
-	require(t, "stage compatibility fixture outside the checkout", os.WriteFile(target, []byte(fixture), 0600))
+	require(t, "stage TCP test listener outside the checkout", os.WriteFile(destination, []byte(fixture), 0600))
 }
 
 func build(t *testing.T, ctx context.Context, directory string, args ...string) {
@@ -691,14 +522,14 @@ func TestS3ChildDiagnostic(t *testing.T) {
 	const success = "   verify_s3_n1_test.go:267: N1 mode=kick admission HTTP=503, changed=1 stale=0 generations=3/4 remaining device decrypted=true former device old key=true new key=false\r\n"
 	check(t, scenarioEvidence.MatchString(strings.TrimSpace(success)) && !scenarioEvidence.MatchString(strings.TrimSpace(success)+" private-value"),
 		"N1 success lost its full evidence or retained an unapproved suffix")
-	const timing = "  s3_legacy_tcp_test.go:385: pull commit start=12:00:01 ack=12:00:02 batch=12:00:03 Gate close=12:00:04 peer close=12:00:05 cursor=17 scanned=19 head=19\r\n"
+	const timing = "  s3_tcp_test.go:385: pull commit start=12:00:01 ack=12:00:02 batch=12:00:03 Gate close=12:00:04 peer close=12:00:05 cursor=17 scanned=19 head=19\r\n"
 	check(t, timingEvidence.MatchString(strings.TrimSpace(timing)) && !timingEvidence.MatchString(strings.TrimSpace(timing)+" private-value"),
 		"TCP proof lost its times and watermarks or retained an unapproved suffix")
 	for _, line := range []string{
 		"s3_integration_test.go:263: B6 own-room proof stayed usable after rejecting another room, shared creators and disabled kicking",
 		"s3_integration_test.go:311: N1 both room types and both member operations retained real PostgreSQL space authorization and Permit rows",
 		"s3_integration_test.go:340: B7 late signed room receipt remained scoped to the original confirmed membership",
-		"s3_legacy_tcp_test.go:305: N1 room associated=true operation=kick space and independent streams echo=true",
+		"s3_tcp_test.go:305: N1 room associated=true operation=kick space and independent streams echo=true",
 	} {
 		if !scenarioEvidence.MatchString(line) || scenarioEvidence.MatchString(line+" private-value") {
 			t.Error("caller attribution dropped fixed evidence or accepted unapproved data")
@@ -708,7 +539,7 @@ func TestS3ChildDiagnostic(t *testing.T) {
 		{"verify_s3_desktop_test.go:2765: isolated stack fault command wait-paused-send failed private-value",
 			"verify_s3_desktop_test.go:2765 fault=wait-paused-send"},
 		{" /fixture/s3_integration_test.go:311: POST /private returned 429, want 200: private-value\r\n", "s3_integration_test.go:311 HTTP=429 want=200"},
-		{"s3_legacy_tcp_test.go:302: private-value HTTP 429 want 200", "s3_legacy_tcp_test.go:302 HTTP=429 want=200"},
+		{"s3_tcp_test.go:302: private-value HTTP 429 want 200", "s3_tcp_test.go:302 HTTP=429 want=200"},
 		{"verify_s3_n1_test.go:267: status=503 count=2 generation=4 private-value", "verify_s3_n1_test.go:267 HTTP=503 count=2 generation=4"},
 		{"verify_s3_desktop.go:400: private-value phase=returned state=frozen revision=6", "verify_s3_desktop.go:400 phase=returned state=frozen revision=6"},
 		{`verify_s3_desktop_test.go:1786: timed out waiting for ordinary send blocked during rotation (last: {"private":"private-value","rotating":true,"mayQueue":false})`,

@@ -3,9 +3,12 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 type s4SyncTestCloser struct {
@@ -277,7 +280,7 @@ type s4RebuildFeed struct {
 
 func (f *s4RebuildFeed) Snapshot(_ context.Context, id string) (S4RevocationSnapshot, error) {
 	f.snapshotCalls = append(f.snapshotCalls, id)
-	return S4RevocationSnapshot{ContentID: id}, nil
+	return S4RevocationSnapshot{ContentID: id, SnapshotCursor: 1, HeadCursor: 1}, nil
 }
 func (f *s4RebuildFeed) List(ctx context.Context, _ uint64) (S4RevocationBatch, error) {
 	f.listCalls++
@@ -294,13 +297,16 @@ func (f *s4RebuildFeed) List(ctx context.Context, _ uint64) (S4RevocationBatch, 
 	}
 }
 func (f *s4RebuildFeed) WatchSSE(context.Context, uint64, func(S4RevocationBatch) error) error {
-	return errS4InvalidBatch
+	if f.listCalls == 1 {
+		return errS4InvalidBatch
+	}
+	return context.Canceled
 }
 func (f *s4RebuildFeed) WatchWS(context.Context, uint64, func(S4RevocationBatch) error) error {
 	return errors.New("WS fallback failed")
 }
 
-func TestS4SynchronizerCursorInvalidRebuildsEveryContentAfterStreamFallback(t *testing.T) {
+func TestS4SynchronizerCursorInvalidRebuildsOneAtomicSnapshot(t *testing.T) {
 	feed := &s4RebuildFeed{}
 	s := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, StaleAfter: time.Minute})
 	for _, id := range []string{"content-b", "content-a"} {
@@ -315,8 +321,67 @@ func TestS4SynchronizerCursorInvalidRebuildsEveryContentAfterStreamFallback(t *t
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run error = %v, want context canceled", err)
 	}
-	if len(feed.snapshotCalls) != 2 || feed.snapshotCalls[0] != "content-a" || feed.snapshotCalls[1] != "content-b" {
-		t.Fatalf("snapshot calls = %v, want both contents rebuilt", feed.snapshotCalls)
+	if len(feed.snapshotCalls) != 1 || feed.snapshotCalls[0] != "" {
+		t.Fatalf("snapshot calls = %v, want one atomic cut", feed.snapshotCalls)
+	}
+}
+
+type lowerHeadFeed struct {
+	s4RebuildFeed
+	after []uint64
+}
+
+func (f *lowerHeadFeed) List(ctx context.Context, after uint64) (S4RevocationBatch, error) {
+	f.after = append(f.after, after)
+	if len(f.after) == 1 {
+		return S4RevocationBatch{}, &HTTPError{Reason: "REASON_REVOCATION_CURSOR_INVALID"}
+	}
+	f.cancel()
+	return S4RevocationBatch{}, ctx.Err()
+}
+
+func (f *lowerHeadFeed) Snapshot(context.Context, string) (S4RevocationSnapshot, error) {
+	return S4RevocationSnapshot{SnapshotCursor: 40, HeadCursor: 40, Events: []S4RevocationEvent{{
+		Cursor: 39, Domain: "chat", SourceKind: "attachment", SourceID: "gone", Reason: v1.Reason_REASON_SOURCE_REVOKED,
+	}}}, nil
+}
+
+func TestInvalidCursorResetsPersistedHeadAndRestarts(t *testing.T) {
+	rpc := new(strictS4RevocationRPC)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	feed := new(lowerHeadFeed)
+	feed.cancel = cancel
+	open := func() *RevocationSync {
+		store := NewHelperS4RevocationStore(rpc)
+		store.prefix = "s5:device:"
+		syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, Store: store})
+		t.Cleanup(func() { syncer.Close() })
+		if err := syncer.Restore(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		return syncer
+	}
+	first := open()
+	if err := first.ApplyBatch(S4RevocationBatch{ScannedThrough: 42, Head: 42}); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if err := open().Run(ctx); !errors.Is(err, context.Canceled) || len(feed.after) != 2 || feed.after[0] != 42 || feed.after[1] != 40 {
+		t.Fatal("expected pulls at 42 then 40", feed.after, err)
+	}
+	restarted := open()
+	if ready, _ := restarted.readerReady(); ready {
+		t.Fatal("restart trusted stale proof")
+	}
+	if err := restarted.ApplyBatch(S4RevocationBatch{ScannedThrough: 40, Head: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if !restarted.fileAccessRevoked(chatRef("gone"), "", privateAccess{}) {
+		t.Fatal("snapshot tombstone lost")
+	}
+	if err := restarted.ApplyBatch(S4RevocationBatch{ScannedThrough: 39, Head: 39}); err == nil {
+		t.Fatal("incremental rollback")
 	}
 }
 
@@ -341,7 +406,7 @@ func TestS4PersistEmptyBatchProgress(t *testing.T) {
 	for _, step := range []struct {
 		cursor, head uint64
 		writes       int
-	}{{2, 2, 2}, {2, 4, 2}, {2, 4, 0}, {4, 4, 2}, {4, 4, 0}} {
+	}{{2, 2, 1}, {2, 4, 1}, {2, 4, 0}, {4, 4, 1}, {4, 4, 0}} {
 		w.count = 0
 		if err := s.ApplyBatch(S4RevocationBatch{ScannedThrough: step.cursor, Head: step.head}); err != nil {
 			t.Fatal(err)
@@ -349,7 +414,7 @@ func TestS4PersistEmptyBatchProgress(t *testing.T) {
 		if w.count != step.writes {
 			t.Fatalf("batch %+v: wrote %d", step, w.count)
 		}
-		for _, name := range []string{"global", "content:file"} {
+		for _, name := range []string{"global"} {
 			if w.s4MapStore[name]["cursor"] != formatS4Cursor(step.cursor) || w.s4MapStore[name]["head_cursor"] != formatS4Cursor(step.head) {
 				t.Fatalf("stale %s after %+v", name, step)
 			}
@@ -381,5 +446,233 @@ func TestHelperStoreRestoreDeniesHistoricalRevocationsAfterCatchup(t *testing.T)
 		if !errors.Is(err, errS4PermitRevoked) {
 			t.Errorf("restored %s admission: %v", ref, err)
 		}
+	}
+}
+
+func TestUnifiedGrantScopeSurvivesRestart(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	rpc := new(strictS4RevocationRPC)
+	open := func() *S4RevocationSynchronizer {
+		s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: NewHelperS4RevocationStore(rpc)})
+		t.Cleanup(func() { s.Close() })
+		if err := s.Restore(t.Context(), []string{id}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	if err := s.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42, Events: []S4RevocationEvent{{Cursor: 41, Domain: "file", SourceKind: "private_file", ContentID: id, SourceID: "A", GrantID: "G", PermitID: "old", SpaceID: "space", VisitorDeviceRef: "D", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	restored := open()
+	admit := func(source, grant, device string) error {
+		release, err := restored.Admit(t.Context(), &S4FileConnection{ContentID: id, SourceID: source, GrantID: grant, VisitorDeviceRef: device, HardExp: time.Now().Add(time.Minute)})
+		if release != nil {
+			release()
+		}
+		return err
+	}
+	if admit("B", "H", "D") == nil {
+		t.Fatal("opened before proof")
+	}
+	if err := restored.ApplyBatch(S4RevocationBatch{ScannedThrough: 42, Head: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if !IsS4PermitRevoked(admit("A", "G", "D")) {
+		t.Fatal("lost grant tombstone")
+	}
+	for _, scope := range [][3]string{{"B", "H", "D"}, {"A", "H", "D"}, {"A", "G", "E"}} {
+		if err := admit(scope[0], scope[1], scope[2]); err != nil {
+			t.Fatalf("%v: %v", scope, err)
+		}
+	}
+}
+
+func TestUnifiedRejectsIncompleteScopeAndClosesBothGates(t *testing.T) {
+	gate, feed, issuer, visitor := gateTestSetup(t, 3*time.Second)
+	id := strings.Repeat("a", 64)
+	if err := gate.state.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: id}); err != nil {
+		t.Fatal(err)
+	}
+	feed.pulls <- testRevocationReply{batch: revocationBatch("40", "40")}
+	expectCursor(t, feed.watching, 40)
+	conn := pipeGate(t, gate)
+	now := time.Now().Unix()
+	expectGateOK(t, conn, visitor, issuer.issue(t, visitor.identity(), "p", "A", "provider", "service", "40", now+20, now+40))
+	closer := new(s4SyncTestCloser)
+	release, err := gate.state.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Minute), conn: closer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	err = gate.state.ApplyBatch(S4RevocationBatch{ScannedThrough: 42, Head: 45, Events: []S4RevocationEvent{{Cursor: 42, Domain: "network", SourceKind: "direct_share", SourceID: "A", GrantID: "G", Reason: v1.Reason_REASON_GRANT_REVOKED}}})
+	if err == nil || !closer.isClosed() {
+		t.Fatal("accepted grant without registered device or retained file flow")
+	}
+	expectDisconnected(t, conn, time.Second)
+}
+
+type stalledRevocationStore struct {
+	s4MapStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w stalledRevocationStore) Put(context.Context, S4FileState) error {
+	close(w.entered)
+	<-w.release
+	return errors.New("write failed")
+}
+
+func TestUnifiedDrainsBeforeBlockedPersistence(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	s := s4ReadySynchronizer(t, id)
+	w := stalledRevocationStore{entered: make(chan struct{}), release: make(chan struct{})}
+	s.store = w
+	closer := new(s4SyncTestCloser)
+	f := &S4FileConnection{ContentID: id, SourceID: "source", HardExp: time.Now().Add(time.Hour), conn: closer}
+	release, err := s.Admit(t.Context(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.ApplyBatch(S4RevocationBatch{Head: 2, ScannedThrough: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "source", ContentID: id, Reason: v1.Reason_REASON_SOURCE_REVOKED}}})
+	}()
+	<-w.entered
+	closed := closer.isClosed()
+	close(w.release)
+	if <-done == nil || !closed {
+		t.Fatal("flow survived until store failure")
+	}
+	if _, err := s.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Hour)}); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestResetInvalidatesFutureContentAndRebasesRoomFlows(t *testing.T) {
+	ctx := t.Context()
+	rpc := new(strictS4RevocationRPC)
+	s := NewS4RevocationSynchronizer(S4RevocationConfig{Store: NewHelperS4RevocationStore(rpc)})
+	defer s.Close()
+	s.deviceRef = "D"
+	for _, cut := range []S4RevocationSnapshot{{ContentID: "seed", SnapshotCursor: 42, HeadCursor: 42}, {ContentID: "target", SnapshotCursor: 39, HeadCursor: 42}, {ContentID: "reader", SnapshotCursor: 39, HeadCursor: 39}} {
+		if err := s.RegisterContentSnapshot(ctx, cut); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+		t.Fatal(err)
+	}
+	closer := new(s4SyncTestCloser)
+	flow := s.reader(chatRef("one"), "reader", privateAccess{RoomID: "!room:test", RecordedSeq: 42})
+	flow.HardExp = time.Now().Add(time.Minute)
+	flow.conn = closer
+	release, err := s.Admit(ctx, flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	batch := S4RevocationBatch{Head: 40, ScannedThrough: 40}
+	if err := s.commit(ctx, batch, time.Now().Add(time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"seed", "target"} {
+		if ready, _, _ := s.seedingState(id, v1.S4FilePermitClaims{}); ready {
+			t.Errorf("%s reopened before fresh cut", id)
+		}
+		if err := s.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: id, SnapshotCursor: 40, HeadCursor: 40}); err != nil {
+			t.Errorf("fresh cut %s: %v", id, err)
+		}
+		if rpc.stored["content:"+id]["cursor"] != "40" {
+			t.Errorf("stale checkpoint %s", id)
+		}
+	}
+	if err := s.ApplyBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _, _ := s.seedingState("seed", v1.S4FilePermitClaims{}); !ready {
+		t.Error("fresh cut closed")
+	}
+	leave := S4RevocationEvent{Domain: "chat", SourceKind: "room", SourceID: "binding", VisitorDeviceRef: "D", SpaceID: "space", ResourceRef: "!room:test", Cursor: 41, Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := s.ApplyBatch(S4RevocationBatch{Head: 41, ScannedThrough: 41, Events: []S4RevocationEvent{leave}}); err != nil {
+		t.Fatal(err)
+	}
+	if !closer.isClosed() {
+		t.Error("room departure missed rebased flow")
+	}
+}
+
+func TestResetReleasesStalePermitDemand(t *testing.T) {
+	for _, scenario := range []string{"pending-at-reset", "tcp-cancel", "file-expiry"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := s4ReadySynchronizer(t, "file")
+			defer s.Close()
+			if err := s.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+				t.Fatal(err)
+			}
+			reset := func() {
+				if err := s.commit(t.Context(), S4RevocationBatch{Head: 40, ScannedThrough: 40}, time.Now().Add(time.Minute), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "pending-at-reset" {
+				reset()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			started, wake := context.WithCancel(ctx)
+			defer wake()
+			s.mu.Lock()
+			s.streamStop = wake
+			s.mu.Unlock()
+			done := make(chan error, 1)
+			exp := time.Now().Add(time.Minute)
+			go func() {
+				if scenario == "file-expiry" {
+					_, err := s.Admit(ctx, &S4FileConnection{ContentID: "file", StateVersion: 42, HardExp: time.Now().Add(50 * time.Millisecond)})
+					done <- err
+					return
+				}
+				version := "42"
+				if scenario == "pending-at-reset" {
+					version = "43"
+				}
+				done <- s.admit(ctx, v1.PermitClaims{StateVersion: version, Exp: exp.Unix()}, &gateFlow{})
+			}()
+			<-started.Done()
+			if ctx.Err() != nil {
+				t.Fatal("permit never requested catch-up")
+			}
+			switch scenario {
+			case "pending-at-reset":
+				reset()
+			case "tcp-cancel":
+				cancel()
+			}
+			if err := <-done; err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Errorf("stale admission did not terminate at reset, cancellation or expiry: %v", err)
+			}
+			if err := s.ApplyBatch(S4RevocationBatch{Head: 40, ScannedThrough: 40}); err != nil {
+				t.Fatal(err)
+			}
+			current := &gateFlow{}
+			if err := s.admit(t.Context(), v1.PermitClaims{StateVersion: "40", Exp: exp.Unix()}, current); err != nil {
+				t.Errorf("current TCP blocked: %v", err)
+			} else {
+				s.remove(current)
+			}
+			release, err := s.Admit(t.Context(), &S4FileConnection{ContentID: "file", StateVersion: 40, HardExp: exp, conn: &s4SyncTestCloser{}})
+			if err != nil {
+				t.Errorf("current file blocked: %v", err)
+			} else {
+				release()
+			}
+		})
 	}
 }

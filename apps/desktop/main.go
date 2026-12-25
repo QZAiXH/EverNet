@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	"github.com/QZAiXH/EverNet/apps/desktop/bootstrap"
 	"github.com/egoist/mygo"
@@ -61,9 +62,17 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	assets, closeAssets := frontendAssets(installDir)
 	defer closeAssets()
 
-	bridge, stop := bootstrap.StartWithS2(context.Background(), findHelper(installDir), desktopS2Config())
-	defer stop()
 	mygo.App.SetName("EverNet")
+	// Verification windows use private test pipes and run in separate processes.
+	interactive := onReady == nil
+	if interactive && !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), desktopS2Config())
+	stop := sync.OnceFunc(shutdown)
+	defer stop()
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
 		return err
 	}
@@ -72,8 +81,13 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	if bindAdditional != nil {
 		bindAdditional(bridge)
 	}
+	loopDone := make(chan struct{})
+	defer close(loopDone)
 	mygo.App.WhenReady(func() {
 		window := mygo.NewWindow(options)
+		if interactive {
+			bootstrap.AttachHost(bridge, &nativeHost{window: window, ctx: ctx, loopDone: loopDone}, stop, cancel)
+		}
 		page := window.Page()
 		page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
 			return microphoneDeclared && bootstrap.DesktopPermission(req)

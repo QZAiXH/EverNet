@@ -52,18 +52,36 @@ func runChatDownload(t *testing.T, scenario string) {
 			t.Fatal(message)
 		}
 	}
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
+	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}, Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
+	// Drive one device coordinator manually for chat, transfer, loopback and mesh.
+	syncer.deviceRef = "s3-device"
+	visit := http.HandlerFunc(http.NotFound)
+	if scenario == "" {
+		target := startTestEcho(t)
+		port := uint32(target.Addr().(*net.TCPAddr).Port)
+		_, issuer, endpoints := directGate(t, &v1.ServiceAccess{Protocol: "TCP", Ports: []uint32{port}})
+		issuer.visitor = syncer.deviceRef
+		until := time.Now().Unix() + 120
+		compact := issuer.issue(t, makeTestBusinessRPC("DEV-S3", 3).identity(), "permit", "source", "provider", "service", "0", until, until)
+		visit = visitorHandler(t, issuer, func() string { return compact }, endpoints)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+		t.Fatal(err)
+	}
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
 	var requests, permits, stopFailures, stopped atomic.Int32
 	var partial atomic.Bool
-	var redacted, second atomic.Bool
+	var redacted, second, left, rejoined atomic.Bool
 	var mu sync.Mutex
 	var savedKey, task, policy, cached any
 	var revision atomic.Uint64
 	started := make(chan struct{})
+	interrupted := make(chan struct{})
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/s2/services/service:discover", "/v1/s2/permitSigningKeys", "/v1/s2/permits":
+			visit(w, r)
 		case "/v1/s4/chatAttachmentPermits":
 			expiry := time.Now().Unix() + 120
 			if permits.Add(1) == 1 && scenario != "" {
@@ -77,7 +95,11 @@ func runChatDownload(t *testing.T, scenario string) {
 				return
 			}
 			id := makeTestBusinessRPC("DEV-S3", 3).identity()
-			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: "p", Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: expiry, HardExp: time.Now().Unix() + 3600})
+			permit := "p"
+			if rejoined.Load() {
+				permit = "fresh"
+			}
+			claims, err := json.Marshal(v1.S4FilePermitClaims{PermitID: permit, Issuer: "issuer", Aud: "file:chat:" + req.SourceID, StateVersion: "1", SourceID: req.SourceID, ContentID: a.Content, ResourceRef: "chat:" + req.SourceID, VisitorDeviceRef: "s3-device", MXID: id.MXID, DeviceID: id.DeviceID, DevicePub: id.DevicePub, Exp: expiry, HardExp: time.Now().Unix() + 3600})
 			if err != nil {
 				t.Error(err)
 				return
@@ -119,6 +141,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			case 1:
 				close(started)
 				<-r.Context().Done()
+				close(interrupted)
 			case 2:
 				w.WriteHeader(404)
 			case 3:
@@ -176,6 +199,12 @@ func runChatDownload(t *testing.T, scenario string) {
 		switch method {
 		case "file.sign_encryption_key_binding":
 			return testFileBinding(t, makeTestBusinessRPC("DEV-S3", 3).identity(), params, result)
+		case "rooms.list":
+			membership := "joined"
+			if left.Load() {
+				membership = "left"
+			}
+			return chatRoomReply(result, revision.Add(1), membership)
 		case "room.timeline":
 			item := map[string]any{"kind": "attachment", "event_id": "$msg", "attachment": a}
 			if redacted.Load() {
@@ -225,6 +254,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		}
 		return s3TestReply(result, map[string]any{"ok": true})
 	})
+	client.subscription = syncer
 	baseRPC := client.rpc
 	client.rpc = s3TestRPC(func(ctx context.Context, method string, params, result any) error {
 		if proof, ok := params.(map[string]string); ok && proof["purpose"] == "file_pop" {
@@ -386,7 +416,32 @@ func runChatDownload(t *testing.T, scenario string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
+	// Exercise opt-in failures with the chat session and encrypted transfer live.
+	checkMeshFailureIsolation(t, client, chat.cfg.Sync)
+	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
+		t.Fatal(snap)
+	}
+	if cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil || len(cards.Items) != 1 {
+		t.Fatal(cards, err)
+	}
+	select {
+	case <-interrupted:
+		t.Fatal("mesh failure interrupted encrypted download")
+	default:
+	}
+	syncer.Enforce(time.Now().Add(time.Minute))
+	select {
+	case <-interrupted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active download survived freshness expiry")
+	}
 	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal("resumed before catch-up", err)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a pause spanning the original hard deadline.
@@ -472,6 +527,13 @@ func runChatDownload(t *testing.T, scenario string) {
 	chat.Close()
 	chat, err = core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
+		t.Fatal(err)
+	}
+	syncer.FailClosed()
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, errS4RevocationsUnavailable) {
+		t.Fatal("saved cached bytes before catch-up", err)
+	}
+	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SetFileTaskAction(ctx, id, "verify"); err != nil {
@@ -632,12 +694,72 @@ func runChatDownload(t *testing.T, scenario string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	event := S4RevocationEvent{Cursor: 3, Domain: "chat", SourceKind: "attachment", SourceID: other.SourceID, VisitorDeviceRef: "s3-device", PermitID: "different", Reason: v1.Reason_REASON_PERMIT_REVOKED}
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 3, Head: 3, Events: []S4RevocationEvent{event}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	event.Cursor, event.PermitID, event.SpaceID = 4, "p", "space"
+	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 4, Head: 4, Events: []S4RevocationEvent{event}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-departed"); !IsS4PermitRevoked(err) {
+		t.Fatal("departed attachment still readable", err)
+	}
 	if got, err := chat.ClearTransferCache(ctx); err != nil || got.Cleared != 1 {
 		t.Fatal("cache still pinned after save", got, err)
 	}
 	if got, err := os.ReadFile(dst + "-second"); err != nil || !bytes.Equal(got, plain) {
 		t.Fatal("second source", err)
 	}
+	left.Store(true)
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	missing := savedKey == nil
+	mu.Unlock()
+	if !missing {
+		t.Fatal("left timeline restored a key")
+	}
+	left.Store(false)
+	if cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil || len(cards.Items) != 1 || cards.Items[0].Access != "available" {
+		t.Fatal("rejoin did not restore timeline", cards, err)
+	}
+	leave := S4RevocationEvent{Cursor: 5, Domain: "chat", SourceKind: "room", ResourceRef: "!chat:test", SourceID: "binding", VisitorDeviceRef: "s3-device", SpaceID: "space", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{leave}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.StartFileDownload(ctx, other); !IsS4PermitRevoked(err) {
+		t.Fatal("unopened key survived leave", err)
+	}
+	rejoined.Store(true)
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.DownloadForRead(ctx, other); err != nil {
+		t.Fatal("fresh permit", err)
+	}
+	if err := syncer.commit(ctx, S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{event, leave}}, time.Now().Add(time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat.SaveFileToPath(ctx, other, dst+"-rejoined"); err != nil {
+		t.Fatal("historical snapshot", err)
+	}
+	withdrawal := S4RevocationEvent{Cursor: 6, Domain: "file", SourceKind: "attachment", SourceID: other.SourceID, ResourceRef: other.ResourceRef, ContentID: a.Content, Reason: v1.Reason_REASON_SOURCE_REVOKED}
+	event.Cursor, event.PermitID = 7, "fresh"
+	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 7, ScannedThrough: 7, Events: []S4RevocationEvent{withdrawal, event}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.StartFileDownload(ctx, other); !IsS4PermitRevoked(err) {
+		t.Fatal("permit event or replay undid withdrawal", err)
+	}
+
 }
 
 func TestS4ChatPeerFallback(t *testing.T) {
@@ -659,4 +781,8 @@ func TestS4ChatPeerFallback(t *testing.T) {
 			t.Errorf("%q failed to reach overlay: %v", direct, err)
 		}
 	}
+}
+
+func chatRoomReply(out any, revision uint64, membership string) error {
+	return s3SessionTestReply(out, revision, map[string]any{"items": []any{map[string]any{"room_id": "!chat:test", "membership": membership}}})
 }

@@ -466,3 +466,39 @@ func IsReasonFileSeederProofInvalid(err error) bool {
 func ErrorReasonFileSeederProofInvalid(format string, args ...interface{}) *errors.Error {
 	return errors.New(403, Reason_REASON_FILE_SEEDER_PROOF_INVALID.String(), fmt.Sprintf(format, args...))
 }
+
+func IsReasonLoginRecoveryInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_LOGIN_RECOVERY_INVALID.String() && e.Code == 400
+}
+
+func ErrorReasonLoginRecoveryInvalid(format string, args ...interface{}) *errors.Error {
+	return errors.New(400, Reason_REASON_LOGIN_RECOVERY_INVALID.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_RATE_LIMITED.String() && e.Code == 429
+}
+
+func ErrorReasonRateLimited(format string, args ...interface{}) *errors.Error {
+	return errors.New(429, Reason_REASON_RATE_LIMITED.String(), fmt.Sprintf(format, args...))
+}
+
+func IsReasonDiagnosticTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := errors.FromError(err)
+	return e.Reason == Reason_REASON_DIAGNOSTIC_TOO_LARGE.String() && e.Code == 413
+}
+
+func ErrorReasonDiagnosticTooLarge(format string, args ...interface{}) *errors.Error {
+	return errors.New(413, Reason_REASON_DIAGNOSTIC_TOO_LARGE.String(), fmt.Sprintf(format, args...))
+}

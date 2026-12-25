@@ -82,6 +82,7 @@ func TestS4ChatLiveStorageMarkers(t *testing.T) {
 	}
 	secret := s2Base64(bytes.Repeat([]byte{37}, 32))
 	var ageKey string
+	var revision uint64
 	client, identity := newS3SessionTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case s4FileContentsPath:
@@ -99,8 +100,18 @@ func TestS4ChatLiveStorageMarkers(t *testing.T) {
 		if strings.HasPrefix(method, "file.") {
 			return rpc(method, input, result)
 		}
+		if method == "rooms.list" {
+			revision++
+			return s3SessionTestReply(result, revision, map[string]any{"items": []any{map[string]any{"room_id": "!room:test", "membership": "joined"}}})
+		}
 		if method == "message.enqueue" {
-			return rpc(method, input, result)
+			var reply map[string]any
+			if err := rpc(method, input, &reply); err != nil {
+				return err
+			}
+			revision++
+			reply["revision"] = revision
+			return s3TestReply(result, reply)
 		}
 		if method != "message.status" {
 			return &HelperRPCError{Code: -32001}
@@ -114,6 +125,8 @@ func TestS4ChatLiveStorageMarkers(t *testing.T) {
 		if queued["operation_id"] != "audit" {
 			return ErrHelperProtocol
 		}
+		revision++
+		queued["revision"] = revision
 		queued["state"] = "sent"
 		queued["event_id"] = "$audit"
 		return s3TestReply(result, queued)

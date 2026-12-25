@@ -95,7 +95,7 @@ func (c *S4Chat) PublishPrivateFileFromPath(ctx context.Context, path string, ta
 		return empty, err
 	}
 	c.mu.Lock()
-	err = c.savePrivateLocked(ctx, index, key)
+	err = c.publishBoundIndexLocked(ctx, index, key)
 	c.mu.Unlock()
 	if err != nil {
 		return empty, err
@@ -174,7 +174,7 @@ func (c *S4Chat) CreateFileSource(ctx context.Context, resource string, target S
 	index.Target = target
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.savePrivateLocked(ctx, index, key); err != nil {
+	if err := c.publishBoundIndexLocked(ctx, index, key); err != nil {
 		return empty, err
 	}
 	c.listings[index.ref()] = &v1.S4FileListing{Manifest: index.Manifest, Source: s}

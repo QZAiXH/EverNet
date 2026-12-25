@@ -51,9 +51,9 @@ func TestS4ProductionSignedReaderPagination(t *testing.T) {
 					&v1.DiscoverFileSeedersRequest{ContentId: strings.Repeat("ab", 32), FilePermit: "fixture-permit", Cursor: cursor})
 				return page.GetNextCursor(), err
 			}},
-		{http.MethodGet, "/v1/s4/fileRevocations", `{"batch":{"events":[],"scannedThroughCursor":"` + nextCursor + `","headCursor":"9007199254740995"}}`,
+		{http.MethodGet, "/v1/s5/revocations", `{"batch":{"events":[],"scannedThroughCursor":"` + nextCursor + `","headCursor":"9007199254740995"}}`,
 			func(ctx context.Context, client *khttp.Client, cursor string) (string, error) {
-				page, err := v1.NewS4FileRevocationServiceHTTPClient(client).ListFileRevocations(ctx, &v1.ListFileRevocationsRequest{AfterCursor: cursor})
+				page, err := v1.NewUnifiedRevocationServiceHTTPClient(client).S5ListRevocations(ctx, &v1.S5ListRevocationsRequest{AfterCursor: cursor})
 				return page.GetBatch().GetScannedThroughCursor(), err
 			}},
 	} {
@@ -81,7 +81,7 @@ func TestS4ProductionSignedReaderPagination(t *testing.T) {
 						t.Errorf("invalid signed discovery body %s: %v", body, err)
 					}
 					cursor, limit = discovery.GetCursor(), strconv.FormatUint(uint64(discovery.GetLimit()), 10)
-				} else if scenario.path == "/v1/s4/fileRevocations" {
+				} else if scenario.path == "/v1/s5/revocations" {
 					cursor = query.Get("afterCursor")
 				}
 				select {

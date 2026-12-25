@@ -3,6 +3,7 @@ use matrix_sdk::{
     Client, HttpError, SessionMeta,
     authentication::{SessionTokens, matrix::MatrixSession as SdkSession},
     config::RequestConfig,
+    deserialized_responses::ProcessedToDeviceEvent,
     ruma::{
         UserId,
         api::client::{account::register, uiaa},
@@ -13,7 +14,7 @@ use super::*;
 use crate::{
     network::parse_homeserver_url,
     profile::ProfileMetadata,
-    secrets::{KEYCHAIN_NOT_AVAILABLE, MatrixSession, SecretError},
+    secrets::{MatrixSession, SecretError},
     storage::StorageError,
 };
 
@@ -69,6 +70,15 @@ pub(super) async fn probe(homeserver: &str) -> RpcResult {
     Ok(json!({"registrationMode": mode, "uiaaStages": stages}))
 }
 
+// Until the keyring accepts the session, the authenticated SDK client owns
+// the tokens. Keep only the inputs needed to finish activation after unlock.
+pub(super) struct PendingLogin {
+    display_name: String,
+    homeserver: String,
+    first: bool,
+    to_device: Vec<ProcessedToDeviceEvent>,
+}
+
 impl MatrixService {
     pub(super) async fn authenticate(&mut self, method: &str, params: &Value) -> RpcResult {
         if self.storage.is_some() || matches!(self.logout, LogoutState::Pending(_)) {
@@ -89,7 +99,7 @@ impl MatrixService {
         let secrets = self.secrets()?;
         if profile
             .load_session(secrets)
-            .map_err(|_| STORAGE_ERROR)?
+            .map_err(secret_error)?
             .is_some()
         {
             return Err(SESSION_EXISTS);
@@ -100,12 +110,12 @@ impl MatrixService {
                 .map_err(|_| STORAGE_ERROR)?
                 .is_some()
         {
-            profile.clear(secrets).map_err(|_| STORAGE_ERROR)?;
+            profile.clear(secrets).map_err(profile_error)?;
         }
         self.storage = Some(
             MatrixStorage::open(profile, homeserver, secrets)
                 .await
-                .map_err(|_| STORAGE_ERROR)?,
+                .map_err(storage_error)?,
         );
         let result = self
             .establish(
@@ -117,7 +127,7 @@ impl MatrixService {
                 homeserver,
             )
             .await;
-        if result.is_err() && result != Err(OUTPUT_STALLED) {
+        if !matches!(result, Ok(_) | Err(OUTPUT_STALLED | KEYRING_LOCKED)) {
             if let Ok(storage) = self.storage() {
                 let client = storage.client();
                 if client.user_id().is_some() {
@@ -125,7 +135,7 @@ impl MatrixService {
                 }
             }
             if let Some(profile) = self.release_storage().await? {
-                profile.clear(self.secrets()?).map_err(|_| STORAGE_ERROR)?;
+                profile.clear(self.secrets()?).map_err(profile_error)?;
             }
         }
         result
@@ -168,13 +178,7 @@ impl MatrixService {
                 .await
                 .map_err(|_| MATRIX_ERROR)?;
         }
-        let sdk_session = client.matrix_auth().session().ok_or(AUTH_ERROR)?;
-        let session = MatrixSession {
-            access_token: Zeroizing::new(sdk_session.tokens.access_token),
-            refresh_token: sdk_session.tokens.refresh_token.map(Zeroizing::new),
-            user_id: sdk_session.meta.user_id.to_string(),
-            device_id: sdk_session.meta.device_id.to_string(),
-        };
+        let meta = client.session_meta().ok_or(AUTH_ERROR)?;
         let display_name = current_display_name(client).await;
         client
             .state_store()
@@ -186,26 +190,59 @@ impl MatrixService {
             .save_metadata(&ProfileMetadata {
                 profile_id: self.profile_id.clone(),
                 homeserver_url: homeserver.to_owned(),
-                mxid: session.user_id.clone(),
-                device_id: session.device_id.clone(),
+                mxid: meta.user_id.to_string(),
+                device_id: meta.device_id.to_string(),
             })
             .map_err(|_| STORAGE_ERROR)?;
+        self.pending_login = Some(PendingLogin {
+            display_name,
+            homeserver: homeserver.to_owned(),
+            first,
+            to_device: initial_sync.to_device,
+        });
+        self.logout = LogoutState::Idle;
+        self.finish_login().await
+    }
+
+    async fn finish_login(&mut self) -> RpcResult {
+        let storage = self.storage()?;
+        let client = storage.client();
+        let sdk_session = client.matrix_auth().session().ok_or(AUTH_ERROR)?;
+        let session = MatrixSession {
+            access_token: Zeroizing::new(sdk_session.tokens.access_token),
+            refresh_token: sdk_session.tokens.refresh_token.map(Zeroizing::new),
+            user_id: sdk_session.meta.user_id.to_string(),
+            device_id: sdk_session.meta.device_id.to_string(),
+        };
         storage
             .profile()
             .save_session(self.secrets()?, &session)
-            .map_err(|_| STORAGE_ERROR)?;
+            .map_err(secret_error)?;
+        drop(session);
+        // A successful keyring write can still be followed by a failed
+        // messaging startup. Keep the initial sync available for the retry.
+        let login = self.pending_login.as_ref().ok_or(NO_SESSION)?;
         let result = self
-            .activate(display_name, homeserver.to_owned(), first, true)
+            .activate(
+                login.display_name.clone(),
+                login.homeserver.clone(),
+                login.first,
+                true,
+            )
             .await?;
+        let login = self.pending_login.take().ok_or(NO_SESSION)?;
         self.messaging
             .as_ref()
             .ok_or(NO_SESSION)?
-            .ingest_sync(initial_sync.to_device)
+            .ingest_sync(login.to_device)
             .await;
         Ok(result)
     }
 
     pub(super) async fn restore(&mut self) -> RpcResult {
+        if self.pending_login.is_some() {
+            return self.finish_login().await;
+        }
         if let Some(account) = &self.account {
             if account.needs_validation.load(Ordering::Relaxed) {
                 match check_session(self.client()?).await {
@@ -239,17 +276,14 @@ impl MatrixService {
             ProfileError::MissingDataDirectory | ProfileError::Directory(_) => secrets
                 .get_secret(KEYCHAIN_AVAILABILITY_PROBE)
                 .err()
-                .map_or(STORAGE_ERROR, restore_secret_error),
+                .map_or(STORAGE_ERROR, secret_error),
             _ => STORAGE_ERROR,
         })?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
             self.resume_profile_cleanup(profile)?;
             return Ok(Value::Null);
         }
-        let Some(session) = profile
-            .load_session(secrets)
-            .map_err(restore_secret_error)?
-        else {
+        let Some(session) = profile.load_session(secrets).map_err(secret_error)? else {
             return Ok(Value::Null);
         };
         let meta = profile
@@ -272,12 +306,7 @@ impl MatrixService {
         self.storage = Some(
             MatrixStorage::open(profile, &meta.homeserver_url, secrets)
                 .await
-                .map_err(|error| match error {
-                    StorageError::Profile(ProfileError::Secret(error)) => {
-                        restore_secret_error(error)
-                    }
-                    _ => STORAGE_ERROR,
-                })?,
+                .map_err(storage_error)?,
         );
         let result = self.resume(sdk_session, meta.homeserver_url).await;
         if result.is_err()
@@ -323,8 +352,28 @@ impl MatrixService {
     }
 
     pub(super) async fn logout(&mut self) -> RpcResult {
+        if matches!(self.logout, LogoutState::RestoreLocked) {
+            // Prefer remote logout if the keyring has become accessible since startup.
+            match self.restore().await {
+                Err(KEYRING_LOCKED) => {
+                    let profile = self.profile().map_err(|_| STORAGE_ERROR)?;
+                    profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
+                    self.cleanup_profile = Some(profile);
+                    return match self.clean_logged_out_profile().await {
+                        Err(KEYRING_LOCKED) => Err(LOGOUT_CLEANUP_PENDING),
+                        result => result.map(|_| json!({"loggedOut": true})),
+                    };
+                }
+                Err(error) => return Err(error),
+                Ok(Value::Null) => return Ok(json!({"loggedOut": true})),
+                Ok(_) => {}
+            }
+        }
         match self.logout {
-            LogoutState::Idle => logout_remote(self.client()?).await?,
+            LogoutState::Idle if self.pending_login.is_some() => {
+                logout_remote(self.storage()?.client()).await?;
+            }
+            LogoutState::Idle | LogoutState::RestoreLocked => logout_remote(self.client()?).await?,
             LogoutState::Pending(_) => {}
             LogoutState::Complete => return Ok(json!({"loggedOut": true})),
         }
@@ -383,7 +432,7 @@ impl MatrixService {
         let profile = self.cleanup_profile.take().ok_or(STORAGE_ERROR)?;
         let result = self.secrets().and_then(|secrets| {
             profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
-            profile.clear(secrets).map_err(|_| STORAGE_ERROR)
+            profile.clear(secrets).map_err(profile_error)
         });
         if let Err(error) = result {
             self.cleanup_profile = Some(profile);
@@ -394,11 +443,29 @@ impl MatrixService {
     }
 }
 
-fn restore_secret_error(error: SecretError) -> RpcError {
+fn storage_error(error: StorageError) -> RpcError {
     match error {
-        SecretError::UnsupportedPlatform | SecretError::Keychain(KEYCHAIN_NOT_AVAILABLE) => {
-            UNSUPPORTED_STORAGE
-        }
+        StorageError::Profile(error) => profile_error(error),
+        _ => STORAGE_ERROR,
+    }
+}
+
+fn profile_error(error: ProfileError) -> RpcError {
+    match error {
+        ProfileError::Secret(error) => secret_error(error),
+        _ => STORAGE_ERROR,
+    }
+}
+
+fn secret_error(error: SecretError) -> RpcError {
+    // The verify-s1 keychain also passes raw OSStatus values through this boundary.
+    let error = match error {
+        SecretError::Keychain(status) => SecretError::from_keychain_status(status),
+        other => other,
+    };
+    match error {
+        SecretError::KeyringLocked => KEYRING_LOCKED,
+        SecretError::UnsupportedPlatform => UNSUPPORTED_STORAGE,
         _ => STORAGE_ERROR,
     }
 }

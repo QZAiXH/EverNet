@@ -89,17 +89,25 @@ func (f *fixture) recovery(t *testing.T) {
 	if !reflect.DeepEqual(rows, after) {
 		t.Fatal("revocation rows changed across restart")
 	}
-	for _, row := range after {
+	for _, row := range after[:1] {
 		if row["cursor"] != strconv.FormatUint(cursor, 10) || row["head_cursor"] != row["cursor"] {
 			t.Fatal("incorrect recovered cursor")
 		}
 	}
 	snap := after[0]["snapshot"].(map[string]any)
-	if !containsRef(snap["active_revoked_device_refs"], bad.ref) {
+	var events []core.S4RevocationEvent
+	require(t, "read scoped events", transcode(snap["events"], &events))
+	found := false
+	for _, e := range events {
+		if e.Domain == "file" && e.ContentID == x.ContentID && e.VisitorDeviceRef == bad.ref {
+			found = true
+		}
+	}
+	if !found {
 		t.Fatal("revoked visitor missing from global row")
 	}
 	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Store: store, Feed: feed})
-	require(t, "restore both streams", s.Restore(t.Context(), []string{x.ContentID}))
+	require(t, "restore unified cursor and content cut", s.Restore(t.Context(), []string{x.ContentID}))
 	e := x.serve(t, x.owner, x.seed, s)
 	valid := e.source(good, x.ContentID)
 	reject(t, valid, enfUnavailable)

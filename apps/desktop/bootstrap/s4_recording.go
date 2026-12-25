@@ -55,6 +55,7 @@ func (b *BootstrapBridge) AppendAudioRecordingChunk(raw json.RawMessage) S2Resul
 
 func (b *BootstrapBridge) FinishAudioRecordingAndSend(raw json.RawMessage) S2Result[any] {
 	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in finishRecordingInput) (any, error) {
+		defer b.host.trackUpload()()
 		return chat.FinishAudioRecordingAndSend(ctx, in.ID, in.OperationID, in.Duration)
 	})
 }

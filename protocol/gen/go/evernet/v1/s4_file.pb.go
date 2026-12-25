@@ -3148,94 +3148,6 @@ func (x *IssueFilePermitResponse) GetFilePermit() string {
 	return ""
 }
 
-type GetContentRevocationSnapshotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ContentId     string                 `protobuf:"bytes,1,opt,name=content_id,json=contentId,proto3" json:"content_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetContentRevocationSnapshotRequest) Reset() {
-	*x = GetContentRevocationSnapshotRequest{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[54]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetContentRevocationSnapshotRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetContentRevocationSnapshotRequest) ProtoMessage() {}
-
-func (x *GetContentRevocationSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[54]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetContentRevocationSnapshotRequest.ProtoReflect.Descriptor instead.
-func (*GetContentRevocationSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{54}
-}
-
-func (x *GetContentRevocationSnapshotRequest) GetContentId() string {
-	if x != nil {
-		return x.ContentId
-	}
-	return ""
-}
-
-type GetContentRevocationSnapshotResponse struct {
-	state         protoimpl.MessageState       `protogen:"open.v1"`
-	Snapshot      *S4ContentRevocationSnapshot `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetContentRevocationSnapshotResponse) Reset() {
-	*x = GetContentRevocationSnapshotResponse{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[55]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetContentRevocationSnapshotResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetContentRevocationSnapshotResponse) ProtoMessage() {}
-
-func (x *GetContentRevocationSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[55]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetContentRevocationSnapshotResponse.ProtoReflect.Descriptor instead.
-func (*GetContentRevocationSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{55}
-}
-
-func (x *GetContentRevocationSnapshotResponse) GetSnapshot() *S4ContentRevocationSnapshot {
-	if x != nil {
-		return x.Snapshot
-	}
-	return nil
-}
-
 type S4ContentRevocationSnapshot struct {
 	state                   protoimpl.MessageState `protogen:"open.v1"`
 	ContentId               string                 `protobuf:"bytes,1,opt,name=content_id,json=contentId,proto3" json:"content_id,omitempty"`
@@ -3251,7 +3163,7 @@ type S4ContentRevocationSnapshot struct {
 
 func (x *S4ContentRevocationSnapshot) Reset() {
 	*x = S4ContentRevocationSnapshot{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[56]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3263,7 +3175,7 @@ func (x *S4ContentRevocationSnapshot) String() string {
 func (*S4ContentRevocationSnapshot) ProtoMessage() {}
 
 func (x *S4ContentRevocationSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[56]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3276,7 +3188,7 @@ func (x *S4ContentRevocationSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S4ContentRevocationSnapshot.ProtoReflect.Descriptor instead.
 func (*S4ContentRevocationSnapshot) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{56}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *S4ContentRevocationSnapshot) GetContentId() string {
@@ -3328,31 +3240,29 @@ func (x *S4ContentRevocationSnapshot) GetActiveRevokedGrantIds() []string {
 	return nil
 }
 
-type ListFileRevocationsRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Exclusive canonical uint64 decimal cursor. Start at "0".
-	AfterCursor string `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	// Maximum global entries scanned before visibility filtering, from 1 to 100.
-	Limit         *uint32 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+// Transitional response types for core/go until ticket 03. No RPC bindings.
+type GetContentRevocationSnapshotResponse struct {
+	state         protoimpl.MessageState       `protogen:"open.v1"`
+	Snapshot      *S4ContentRevocationSnapshot `protobuf:"bytes,1,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *ListFileRevocationsRequest) Reset() {
-	*x = ListFileRevocationsRequest{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[57]
+func (x *GetContentRevocationSnapshotResponse) Reset() {
+	*x = GetContentRevocationSnapshotResponse{}
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ListFileRevocationsRequest) String() string {
+func (x *GetContentRevocationSnapshotResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ListFileRevocationsRequest) ProtoMessage() {}
+func (*GetContentRevocationSnapshotResponse) ProtoMessage() {}
 
-func (x *ListFileRevocationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[57]
+func (x *GetContentRevocationSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3363,23 +3273,16 @@ func (x *ListFileRevocationsRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ListFileRevocationsRequest.ProtoReflect.Descriptor instead.
-func (*ListFileRevocationsRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{57}
+// Deprecated: Use GetContentRevocationSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*GetContentRevocationSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{55}
 }
 
-func (x *ListFileRevocationsRequest) GetAfterCursor() string {
+func (x *GetContentRevocationSnapshotResponse) GetSnapshot() *S4ContentRevocationSnapshot {
 	if x != nil {
-		return x.AfterCursor
+		return x.Snapshot
 	}
-	return ""
-}
-
-func (x *ListFileRevocationsRequest) GetLimit() uint32 {
-	if x != nil && x.Limit != nil {
-		return *x.Limit
-	}
-	return 0
+	return nil
 }
 
 type ListFileRevocationsResponse struct {
@@ -3391,7 +3294,7 @@ type ListFileRevocationsResponse struct {
 
 func (x *ListFileRevocationsResponse) Reset() {
 	*x = ListFileRevocationsResponse{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[58]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3403,7 +3306,7 @@ func (x *ListFileRevocationsResponse) String() string {
 func (*ListFileRevocationsResponse) ProtoMessage() {}
 
 func (x *ListFileRevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[58]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3416,7 +3319,7 @@ func (x *ListFileRevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFileRevocationsResponse.ProtoReflect.Descriptor instead.
 func (*ListFileRevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{58}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ListFileRevocationsResponse) GetBatch() *S4FileRevocationBatch {
@@ -3438,7 +3341,7 @@ type S4FileRevocationBatch struct {
 
 func (x *S4FileRevocationBatch) Reset() {
 	*x = S4FileRevocationBatch{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[59]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3450,7 +3353,7 @@ func (x *S4FileRevocationBatch) String() string {
 func (*S4FileRevocationBatch) ProtoMessage() {}
 
 func (x *S4FileRevocationBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[59]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3463,7 +3366,7 @@ func (x *S4FileRevocationBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S4FileRevocationBatch.ProtoReflect.Descriptor instead.
 func (*S4FileRevocationBatch) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{59}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *S4FileRevocationBatch) GetEvents() []*S4FileRevocationEvent {
@@ -3503,7 +3406,7 @@ type S4FileRevocationEvent struct {
 
 func (x *S4FileRevocationEvent) Reset() {
 	*x = S4FileRevocationEvent{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[60]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3515,7 +3418,7 @@ func (x *S4FileRevocationEvent) String() string {
 func (*S4FileRevocationEvent) ProtoMessage() {}
 
 func (x *S4FileRevocationEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[60]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3528,7 +3431,7 @@ func (x *S4FileRevocationEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S4FileRevocationEvent.ProtoReflect.Descriptor instead.
 func (*S4FileRevocationEvent) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{60}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *S4FileRevocationEvent) GetCursor() string {
@@ -3587,50 +3490,6 @@ func (x *S4FileRevocationEvent) GetGrantId() string {
 	return ""
 }
 
-type WatchFileRevocationsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	AfterCursor   string                 `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WatchFileRevocationsRequest) Reset() {
-	*x = WatchFileRevocationsRequest{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[61]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchFileRevocationsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchFileRevocationsRequest) ProtoMessage() {}
-
-func (x *WatchFileRevocationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[61]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchFileRevocationsRequest.ProtoReflect.Descriptor instead.
-func (*WatchFileRevocationsRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{61}
-}
-
-func (x *WatchFileRevocationsRequest) GetAfterCursor() string {
-	if x != nil {
-		return x.AfterCursor
-	}
-	return ""
-}
-
 type WatchFileRevocationsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Batch         *S4FileRevocationBatch `protobuf:"bytes,1,opt,name=batch,proto3" json:"batch,omitempty"`
@@ -3640,7 +3499,7 @@ type WatchFileRevocationsResponse struct {
 
 func (x *WatchFileRevocationsResponse) Reset() {
 	*x = WatchFileRevocationsResponse{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[62]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3652,7 +3511,7 @@ func (x *WatchFileRevocationsResponse) String() string {
 func (*WatchFileRevocationsResponse) ProtoMessage() {}
 
 func (x *WatchFileRevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[62]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3665,7 +3524,7 @@ func (x *WatchFileRevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchFileRevocationsResponse.ProtoReflect.Descriptor instead.
 func (*WatchFileRevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{62}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *WatchFileRevocationsResponse) GetBatch() *S4FileRevocationBatch {
@@ -3673,50 +3532,6 @@ func (x *WatchFileRevocationsResponse) GetBatch() *S4FileRevocationBatch {
 		return x.Batch
 	}
 	return nil
-}
-
-type WatchFileRevocationsWebSocketRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	AfterCursor   string                 `protobuf:"bytes,1,opt,name=after_cursor,json=afterCursor,proto3" json:"after_cursor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WatchFileRevocationsWebSocketRequest) Reset() {
-	*x = WatchFileRevocationsWebSocketRequest{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[63]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchFileRevocationsWebSocketRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchFileRevocationsWebSocketRequest) ProtoMessage() {}
-
-func (x *WatchFileRevocationsWebSocketRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[63]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchFileRevocationsWebSocketRequest.ProtoReflect.Descriptor instead.
-func (*WatchFileRevocationsWebSocketRequest) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{63}
-}
-
-func (x *WatchFileRevocationsWebSocketRequest) GetAfterCursor() string {
-	if x != nil {
-		return x.AfterCursor
-	}
-	return ""
 }
 
 type WatchFileRevocationsWebSocketResponse struct {
@@ -3732,7 +3547,7 @@ type WatchFileRevocationsWebSocketResponse struct {
 
 func (x *WatchFileRevocationsWebSocketResponse) Reset() {
 	*x = WatchFileRevocationsWebSocketResponse{}
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[64]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3744,7 +3559,7 @@ func (x *WatchFileRevocationsWebSocketResponse) String() string {
 func (*WatchFileRevocationsWebSocketResponse) ProtoMessage() {}
 
 func (x *WatchFileRevocationsWebSocketResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_evernet_v1_s4_file_proto_msgTypes[64]
+	mi := &file_evernet_v1_s4_file_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3757,7 +3572,7 @@ func (x *WatchFileRevocationsWebSocketResponse) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use WatchFileRevocationsWebSocketResponse.ProtoReflect.Descriptor instead.
 func (*WatchFileRevocationsWebSocketResponse) Descriptor() ([]byte, []int) {
-	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{64}
+	return file_evernet_v1_s4_file_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *WatchFileRevocationsWebSocketResponse) GetOutcome() isWatchFileRevocationsWebSocketResponse_Outcome {
@@ -4027,12 +3842,7 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\bgrant_id\x18\x01 \x01(\tR\agrantId\":\n" +
 	"\x17IssueFilePermitResponse\x12\x1f\n" +
 	"\vfile_permit\x18\x01 \x01(\tR\n" +
-	"filePermit\"D\n" +
-	"#GetContentRevocationSnapshotRequest\x12\x1d\n" +
-	"\n" +
-	"content_id\x18\x01 \x01(\tR\tcontentId\"k\n" +
-	"$GetContentRevocationSnapshotResponse\x12C\n" +
-	"\bsnapshot\x18\x01 \x01(\v2'.evernet.v1.S4ContentRevocationSnapshotR\bsnapshot\"\xf2\x02\n" +
+	"filePermit\"\xf2\x02\n" +
 	"\x1bS4ContentRevocationSnapshot\x12\x1d\n" +
 	"\n" +
 	"content_id\x18\x01 \x01(\tR\tcontentId\x12'\n" +
@@ -4042,11 +3852,9 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\x19active_revoked_permit_ids\x18\x04 \x03(\tR\x16activeRevokedPermitIds\x129\n" +
 	"\x19active_revoked_source_ids\x18\x05 \x03(\tR\x16activeRevokedSourceIds\x12;\n" +
 	"\x1aactive_revoked_device_refs\x18\x06 \x03(\tR\x17activeRevokedDeviceRefs\x127\n" +
-	"\x18active_revoked_grant_ids\x18\a \x03(\tR\x15activeRevokedGrantIds\"\x87\x01\n" +
-	"\x1aListFileRevocationsRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\x12<\n" +
-	"\x05limit\x18\x02 \x01(\rB!\xbaG\x1eY\x00\x00\x00\x00\x00\x00Y@i\x00\x00\x00\x00\x00\x00\xf0?\x8a\x02\t\t\x00\x00\x00\x00\x00\x00I@H\x00R\x05limit\x88\x01\x01B\b\n" +
-	"\x06_limit\"V\n" +
+	"\x18active_revoked_grant_ids\x18\a \x03(\tR\x15activeRevokedGrantIds\"k\n" +
+	"$GetContentRevocationSnapshotResponse\x12C\n" +
+	"\bsnapshot\x18\x01 \x01(\v2'.evernet.v1.S4ContentRevocationSnapshotR\bsnapshot\"V\n" +
 	"\x1bListFileRevocationsResponse\x127\n" +
 	"\x05batch\x18\x01 \x01(\v2!.evernet.v1.S4FileRevocationBatchR\x05batch\"\xdb\x01\n" +
 	"\x15S4FileRevocationBatch\x129\n" +
@@ -4064,13 +3872,9 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\tpermit_id\x18\x05 \x01(\tR\bpermitId\x12,\n" +
 	"\x12visitor_device_ref\x18\x06 \x01(\tR\x10visitorDeviceRef\x12A\n" +
 	"\x06reason\x18\a \x01(\x0e2\x12.evernet.v1.ReasonB\x15\xbaG\x12\xca\x01\x06string\x9a\x02\x06reasonR\x06reason\x12\x19\n" +
-	"\bgrant_id\x18\b \x01(\tR\agrantId\"@\n" +
-	"\x1bWatchFileRevocationsRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\"W\n" +
+	"\bgrant_id\x18\b \x01(\tR\agrantId\"W\n" +
 	"\x1cWatchFileRevocationsResponse\x127\n" +
-	"\x05batch\x18\x01 \x01(\v2!.evernet.v1.S4FileRevocationBatchR\x05batch\"I\n" +
-	"$WatchFileRevocationsWebSocketRequest\x12!\n" +
-	"\fafter_cursor\x18\x01 \x01(\tR\vafterCursor\"\xbf\x01\n" +
+	"\x05batch\x18\x01 \x01(\v2!.evernet.v1.S4FileRevocationBatchR\x05batch\"\xbf\x01\n" +
 	"%WatchFileRevocationsWebSocketResponse\x129\n" +
 	"\x05batch\x18\x01 \x01(\v2!.evernet.v1.S4FileRevocationBatchH\x00R\x05batch\x121\n" +
 	"\x05error\x18\x02 \x01(\v2\x19.evernet.v1.ErrorResponseH\x00R\x05error:\x1d\xbaG\x1a\xda\x01\n" +
@@ -4107,12 +3911,7 @@ const file_evernet_v1_s4_file_proto_rawDesc = "" +
 	"\vRenewSeeder\x12\x1e.evernet.v1.RenewSeederRequest\x1a\x1f.evernet.v1.RenewSeederResponse\"/\x82\xd3\xe4\x93\x02):\x05proof\" /v1/s4/seeders/{seeder_id}:renew\x12\x81\x01\n" +
 	"\x10UnregisterSeeder\x12#.evernet.v1.UnregisterSeederRequest\x1a$.evernet.v1.UnregisterSeederResponse\"\"\x82\xd3\xe4\x93\x02\x1c*\x1a/v1/s4/seeders/{seeder_id}\x12\x8a\x01\n" +
 	"\x13DiscoverFileSeeders\x12&.evernet.v1.DiscoverFileSeedersRequest\x1a'.evernet.v1.DiscoverFileSeedersResponse\"\"\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/v1/s4/seeders:discover\x12y\n" +
-	"\x0fIssueFilePermit\x12\".evernet.v1.IssueFilePermitRequest\x1a#.evernet.v1.IssueFilePermitResponse\"\x1d\x82\xd3\xe4\x93\x02\x17:\x01*\"\x12/v1/s4/filePermits2\xfe\x04\n" +
-	"\x17S4FileRevocationService\x12\xbe\x01\n" +
-	"\x1cGetContentRevocationSnapshot\x12/.evernet.v1.GetContentRevocationSnapshotRequest\x1a0.evernet.v1.GetContentRevocationSnapshotResponse\";\x82\xd3\xe4\x93\x025\x123/v1/s4/fileContents/{content_id}/revocationSnapshot\x12\x86\x01\n" +
-	"\x13ListFileRevocations\x12&.evernet.v1.ListFileRevocationsRequest\x1a'.evernet.v1.ListFileRevocationsResponse\"\x1e\x82\xd3\xe4\x93\x02\x18\x12\x16/v1/s4/fileRevocations\x12\x8f\x01\n" +
-	"\x14WatchFileRevocations\x12'.evernet.v1.WatchFileRevocationsRequest\x1a(.evernet.v1.WatchFileRevocationsResponse\"\"\x82\xd3\xe4\x93\x02\x1c\x12\x1a/v1/s4/fileRevocations/sse0\x01\x12\x86\x01\n" +
-	"\x1dWatchFileRevocationsWebSocket\x120.evernet.v1.WatchFileRevocationsWebSocketRequest\x1a1.evernet.v1.WatchFileRevocationsWebSocketResponse0\x01B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	"\x0fIssueFilePermit\x12\".evernet.v1.IssueFilePermitRequest\x1a#.evernet.v1.IssueFilePermitResponse\"\x1d\x82\xd3\xe4\x93\x02\x17:\x01*\"\x12/v1/s4/filePermitsB9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_s4_file_proto_rawDescOnce sync.Once
@@ -4127,7 +3926,7 @@ func file_evernet_v1_s4_file_proto_rawDescGZIP() []byte {
 }
 
 var file_evernet_v1_s4_file_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_evernet_v1_s4_file_proto_msgTypes = make([]protoimpl.MessageInfo, 65)
+var file_evernet_v1_s4_file_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
 var file_evernet_v1_s4_file_proto_goTypes = []any{
 	(S4FileGrantStatus)(0),                        // 0: evernet.v1.S4FileGrantStatus
 	(*S4FileEncryptionKeyBinding)(nil),            // 1: evernet.v1.S4FileEncryptionKeyBinding
@@ -4184,19 +3983,15 @@ var file_evernet_v1_s4_file_proto_goTypes = []any{
 	(*DiscoverFileSeedersResponse)(nil),           // 52: evernet.v1.DiscoverFileSeedersResponse
 	(*IssueFilePermitRequest)(nil),                // 53: evernet.v1.IssueFilePermitRequest
 	(*IssueFilePermitResponse)(nil),               // 54: evernet.v1.IssueFilePermitResponse
-	(*GetContentRevocationSnapshotRequest)(nil),   // 55: evernet.v1.GetContentRevocationSnapshotRequest
+	(*S4ContentRevocationSnapshot)(nil),           // 55: evernet.v1.S4ContentRevocationSnapshot
 	(*GetContentRevocationSnapshotResponse)(nil),  // 56: evernet.v1.GetContentRevocationSnapshotResponse
-	(*S4ContentRevocationSnapshot)(nil),           // 57: evernet.v1.S4ContentRevocationSnapshot
-	(*ListFileRevocationsRequest)(nil),            // 58: evernet.v1.ListFileRevocationsRequest
-	(*ListFileRevocationsResponse)(nil),           // 59: evernet.v1.ListFileRevocationsResponse
-	(*S4FileRevocationBatch)(nil),                 // 60: evernet.v1.S4FileRevocationBatch
-	(*S4FileRevocationEvent)(nil),                 // 61: evernet.v1.S4FileRevocationEvent
-	(*WatchFileRevocationsRequest)(nil),           // 62: evernet.v1.WatchFileRevocationsRequest
-	(*WatchFileRevocationsResponse)(nil),          // 63: evernet.v1.WatchFileRevocationsResponse
-	(*WatchFileRevocationsWebSocketRequest)(nil),  // 64: evernet.v1.WatchFileRevocationsWebSocketRequest
-	(*WatchFileRevocationsWebSocketResponse)(nil), // 65: evernet.v1.WatchFileRevocationsWebSocketResponse
-	(Reason)(0),           // 66: evernet.v1.Reason
-	(*ErrorResponse)(nil), // 67: evernet.v1.ErrorResponse
+	(*ListFileRevocationsResponse)(nil),           // 57: evernet.v1.ListFileRevocationsResponse
+	(*S4FileRevocationBatch)(nil),                 // 58: evernet.v1.S4FileRevocationBatch
+	(*S4FileRevocationEvent)(nil),                 // 59: evernet.v1.S4FileRevocationEvent
+	(*WatchFileRevocationsResponse)(nil),          // 60: evernet.v1.WatchFileRevocationsResponse
+	(*WatchFileRevocationsWebSocketResponse)(nil), // 61: evernet.v1.WatchFileRevocationsWebSocketResponse
+	(Reason)(0),           // 62: evernet.v1.Reason
+	(*ErrorResponse)(nil), // 63: evernet.v1.ErrorResponse
 }
 var file_evernet_v1_s4_file_proto_depIdxs = []int32{
 	1,  // 0: evernet.v1.BindFileEncryptionKeyRequest.binding:type_name -> evernet.v1.S4FileEncryptionKeyBinding
@@ -4220,17 +4015,17 @@ var file_evernet_v1_s4_file_proto_depIdxs = []int32{
 	42, // 18: evernet.v1.RegisterSeederRequest.proof:type_name -> evernet.v1.S4SeederProof
 	43, // 19: evernet.v1.RegisterSeederRequest.endpoints:type_name -> evernet.v1.S4SeederEndpoints
 	44, // 20: evernet.v1.RegisterSeederResponse.seeder:type_name -> evernet.v1.S4Seeder
-	57, // 21: evernet.v1.RegisterSeederResponse.snapshot:type_name -> evernet.v1.S4ContentRevocationSnapshot
+	55, // 21: evernet.v1.RegisterSeederResponse.snapshot:type_name -> evernet.v1.S4ContentRevocationSnapshot
 	42, // 22: evernet.v1.RenewSeederRequest.proof:type_name -> evernet.v1.S4SeederProof
 	44, // 23: evernet.v1.DiscoverFileSeedersResponse.seeders:type_name -> evernet.v1.S4Seeder
 	6,  // 24: evernet.v1.DiscoverFileSeedersResponse.content:type_name -> evernet.v1.S4FileContent
-	57, // 25: evernet.v1.GetContentRevocationSnapshotResponse.snapshot:type_name -> evernet.v1.S4ContentRevocationSnapshot
-	60, // 26: evernet.v1.ListFileRevocationsResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
-	61, // 27: evernet.v1.S4FileRevocationBatch.events:type_name -> evernet.v1.S4FileRevocationEvent
-	66, // 28: evernet.v1.S4FileRevocationEvent.reason:type_name -> evernet.v1.Reason
-	60, // 29: evernet.v1.WatchFileRevocationsResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
-	60, // 30: evernet.v1.WatchFileRevocationsWebSocketResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
-	67, // 31: evernet.v1.WatchFileRevocationsWebSocketResponse.error:type_name -> evernet.v1.ErrorResponse
+	55, // 25: evernet.v1.GetContentRevocationSnapshotResponse.snapshot:type_name -> evernet.v1.S4ContentRevocationSnapshot
+	58, // 26: evernet.v1.ListFileRevocationsResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
+	59, // 27: evernet.v1.S4FileRevocationBatch.events:type_name -> evernet.v1.S4FileRevocationEvent
+	62, // 28: evernet.v1.S4FileRevocationEvent.reason:type_name -> evernet.v1.Reason
+	58, // 29: evernet.v1.WatchFileRevocationsResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
+	58, // 30: evernet.v1.WatchFileRevocationsWebSocketResponse.batch:type_name -> evernet.v1.S4FileRevocationBatch
+	63, // 31: evernet.v1.WatchFileRevocationsWebSocketResponse.error:type_name -> evernet.v1.ErrorResponse
 	2,  // 32: evernet.v1.S4FileService.BindFileEncryptionKey:input_type -> evernet.v1.BindFileEncryptionKeyRequest
 	4,  // 33: evernet.v1.S4FileService.GetDeviceFileEncryptionKey:input_type -> evernet.v1.GetDeviceFileEncryptionKeyRequest
 	7,  // 34: evernet.v1.S4FileService.RegisterFileContent:input_type -> evernet.v1.RegisterFileContentRequest
@@ -4253,38 +4048,30 @@ var file_evernet_v1_s4_file_proto_depIdxs = []int32{
 	49, // 51: evernet.v1.S4FileService.UnregisterSeeder:input_type -> evernet.v1.UnregisterSeederRequest
 	51, // 52: evernet.v1.S4FileService.DiscoverFileSeeders:input_type -> evernet.v1.DiscoverFileSeedersRequest
 	53, // 53: evernet.v1.S4FileService.IssueFilePermit:input_type -> evernet.v1.IssueFilePermitRequest
-	55, // 54: evernet.v1.S4FileRevocationService.GetContentRevocationSnapshot:input_type -> evernet.v1.GetContentRevocationSnapshotRequest
-	58, // 55: evernet.v1.S4FileRevocationService.ListFileRevocations:input_type -> evernet.v1.ListFileRevocationsRequest
-	62, // 56: evernet.v1.S4FileRevocationService.WatchFileRevocations:input_type -> evernet.v1.WatchFileRevocationsRequest
-	64, // 57: evernet.v1.S4FileRevocationService.WatchFileRevocationsWebSocket:input_type -> evernet.v1.WatchFileRevocationsWebSocketRequest
-	3,  // 58: evernet.v1.S4FileService.BindFileEncryptionKey:output_type -> evernet.v1.BindFileEncryptionKeyResponse
-	5,  // 59: evernet.v1.S4FileService.GetDeviceFileEncryptionKey:output_type -> evernet.v1.GetDeviceFileEncryptionKeyResponse
-	8,  // 60: evernet.v1.S4FileService.RegisterFileContent:output_type -> evernet.v1.RegisterFileContentResponse
-	11, // 61: evernet.v1.S4FileService.PublishPrivateFile:output_type -> evernet.v1.PublishPrivateFileResponse
-	13, // 62: evernet.v1.S4FileService.ClosePrivateFile:output_type -> evernet.v1.ClosePrivateFileResponse
-	15, // 63: evernet.v1.S4FileService.ListSpaceFiles:output_type -> evernet.v1.ListSpaceFilesResponse
-	17, // 64: evernet.v1.S4FileService.ListDirectFiles:output_type -> evernet.v1.ListDirectFilesResponse
-	21, // 65: evernet.v1.S4FileService.CreateFileSource:output_type -> evernet.v1.CreateFileSourceResponse
-	23, // 66: evernet.v1.S4FileService.RevokeFileSource:output_type -> evernet.v1.RevokeFileSourceResponse
-	26, // 67: evernet.v1.S4FileService.RequestFileGrant:output_type -> evernet.v1.RequestFileGrantResponse
-	28, // 68: evernet.v1.S4FileService.ListFileGrants:output_type -> evernet.v1.ListFileGrantsResponse
-	31, // 69: evernet.v1.S4FileService.ApproveFileGrant:output_type -> evernet.v1.ApproveFileGrantResponse
-	33, // 70: evernet.v1.S4FileService.RevokeFileGrant:output_type -> evernet.v1.RevokeFileGrantResponse
-	35, // 71: evernet.v1.S4FileService.CreateChatAttachmentSource:output_type -> evernet.v1.CreateChatAttachmentSourceResponse
-	37, // 72: evernet.v1.S4FileService.RevokeChatAttachmentSource:output_type -> evernet.v1.RevokeChatAttachmentSourceResponse
-	39, // 73: evernet.v1.S4FileService.IssueChatAttachmentPermit:output_type -> evernet.v1.IssueChatAttachmentPermitResponse
-	41, // 74: evernet.v1.S4FileService.CreateSeederChallenge:output_type -> evernet.v1.CreateSeederChallengeResponse
-	46, // 75: evernet.v1.S4FileService.RegisterSeeder:output_type -> evernet.v1.RegisterSeederResponse
-	48, // 76: evernet.v1.S4FileService.RenewSeeder:output_type -> evernet.v1.RenewSeederResponse
-	50, // 77: evernet.v1.S4FileService.UnregisterSeeder:output_type -> evernet.v1.UnregisterSeederResponse
-	52, // 78: evernet.v1.S4FileService.DiscoverFileSeeders:output_type -> evernet.v1.DiscoverFileSeedersResponse
-	54, // 79: evernet.v1.S4FileService.IssueFilePermit:output_type -> evernet.v1.IssueFilePermitResponse
-	56, // 80: evernet.v1.S4FileRevocationService.GetContentRevocationSnapshot:output_type -> evernet.v1.GetContentRevocationSnapshotResponse
-	59, // 81: evernet.v1.S4FileRevocationService.ListFileRevocations:output_type -> evernet.v1.ListFileRevocationsResponse
-	63, // 82: evernet.v1.S4FileRevocationService.WatchFileRevocations:output_type -> evernet.v1.WatchFileRevocationsResponse
-	65, // 83: evernet.v1.S4FileRevocationService.WatchFileRevocationsWebSocket:output_type -> evernet.v1.WatchFileRevocationsWebSocketResponse
-	58, // [58:84] is the sub-list for method output_type
-	32, // [32:58] is the sub-list for method input_type
+	3,  // 54: evernet.v1.S4FileService.BindFileEncryptionKey:output_type -> evernet.v1.BindFileEncryptionKeyResponse
+	5,  // 55: evernet.v1.S4FileService.GetDeviceFileEncryptionKey:output_type -> evernet.v1.GetDeviceFileEncryptionKeyResponse
+	8,  // 56: evernet.v1.S4FileService.RegisterFileContent:output_type -> evernet.v1.RegisterFileContentResponse
+	11, // 57: evernet.v1.S4FileService.PublishPrivateFile:output_type -> evernet.v1.PublishPrivateFileResponse
+	13, // 58: evernet.v1.S4FileService.ClosePrivateFile:output_type -> evernet.v1.ClosePrivateFileResponse
+	15, // 59: evernet.v1.S4FileService.ListSpaceFiles:output_type -> evernet.v1.ListSpaceFilesResponse
+	17, // 60: evernet.v1.S4FileService.ListDirectFiles:output_type -> evernet.v1.ListDirectFilesResponse
+	21, // 61: evernet.v1.S4FileService.CreateFileSource:output_type -> evernet.v1.CreateFileSourceResponse
+	23, // 62: evernet.v1.S4FileService.RevokeFileSource:output_type -> evernet.v1.RevokeFileSourceResponse
+	26, // 63: evernet.v1.S4FileService.RequestFileGrant:output_type -> evernet.v1.RequestFileGrantResponse
+	28, // 64: evernet.v1.S4FileService.ListFileGrants:output_type -> evernet.v1.ListFileGrantsResponse
+	31, // 65: evernet.v1.S4FileService.ApproveFileGrant:output_type -> evernet.v1.ApproveFileGrantResponse
+	33, // 66: evernet.v1.S4FileService.RevokeFileGrant:output_type -> evernet.v1.RevokeFileGrantResponse
+	35, // 67: evernet.v1.S4FileService.CreateChatAttachmentSource:output_type -> evernet.v1.CreateChatAttachmentSourceResponse
+	37, // 68: evernet.v1.S4FileService.RevokeChatAttachmentSource:output_type -> evernet.v1.RevokeChatAttachmentSourceResponse
+	39, // 69: evernet.v1.S4FileService.IssueChatAttachmentPermit:output_type -> evernet.v1.IssueChatAttachmentPermitResponse
+	41, // 70: evernet.v1.S4FileService.CreateSeederChallenge:output_type -> evernet.v1.CreateSeederChallengeResponse
+	46, // 71: evernet.v1.S4FileService.RegisterSeeder:output_type -> evernet.v1.RegisterSeederResponse
+	48, // 72: evernet.v1.S4FileService.RenewSeeder:output_type -> evernet.v1.RenewSeederResponse
+	50, // 73: evernet.v1.S4FileService.UnregisterSeeder:output_type -> evernet.v1.UnregisterSeederResponse
+	52, // 74: evernet.v1.S4FileService.DiscoverFileSeeders:output_type -> evernet.v1.DiscoverFileSeedersResponse
+	54, // 75: evernet.v1.S4FileService.IssueFilePermit:output_type -> evernet.v1.IssueFilePermitResponse
+	54, // [54:76] is the sub-list for method output_type
+	32, // [32:54] is the sub-list for method input_type
 	32, // [32:32] is the sub-list for extension type_name
 	32, // [32:32] is the sub-list for extension extendee
 	0,  // [0:32] is the sub-list for field type_name
@@ -4309,8 +4096,7 @@ func file_evernet_v1_s4_file_proto_init() {
 	file_evernet_v1_s4_file_proto_msgTypes[26].OneofWrappers = []any{}
 	file_evernet_v1_s4_file_proto_msgTypes[39].OneofWrappers = []any{}
 	file_evernet_v1_s4_file_proto_msgTypes[50].OneofWrappers = []any{}
-	file_evernet_v1_s4_file_proto_msgTypes[57].OneofWrappers = []any{}
-	file_evernet_v1_s4_file_proto_msgTypes[64].OneofWrappers = []any{
+	file_evernet_v1_s4_file_proto_msgTypes[60].OneofWrappers = []any{
 		(*WatchFileRevocationsWebSocketResponse_Batch)(nil),
 		(*WatchFileRevocationsWebSocketResponse_Error)(nil),
 	}
@@ -4320,9 +4106,9 @@ func file_evernet_v1_s4_file_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_evernet_v1_s4_file_proto_rawDesc), len(file_evernet_v1_s4_file_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   65,
+			NumMessages:   61,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   1,
 		},
 		GoTypes:           file_evernet_v1_s4_file_proto_goTypes,
 		DependencyIndexes: file_evernet_v1_s4_file_proto_depIdxs,

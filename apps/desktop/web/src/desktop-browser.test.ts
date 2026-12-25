@@ -16,10 +16,12 @@ import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason
 import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { s4DesktopCSP } from '@evernet/shared-ts'
+import { monitorPrimaryCopy } from './primary-copy.test-helpers'
 import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    hostFixture: { confirmation: string; transfers: boolean; draining: boolean; keyring: string }
     tracks: MediaStreamTrack[]
     encodedFrames: number
     desktopSeed: { data?: WorkspaceData; bootstrapOnly?: boolean }
@@ -48,6 +50,7 @@ declare global {
       signInCalls: number
       signUpCalls: number
       tokenSignUpCalls: number
+      rejectLoginReset?: () => void
       rejectTokenSignUp?: () => void
       probes: string[]
       finishProbe?: () => void
@@ -64,9 +67,11 @@ declare global {
       registrationFailureReason?: S2Reason
       serviceFailure?: { scope: 'own' | 'space'; reason: S2Reason }
       clearSpaces(): void
+      clearPendingSignOuts(): void
       inviteExpiresAt: string
       grantHardExp: string
       connectionHardExp: string
+      grants: S2Grant[]
       revokeVisitorGrant(): void
       holdS2: string[]
       finishS2: Record<string, () => void>
@@ -99,6 +104,41 @@ const populatedWorkspace: WorkspaceData = {
 }
 
 const s3Browser = { s2: 'registered', s3: true } as const
+
+it('S5 键盘导出预览、上传和退出确认，解锁后焦点返回设置', async () => {
+  await withDesktop({ width: 390, height: 700 }, async page => {
+    await page.getByRole('button', { name: '设置' }).press('Enter')
+    const trigger = page.getByRole('button', { name: '诊断与帮助' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '诊断与帮助' })
+    await expectFocus(dialog.getByRole('button', { name: '导出诊断包' }))
+    await dialog.getByRole('button', { name: '上传诊断包' }).press('Enter')
+    await dialog.getByText('diagnostic-41').waitFor()
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    await page.evaluate(() => {
+      window.hostFixture.keyring = 'awaiting_unlock'
+      window.dispatchEvent(new Event('host:state'))
+    })
+    const retry = page.getByRole('button', { name: '我已解锁，立即重试' })
+    await expectFocus(retry)
+    const locked = page.getByRole('dialog', { name: '等待解锁' })
+    await locked.getByRole('button', { name: '退出登录' }).press('Enter')
+    await expectFocus(locked.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Enter')
+    await expectFocus(retry)
+    await retry.press('Enter')
+    await expectFocus(trigger)
+    await page.evaluate(() => {
+      Object.assign(window.hostFixture, { confirmation: 'one', transfers: true })
+      window.dispatchEvent(new Event('host:state'))
+    })
+    const quit = page.getByRole('dialog', { name: '退出 EverNet？' })
+    await expectFocus(quit.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(quit, trigger)
+  }, s3Browser)
+})
 
 it('S3 键盘核验私聊邀请，双方确认前禁止发送，换根后重新核验', async () => {
   await withDesktop({ width: 1024, height: 780 }, async (page) => {
@@ -597,9 +637,19 @@ it('用加入码建立空间、按来源审批服务，并从胶囊切换中继'
     await drawer.getByLabel('本地目标').fill('invalid')
     await drawer.getByRole('button', { name: '开放服务' }).click()
     await drawer.getByText('请检查输入后重试。').waitFor()
+    await expectFocus(drawer.getByLabel('本地目标'))
+    expect(await drawer.getByLabel('本地目标').getAttribute('aria-invalid')).toBe('true')
+    expect(await drawer.getByLabel('端口列表').getAttribute('aria-invalid')).toBe('false')
     await drawer.getByLabel('本地目标').fill('127.0.0.1:25565')
+    expect(await drawer.getByLabel('本地目标').getAttribute('aria-invalid')).toBe('false')
+    const protocol = drawer.getByRole('combobox', { name: '协议' })
+    await protocol.press('End')
+    expect(await drawer.getByLabel('端口列表').getAttribute('placeholder')).toBe('25565,25566…')
+    await drawer.getByLabel('端口列表').fill('25565,25566')
     await drawer.getByRole('button', { name: '开放服务' }).click()
     await drawer.getByRole('button', { name: '共享到当前空间' }).click()
+    expect(await page.evaluate(() => window.browserFixture.s2Calls.find(({ method }) => method === 'PublishService')?.args))
+      .toEqual([{ name: '本地服务', localTarget: '127.0.0.1:25565', access: { protocol: 'TCP+UDP', ports: [25565, 25566] } }])
     const deadline = drawer.getByLabel('固定截止时间')
     await deadline.fill('2000-01-01T12:00')
     await drawer.getByRole('button', { name: '批准申请' }).click()
@@ -1479,7 +1529,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
   offline?: boolean; loggedOut?: boolean; recoverOnRetry?: boolean; data?: WorkspaceData; fallbackPopover?: boolean
   readiness?: Partial<Readiness>; missingDefault?: boolean; sessionState?: Snapshot['sessionState']; firstDevice?: boolean
   registrationMode?: Snapshot['homeserver']['registrationMode']
-  holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean
+  pendingMatrixSignOuts?: string[]; holdProbe?: boolean; controlDeviceReads?: boolean; holdTokenSignUp?: boolean; holdLoginReset?: boolean
   s2?: 'registered' | 'unregistered' | 'frozen'; failRegistration?: boolean; controlS2Clock?: boolean; bootstrapOnly?: boolean
   s3?: boolean; s4?: boolean
 } = {}) {
@@ -1493,11 +1543,15 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       await page.clock.install({ time: 0 })
       await page.clock.pauseAt(60_000)
     }
-    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, holdProbe, controlDeviceReads, holdTokenSignUp, s2, failRegistration, s3, s4 }) => {
+    await page.addInitScript(({ offline, loggedOut, recoverOnRetry, fallbackPopover, readiness, missingDefault, sessionState, firstDevice, registrationMode, pendingMatrixSignOuts, holdProbe, controlDeviceReads, holdTokenSignUp, holdLoginReset, s2, failRegistration, s3, s4 }) => {
       if (fallbackPopover) Reflect.deleteProperty(HTMLElement.prototype, 'showPopover')
+      function expectReset(args: unknown[]) {
+        if (args[0] !== '@test:recommended.example' || args[1] !== 'fixture-code' ||
+            args[2] !== 'fixture-password1' || args[3] !== true) throw new Error('Invalid reset request')
+      }
       const recommended = 'https://recommended.example'
       const account = {
-        mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
+        homeserverUrl: recommended, mxid: '@browser-fixture:recommended.example', deviceId: 'BROWSER', displayName: '浏览器测试账号',
         verificationState: 'verified', isFirstDevice: !!firstDevice, crossSigningReady: true,
         recoveryState: 'disabled', backupState: 'disabled', needsRecoveryPrompt: !!firstDevice,
       } as const
@@ -1507,7 +1561,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       ]
       let defaultUrl = missingDefault ? '' : recommended
       const snapshot: Snapshot = {
-        checking: false, configuration: 'valid', localCore: 'healthy',
+        checking: false, configuration: 'valid', localCore: 'healthy', pendingMatrixSignOuts,
         service: offline ? 'degraded' : 'healthy', latencyMillis: 8,
         account: loggedOut ? null : account, sessionState: sessionState ?? 'ready', activeVerification: null,
         homeserver: { defaultUrl, effectiveUrl: defaultUrl, customUrl: '', displayName: '',
@@ -1525,6 +1579,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       if (s2 === 'unregistered') registration = { state: 'unregistered' }
       if (s2 === 'frozen') registration = { state: 'frozen', reason: 'REASON_ACCOUNT_KEY_FROZEN',
         previousFingerprint: 'old-fingerprint', currentFingerprint: 'new-fingerprint' }
+      let meshState = 'off'
       let network: S2NetworkStatus = { state: 'online', relayUrl: null }
       const spaces: S2Space[] = []
       const services: S2Service[] = []
@@ -1597,6 +1652,10 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       let privateGrant = { ...source, grant_id: 'pass-a', visitor_device_ref: 'device-a',
         status: 'pending', hard_exp: null as number | null }
       function s3Call(method: string, input: Record<string, unknown>) {
+        if (method === 'GetSystemMesh' || method === 'SetSystemMesh') {
+          if (method === 'SetSystemMesh') meshState = input.enabled ? 'on' : 'off'
+          return { ok: true, value: { state: meshState, dns: true, addresses: {} } }
+        }
         if (typeof input.max_bytes === 'number' && input.max_bytes > 96 * 1024) throw new Error('RPC page byte limit exceeded')
         const roomId = String(input.room_id)
         const response = (value: unknown) => ({ ok: true, value: structuredClone(value), session_generation: 41, revision: ++s3Revision })
@@ -1797,6 +1856,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         }
       }
       window.browserFixture = {
+        clearPendingSignOuts() { snapshot.pendingMatrixSignOuts = [] },
         setReadiness: (value) => { Object.assign(snapshot, value) },
         setSession: (state, verificationState) => {
           snapshot.sessionState = state
@@ -1825,6 +1885,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         inviteExpiresAt: '2099-01-01T00:00:00Z',
         grantHardExp: '2099-01-01T00:00:00Z',
         connectionHardExp: '2099-01-01T00:00:00Z',
+        grants,
         revokeVisitorGrant: () => {
           const index = grants.findIndex(({ grantId }) => grantId === 'my-grant')
           grants[index] = { ...grants[index]!, state: 'revoked' }
@@ -1841,6 +1902,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           fixture.finishS2[name] = () => { delete fixture.finishS2[name]; resolve() }
         })
       }
+      window.hostFixture = { confirmation: '', transfers: false, draining: false, keyring: 'ready' }
       Object.assign(window, {
         mygo: {
           on(name: string, listener: (value: unknown) => void) {
@@ -1850,6 +1912,19 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           },
           async call(method: string, ...args: string[]) {
             switch (method) {
+              case 'BootstrapBridge.GetHostState':
+                return { ...window.hostFixture, diagnosticGeneration: snapshot.sessionGeneration ?? 0, autoUpload: false, quitOnClose: false }
+              case 'BootstrapBridge.RetryUnlock':
+                window.hostFixture.keyring = 'ready'
+                return { ...window.hostFixture }
+              case 'BootstrapBridge.ResolveQuit':
+                if (args[0] !== window.hostFixture.confirmation) return false
+                window.hostFixture.confirmation = ''
+                window.hostFixture.draining = Boolean(args[1])
+                return true
+              case 'BootstrapBridge.UploadDiagnosticBundle':
+                return (args[0] as unknown as { session_generation: number }).session_generation === 41
+                  ? { ok: true, value: 'diagnostic-41' } : { ok: false, reason: 'stale_session' }
               case 'BootstrapBridge.GetSnapshot': {
                 const held = holdBridgeCall('GetSnapshot')
                 if (held) await held
@@ -1943,6 +2018,13 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
                   })
                 }
                 return devices.slice()
+              case 'BootstrapBridge.ResetLoginPassword':
+                if (args[1] === 'rate-limited-code') throw new Error('REASON_RATE_LIMITED')
+                expectReset(args)
+                if (holdLoginReset) await new Promise<never>((_, reject) => {
+                  window.browserFixture.rejectLoginReset = () => reject(new Error('REASON_RATE_LIMITED'))
+                })
+                return
               case 'BootstrapBridge.RecoverWithKey':
                 throw new Error('Fixture recovery key rejected')
               case 'BootstrapBridge.DeleteDevice':
@@ -2059,6 +2141,8 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
       recoverOnRetry: options.recoverOnRetry, fallbackPopover: options.fallbackPopover,
       readiness: options.readiness, missingDefault: options.missingDefault, sessionState: options.sessionState,
       firstDevice: options.firstDevice, registrationMode: options.registrationMode,
+      pendingMatrixSignOuts: options.pendingMatrixSignOuts,
+      holdLoginReset: options.holdLoginReset,
       holdProbe: options.holdProbe, controlDeviceReads: options.controlDeviceReads, holdTokenSignUp: options.holdTokenSignUp,
       s2: options.s2, failRegistration: options.failRegistration, s3: options.s3, s4: options.s4,
     })
@@ -2071,9 +2155,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         body: seededApp,
       }))
     }
+    await page.addInitScript(monitorPrimaryCopy)
     await page.goto(origin)
     if (!options.loggedOut && options.sessionState !== 'restoring') await page.getByRole('button', { name: '空间信息' }).waitFor()
     await exercise(page)
+    expect(await page.evaluate(() => window.finishCopyAudit())).toEqual([])
   } finally {
     await page.close()
     expect(pageErrors).toEqual([])
@@ -2114,12 +2200,29 @@ async function startDevicePoll(page: Page) {
   await page.clock.runFor(5000)
 }
 
+it('320px 待注销设备长编号在设置内换行', async () => {
+  const id = 'A'.repeat(160)
+  await withDesktop({ width: 320, height: 480 }, async page => {
+    const settings = await openDeviceSettings(page)
+    await finishDeviceRead(page, 'keep')
+    const identifier = settings.getByText(id, { exact: true })
+    expect(await identifier.evaluate(node => node.getClientRects().length)).toBeGreaterThan(1)
+    expect(await settings.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    const group = settings.getByRole('region', { name: '设备' })
+    await group.getByText('查看详情').focus()
+    await page.evaluate(() => window.browserFixture.clearPendingSignOuts())
+    await page.clock.runFor(1000)
+    await identifier.waitFor({ state: 'detached' })
+    await expectFocus(group.getByRole('heading', { name: '设备' }))
+  }, { controlDeviceReads: true, pendingMatrixSignOuts: [id] })
+})
+
 it('320px 重进安全栏后保留旧清单并提示读取失败，成功重试后才允许注销', async () => {
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
     const group = settings.getByRole('region', { name: '设备' })
-    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = group.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.waitFor()
     await settings.getByRole('tab', { name: '安全与设备' }).press('ArrowUp')
     await page.clock.runFor(1)
@@ -2149,7 +2252,7 @@ it.each(['独立发起', '复用在途轮询'] as const)('320px 手动设备重�
     const status = group.getByRole('status')
     const alert = group.getByRole('alert')
     const retry = group.getByRole('button', { name: '重试读取设备' })
-    const revoke = group.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = group.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await finishDeviceRead(page, 'keep')
     await expect.poll(() => revoke.isEnabled()).toBe(true)
     const cached = await group.getByRole('list').innerText()
@@ -2224,7 +2327,7 @@ it.each(['light', 'dark'] as const)('320px %s 主题的手动设备重试播报�
     expect(await alert.textContent()).toBe('')
     expect(await group.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
     await page.keyboard.press('Tab')
-    await expectFocus(group.getByRole('button', { name: /注销设备.*OTHER/ }))
+    await expectFocus(group.getByRole('button', { name: /注销遗失设备.*OTHER/ }))
   }, { controlDeviceReads: true })
 })
 
@@ -2260,7 +2363,7 @@ it('320px 定时刷新移除聚焦的设备操作后聚焦设备分组', async (
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.focus()
     await expectFocus(revoke)
     await startDevicePoll(page)
@@ -2276,7 +2379,7 @@ it.each([
   await withDesktop({ width: 320, height: 480 }, async (page) => {
     const settings = await openDeviceSettings(page)
     await finishDeviceRead(page, 'keep')
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.press('Enter')
     const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
     const cancel = confirmation.getByRole('button', { name: '取消', exact: true })
@@ -2513,7 +2616,7 @@ it('Chromium 在两个应用页面完成发起、接受和双端 SAS 比对，�
   await withDesktop({ width: 1000, height: 760 }, async (first) => {
     await withDesktop({ width: 320, height: 640 }, async (second) => {
       await second.evaluate(() => window.browserFixture.setSession('ready', 'unverified'))
-      await second.getByRole('button', { name: '请求设备验证' }).click()
+      await second.getByRole('button', { name: '用另一台已验证设备验证' }).click()
       await second.getByText('等待另一台设备接受验证请求。').waitFor()
       const flowId = 'browser-flow'
       await first.evaluate((flowId) => window.browserFixture.setVerification({ flowId, stage: 'requested' }), flowId)
@@ -2599,13 +2702,13 @@ it('Chromium 320px 深浅主题下完成一次性密钥、四栏设置和指定�
     expect(await settings.getByRole('tab').allTextContents()).toEqual(['通用', '账号', '安全与设备', '联机与传输'])
     expect(await page.locator('html').getAttribute('data-theme')).toBe('dark')
     expect(await settings.getByText('当前设备 · 已验证').count()).toBe(1)
-    const revoke = settings.getByRole('button', { name: /注销设备.*OTHER/ })
+    const revoke = settings.getByRole('button', { name: /注销遗失设备.*OTHER/ })
     await revoke.press('Enter')
     const confirmation = page.getByRole('dialog', { name: '注销其他设备' })
     await expectFocus(confirmation.getByRole('button', { name: '取消', exact: true }))
     await confirmation.getByText(/将注销设备.*OTHER/).waitFor()
     await confirmation.getByRole('button', { name: '继续注销' }).press('Enter')
-    const password = confirmation.getByLabel('Matrix 密码')
+    const password = confirmation.getByLabel('登录密码')
     await expectFocus(password)
     expect(await password.getAttribute('autocomplete')).toBe('current-password')
     await password.fill('synthetic-wrong-password')
@@ -2756,8 +2859,8 @@ it.each(['light', 'dark'])('Chromium %s 主题恢复凭据边界和异步错误�
     const toggle = page.getByRole('button', { name: '切换深浅色' })
     if (await page.locator('html').getAttribute('data-theme') !== theme) await toggle.click()
     expect(await page.locator('html').getAttribute('data-theme')).toBe(theme)
-    await page.getByRole('button', { name: '使用恢复密钥' }).click()
-    const dialog = page.getByRole('dialog', { name: '使用恢复密钥' })
+    await page.getByRole('button', { name: '用恢复密钥恢复聊天记录' }).click()
+    const dialog = page.getByRole('dialog', { name: '用恢复密钥恢复聊天记录' })
     const field = dialog.getByLabel('恢复密钥', { exact: true })
     await dialog.getByRole('button', { name: '取消', exact: true }).focus()
     const contrast = await inputBorderContrast(field, 'dialog')
@@ -3270,6 +3373,74 @@ it('320px 空间轨不横向溢出，展开会话栏后遮挡的重试按钮无�
   }, { offline: true })
 })
 
+it('首次打开联机服务前后台撤权，服务列表为空仍提示一次', async () => {
+  await withDesktop({ width: 960, height: 780 }, async (page) => {
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).click()
+    const toggle = settings.getByRole('switch', { name: '系统组网' })
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+
+    const reads = (name: string) => page.evaluate((method) =>
+      window.browserFixture.s2Calls.filter((call) => call.method === method).length, name)
+    const pollGrants = async () => {
+      const before = await reads('ListGrants')
+      await page.clock.runFor(3000)
+      await expect.poll(() => reads('ListGrants')).toBeGreaterThan(before)
+    }
+    await page.evaluate(() => window.browserFixture.grants.push({
+      state: 'approved', grantId: 'my-grant', resourceRef: 'their-service', sourceId: 'game',
+      visitorDeviceRef: 'this-device', hardExp: window.browserFixture.grantHardExp,
+    }))
+    await pollGrants()
+    await page.evaluate(() => window.browserFixture.revokeVisitorGrant())
+    await pollGrants()
+    const notice = '访问权限已失效，如需继续请重新申请'
+    expect(await page.getByText(notice).count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '雪线空间' }).press('Enter')
+    await page.getByRole('button', { name: '关联营地' }).press('Enter')
+    expect(await reads('ListServices')).toBe(0)
+    await page.getByRole('button', { name: '空间信息' }).click()
+    const drawer = page.getByRole('dialog', { name: '空间信息' })
+    await drawer.getByText('暂无联机服务').waitFor()
+    expect(await reads('ListServices')).toBeGreaterThan(0)
+    const loss = drawer.getByRole('status').filter({ hasText: notice })
+    await loss.waitFor()
+    expect(await loss.locator('svg[aria-hidden=true]').count()).toBe(1)
+    expect(await drawer.getByText(notice).count()).toBe(1)
+  }, { ...s3Browser, controlS2Clock: true })
+})
+
+it('系统组网开关支持键盘，在胶囊和设置间共享会话状态，重启关闭', async () => {
+  await withDesktop({ width: 1100, height: 780 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '联机状态' })
+    await trigger.press('Enter')
+    const panel = page.getByRole('dialog', { name: '联机状态' })
+    const toggle = panel.getByRole('switch', { name: '系统组网' })
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    await holdS2(page, 'SetSystemMesh')
+    await toggle.press('Space')
+    await expectHeldS2(page, 'SetSystemMesh')
+    await panel.getByText('开启中…').waitFor()
+    await expectFocus(toggle)
+    await page.evaluate(() => window.browserFixture.finishS2.SetSystemMesh())
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+    expect(await panel.innerText()).not.toMatch(/TUN|fail-closed|Permit|PoP|systemd-resolved|REASON_|mesh_/i)
+    await page.keyboard.press('Escape')
+    await expectFocus(trigger)
+    await page.getByRole('button', { name: '设置', exact: true }).press('Enter')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
+    expect(await settings.getByRole('switch', { name: '系统组网' }).getAttribute('aria-checked')).toBe('true')
+    await page.reload()
+    await trigger.press('Enter')
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+  }, s3Browser)
+})
+
 it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
     const trigger = page.getByRole('button', { name: '联机状态' })
@@ -3277,8 +3448,9 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     const panel = page.getByRole('dialog', { name: '联机状态' })
     expect(await panel.evaluate((element) => element.matches(':popover-open'))).toBe(true)
     await expectFocus(panel.getByRole('button', { name: '关闭联机状态' }))
-    const toggle = panel.getByRole('switch', { name: '允许游戏客户端联机' })
-    await page.keyboard.press('Tab')
+    const toggle = panel.getByRole('switch', { name: '系统组网' })
+    await expect.poll(() => toggle.isEnabled()).toBe(true)
+    await toggle.focus()
     await expectFocus(toggle)
     await watchFocusLoss(panel)
     expect(await toggle.isEnabled()).toBe(true)
@@ -3309,27 +3481,26 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     await expectFocus(toggle)
     await page.keyboard.press('Enter')
     expect(await toggle.getAttribute('aria-checked')).toBe(checked)
-  })
+  }, s3Browser)
 })
 
 it.each([
   { label: '正在检查服务', readiness: { checking: true } },
   { label: '连接已断开', readiness: { service: 'degraded' } },
   { label: '本地组件异常', readiness: { localCore: 'error' } },
-] satisfies { label: string; readiness: Partial<Readiness> }[])('$label 时设置和联机浮层均阻止改写联机偏好', async ({ label, readiness }) => {
+] satisfies { label: string; readiness: Partial<Readiness> }[])('$label 时设置和联机浮层均阻止改写联机偏好', async ({ readiness }) => {
   await withDesktop({ width: 960, height: 720 }, async (page) => {
     const capsule = page.getByRole('button', { name: '联机状态' })
     const popover = page.getByRole('dialog', { name: '联机状态' })
-    const switchName = '允许游戏客户端联机'
+    const switchName = '系统组网'
     const capsuleSwitch = popover.getByRole('switch', { name: switchName })
     await capsule.click()
-    await capsuleSwitch.click()
-    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('false')
     await page.keyboard.press('Escape')
     await popover.waitFor({ state: 'hidden' })
     const savedPreferences = () => page.evaluate((key) => localStorage.getItem(key), preferenceKey)
     const saved = await savedPreferences()
-    expect(JSON.parse(saved!).allowGameConnections).toBe(true)
+    expect(saved ?? '').not.toContain('allowGameConnections')
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const settings = page.getByRole('dialog', { name: '设置' })
@@ -3342,19 +3513,19 @@ it.each([
     await expectFocus(settingsSwitch)
     await page.keyboard.press('Space')
     await settingsSwitch.click({ force: true })
-    expect(await settingsSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await settingsSwitch.getAttribute('aria-checked')).toBe('false')
     expect(await settings.getByRole('switch', { name: '下载完成提醒' }).isEnabled()).toBe(true)
 
     await page.keyboard.press('Escape')
     await settings.waitFor({ state: 'detached' })
     await capsule.click()
-    expect(await popover.getByText(label, { exact: true }).isVisible()).toBe(true)
+    expect(await popover.getByText('联机运行中', { exact: true }).isVisible()).toBe(true)
     expect(await capsuleSwitch.getAttribute('aria-disabled')).toBe('true')
     await capsuleSwitch.click({ force: true })
     await page.keyboard.press('Enter')
-    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(await capsuleSwitch.getAttribute('aria-checked')).toBe('false')
     expect(await savedPreferences()).toBe(saved)
-  })
+  }, s3Browser)
 })
 
 it('S4 attachment thumbnail, preview and transfer controls support keyboard navigation', async () => {
@@ -3589,7 +3760,8 @@ it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts 
     expect(await rate.getAttribute('aria-invalid')).toBe('true')
     await quota.fill('3')
     await page.keyboard.press('Escape')
-    await expectClosed(settings, opener)
+    // Escape hides the native dialog before its close event unmounts it.
+    await expectClosed(page.locator('dialog.settings-dialog'), opener)
     await opener.press('Enter')
     await settings.getByRole('tab', { name: '联机与传输' }).press('Enter')
     expect(await quota.inputValue()).toBe('3')
@@ -3628,4 +3800,82 @@ it.each([true, false])('S4 transfer settings preserve keyboard focus and drafts 
     await page.keyboard.press('Escape')
     await expectClosed(settings, opener)
   }, { ...s3Browser, s4 })
+})
+
+it('320px 键盘找回登录密码，返回登录时清空凭据并恢复焦点', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    const trigger = page.getByRole('button', { name: '忘记登录密码' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    const id = dialog.getByLabel('完整账号')
+    await expectFocus(id)
+    await id.fill('@test:recommended.example')
+    await dialog.getByLabel('登录恢复口令').fill('fixture-code')
+    await dialog.getByLabel('新登录密码').fill('fixture-password1')
+    await dialog.getByRole('checkbox').press('Space')
+    await dialog.getByRole('button', { name: '重设登录密码' }).press('Enter')
+    await dialog.getByText('登录密码已重设，请用新密码登录。').waitFor()
+    await expectFocus(dialog.getByRole('button', { name: '返回登录' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    await trigger.press('Enter')
+    await expectFocus(id)
+    expect(await dialog.getByLabel('登录恢复口令').inputValue()).toBe('')
+    expect(await dialog.getByLabel('新登录密码').inputValue()).toBe('')
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  }, { loggedOut: true })
+})
+
+it('键盘找回限流时保留密码框焦点，切换退出选项即清除表单错误', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    const token = dialog.getByLabel('登录恢复口令')
+    const password = dialog.getByLabel('新登录密码')
+    await dialog.getByLabel('完整账号').fill('@test:recommended.example')
+    await token.fill('rate-limited-code')
+    await password.fill('fixture-password1')
+    await password.press('Enter')
+    const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })
+    await alert.waitFor()
+    await expectFocus(password)
+    expect(await dialog.locator('input[aria-invalid="true"]').count()).toBe(0)
+    expect(await token.getAttribute('aria-describedby')).toBeNull()
+    expect(await token.inputValue()).toBe('')
+    expect(await password.inputValue()).toBe('')
+    const detail = dialog.getByText('REASON_RATE_LIMITED')
+    expect(await detail.count()).toBe(1)
+    expect(await detail.isVisible()).toBe(false)
+    await dialog.getByRole('checkbox').press('Space')
+    expect(await alert.count()).toBe(0)
+    expect(await detail.count()).toBe(0)
+  }, { loggedOut: true })
+})
+
+it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁定选项，失败后可取消勾选清错', async () => {
+  await withDesktop({ width: 320, height: 640 }, async (page) => {
+    await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
+    const dialog = page.getByRole('dialog', { name: '忘记登录密码' })
+    await dialog.getByLabel('完整账号').fill('@test:recommended.example')
+    await dialog.getByLabel('登录恢复口令').fill('fixture-code')
+    await dialog.getByLabel('新登录密码').fill('fixture-password1')
+    const choice = dialog.getByRole('checkbox', { name: /同时退出其他设备/ })
+    await choice.press('Space')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.rejectLoginReset))).toBe(true)
+    await expectFocus(choice)
+    expect(await choice.getAttribute('aria-disabled')).toBe('true')
+    await page.keyboard.press('Space')
+    expect(await choice.isChecked()).toBe(true)
+    await choice.click({ force: true })
+    expect(await choice.isChecked()).toBe(true)
+    await page.evaluate(() => window.browserFixture.rejectLoginReset!())
+    const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })
+    await alert.waitFor()
+    await expectFocus(choice)
+    await page.keyboard.press('Space')
+    expect(await choice.isChecked()).toBe(false)
+    expect(await alert.count()).toBe(0)
+    expect(await dialog.getByText('REASON_RATE_LIMITED').count()).toBe(0)
+  }, { loggedOut: true, holdLoginReset: true })
 })

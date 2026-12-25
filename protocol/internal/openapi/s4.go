@@ -13,20 +13,10 @@ func amendS4Operation(path string, operation, responses *yaml.Node) error {
 	if err := appendField(operation, "security", []map[string][]string{{"S2DeviceSignature": {}}}); err != nil {
 		return err
 	}
-	switch path {
-	case "/v1/s4/fileRevocations", "/v1/s4/fileRevocations/sse", fileRevocationsWebSocketPath:
-		if err := requireQueryParameter(operation, "afterCursor"); err != nil {
-			return err
-		}
-	}
-	switch path {
-	case "/v1/s4/fileRevocations/sse", fileRevocationsWebSocketPath:
-		return amendRevocationStream(path, responses, path == fileRevocationsWebSocketPath)
-	}
 	if id := lookup(operation, "operationId"); id != nil {
 		switch id.Value {
 		case "S4FileService_ListSpaceFiles", "S4FileService_ListDirectFiles",
-			"S4FileService_ListFileGrants", "S4FileRevocationService_ListFileRevocations":
+			"S4FileService_ListFileGrants":
 			return amendS4PageLimit(path, operation)
 		}
 	}

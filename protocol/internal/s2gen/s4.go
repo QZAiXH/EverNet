@@ -59,19 +59,13 @@ func amendS4FileTypes(file *pluginpb.CodeGeneratorResponse_File) error {
 }
 
 var s4HandlerInput = regexp.MustCompile(`(?m)^\t\tvar in (\w+Request)\n`)
-var s4PageClient = regexp.MustCompile(`(?ms)^(func \(c \*S4\w+HTTPClientImpl\) (?:ListSpaceFiles|ListDirectFiles|ListFileGrants|DiscoverFileSeeders|ListFileRevocations)\([^\n]*\{\n)(.*?)(^\tif err != nil \{\n\t\treturn nil, err\n\t\}\n\treturn &out, nil\n})`)
+var pageClient = regexp.MustCompile(`(?ms)^(func \(c \*\w+HTTPClientImpl\) (?:ListSpaceFiles|ListDirectFiles|ListFileGrants|DiscoverFileSeeders|S5ListRevocations)\([^\n]*\{\n)(.*?)(^\tif err != nil \{\n\t\treturn nil, err\n\t\}\n\treturn &out, nil\n})`)
 var s4BuildPath = regexp.MustCompile(`(?m)^\tpath := http\.BuildPath\(pattern, in[^\n]*\)$`)
-
-const generatedS4SSEReceive = `	m := new(WatchFileRevocationsResponse)
-	if err := x.ClientStream.Recv(m); err != nil {
-		return nil, err
-	}
-	return m, nil`
 
 func amendS4FileHTTP(file *pluginpb.CodeGeneratorResponse_File) error {
 	content := file.GetContent()
-	if len(s4HandlerInput.FindAllString(content, -1)) != 25 || len(s4BuildPath.FindAllString(content, -1)) != 25 ||
-		len(s4PageClient.FindAllString(content, -1)) != 5 || strings.Count(content, generatedS4SSEReceive) != 1 {
+	if len(s4HandlerInput.FindAllString(content, -1)) != 22 || len(s4BuildPath.FindAllString(content, -1)) != 22 ||
+		len(pageClient.FindAllString(content, -1)) != 4 {
 		return fmt.Errorf("%s: unexpected S4 handler or client layout", file.GetName())
 	}
 	content = strings.ReplaceAll(content, "\t\tif err := ctx.BindQuery(&in); err != nil {\n\t\t\treturn err\n\t\t}\n", "")
@@ -79,32 +73,29 @@ func amendS4FileHTTP(file *pluginpb.CodeGeneratorResponse_File) error {
 	content = strings.ReplaceAll(content, "\t\thttp.SetOperation(ctx, OperationS4", "\t\tif err := validateS4HTTPInput(&in); err != nil {\n\t\t\treturn err\n\t\t}\n\t\thttp.SetOperation(ctx, OperationS4")
 	content = s4BuildPath.ReplaceAllString(content, "\tpath, err := buildS4HTTPPath(pattern, in)\n\tif err != nil {\n\t\treturn nil, err\n\t}")
 	content = strings.ReplaceAll(content, "\terr := c.cc.Invoke(", "\terr = c.cc.Invoke(")
-	content = s4PageClient.ReplaceAllStringFunc(content, func(source string) string {
-		parts := s4PageClient.FindStringSubmatch(source)
+	content = withPageRetry(content)
+	for _, reply := range s3ClientReply.FindAllStringSubmatch(content, -1) {
+		content += fmt.Sprintf("\nfunc (m *%s) UnmarshalJSON(data []byte) error {\n\treturn unmarshalHTTPJSON.Unmarshal(data, m)\n}\n", reply[1])
+	}
+	file.Content = proto.String(content)
+	return nil
+}
+
+func withPageRetry(content string) string {
+	return pageClient.ReplaceAllStringFunc(content, func(source string) string {
+		parts := pageClient.FindStringSubmatch(source)
 		body := strings.ReplaceAll(parts[2], "\t\treturn nil, err\n", "\t\treturn err\n")
 		body = strings.Replace(body, "\tvar out ", "", 1)
 		response, body, _ := strings.Cut(body, "\n")
 		body = strings.Replace(body, "\terr = c.cc.Invoke(", "\treturn c.cc.Invoke(", 1)
+		body = strings.Replace(body, "\terr := invokeRevocations(", "\treturn invokeRevocations(", 1)
 		body = strings.ReplaceAll(body, "\topts = append(", "\tcallOpts := append(")
 		body = strings.ReplaceAll(body, "&out, opts...)", "&out, callOpts...)")
-		if response == "ListFileRevocationsResponse" {
-			body = strings.Replace(body, `c.cc.Invoke(ctx, "GET", path, nil, &out, callOpts...)`,
-				"invokeS4RevocationsPage(ctx, c.cc, path, &out, callOpts...)", 1)
+		if response == "S5ListRevocationsResponse" {
+			body = strings.Replace(body, `path, "0", &out`, "path, in.GetAfterCursor(), &out", 1)
 		}
 		body = strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n\t")
 		return parts[1] + "\tvar out " + response + "\n\terr := RetryS4Page(ctx, in, func(in *" +
 			strings.TrimSuffix(response, "Response") + "Request) error {\n\t" + body + "\n\t})\n" + parts[3]
 	})
-	content = strings.ReplaceAll(content, "http.NewServerSentEventServerStream(ctx)", "newS2RevocationSSEStream(ctx)")
-	content = strings.Replace(content, "\t\thttp.Accept(\"text/event-stream\"),\n", "", 1)
-	content = strings.Replace(content, "\tstream, err := c.cc.ServerSentEvent", "\topts = append(opts, http.Accept(\"text/event-stream, application/protojson\"))\n\tstream, err := c.cc.ServerSentEvent", 1)
-	content = strings.Replace(content, generatedS4SSEReceive, "\treturn recvS4Revocations(x.ClientStream)", 1)
-	for _, reply := range s3ClientReply.FindAllStringSubmatch(content, -1) {
-		if reply[1] == "ListFileRevocationsResponse" {
-			continue
-		}
-		content += fmt.Sprintf("\nfunc (m *%s) UnmarshalJSON(data []byte) error {\n\treturn unmarshalHTTPJSON.Unmarshal(data, m)\n}\n", reply[1])
-	}
-	file.Content = proto.String(content)
-	return nil
 }

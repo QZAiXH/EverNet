@@ -33,7 +33,7 @@ type S4FileDownloader struct {
 }
 
 type s4Download struct {
-	expiry      time.Time
+	keepLease   bool
 	lifetime    context.Context
 	stopRenewal func()
 	b           *S4Blocks

@@ -203,16 +203,16 @@ func (f *fixture) revoke(t *testing.T) {
 			disconnected(t, pb, deadline)
 			reject(t, sa, enfUnavailable)
 			reject(t, sb, enfUnavailable)
-			batch, err := core.NewS4RevocationFeed(a.S2Client, a.ref).List(t.Context(), 0)
+			batch, err := core.NewS4RevocationFeed(a.S2Client, a.ref).Snapshot(t.Context(), x.ContentID)
 			require(t, "device events", err)
 			found := false
 			for _, ev := range batch.Events {
-				if ev.VisitorDeviceRef == c.ref && ev.ContentID == "" {
+				if ev.Domain == "file" && ev.VisitorDeviceRef == c.ref && ev.ContentID == x.ContentID {
 					found = true
 				}
 			}
 			if !found {
-				t.Fatal("missing global revocation")
+				t.Fatal("missing scoped file revocation")
 			}
 			_, err = c.discover(t.Context())
 			var failure *core.HTTPError

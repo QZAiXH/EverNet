@@ -46,6 +46,7 @@ type EasyTier struct {
 	cancel context.CancelFunc
 	config EasyTierConfig
 	dir    string
+	unlock func()
 
 	mu       sync.Mutex
 	child    *easyTierChild
@@ -90,7 +91,7 @@ func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 }
 
 func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
-	dir, err := os.MkdirTemp("", "evernet-easytier-")
+	dir, unlock, err := newTierDirectory()
 	if err != nil {
 		return nil, err
 	}
@@ -100,12 +101,13 @@ func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 				retained.release()
 			}
 			os.RemoveAll(dir)
+			unlock()
 			return nil, errors.New("closed EasyTier Gate listener")
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	supervisor := &EasyTier{
-		ctx: ctx, cancel: cancel, config: config, dir: dir, forwards: make(map[string]netip.AddrPort),
+		ctx: ctx, cancel: cancel, config: config, dir: dir, unlock: unlock, forwards: make(map[string]netip.AddrPort),
 	}
 	if err := supervisor.startLocked(); err != nil {
 		supervisor.Close()
@@ -212,8 +214,8 @@ func (tier *EasyTier) startLocked() error {
 		"--rpc-portal-unix", easyTierManagementSocket)
 	cmd.Dir = tier.dir
 	cmd.Env = easyTierEnv()
-	setHelperProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	stopMonitor, err := startTierChild(cmd)
+	if err != nil {
 		cancel()
 		return errors.Join(err, os.Remove(configPath))
 	}
@@ -221,6 +223,7 @@ func (tier *EasyTier) startLocked() error {
 	tier.child = child
 	go func() {
 		child.err = cmd.Wait()
+		stopMonitor()
 		_ = os.Remove(configPath)
 		_ = os.Remove(filepath.Join(tier.dir, easyTierManagementSocket))
 		close(child.done)
@@ -245,6 +248,16 @@ func (tier *EasyTier) runningLocked() bool {
 	default:
 		return true
 	}
+}
+
+// Reconnect renews the transport while preserving listener and forward addresses.
+func (tier *EasyTier) Reconnect() error {
+	tier.mu.Lock()
+	defer tier.mu.Unlock()
+	if tier.closed || tier.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	return tier.restartForwardsLocked()
 }
 
 func (tier *EasyTier) SetRelay(address string) error {
@@ -282,6 +295,7 @@ func (tier *EasyTier) Close() error {
 	for _, gate := range tier.config.Gates {
 		gate.release()
 	}
+	defer tier.unlock()
 	return os.RemoveAll(tier.dir)
 }
 
@@ -352,26 +366,38 @@ func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPor
 	if err != nil {
 		return "", nil, err
 	}
-	if _, err := tier.cliLocked(ctx, "port-forward", "add", "tcp", bind, destination.String()); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	// Once sent, the add must finish under the supervisor's bounded CLI
+	// timeout. Losing its acknowledgement would require restarting all flows.
+	if _, err := tier.cliLocked(tier.ctx, "port-forward", "add", "tcp", bind, destination.String()); err != nil {
 		return "", nil, errors.Join(err, tier.restartForwardsLocked())
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, errors.Join(err, tier.removeForwardLocked(bind, destination))
 	}
 	tier.forwards[bind] = destination
 	return bind, sync.OnceValue(func() error {
 		tier.mu.Lock()
 		defer tier.mu.Unlock()
 		delete(tier.forwards, bind)
-		if !tier.runningLocked() {
-			return nil
-		}
-		_, err := tier.cliLocked(tier.ctx, "port-forward", "remove", "tcp", bind, destination.String())
-		if err == nil {
-			return nil
-		}
-		if restartErr := tier.restartForwardsLocked(); restartErr != nil {
-			return errors.Join(err, restartErr)
-		}
-		return nil
+		return tier.removeForwardLocked(bind, destination)
 	}), nil
+}
+
+func (tier *EasyTier) removeForwardLocked(bind string, destination netip.AddrPort) error {
+	if !tier.runningLocked() {
+		return nil
+	}
+	_, err := tier.cliLocked(tier.ctx, "port-forward", "remove", "tcp", bind, destination.String())
+	if err == nil {
+		return nil
+	}
+	if restartErr := tier.restartForwardsLocked(); restartErr != nil {
+		return errors.Join(err, restartErr)
+	}
+	return nil
 }
 
 func (tier *EasyTier) restartForwardsLocked() error {

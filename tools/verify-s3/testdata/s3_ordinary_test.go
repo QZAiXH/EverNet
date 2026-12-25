@@ -3,19 +3,13 @@ package verifys2
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type observedGateListener struct {
@@ -43,33 +37,7 @@ func (flow *observedGateFlow) Close() error {
 	return flow.Conn.Close()
 }
 
-type issuedPermitMonitor struct {
-	http.ResponseWriter
-	ledger *sync.Map
-	wire   bytes.Buffer
-}
-
-func (monitor *issuedPermitMonitor) Unwrap() http.ResponseWriter { return monitor.ResponseWriter }
-
-func (monitor *issuedPermitMonitor) Write(wire []byte) (int, error) {
-	if monitor.wire.Len()+len(wire) <= 16<<10 {
-		_, _ = monitor.wire.Write(wire)
-		var result v1.IssuePermitResponse
-		if protojson.Unmarshal(monitor.wire.Bytes(), &result) == nil {
-			parts := strings.Split(result.GetPermit(), ".")
-			if len(parts) == 3 {
-				payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-				var claims v1.PermitClaims
-				if err == nil && json.Unmarshal(payload, &claims) == nil && claims.PermitID != "" {
-					monitor.ledger.Store(digest([]byte(result.GetPermit())), claims)
-				}
-			}
-		}
-	}
-	return monitor.ResponseWriter.Write(wire)
-}
-
-func verifyOrdinaryLegacyTCP(t *testing.T, ctx context.Context, matrix *matrixServer, origin, space string,
+func verifyOrdinaryTCP(t *testing.T, ctx context.Context, matrix *matrixServer, origin, space string,
 	owner, guest *deviceSigner, roots map[string]string, assertEcho func()) {
 	t.Helper()
 	call := func(actor *deviceSigner, method, path, generation string, body map[string]any) map[string]any {

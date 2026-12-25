@@ -151,7 +151,7 @@ async fn sqlcipher_reopens_and_profile_clear_removes_last_entry() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
     );
-    let status = std::process::Command::new(env::current_exe().unwrap())
+    let output = std::process::Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "linux_fixture_vault::tests::sqlcipher_reopens_and_profile_clear_removes_last_entry",
@@ -162,9 +162,16 @@ async fn sqlcipher_reopens_and_profile_clear_removes_last_entry() {
         .env("EVERNET_VERIFY_VAULT_KEY", encoded.as_str())
         .env("EVERNET_PROFILE_ID", "alice")
         .env("EVERNET_DATA_DIR", root.join("alice"))
-        .status()
+        .output()
         .unwrap();
-    assert_eq!(status.code(), Some(42));
+    if output.status.code() != Some(42) {
+        panic!(
+            "expected exit code 42, got {}\nstdout:\n| {}\nstderr:\n| {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout).replace('\n', "\n| "),
+            String::from_utf8_lossy(&output.stderr).replace('\n', "\n| "),
+        );
+    }
     let profile = Profile::open(&root.join("alice"), "alice").unwrap();
     let vault = open(root, "alice", &master);
     let db_key = profile.database_key(&vault).unwrap();

@@ -123,7 +123,7 @@ func TestEverNetBindsOnlyBootstrapBridge(t *testing.T) {
 		t.Fatalf("unexpected application services: %v", services)
 	}
 	events := regexp.MustCompile(`(?m)^  .+: event<.+>\("([^"]+)"\),$`).FindAllStringSubmatch(string(source), -1)
-	if len(events) != 1 || events[0][1] != "s4:preview-revoked" {
+	if len(events) != 2 || !strings.Contains(string(source), `("host:state")`) || !strings.Contains(string(source), `("s4:preview-revoked")`) {
 		t.Fatalf("unexpected events: %v", events)
 	}
 	methods, err := os.ReadFile("bootstrap/testdata/bridge-methods.txt")

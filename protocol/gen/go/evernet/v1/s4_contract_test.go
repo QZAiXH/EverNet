@@ -28,9 +28,6 @@ import (
 const s4TestResourceRef = "priv:12345678-1234-4234-8234-123456789abc"
 
 type s4TestFileService struct{ v1.S4FileServiceHTTPServer }
-type s4TestRevocationService struct {
-	v1.S4FileRevocationServiceHTTPServer
-}
 
 func TestS4SignedPagination(t *testing.T) {
 	type pageResult struct {
@@ -59,10 +56,6 @@ func TestS4SignedPagination(t *testing.T) {
 				&v1.DiscoverFileSeedersRequest{ContentId: strings.Repeat("ab", 32), FilePermit: "fixture-permit", Cursor: cursor})
 			return pageResult{page.GetNextCursor(), len(page.GetSeeders())}, err
 		}},
-		{"/v1/s4/fileRevocations", http.MethodGet, func(ctx context.Context, client *khttp.Client, cursor string) (pageResult, error) {
-			page, err := v1.NewS4FileRevocationServiceHTTPClient(client).ListFileRevocations(ctx, &v1.ListFileRevocationsRequest{AfterCursor: cursor})
-			return pageResult{page.GetBatch().GetScannedThroughCursor(), len(page.GetBatch().GetEvents())}, err
-		}},
 	} {
 		for _, media := range []string{"application/json", "application/protojson"} {
 			t.Run(scenario.path+"/"+media, func(t *testing.T) {
@@ -77,12 +70,7 @@ func TestS4SignedPagination(t *testing.T) {
 						if page.GetLimit() != wantLimit {
 							t.Fatalf("request %d bound limit %d, want %d", calls, page.GetLimit(), wantLimit)
 						}
-						var cursor string
-						if revocations, ok := input.(*v1.ListFileRevocationsRequest); ok {
-							cursor = revocations.GetAfterCursor()
-						} else {
-							cursor = input.(interface{ GetCursor() string }).GetCursor()
-						}
+						cursor := input.(interface{ GetCursor() string }).GetCursor()
 						if cursor != wantCursor {
 							t.Fatalf("request %d skipped cursor %s, want %s", calls, cursor, wantCursor)
 						}
@@ -94,7 +82,6 @@ func TestS4SignedPagination(t *testing.T) {
 				}))
 				server := khttp.NewServer(options...)
 				v1.RegisterS4FileServiceHTTPServer(server, s4TestFileService{})
-				v1.RegisterS4FileRevocationServiceHTTPServer(server, s4TestRevocationService{})
 				key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, 32))
 				testTransport := s2RoundTripper(func(request *http.Request) (*http.Response, error) {
 					index := signedRequests
@@ -134,9 +121,6 @@ func TestS4SignedPagination(t *testing.T) {
 				}
 				last, err := scenario.read(t.Context(), client, first.next)
 				wantNext := ""
-				if scenario.path == "/v1/s4/fileRevocations" {
-					wantNext = "124"
-				}
 				if err != nil || last.items != 1 || last.next != wantNext || signedRequests != 3 || boundRequests != 3 {
 					t.Fatalf("last page = %+v, %v; signed %d, bound %d", last, err, signedRequests, boundRequests)
 				}
@@ -150,13 +134,11 @@ func s4PageReply(input any, last bool) proto.Message {
 	var files []*v1.S4FileListing
 	var grants []*v1.S4FileGrant
 	var seeders []*v1.S4Seeder
-	var events []*v1.S4FileRevocationEvent
 	if last {
 		next = ""
 		files = []*v1.S4FileListing{{Source: &v1.S4FileSource{SourceId: "source-a"}}}
 		grants = []*v1.S4FileGrant{{GrantId: "grant-a"}}
 		seeders = []*v1.S4Seeder{{SeederId: "seeder-a"}}
-		events = []*v1.S4FileRevocationEvent{{Cursor: "124", Reason: v1.Reason_REASON_FILE_CLOSED}}
 	}
 	switch input.(type) {
 	case *v1.ListSpaceFilesRequest:
@@ -168,10 +150,7 @@ func s4PageReply(input any, last bool) proto.Message {
 	case *v1.DiscoverFileSeedersRequest:
 		return &v1.DiscoverFileSeedersResponse{Seeders: seeders, NextCursor: next}
 	default:
-		if last {
-			next = "124"
-		}
-		return &v1.ListFileRevocationsResponse{Batch: &v1.S4FileRevocationBatch{Events: events, ScannedThroughCursor: next, HeadCursor: "124"}}
+		panic("unexpected page type")
 	}
 }
 
@@ -333,8 +312,8 @@ func TestS4OpenAPIContract(t *testing.T) {
 	}
 	operations := make(map[string]bool)
 	services := v1.File_evernet_v1_s4_file_proto.Services()
-	if services.Len() != 2 {
-		t.Fatalf("expected two independent S4 services, got %d", services.Len())
+	if services.Len() != 1 {
+		t.Fatalf("expected one S4 service, got %d", services.Len())
 	}
 	for serviceIndex := range services.Len() {
 		service := services.Get(serviceIndex)
@@ -342,9 +321,6 @@ func TestS4OpenAPIContract(t *testing.T) {
 			method := service.Methods().Get(methodIndex)
 			id := string(service.Name()) + "_" + string(method.Name())
 			operations[id] = true
-			if method.Name() == "WatchFileRevocationsWebSocket" {
-				continue
-			}
 			rule := proto.GetExtension(method.Options(), annotations.E_Http).(*annotations.HttpRule)
 			if !strings.HasPrefix(rule.GetGet()+rule.GetPost()+rule.GetDelete(), "/v1/s4/") {
 				t.Fatalf("non-S4 binding %s: %v", method.FullName(), rule)
@@ -396,22 +372,13 @@ func TestS4OpenAPIContract(t *testing.T) {
 				}
 				continue
 			}
-			switch path {
-			case v1.S4RevocationsWebSocketPath:
-				if responses["101"].(map[string]any)["x-message-schema"] == nil {
-					t.Fatal("missing S4 WebSocket frame schema")
-				}
-			case "/v1/s4/fileRevocations/sse":
-				checkS4Media(t, responses["200"], "text/event-stream")
-			default:
-				checkS4Media(t, responses["200"], "application/json", "application/protojson")
-				if verb == "post" {
-					checkS4Media(t, operation["requestBody"], "application/json", "application/protojson")
-				}
+			checkS4Media(t, responses["200"], "application/json", "application/protojson")
+			if verb == "post" {
+				checkS4Media(t, operation["requestBody"], "application/json", "application/protojson")
 			}
 			switch id {
 			case "S4FileService_ListSpaceFiles", "S4FileService_ListDirectFiles",
-				"S4FileService_ListFileGrants", "S4FileRevocationService_ListFileRevocations":
+				"S4FileService_ListFileGrants":
 				var limit map[string]any
 				for _, value := range operation["parameters"].([]any) {
 					parameter := value.(map[string]any)

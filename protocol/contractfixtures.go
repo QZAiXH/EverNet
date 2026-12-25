@@ -37,3 +37,22 @@ func LoadS4SeederEndpointsV1() ([]S4SeederEndpointCase, error) {
 	}
 	return file.Cases, nil
 }
+
+//go:embed testdata/s5-vectors.json
+var s5Vectors []byte
+
+// S5Vector describes wire validation before account and device policy checks.
+type S5Vector struct {
+	DecodeInvalid bool            `json:"decodeInvalid,omitempty"`
+	Valid         bool            `json:"valid"`
+	Body          json.RawMessage `json:"body"`
+}
+
+// LoadS5Vectors returns fresh cases for the control plane and client.
+func LoadS5Vectors() (map[string][]S5Vector, error) {
+	var groups map[string][]S5Vector
+	if err := json.Unmarshal(s5Vectors, &groups); err != nil {
+		return nil, err
+	}
+	return groups, nil
+}

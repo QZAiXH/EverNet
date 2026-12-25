@@ -1,0 +1,151 @@
+syntax = "proto3";
+
+package evernet.v1;
+
+import "evernet/v1/reason.proto";
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "openapiv3/annotations.proto";
+
+option go_package = "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1";
+
+// One signed, registration-filtered global log. Apply and persist before
+// advancing. Only caught-up batches renew the shared 30-second freshness bound.
+service UnifiedRevocationService {
+  // Read all applicable tombstones and their committed head atomically.
+  // Replace state only after complete validation, then resume after that head.
+  rpc GetRevocationSnapshot(GetRevocationSnapshotRequest) returns (GetRevocationSnapshotResponse) {
+    option (google.api.http) = {get: "/v1/s5/revocations/snapshot"};
+  }
+
+  rpc S5ListRevocations(S5ListRevocationsRequest) returns (S5ListRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s5/revocations"};
+  }
+  // SSE message events carry S5WatchRevocationsResponse in ProtoJSON regardless of Accept.
+  rpc S5WatchRevocations(S5WatchRevocationsRequest) returns (stream S5WatchRevocationsResponse) {
+    option (google.api.http) = {get: "/v1/s5/revocations/sse"};
+  }
+
+  // GET /v1/s5/revocations/ws authenticates before upgrade. The signed afterCursor
+  // query is the sole subscription input. The server sends ProtoJSON text frames.
+  rpc S5WatchRevocationsWebSocket(S5WatchRevocationsWebSocketRequest) returns (stream S5WatchRevocationsWebSocketResponse);
+}
+
+message GetRevocationSnapshotRequest {}
+
+message GetRevocationSnapshotResponse {
+  option (openapi.v3.schema) = {required: ["batch", "snapshotCursor"]};
+  string snapshot_cursor = 2;
+  // Complete visible set at scannedThroughCursor == headCursor.
+  S5RevocationBatch batch = 1;
+}
+
+message S5ListRevocationsRequest {
+  // Exclusive cursor, a canonical unsigned decimal string. Start at "0".
+  string after_cursor = 1 [json_name = "afterCursor"];
+  // Maximum number of global log entries to scan, subject to the server bound.
+  optional uint32 limit = 2;
+}
+
+message S5ListRevocationsResponse {
+  S5RevocationBatch batch = 1;
+}
+
+message S5WatchRevocationsRequest {
+  string after_cursor = 1 [json_name = "afterCursor"];
+}
+
+message S5WatchRevocationsResponse {
+  S5RevocationBatch batch = 1;
+}
+
+message S5WatchRevocationsWebSocketRequest {
+  // Required exclusive cursor from the signed upgrade query, as an unsigned decimal string.
+  string after_cursor = 1 [json_name = "afterCursor"];
+}
+
+message S5WatchRevocationsWebSocketResponse {
+  option (openapi.v3.schema) = {
+    one_of: [
+      {schema: {required: "batch"}},
+      {schema: {required: "error"}}
+    ]
+  };
+  oneof outcome {
+    S5RevocationBatch batch = 1;
+    // Terminal structured error when the connection has already been upgraded.
+    ErrorResponse error = 2;
+  }
+}
+
+// seq is a positive canonical uint64 decimal string. Scope is the intersection
+// of the source and every nonempty qualifier. Never match by content alone.
+message S5RevocationEvent {
+  option (openapi.v3.schema) = {required: ["seq", "domain", "sourceKind", "sourceId", "reason"]};
+  string seq = 1;
+  string domain = 2 [(openapi.v3.property) = {enum: [{yaml: "chat"}, {yaml: "file"}, {yaml: "network"}]}];
+  // chat: room or attachment. file: attachment or private_file.
+  // network: space_service or direct_share (both loopback and system mesh).
+  string source_kind = 3;
+  string source_id = 4;
+  string grant_id = 5;
+  // Affected registration, never a Matrix device ID or account wildcard.
+  string device_ref = 6;
+  // Required for file events. Lowercase hex BEP 52 digest.
+  string content_id = 7;
+  Reason reason = 8 [(openapi.v3.property) = {type: "string" format: "reason"}];
+  string permit_id = 9;
+  string resource_ref = 10;
+  string space_id = 11;
+}
+
+message S5RevocationBatch {
+  option (openapi.v3.schema) = {
+    required: ["events", "scannedThroughCursor", "headCursor"]
+  };
+  // Visible events ordered by increasing cursor, possibly empty.
+  repeated S5RevocationEvent events = 1;
+  // Highest global position scanned, including entries invisible to this registration.
+  string scanned_through_cursor = 2;
+  // Committed log waterline from the same snapshot as the scan.
+  string head_cursor = 3;
+}
+
+service LoginRecoveryService {
+  // Public. Atomically validate and consume the one-time token for this MXID
+  // before resetting via Synapse. Reject expired, replayed or mismatched tokens
+  // identically. Rate limit by account and caller. Never log credentials.
+  rpc ResetLoginPassword(ResetLoginPasswordRequest) returns (ResetLoginPasswordResponse) {
+    option (google.api.http) = {post: "/v1/s5/login:resetPassword" body: "*"};
+  }
+}
+
+message ResetLoginPasswordRequest {
+  option (openapi.v3.schema) = {required: ["mxid", "recoveryToken", "newPassword"]};
+  string mxid = 1;
+  string recovery_token = 2 [(openapi.v3.property) = {format: "password" min_length: 1}];
+  string new_password = 3 [(openapi.v3.property) = {format: "password" min_length: 1}];
+  // Default false. True commits all control-plane device revocations before
+  // terminating other Matrix sessions. Never roll back committed revocations.
+  optional bool sign_out_other_devices = 4;
+}
+
+message ResetLoginPasswordResponse {}
+
+service DiagnosticService {
+  // POST /v1/s5/diagnostics streams a raw redacted ZIP on a dedicated route.
+  // Authenticate the active device and sign B64(SHA-256(zip)) as the S2 body
+  // digest. Require exact length, ZIP magic and valid structure. Limit to five
+  // uploads per MXID per hour by default. Expire after seven days by default.
+  rpc UploadDiagnosticBundle(UploadDiagnosticBundleRequest) returns (UploadDiagnosticBundleResponse);
+}
+
+// No JSON envelope. The HTTP request body is application/zip.
+message UploadDiagnosticBundleRequest {}
+
+message UploadDiagnosticBundleResponse {
+  option (openapi.v3.schema) = {required: ["reportId", "retentionDays", "expiresAt"]};
+  string report_id = 1 [(openapi.v3.property) = {pattern: "^[A-Za-z0-9_-]{1,32}$"}];
+  uint32 retention_days = 2 [(openapi.v3.property) = {minimum: 1}];
+  google.protobuf.Timestamp expires_at = 3;
+}

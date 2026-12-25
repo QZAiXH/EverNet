@@ -220,14 +220,16 @@ type S4FileGateConfig struct {
 }
 
 type S4FileConnection struct {
-	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID string
-	StateVersion                                             uint64
-	HardExp                                                  time.Time
-	conn                                                     io.Closer
-	release                                                  func()
-	releaseOnce                                              sync.Once
-	stopTimer                                                func()
-	closed                                                   bool
+	roomID                                                                         string
+	recordedSeq                                                                    uint64
+	PermitID, SourceID, GrantID, VisitorDeviceRef, ContentID, ResourceRef, SpaceID string
+	StateVersion                                                                   uint64
+	HardExp                                                                        time.Time
+	conn                                                                           io.Closer
+	release                                                                        func()
+	releaseOnce                                                                    sync.Once
+	stopTimer                                                                      func()
+	closed                                                                         bool
 }
 
 type S4FileGate struct {
@@ -280,7 +282,7 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 	if !ok {
 		return nil, nil, errors.New("invalid S4 state_version")
 	}
-	flow := &S4FileConnection{PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: claims.GrantID, VisitorDeviceRef: claims.VisitorDeviceRef, ContentID: claims.ContentID, StateVersion: stateVersion, HardExp: time.Unix(claims.HardExp, 0), conn: conn}
+	flow := &S4FileConnection{ResourceRef: claims.ResourceRef, PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: claims.GrantID, VisitorDeviceRef: claims.VisitorDeviceRef, ContentID: claims.ContentID, StateVersion: stateVersion, HardExp: time.Unix(claims.HardExp, 0), conn: conn}
 	if g.cfg.Synchronizer == nil {
 		return nil, nil, errS4RevocationsUnavailable
 	}
@@ -375,12 +377,14 @@ func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims,
 }
 
 type S4RevocationEvent struct {
-	ContentID        string
-	Cursor           uint64
-	PermitID         string
-	SourceID         string
-	GrantID          string
-	VisitorDeviceRef string
+	Domain, SourceKind, ResourceRef, SpaceID string
+	Reason                                   v1.Reason
+	ContentID                                string
+	Cursor                                   uint64 `json:"cursor,string"`
+	PermitID                                 string
+	SourceID                                 string
+	GrantID                                  string
+	VisitorDeviceRef                         string
 }
 
 func (g *S4FileGate) ServeDirect(ctx context.Context, listener net.Listener, certificate tls.Certificate) error {

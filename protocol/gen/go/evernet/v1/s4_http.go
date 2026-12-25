@@ -11,9 +11,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
+	"github.com/go-kratos/kratos/v3/transport"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/proto"
@@ -24,7 +24,6 @@ const (
 	S4OfflineCachePath            = "/v1/s4/offlineCache/{content_id}"
 	S4UploadTicketHeader          = "EverNet-Upload-Ticket"
 	S4FilePermitHeader            = "EverNet-File-Permit"
-	S4RevocationsWebSocketPath    = "/v1/s4/fileRevocations/ws"
 	S4ContentRegistrationMaxBytes = 2047
 	S4PageMaxBytes                = 64 * 1024
 	S4DefaultPageLimit            = 50
@@ -84,20 +83,20 @@ func RetryS4Page[Request s4PageRequest](ctx context.Context, input Request, read
 
 // ReadS4Page decodes either ProtoJSON media type after enforcing the byte cap.
 func ReadS4Page(body io.Reader, response proto.Message) error {
-	data, err := readS4PageBytes(body)
+	data, err := readBoundedBody(body, S4PageMaxBytes, ErrS4PageTooLarge)
 	if err != nil {
 		return err
 	}
 	return decodeS4Page(data, response)
 }
 
-func readS4PageBytes(body io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(body, S4PageMaxBytes+1))
+func readBoundedBody(body io.Reader, limit int, tooLarge error) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > S4PageMaxBytes {
-		return nil, ErrS4PageTooLarge
+	if len(data) > limit {
+		return nil, tooLarge
 	}
 	return data, nil
 }
@@ -126,31 +125,10 @@ func validateS4RevocationBatch(data []byte, batch *S4FileRevocationBatch) error 
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(envelope["batch"], &fields); err != nil || !bytes.HasPrefix(fields["events"], []byte("[")) ||
-		!validWebSocketCursor(batch.GetScannedThroughCursor()) || !validWebSocketCursor(batch.GetHeadCursor()) {
+		!validCursor(batch.GetScannedThroughCursor()) || !validCursor(batch.GetHeadCursor()) {
 		return ErrorReasonInvalidRequest("file revocation batch requires events and both cursors")
 	}
 	return nil
-}
-
-func recvS4Revocations(stream khttp.ClientStream) (*WatchFileRevocationsResponse, error) {
-	var frame httpbody.HttpBody
-	if err := stream.Recv(&frame); err != nil {
-		return nil, err
-	}
-	var message WatchFileRevocationsResponse
-	if err := decodeS4Page(frame.GetData(), &message); err != nil {
-		_ = stream.CloseSend()
-		return nil, err
-	}
-	return &message, nil
-}
-
-func invokeS4RevocationsPage(ctx context.Context, client *khttp.Client, path string, response *ListFileRevocationsResponse, opts ...khttp.CallOption) error {
-	var raw httpbody.HttpBody
-	if err := client.Invoke(ctx, http.MethodGet, path, nil, &raw, opts...); err != nil {
-		return err
-	}
-	return decodeS4Page(raw.GetData(), response)
 }
 
 // S4HTTPPageClientOptions install the bounded reader used by generated S4
@@ -160,10 +138,14 @@ func S4HTTPPageClientOptions() []khttp.ClientOption {
 		khttp.WithResponseDecoder(func(ctx context.Context, response *http.Response, value any) error {
 			switch result := value.(type) {
 			case *ListSpaceFilesResponse, *ListDirectFilesResponse, *ListFileGrantsResponse,
-				*DiscoverFileSeedersResponse, *ListFileRevocationsResponse:
+				*DiscoverFileSeedersResponse:
 				return ReadS4Page(response.Body, result.(proto.Message))
 			case *httpbody.HttpBody:
-				data, err := readS4PageBytes(response.Body)
+				limit, tooLarge := S4PageMaxBytes, ErrS4PageTooLarge
+				if tr, ok := transport.FromClientContext(ctx); ok && tr.Operation() == OperationUnifiedRevocationServiceGetRevocationSnapshot {
+					limit, tooLarge = S5SnapshotMaxBytes, ErrS5SnapshotTooLarge
+				}
+				data, err := readBoundedBody(response.Body, limit, tooLarge)
 				if err != nil {
 					return err
 				}
@@ -206,10 +188,6 @@ func bindS4URL(ctx khttp.Context, input proto.Message) error {
 	switch input.(type) {
 	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest:
 		allowed = []string{"cursor", "limit"}
-	case *ListFileRevocationsRequest:
-		allowed = []string{"afterCursor", "limit"}
-	case *WatchFileRevocationsRequest:
-		allowed = []string{"afterCursor"}
 	}
 	for name, values := range query {
 		if !slices.Contains(allowed, name) || len(values) != 1 || values[0] == "" {
@@ -225,9 +203,6 @@ func bindS4URL(ctx khttp.Context, input proto.Message) error {
 func validateS4HTTPInput(input proto.Message) error {
 	if !input.ProtoReflect().IsValid() {
 		return ErrorReasonInvalidRequest("missing S4 request")
-	}
-	if cursor, ok := input.(interface{ GetAfterCursor() string }); ok && !validWebSocketCursor(cursor.GetAfterCursor()) {
-		return ErrorReasonRevocationCursorInvalid("invalid afterCursor")
 	}
 	if page, ok := input.(s4PageRequest); ok {
 		_, err := s4PageLimit(page)
@@ -249,8 +224,7 @@ func buildS4HTTPPath(pattern string, input proto.Message) (string, error) {
 		pattern = strings.Replace(pattern, variable[0], "{"+field.JSONName()+"}", 1)
 	}
 	switch input.(type) {
-	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest,
-		*ListFileRevocationsRequest, *WatchFileRevocationsRequest:
+	case *ListSpaceFilesRequest, *ListDirectFilesRequest, *ListFileGrantsRequest:
 		return khttp.BuildPath(pattern, input, khttp.WithQueryParams()), nil
 	default:
 		return khttp.BuildPath(pattern, input), nil
@@ -266,15 +240,4 @@ func validS4PathValue(name, value string) bool {
 	default:
 		return s4OpaqueID.MatchString(value)
 	}
-}
-
-type S4FileRevocationService_WatchFileRevocationsServer interface {
-	Context() context.Context
-	Send(*WatchFileRevocationsResponse) error
-	SetWriteDeadline(time.Time) error
-}
-
-type S4FileRevocationService_WatchFileRevocationsClient interface {
-	Recv() (*WatchFileRevocationsResponse, error)
-	CloseSend() error
 }

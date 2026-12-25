@@ -28,6 +28,7 @@ func (b *BootstrapBridge) PublishPrivateFile(raw json.RawMessage) S2Result[any] 
 		if err != nil {
 			return nil, err
 		}
+		defer b.host.trackUpload()()
 		return chat.PublishPrivateFileFromPath(ctx, path, in.Target, in.ResourceRef)
 	})
 }

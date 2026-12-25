@@ -63,6 +63,9 @@ const (
 	Reason_REASON_FILE_UPLOAD_TICKET_INVALID      Reason = 35
 	Reason_REASON_FILE_OFFLINE_CACHE_MISS         Reason = 36
 	Reason_REASON_FILE_SEEDER_PROOF_INVALID       Reason = 37
+	Reason_REASON_LOGIN_RECOVERY_INVALID          Reason = 38
+	Reason_REASON_RATE_LIMITED                    Reason = 39
+	Reason_REASON_DIAGNOSTIC_TOO_LARGE            Reason = 40
 )
 
 // Enum value maps for Reason.
@@ -106,6 +109,9 @@ var (
 		35: "REASON_FILE_UPLOAD_TICKET_INVALID",
 		36: "REASON_FILE_OFFLINE_CACHE_MISS",
 		37: "REASON_FILE_SEEDER_PROOF_INVALID",
+		38: "REASON_LOGIN_RECOVERY_INVALID",
+		39: "REASON_RATE_LIMITED",
+		40: "REASON_DIAGNOSTIC_TOO_LARGE",
 	}
 	Reason_value = map[string]int32{
 		"REASON_UNSPECIFIED":                     0,
@@ -146,6 +152,9 @@ var (
 		"REASON_FILE_UPLOAD_TICKET_INVALID":      35,
 		"REASON_FILE_OFFLINE_CACHE_MISS":         36,
 		"REASON_FILE_SEEDER_PROOF_INVALID":       37,
+		"REASON_LOGIN_RECOVERY_INVALID":          38,
+		"REASON_RATE_LIMITED":                    39,
+		"REASON_DIAGNOSTIC_TOO_LARGE":            40,
 	}
 )
 
@@ -258,7 +267,7 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2'.evernet.v1.ErrorResponse.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xae\v\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x9d\f\n" +
 	"\x06Reason\x12\x16\n" +
 	"\x12REASON_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x16REASON_INVALID_REQUEST\x10\x01\x1a\x04\xa8E\x90\x03\x12\x19\n" +
@@ -298,7 +307,10 @@ const file_evernet_v1_reason_proto_rawDesc = "" +
 	"!REASON_FILE_SOURCE_SECRET_INVALID\x10\"\x1a\x04\xa8E\x93\x03\x12+\n" +
 	"!REASON_FILE_UPLOAD_TICKET_INVALID\x10#\x1a\x04\xa8E\x93\x03\x12(\n" +
 	"\x1eREASON_FILE_OFFLINE_CACHE_MISS\x10$\x1a\x04\xa8E\x94\x03\x12*\n" +
-	" REASON_FILE_SEEDER_PROOF_INVALID\x10%\x1a\x04\xa8E\x93\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
+	" REASON_FILE_SEEDER_PROOF_INVALID\x10%\x1a\x04\xa8E\x93\x03\x12'\n" +
+	"\x1dREASON_LOGIN_RECOVERY_INVALID\x10&\x1a\x04\xa8E\x90\x03\x12\x1d\n" +
+	"\x13REASON_RATE_LIMITED\x10'\x1a\x04\xa8E\xad\x03\x12%\n" +
+	"\x1bREASON_DIAGNOSTIC_TOO_LARGE\x10(\x1a\x04\xa8E\x9d\x03\x1a\x04\xa0E\xf4\x03B9Z7github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1;v1b\x06proto3"
 
 var (
 	file_evernet_v1_reason_proto_rawDescOnce sync.Once

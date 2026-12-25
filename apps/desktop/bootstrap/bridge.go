@@ -4,6 +4,7 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ const (
 
 // BootstrapBridge is the complete EverNet service exposed to the WebView.
 type BootstrapBridge struct {
+	host            desktopHost
 	mu              sync.Mutex
 	operations      sync.Mutex
 	ctx             context.Context
@@ -45,10 +47,15 @@ type BootstrapBridge struct {
 	promptDismissed bool
 	recheck         chan struct{}
 	s2Config        S2Config
+	meshPaused      bool
 	s2              *s2Session
 	s2Sessions      sync.WaitGroup
 	s2LogoutUnknown bool
 	s2Withdrawal    *s2ServiceWithdrawal
+	crashMarker     string
+	events          core.DiagnosticEvents
+	removeTemp      func(string) error
+	saveDiagnostic  func() (string, error)
 	s4Open, s4Save  func() (string, error)
 	s3Core          core.S3Core
 	s3              *desktopS3Session
@@ -56,6 +63,11 @@ type BootstrapBridge struct {
 	s3Suspended     bool
 	s3Blocked       bool
 	matrixHealth    *http.Client
+
+	pendingIdentityResetReason string
+	pendingMatrixSignOuts      []string
+
+	ensureUnlockHelper func() // guarded by operations
 }
 
 type Readiness struct {
@@ -68,6 +80,8 @@ type Readiness struct {
 }
 
 type Snapshot struct {
+	PendingIdentityResetReason string   `json:"pendingIdentityResetReason,omitempty"`
+	PendingMatrixSignOuts      []string `json:"pendingMatrixSignOuts,omitempty"`
 	Diagnostics
 	Account            *Account           `json:"account"`
 	SessionState       string             `json:"sessionState"`
@@ -115,7 +129,7 @@ func StartWithHelperOptions(ctx context.Context, helperPath string, options core
 
 func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*BootstrapBridge, func()) {
 	return start(ctx, helperPath, core.HelperOptions{
-		RequestTimeout: probeTimeout, ShutdownTimeout: 3 * time.Second,
+		RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout,
 	}, config)
 }
 
@@ -127,10 +141,19 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 		bridge.matrixHealth = newMatrixHealthClient()
 	}
 	config.origin = endpoint
+	if err := core.RecoverEasyTier(); err != nil {
+		bridge.events.EasyTier("error")
+		slog.Warn("未能清理上次的联机临时目录")
+	}
+	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
+	adapter, err := core.NewPlatformMeshAdapter()
+	if err != nil {
+		bridge.events.Mesh("error")
+		reportMeshFailure("系统组网启动清理失败", err)
+	}
+	config.meshAdapter = adapter
 	bridge.s2Config = config
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	return bridge, bridge.startRuntime(cancel, func() {
 		if valid {
 			defer bridge.matrixHealth.CloseIdleConnections()
 			bridge.run(ctx, func() managedHelper {
@@ -150,8 +173,16 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 				})
 			})
 		}
+	})
+}
+
+func (bridge *BootstrapBridge) startRuntime(cancel context.CancelFunc, probe func()) func() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		probe()
 	}()
-	return bridge, func() {
+	return func() {
 		bridge.operations.Lock()
 		bridge.mu.Lock()
 		bridge.s3Suspended = true
@@ -171,6 +202,8 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		url, _ = core.LoadCustomHomeserverURL(path)
 	}
 	bridge := &BootstrapBridge{
+		saveDiagnostic: saveDiagnosticFile,
+		removeTemp:     os.Remove,
 		s4Open:         chooseNativeFile,
 		s4Save:         saveNativeFile,
 		ctx:            ctx,
@@ -181,6 +214,11 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		homeserverPath: path,
 		recheck:        make(chan struct{}, 1),
 	}
+	bridge.host.load(path)
+	bridge.events.Host("starting")
+	bridge.events.Helper("unconfigured")
+	bridge.events.EasyTier("stopped")
+	bridge.events.Mesh("off")
 	bridge.diagnostics.Checking = valid
 	return bridge
 }
@@ -205,9 +243,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		}
 	}()
 	var capabilityChecked bool
-	probe := func() {
-		b.operations.Lock()
-		defer b.operations.Unlock()
+	probeLocked := func() {
 		if ctx.Err() != nil {
 			return
 		}
@@ -216,12 +252,13 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			b.diagnostics.Checking = true
 		}
 		b.mu.Unlock()
-		if closing && helper.Reaped() {
+		if helper != nil && helper.Reaped() {
 			helper, closing = nil, false
 		}
 		if helper == nil {
 			capabilityChecked = false
 			b.mu.Lock()
+			b.matrix = nil
 			b.s3Capable = false
 			b.logout = logoutNeedsRestore
 			b.restoring = true
@@ -276,7 +313,7 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 			}
 			needsRestore := b.logout != logoutIdle
 			b.mu.Unlock()
-			if needsRestore {
+			if needsRestore && !b.host.locked.Load() {
 				_ = b.restoreSession()
 			}
 		}
@@ -295,6 +332,8 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		reconnected := b.diagnostics.Service != core.StatusHealthy && report.ControlPlane.Status == core.StatusHealthy
 		helperLost := b.matrix == nil && b.diagnostics.LocalCore == core.StatusError
 		_, realHelper := active.(*core.Helper)
+		b.events.Helper(string(report.Rust.Status))
+		b.events.Host(string(report.ControlPlane.Status))
 		b.diagnostics = summarize(report, true)
 		b.diagnostics.HelperUnreaped = closing
 		if realHelper && helperLost {
@@ -304,6 +343,27 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		b.startS3Locked()
 		if generation := b.activeS3Locked(); reconnected && generation != 0 {
 			b.s3Core.Refresh(generation)
+		}
+	}
+	// Only explicit unlock attempts may restart a lost helper while locked.
+	// RetryUnlock owns the single restore call after the replacement starts.
+	b.operations.Lock()
+	b.ensureUnlockHelper = func() {
+		if helper == nil || closing || helper.Reaped() {
+			probeLocked()
+		}
+	}
+	b.operations.Unlock()
+	defer func() {
+		b.operations.Lock()
+		b.ensureUnlockHelper = nil
+		b.operations.Unlock()
+	}()
+	probe := func() {
+		b.operations.Lock()
+		defer b.operations.Unlock()
+		if !b.host.admissionPaused() {
+			probeLocked()
 		}
 	}
 	probe()
@@ -426,6 +486,8 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 		account := *b.account
 		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 		snapshot.Account = &account
+		snapshot.PendingIdentityResetReason = b.pendingIdentityResetReason
+		snapshot.PendingMatrixSignOuts = slices.Clone(b.pendingMatrixSignOuts)
 		snapshot.SessionGeneration = b.activeS3Locked()
 	}
 	if b.verification != nil {
@@ -449,7 +511,7 @@ func (b *BootstrapBridge) Retry() Snapshot {
 }
 
 func (b *BootstrapBridge) requestProbeLocked() {
-	if b.diagnostics.Configuration == "valid" {
+	if !b.host.locked.Load() && b.diagnostics.Configuration == "valid" {
 		select {
 		case b.recheck <- struct{}{}:
 			b.diagnostics.Checking = b.canShowCheckingLocked()
