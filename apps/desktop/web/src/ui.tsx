@@ -76,7 +76,8 @@ export function Status({ state, label = connectionCopy[state].label }: { state: 
   return <span className="connection-status" data-state={state}><Icon size={13} aria-hidden />{label}</span>
 }
 
-export function Dialog({ title, onClose, className, children }: {
+export function Dialog({ title, onClose, className, children, persistent }: {
+  persistent?: boolean
   title: string; onClose(): void; className?: string; children: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -98,12 +99,13 @@ export function Dialog({ title, onClose, className, children }: {
     return () => { if (element.open) element.close() }
   }, [])
   return <dialog ref={dialog} className={className} aria-labelledby={titleId}
-    closedby={hasLightDismiss ? 'any' : undefined}
+    closedby={persistent ? 'none' : hasLightDismiss ? 'any' : undefined}
+    onCancel={persistent ? event => event.preventDefault() : undefined}
     onClose={(event) => { if (event.target === event.currentTarget) onClose() }}
-    onPointerDown={hasLightDismiss ? undefined : (event) => {
+    onPointerDown={persistent || hasLightDismiss ? undefined : (event) => {
       if (event.isPrimary) backdropPointer.current = event.button === 0 && onBackdrop(event) ? event.pointerId : null
     }}
-    onPointerUp={hasLightDismiss ? undefined : (event) => {
+    onPointerUp={persistent || hasLightDismiss ? undefined : (event) => {
       if (backdropPointer.current !== event.pointerId) return
       backdropPointer.current = null
       if (onBackdrop(event)) event.currentTarget.close()
@@ -114,7 +116,7 @@ export function Dialog({ title, onClose, className, children }: {
     <div className="dialog-inner">
       <header className="dialog-heading">
         <h2 id={titleId}>{title}</h2>
-        <Button variant="icon" aria-label={`关闭${title}`} onClick={() => dialog.current?.close()}><X aria-hidden /></Button>
+        {!persistent && <Button variant="icon" aria-label={`关闭${title}`} onClick={() => dialog.current?.close()}><X aria-hidden /></Button>}
       </header>
       {children}
     </div>

@@ -35,7 +35,8 @@ export interface DesktopCacheBridge {
   clearS4TransferCache?(input: S3SessionInput): Promise<S4Result<CacheCounts> & { value?: CacheCounts }>
 }
 
-type Method = 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
+type Method = 'GetHostState' | 'SetQuitOnClose' | 'SetCrashUpload' | 'ResolveQuit' | 'RetryUnlock' |
+  'ExportDiagnosticBundle' | 'UploadDiagnosticBundle' | 'ClearS4TransferCache' | 'GetSnapshot' | 'Retry' | 'GetSanitizedDiagnostics' |
   'SetCustomHomeserver' | 'ClearCustomHomeserver' | 'ProbeHomeserverFor' |
   'SignInForHomeserver' | 'SignUpForHomeserver' | 'SignOut' |
   'RequestSelfVerification' | 'AcceptVerification' | 'StartSasVerification' | 'ConfirmSasVerification' |
@@ -79,6 +80,19 @@ const messaging = Object.fromEntries(messagingMethods.map((name) => [
 export const desktopBridge: S3Bridge & typeof messaging & DesktopCacheBridge = {
   clearS4TransferCache: runtime && ((input) => call('ClearS4TransferCache', input)),
   ...messaging,
+  host: {
+    getHostState: () => call('GetHostState'),
+    onHostState: (refresh) => {
+      const native = window as Window & { mygo?: { on?(name: string, handler: () => void): () => void } }
+      return native.mygo?.on?.('host:state', refresh)
+    },
+    setQuitOnClose: enabled => call('SetQuitOnClose', enabled),
+    setCrashUpload: (input, enabled) => call('SetCrashUpload', input, enabled),
+    resolveQuit: (confirmation, accept) => call('ResolveQuit', confirmation, accept),
+    retryUnlock: () => call('RetryUnlock'),
+    exportDiagnosticBundle: input => call('ExportDiagnosticBundle', input),
+    uploadDiagnosticBundle: input => call('UploadDiagnosticBundle', input),
+  },
   getSnapshot: () => call<Snapshot>('GetSnapshot'),
   retry: () => call<Snapshot>('Retry'),
   getSanitizedDiagnostics: () => call<Diagnostics>('GetSanitizedDiagnostics'),

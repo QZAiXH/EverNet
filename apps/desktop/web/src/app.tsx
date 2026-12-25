@@ -6,6 +6,7 @@ import { isActiveVerification } from './device-verification'
 import type { SecurityActions } from './device-verification'
 import { applyTheme, preferenceKey, readTheme, systemTheme, themeKey } from './theme'
 import { managedServer } from './recovery'
+import { Lifecycle } from './lifecycle'
 import { Workspace } from './workspace'
 
 const defaults: Preferences = { theme: 'system', downloadNotifications: true }
@@ -225,50 +226,56 @@ export function App({ bridge, data }: { bridge: BootstrapBridge | S2Bridge | S3B
     }))
   }
 
-  if (snapshot === undefined || snapshot?.sessionState === 'restoring') {
-    return <SessionGate switchTheme={switchTheme} />
-  }
-  if (!account) return <AuthScreen key={JSON.stringify([snapshot?.sessionRevision, snapshot?.sessionGeneration])}
-    connection={connection} invalidConfig={invalidConfig} busy={busy}
-    serverConfigInvalid={serverConfigInvalid} homeserver={snapshot?.homeserver}
-    sessionReady={snapshot?.sessionState === 'ready'} retry={retry} switchTheme={switchTheme}
-    probeRegistration={probeRegistration}
-    resetPassword={(...args) => change(() => bridge.resetLoginPassword(...args), { watchLogin: true })}
-    changeHomeserver={(url) => change(async (publish) => {
-      publish(await (url ? bridge.setCustomHomeserver(url) : bridge.clearCustomHomeserver()))
-    })}
-    authenticate={(mode, username, password, displayName, token, homeserver) => change(async (_, isCurrent) => {
-      try {
-        switch (mode) {
-          case 'login': await bridge.signIn(username, password, homeserver); break
-          case 'open': await bridge.signUp(username, password, displayName, homeserver); break
-          case 'token': await bridge.signUpWithToken(username, password, displayName, token, homeserver); break
+  return <Lifecycle host={bridge.host} generation={snapshot?.sessionGeneration ?? 0} signOut={signOut}>
+    {screen()}
+  </Lifecycle>
+
+  function screen() {
+    if (snapshot === undefined || snapshot?.sessionState === 'restoring') {
+      return <SessionGate switchTheme={switchTheme} />
+    }
+    if (!account) return <AuthScreen key={JSON.stringify([snapshot?.sessionRevision, snapshot?.sessionGeneration])}
+      connection={connection} invalidConfig={invalidConfig} busy={busy}
+      serverConfigInvalid={serverConfigInvalid} homeserver={snapshot?.homeserver}
+      sessionReady={snapshot?.sessionState === 'ready'} retry={retry} switchTheme={switchTheme}
+      probeRegistration={probeRegistration}
+      resetPassword={(...args) => change(() => bridge.resetLoginPassword(...args), { watchLogin: true })}
+      changeHomeserver={(url) => change(async (publish) => {
+        publish(await (url ? bridge.setCustomHomeserver(url) : bridge.clearCustomHomeserver()))
+      })}
+      authenticate={(mode, username, password, displayName, token, homeserver) => change(async (_, isCurrent) => {
+        try {
+          switch (mode) {
+            case 'login': await bridge.signIn(username, password, homeserver); break
+            case 'open': await bridge.signUp(username, password, displayName, homeserver); break
+            case 'token': await bridge.signUpWithToken(username, password, displayName, token, homeserver); break
+          }
+        } finally {
+          if (isCurrent()) await refresh(false)
         }
-      } finally {
-        if (isCurrent()) await refresh(false)
-      }
-    })} />
+      })} />
 
-  const accountKey = sessionKey(snapshot)
-  const security: SecurityActions = {
-    canSignOutDevices: account.verificationState === 'verified' && managedServer(account.homeserverUrl, snapshot?.homeserver.defaultUrl),
-    pendingSignOuts: snapshot?.pendingMatrixSignOuts ?? [],
-    bridge, busy, pendingIdentityReset: Boolean(snapshot?.pendingIdentityResetReason), devicesRevision: snapshot?.devicesRevision,
-    run: (operation, watchedFlow) => change(async (_, isCurrent) => {
-      try { await operation() } finally { if (isCurrent()) await refresh(false) }
-    }, { watchedFlow }),
-  }
-  if (account.verificationState !== 'verified') {
-    return <SessionGate key={accountKey} account={account} security={security} flow={snapshot?.activeVerification}
-      switchTheme={switchTheme} signOut={signOut} />
-  }
+    const accountKey = sessionKey(snapshot)
+    const security: SecurityActions = {
+      canSignOutDevices: account.verificationState === 'verified' && managedServer(account.homeserverUrl, snapshot?.homeserver.defaultUrl),
+      pendingSignOuts: snapshot?.pendingMatrixSignOuts ?? [],
+      bridge, busy, pendingIdentityReset: Boolean(snapshot?.pendingIdentityResetReason), devicesRevision: snapshot?.devicesRevision,
+      run: (operation, watchedFlow) => change(async (_, isCurrent) => {
+        try { await operation() } finally { if (isCurrent()) await refresh(false) }
+      }, { watchedFlow }),
+    }
+    if (account.verificationState !== 'verified') {
+      return <SessionGate key={accountKey} account={account} security={security} flow={snapshot?.activeVerification}
+        switchTheme={switchTheme} signOut={signOut} />
+    }
 
-  return <Workspace key={verifiedSession?.id} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
-    localCoreHealthy={readiness.localCore === 'healthy' && !readiness.helperUnreaped}
-    s2Bridge={'getS2Registration' in bridge ? bridge : undefined}
-    s3Bridge={'listRooms' in bridge ? bridge : undefined} sessionGeneration={snapshot?.sessionGeneration} chatAvailable={chatAvailable}
-    serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
-    latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
-    setPreferences={setPreferences} signOut={signOut} security={security} flow={snapshot?.activeVerification}
-    verifyKeySession={() => verifySession(verifiedSession)} isVerifiedSession={() => isVerifiedSession(verifiedSession)} />
+    return <Workspace key={verifiedSession?.id} account={account} data={data} bridge={bridge} connection={connection} invalidConfig={invalidConfig}
+      localCoreHealthy={readiness.localCore === 'healthy' && !readiness.helperUnreaped}
+      s2Bridge={'getS2Registration' in bridge ? bridge : undefined}
+      s3Bridge={'listRooms' in bridge ? bridge : undefined} sessionGeneration={snapshot?.sessionGeneration} chatAvailable={chatAvailable}
+      serverConfigInvalid={serverConfigInvalid} clientVersion={clientVersion(readiness.clientVersion)}
+      latencyMillis={measuredLatency(readiness.latencyMillis)} retry={retry} preferences={preferences}
+      setPreferences={setPreferences} signOut={signOut} security={security} flow={snapshot?.activeVerification}
+      verifyKeySession={() => verifySession(verifiedSession)} isVerifiedSession={() => isVerifiedSession(verifiedSession)} />
+  }
 }

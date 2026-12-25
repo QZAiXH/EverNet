@@ -169,6 +169,7 @@ func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 			return b.openFiles(ctx, session, caller, identity, generation)
 		}
 		messaging.generation = generation
+		b.startDiagnosticsLocked(session.fileCacheDir, generation)
 		if _, ok := caller.(core.S4RevocationStateRPC); ok {
 			b.s2Sessions.Go(func() {
 				registration, err := session.client.EnsureRegistered(lifetime)
@@ -221,6 +222,7 @@ func managedS3Homeserver(accountURL, bootstrapURL string) bool {
 
 func (b *BootstrapBridge) endS3Locked() {
 	if b.s3 != nil {
+		b.stopDiagnosticsLocked()
 		if b.s3.cancel != nil {
 			b.s3.cancel()
 		}

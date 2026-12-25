@@ -20,6 +20,7 @@ import { preferenceKey } from './theme'
 
 declare global {
   interface Window {
+    hostFixture: { confirmation: string; transfers: boolean; draining: boolean; keyring: string }
     tracks: MediaStreamTrack[]
     encodedFrames: number
     desktopSeed: { data?: WorkspaceData; bootstrapOnly?: boolean }
@@ -100,6 +101,36 @@ const populatedWorkspace: WorkspaceData = {
 }
 
 const s3Browser = { s2: 'registered', s3: true } as const
+
+it('S5 键盘导出预览、上传和退出确认，解锁后焦点返回设置', async () => {
+  await withDesktop({ width: 390, height: 700 }, async page => {
+    await page.getByRole('button', { name: '设置' }).press('Enter')
+    const trigger = page.getByRole('button', { name: '诊断与帮助' })
+    await trigger.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '诊断与帮助' })
+    await expectFocus(dialog.getByRole('button', { name: '导出诊断包' }))
+    await dialog.getByRole('button', { name: '上传诊断包' }).press('Enter')
+    await dialog.getByText('diagnostic-41').waitFor()
+    await page.keyboard.press('Escape')
+    await expectClosed(dialog, trigger)
+    await page.evaluate(() => {
+      window.hostFixture.keyring = 'awaiting_unlock'
+      window.dispatchEvent(new Event('host:state'))
+    })
+    const retry = page.getByRole('button', { name: '我已解锁，立即重试' })
+    await expectFocus(retry)
+    await retry.press('Enter')
+    await expectFocus(trigger)
+    await page.evaluate(() => {
+      Object.assign(window.hostFixture, { confirmation: 'one', transfers: true })
+      window.dispatchEvent(new Event('host:state'))
+    })
+    const quit = page.getByRole('dialog', { name: '退出 EverNet？' })
+    await expectFocus(quit.getByRole('button', { name: '取消' }))
+    await page.keyboard.press('Escape')
+    await expectClosed(quit, trigger)
+  }, s3Browser)
+})
 
 it('S3 键盘核验私聊邀请，双方确认前禁止发送，换根后重新核验', async () => {
   await withDesktop({ width: 1024, height: 780 }, async (page) => {
@@ -1861,6 +1892,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           fixture.finishS2[name] = () => { delete fixture.finishS2[name]; resolve() }
         })
       }
+      window.hostFixture = { confirmation: '', transfers: false, draining: false, keyring: 'ready' }
       Object.assign(window, {
         mygo: {
           on(name: string, listener: (value: unknown) => void) {
@@ -1870,6 +1902,19 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
           },
           async call(method: string, ...args: string[]) {
             switch (method) {
+              case 'BootstrapBridge.GetHostState':
+                return { ...window.hostFixture, diagnosticGeneration: snapshot.sessionGeneration ?? 0, autoUpload: false, quitOnClose: false }
+              case 'BootstrapBridge.RetryUnlock':
+                window.hostFixture.keyring = 'ready'
+                return { ...window.hostFixture }
+              case 'BootstrapBridge.ResolveQuit':
+                if (args[0] !== window.hostFixture.confirmation) return false
+                window.hostFixture.confirmation = ''
+                window.hostFixture.draining = Boolean(args[1])
+                return true
+              case 'BootstrapBridge.UploadDiagnosticBundle':
+                return (args[0] as unknown as { session_generation: number }).session_generation === 41
+                  ? { ok: true, value: 'diagnostic-41' } : { ok: false, reason: 'stale_session' }
               case 'BootstrapBridge.GetSnapshot': {
                 const held = holdBridgeCall('GetSnapshot')
                 if (held) await held
@@ -2097,6 +2142,12 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
     await page.goto(origin)
     if (!options.loggedOut && options.sessionState !== 'restoring') await page.getByRole('button', { name: '空间信息' }).waitFor()
     await exercise(page)
+    const primary = await page.evaluate(() => {
+      const root = document.body.cloneNode(true) as HTMLElement
+      root.querySelectorAll('details,script,style').forEach(node => node.remove())
+      return root.textContent
+    })
+    expect(primary).not.toMatch(/\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation Tombstone|systemd-resolved|fail-closed|KEYRING_LOCKED|REASON_[A-Z_]+)\b/i)
   } finally {
     await page.close()
     expect(pageErrors).toEqual([])

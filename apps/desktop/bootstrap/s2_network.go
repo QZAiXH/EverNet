@@ -428,10 +428,19 @@ func overlayIP() netip.Addr {
 }
 
 func (session *s2Session) startTier(ctx context.Context, relay string, ip netip.Addr, gates ...*core.OverlayGateListener) (*core.EasyTier, error) {
-	return core.StartEasyTier(ctx, core.EasyTierConfig{
+	tier, err := core.StartEasyTier(ctx, core.EasyTierConfig{
 		CorePath: session.config.CorePath, NetworkName: session.config.NetworkName,
 		NetworkSecret: session.config.NetworkSecret, Relay: relay, VirtualIPv4: netip.PrefixFrom(ip, 8).String(), Gates: gates,
 	})
+	if session.events != nil {
+		if err != nil {
+			session.events.EasyTier("error")
+		} else {
+			session.events.EasyTier("ready")
+			context.AfterFunc(ctx, func() { session.events.EasyTier("stopped") })
+		}
+	}
+	return tier, err
 }
 
 func (gate *publishedGate) serveOverlay() {

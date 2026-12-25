@@ -86,7 +86,36 @@ export interface Diagnostics extends Readiness {
   protocolVersion?: string
 }
 
+export interface HostState {
+  keyring: 'ready' | 'awaiting_unlock' | 'probing_keyring'
+  trayUnavailable: boolean
+  quitOnClose: boolean
+  diagnosticGeneration: number
+  autoUpload: boolean
+  crashReport: string
+  confirmation: string
+  draining: boolean
+  transfers: boolean
+  services: boolean
+  systemMesh: boolean
+  reconnecting: boolean
+}
+
+export type DiagnosticResult = { ok: true; value?: string } | { ok: false; reason: string }
+
+export interface DesktopHost {
+  getHostState(): Promise<HostState>
+  onHostState(refresh: () => void): (() => void) | undefined
+  setQuitOnClose(enabled: boolean): Promise<boolean>
+  setCrashUpload(input: S3SessionInput, enabled: boolean): Promise<boolean>
+  resolveQuit(confirmation: string, accept: boolean): Promise<boolean>
+  retryUnlock(): Promise<HostState>
+  exportDiagnosticBundle(input: S3SessionInput): Promise<DiagnosticResult>
+  uploadDiagnosticBundle(input: S3SessionInput): Promise<DiagnosticResult>
+}
+
 export interface BootstrapBridge {
+  host?: DesktopHost
   getSnapshot(): Promise<Snapshot>
   retry(): Promise<Snapshot>
   getSanitizedDiagnostics(): Promise<Diagnostics>

@@ -52,6 +52,9 @@ type BootstrapBridge struct {
 	s2Sessions      sync.WaitGroup
 	s2LogoutUnknown bool
 	s2Withdrawal    *s2ServiceWithdrawal
+	crashMarker     string
+	events          core.DiagnosticEvents
+	saveDiagnostic  func() (string, error)
 	s4Open, s4Save  func() (string, error)
 	s3Core          core.S3Core
 	s3              *desktopS3Session
@@ -138,11 +141,13 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 	}
 	config.origin = endpoint
 	if err := core.RecoverEasyTier(); err != nil {
+		bridge.events.EasyTier("error")
 		slog.Warn("未能清理上次的联机临时目录")
 	}
 	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
 	adapter, err := core.NewPlatformMeshAdapter()
 	if err != nil {
+		bridge.events.Mesh("error")
 		reportMeshFailure("系统组网启动清理失败", err)
 	}
 	config.meshAdapter = adapter
@@ -196,6 +201,7 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		url, _ = core.LoadCustomHomeserverURL(path)
 	}
 	bridge := &BootstrapBridge{
+		saveDiagnostic: saveDiagnosticFile,
 		s4Open:         chooseNativeFile,
 		s4Save:         saveNativeFile,
 		ctx:            ctx,
@@ -207,6 +213,10 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		recheck:        make(chan struct{}, 1),
 	}
 	bridge.host.load(path)
+	bridge.events.Host("starting")
+	bridge.events.Helper("unconfigured")
+	bridge.events.EasyTier("stopped")
+	bridge.events.Mesh("off")
 	bridge.diagnostics.Checking = valid
 	return bridge
 }
@@ -320,6 +330,8 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 		reconnected := b.diagnostics.Service != core.StatusHealthy && report.ControlPlane.Status == core.StatusHealthy
 		helperLost := b.matrix == nil && b.diagnostics.LocalCore == core.StatusError
 		_, realHelper := active.(*core.Helper)
+		b.events.Helper(string(report.Rust.Status))
+		b.events.Host(string(report.ControlPlane.Status))
 		b.diagnostics = summarize(report, true)
 		b.diagnostics.HelperUnreaped = closing
 		if realHelper && helperLost {

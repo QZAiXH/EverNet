@@ -1,3 +1,4 @@
+import { DiagnosticPanel } from './lifecycle'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import type { Account, ConnectionState, DeviceInfo, Preferences, Theme } from '@evernet/shared-ts'
@@ -169,6 +170,7 @@ export function Settings({ mesh, transfers, account, clientVersion, connection, 
             {Object.entries(themeOptions).map(([value, name]) => <option value={value} key={value}>{name}</option>)}
           </select>
         </label>
+        <DiagnosticPanel settings />
         <div className="settings-row"><span>快速跳转频道或私聊</span><kbd>⌘K / Ctrl+K</kbd></div>
         <div className="settings-row"><span>收起或展开右侧面板</span><kbd>⌘. / Ctrl+.</kbd></div>
         <div className="settings-row"><span>发送聊天消息</span><kbd>Enter</kbd></div>

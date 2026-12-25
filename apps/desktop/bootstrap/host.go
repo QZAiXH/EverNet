@@ -43,12 +43,15 @@ type QuitImpact struct {
 
 type HostState struct {
 	QuitImpact
-	Reconnecting    bool   `json:"reconnecting"`
-	Keyring         string `json:"keyring"`
-	Confirmation    string `json:"confirmation"`
-	QuitOnClose     bool   `json:"quitOnClose"`
-	TrayUnavailable bool   `json:"trayUnavailable"`
-	Draining        bool   `json:"draining"`
+	AutoUpload           bool   `json:"autoUpload"`
+	CrashReport          string `json:"crashReport"`
+	DiagnosticGeneration uint64 `json:"diagnosticGeneration"`
+	Reconnecting         bool   `json:"reconnecting"`
+	Keyring              string `json:"keyring"`
+	Confirmation         string `json:"confirmation"`
+	QuitOnClose          bool   `json:"quitOnClose"`
+	TrayUnavailable      bool   `json:"trayUnavailable"`
+	Draining             bool   `json:"draining"`
 }
 
 type desktopHost struct {
@@ -327,6 +330,11 @@ func (b *BootstrapBridge) setKeyring(state string) {
 	if h.state.Keyring == state {
 		h.mu.Unlock()
 		return
+	}
+	if state == "awaiting_unlock" {
+		b.events.Helper("KEYRING_LOCKED")
+	} else {
+		b.events.Helper(state)
 	}
 	h.state.Keyring = state
 	h.locked.Store(state != "ready")

@@ -1,3 +1,4 @@
+import { DiagnosticPanel } from './lifecycle'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, Ref } from 'react'
 import { connectionCopy, formatDiagnostics } from '@evernet/shared-ts'
@@ -132,6 +133,7 @@ export function AuthScreen({ connection, invalidConfig, serverConfigInvalid, swi
         setSignup(!signup)
       }}>{signup ? '已有账号？去登录' : '创建新账号'}</Button>
     </footer>
+    <DiagnosticPanel />
     <HomeserverSettings homeserver={homeserver} busy={busy || invalidConfig || !sessionReady} changeHomeserver={changeHomeserver}
       registrationMessage={signup ? '' : registrationMessage} probe={canUseService ? checkRegistration : undefined} />
   </WelcomeScreen>

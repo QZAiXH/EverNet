@@ -326,5 +326,10 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 	if b.s2 != s || b.s3 != owner || b.activeS3Locked() != generation || owner.ctx.Err() != nil {
 		return stale
 	}
+	if status.Detail != "" {
+		b.events.Mesh(status.Detail)
+	} else {
+		b.events.Mesh(status.State)
+	}
 	return S2Result[MeshStatus]{OK: true, Value: &status}
 }

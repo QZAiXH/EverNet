@@ -29,8 +29,10 @@ DeclineRoomInvite
 DeleteDevice
 DisconnectService
 DismissFirstDeviceRecoveryPrompt
+ExportDiagnosticBundle
 FinishAudioRecordingAndSend
 GetContactCard
+GetHostState
 GetNetworkStatus
 GetS2Registration
 GetS4TransferSnapshot
@@ -76,6 +78,7 @@ RequestSelfVerification
 ResetCryptoIdentity
 ResetLoginPassword
 ResetRecoveryKey
+ResolveQuit
 RestoreRoomHistory
 Retry
 RetryChatOperation
@@ -92,8 +95,10 @@ RevokeSpaceInvite
 SaveS4File
 SendChatAttachment
 SendChatOperation
+SetCrashUpload
 SetCustomHomeserver
 SetFileTaskAction
+SetQuitOnClose
 SetRelay
 SetS4TransferPolicy
 SetSystemMesh
@@ -108,7 +113,5 @@ StartDirectChat
 StartFileDownload
 StartSasVerification
 UnbindSpaceRoom
+UploadDiagnosticBundle
 VerifyContact
-GetHostState
-SetQuitOnClose
-ResolveQuit
