@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"cmp"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -42,7 +43,8 @@ func (b *BootstrapBridge) diagnosticBundle(crash bool) ([]byte, error) {
 	})
 }
 
-func (b *BootstrapBridge) ExportDiagnosticBundle(raw json.RawMessage) S2Result[string] {
+func (b *BootstrapBridge) ExportDiagnosticBundle(raw json.RawMessage) (result S2Result[string]) {
+	defer func() { b.events.Host(cmp.Or(result.Reason, "exported")) }()
 	generation, ok := diagnosticScope(raw)
 	b.mu.Lock()
 	current, revision := ok && b.diagnosticCurrentLocked(generation), b.sessionRevision
@@ -52,11 +54,9 @@ func (b *BootstrapBridge) ExportDiagnosticBundle(raw json.RawMessage) S2Result[s
 	}
 	path, err := b.saveDiagnostic()
 	if err != nil {
-		b.events.Host("export_failed")
 		return S2Result[string]{Reason: "export_failed"}
 	}
 	if path == "" {
-		b.events.Host("cancelled")
 		return S2Result[string]{Reason: "cancelled"}
 	}
 	data, err := b.diagnosticBundle(false)
@@ -68,22 +68,28 @@ func (b *BootstrapBridge) ExportDiagnosticBundle(raw json.RawMessage) S2Result[s
 	if revision != b.sessionRevision || !b.diagnosticCurrentLocked(generation) {
 		return S2Result[string]{Reason: "stale_session"}
 	}
-	if !saveBundle(path, data) {
-		b.events.Host("export_failed")
+	if !b.saveBundle(path, data) {
 		return S2Result[string]{Reason: "export_failed"}
 	}
-	b.events.Host("exported")
 	return S2Result[string]{OK: true}
 }
 
 // Publish atomically. A suffix added after the dialog must never replace
 // a different file that the user did not select.
-func saveBundle(path string, data []byte) bool {
+func (b *BootstrapBridge) saveBundle(path string, data []byte) (saved bool) {
 	f, err := os.CreateTemp(filepath.Dir(path), ".evernet-*")
 	if err != nil {
 		return false
 	}
-	defer os.Remove(f.Name())
+	renamed := false
+	defer func() {
+		if !renamed {
+			if err := b.removeTemp(f.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("无法清理诊断包临时文件")
+				saved = false
+			}
+		}
+	}()
 	_, err = f.Write(data)
 	if f.Close() != nil || err != nil {
 		return false
@@ -91,7 +97,8 @@ func saveBundle(path string, data []byte) bool {
 	if !strings.EqualFold(filepath.Ext(path), ".zip") {
 		return os.Link(f.Name(), path+".zip") == nil
 	}
-	return os.Rename(f.Name(), path) == nil
+	renamed = os.Rename(f.Name(), path) == nil
+	return renamed
 }
 
 func (b *BootstrapBridge) UploadDiagnosticBundle(raw json.RawMessage) S2Result[string] {
@@ -99,7 +106,8 @@ func (b *BootstrapBridge) UploadDiagnosticBundle(raw json.RawMessage) S2Result[s
 	return b.uploadDiagnostic(generation, false)
 }
 
-func (b *BootstrapBridge) uploadDiagnostic(generation uint64, crash bool) S2Result[string] {
+func (b *BootstrapBridge) uploadDiagnostic(generation uint64, crash bool) (result S2Result[string]) {
+	defer func() { b.events.Host(cmp.Or(result.Reason, "uploaded")) }()
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
@@ -114,7 +122,7 @@ func (b *BootstrapBridge) uploadDiagnostic(generation uint64, crash bool) S2Resu
 	if err != nil {
 		return S2Result[string]{Reason: "upload_failed"}
 	}
-	result := s2CallLocked(b, false, nil, func(session *s2Session) (string, error) {
+	result = s2CallLocked(b, false, nil, func(session *s2Session) (string, error) {
 		return session.client.UploadDiagnosticBundle(owner.ctx, data, mxid, deviceID)
 	})
 	if result.OK {
@@ -124,11 +132,6 @@ func (b *BootstrapBridge) uploadDiagnostic(generation uint64, crash bool) S2Resu
 		if !current {
 			return S2Result[string]{Reason: "stale_session"}
 		}
-		b.events.Host("uploaded")
-	} else if result.Reason == "REASON_RATE_LIMITED" {
-		b.events.Host("REASON_RATE_LIMITED")
-	} else {
-		b.events.Host("upload_failed")
 	}
 	return result
 }

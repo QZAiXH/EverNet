@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { diagnosticReason } from '@evernet/shared-ts'
 import type { DesktopHost, HostState } from '@evernet/shared-ts'
 import { Button, Dialog, Switch } from './ui'
 import { writeClipboard } from './connection-banner'
@@ -128,6 +129,10 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
     setBusy(true)
     setDetail('')
     setNotice(upload ? '正在上传…' : '正在导出…')
+    function failure(reason = '') {
+      setDetail(diagnosticReason(reason, upload ? 'upload_failed' : 'export_failed'))
+      setNotice(upload ? '上传失败，请检查连接后重试。' : '导出失败，请换个保存位置重试。')
+    }
     try {
       const result = await (upload ? host.uploadDiagnosticBundle(scope) : host.exportDiagnosticBundle(scope))
       if (!result.ok) {
@@ -136,16 +141,15 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
           setDetail('REASON_RATE_LIMITED')
           return setNotice('上传次数过多，请稍后再试。')
         }
-        throw new Error()
+        return failure(result.reason)
       }
       if (upload) {
-        if (!result.value || !/^[A-Za-z0-9_-]{1,32}$/.test(result.value)) throw new Error()
+        if (!result.value || !/^[A-Za-z0-9_-]{1,32}$/.test(result.value)) return failure()
         setReport(result.value)
       }
       setNotice(upload ? '上传成功，请把编号告诉支持人员。' : '诊断包已保存。')
     } catch {
-      setDetail(upload ? 'upload_failed' : 'export_failed')
-      setNotice(upload ? '上传失败，请检查连接后重试。' : '导出失败，请换个保存位置重试。')
+      failure()
     } finally { setBusy(false) }
   }
   return <>

@@ -1,9 +1,19 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
+import { monitorPrimaryCopy, primaryCopyIssues } from './primary-copy.test-helpers'
 import { App } from './app'
 import { account, click, mockBridge, writeText } from './desktop-chat-shell.test-helpers'
 import type { HostState } from '@evernet/shared-ts'
+
+it('文案检查保留已关闭弹窗与可见摘要，排除折叠的技术详情', async () => {
+  monitorPrimaryCopy()
+  const prompt = document.createElement('dialog')
+  prompt.innerHTML = '<p>REASON_UNAVAILABLE</p><details><summary>KEYRING_LOCKED</summary><code>REASON_INTERNAL</code></details>'
+  document.body.append(prompt)
+  prompt.remove()
+  expect(window.finishCopyAudit()).toEqual(['REASON_UNAVAILABLE', 'KEYRING_LOCKED'])
+})
 
 function fixture(login = false) {
   const state: HostState = {
@@ -28,9 +38,7 @@ function fixture(login = false) {
 }
 
 function plainCopy() {
-  const visible = document.body.cloneNode(true) as HTMLElement
-  visible.querySelectorAll('details:not([open]) > :not(summary)').forEach(node => node.remove())
-  expect(visible.textContent).not.toMatch(/AccountKeyPin|REASON_|TUN|Permit|fail-closed|KEYRING_LOCKED|Revocation Tombstone|StatusNotifierWatcher|systemd-resolved|\bPoP\b|[A-Z]{3,}_[A-Z]+|private-path/i)
+  expect(primaryCopyIssues()).toEqual([])
 }
 
 it('登录页只允许本地导出，预览后报告取消、失败与成功', async () => {
@@ -62,6 +70,14 @@ it('关窗与崩溃偏好、上传限流、错误和可复制编号', async () =
   expect(host.setCrashUpload).toHaveBeenCalledWith({ session_generation: 4 }, true)
   expect(auto.getAttribute('aria-checked')).toBe('true')
   click('诊断与帮助')
+  for (const reason of ['REASON_FORBIDDEN', 'REASON_DIAGNOSTIC_TOO_LARGE', 'stale_session', 'REASON_PRIVATE_PATH']) {
+    host.uploadDiagnosticBundle.mockResolvedValueOnce({ ok: false, reason })
+    await act(async () => click('上传诊断包'))
+    plainCopy()
+    const details = screen.getByText('查看详情').closest('details')!
+    expect(details.open).toBe(false)
+    expect(details.textContent).toContain(reason === 'REASON_PRIVATE_PATH' ? 'upload_failed' : reason)
+  }
   host.uploadDiagnosticBundle.mockResolvedValueOnce({ ok: false, reason: 'REASON_RATE_LIMITED' }).mockRejectedValueOnce(Error('private-path'))
   for (const message of [/上传次数过多/, /上传失败/, /short-id/]) {
     await act(async () => click('上传诊断包'))

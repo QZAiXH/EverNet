@@ -63,10 +63,14 @@ func TestDesktopDiagnostic(t *testing.T) {
 			t.Error(err)
 		}
 		check(data)
-		if uploads.Add(1) == 2 {
+		switch uploads.Add(1) {
+		case 4:
+			w.WriteHeader(403)
+			fmt.Fprint(w, `{"reason":"REASON_FORBIDDEN","code":403,"message":"private-chat"}`)
+		case 2:
 			w.WriteHeader(429)
 			fmt.Fprint(w, `{"reason":"REASON_RATE_LIMITED","code":429}`)
-		} else {
+		default:
 			fmt.Fprint(w, `{"reportId":"short-id","retentionDays":7,"expiresAt":"2027-01-01T00:00:00Z"}`)
 		}
 		return true
@@ -94,6 +98,16 @@ func TestDesktopDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(data)
+	b.removeTemp = func(string) error { return os.ErrPermission }
+	b.saveDiagnostic = func() (string, error) { return dest + ".copy", nil }
+	if got := b.ExportDiagnosticBundle(scope); got.Reason != "export_failed" {
+		t.Fatal("silent temporary link cleanup failure", got)
+	}
+	b.saveDiagnostic = func() (string, error) { return dest + ".zip", nil }
+	if got := b.ExportDiagnosticBundle(scope); !got.OK {
+		t.Fatal("successful rename needs no cleanup", got)
+	}
+	b.removeTemp = os.Remove
 	if result := b.UploadDiagnosticBundle(scope); !result.OK || *result.Value != "short-id" {
 		t.Fatal(result)
 	}
@@ -135,12 +149,38 @@ func TestDesktopDiagnostic(t *testing.T) {
 	if b.GetHostState().CrashReport != "short-id" || uploads.Load() != 3 || !b.SetCrashUpload(scope, false) {
 		t.Fatal("crash upload")
 	}
+	if got := b.UploadDiagnosticBundle(scope); got.Reason != "REASON_FORBIDDEN" {
+		t.Fatal(got)
+	}
+	if !b.GetS2Registration().OK {
+		t.Fatal("registration")
+	}
+	SetSystemMeshPaused(b, true)
+	enable := fmt.Appendf(nil, `{"session_generation":%d,"enabled":true}`, generation)
+	if got := b.SetSystemMesh(enable); got.Reason != "REASON_UNAVAILABLE" {
+		t.Fatal(got)
+	}
+	SetSystemMeshPaused(b, false)
+	if got := b.ExportDiagnosticBundle(scope); !got.OK {
+		t.Fatal(got)
+	}
+	zipFile, err := zip.OpenReader(dest + ".zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zipFile.Close()
+	for name, code := range map[string]string{"host.log": "REASON_FORBIDDEN", "system-mesh.log": "REASON_UNAVAILABLE"} {
+		raw, err := fs.ReadFile(zipFile, name)
+		if err != nil || !bytes.Contains(raw, []byte(code)) || bytes.Contains(raw, []byte("private-chat")) {
+			t.Errorf("missing safe %s in %s", code, name)
+		}
+	}
 	b.saveDiagnostic = func() (string, error) { return dest + ".late", b.SignOut() }
 	if b.ExportDiagnosticBundle(scope).Reason != "stale_session" {
 		t.Fatal("late dialog")
 	}
 	anonymous := []byte(`{"session_generation":0}`)
-	if b.UploadDiagnosticBundle(anonymous).OK || uploads.Load() != 3 {
+	if b.UploadDiagnosticBundle(anonymous).OK || uploads.Load() != 4 {
 		t.Fatal("anonymous upload")
 	}
 	b.saveDiagnostic = func() (string, error) { return dest + ".local.zip", nil }

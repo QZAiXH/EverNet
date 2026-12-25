@@ -16,6 +16,7 @@ import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason
 import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { s4DesktopCSP } from '@evernet/shared-ts'
+import { monitorPrimaryCopy } from './primary-copy.test-helpers'
 import { preferenceKey } from './theme'
 
 declare global {
@@ -2139,15 +2140,11 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         body: seededApp,
       }))
     }
+    await page.addInitScript(monitorPrimaryCopy)
     await page.goto(origin)
     if (!options.loggedOut && options.sessionState !== 'restoring') await page.getByRole('button', { name: '空间信息' }).waitFor()
     await exercise(page)
-    const primary = await page.evaluate(() => {
-      const root = document.body.cloneNode(true) as HTMLElement
-      root.querySelectorAll('details,script,style').forEach(node => node.remove())
-      return root.textContent
-    })
-    expect(primary).not.toMatch(/\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation Tombstone|systemd-resolved|fail-closed|KEYRING_LOCKED|REASON_[A-Z_]+)\b/i)
+    expect(await page.evaluate(() => window.finishCopyAudit())).toEqual([])
   } finally {
     await page.close()
     expect(pageErrors).toEqual([])

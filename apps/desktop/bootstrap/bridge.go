@@ -54,6 +54,7 @@ type BootstrapBridge struct {
 	s2Withdrawal    *s2ServiceWithdrawal
 	crashMarker     string
 	events          core.DiagnosticEvents
+	removeTemp      func(string) error
 	saveDiagnostic  func() (string, error)
 	s4Open, s4Save  func() (string, error)
 	s3Core          core.S3Core
@@ -202,6 +203,7 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 	}
 	bridge := &BootstrapBridge{
 		saveDiagnostic: saveDiagnosticFile,
+		removeTemp:     os.Remove,
 		s4Open:         chooseNativeFile,
 		s4Save:         saveNativeFile,
 		ctx:            ctx,

@@ -1,4 +1,4 @@
-import type { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
+import { Reason } from '../../../protocol/gen/ts/evernet/v1/reason'
 
 import type { ServiceAccess } from './s5-contract'
 export * from './s5-contract'
@@ -99,6 +99,12 @@ export interface HostState {
   services: boolean
   systemMesh: boolean
   reconnecting: boolean
+}
+
+export function diagnosticReason(reason: string, fallback: string) {
+  if (reason === 'stale_session') return reason
+  return typeof reason === 'string' && reason.startsWith('REASON_') && reason !== 'REASON_UNSPECIFIED'
+    && Object.hasOwn(Reason, reason) ? reason : fallback
 }
 
 export type DiagnosticResult = { ok: true; value?: string } | { ok: false; reason: string }

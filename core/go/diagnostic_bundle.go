@@ -34,9 +34,11 @@ func (r *eventRing) record(event string) {
 	switch event {
 	case "on", "off", "mesh_unavailable", "mesh_cancelled", "mesh_denied", "mesh_device", "mesh_install", "mesh_busy":
 	case "ready", "starting", "stopped", "healthy", "unconfigured", "degraded", "error", "paused", "awaiting_unlock", "probing_keyring", "crash":
-	case "KEYRING_LOCKED", "REASON_RATE_LIMITED", "exported", "uploaded", "export_failed", "upload_failed", "cancelled":
+	case "KEYRING_LOCKED", "stale_session", "exported", "uploaded", "export_failed", "upload_failed", "cancelled":
 	default:
-		event = "unknown"
+		if v1.Reason_value[event] == 0 {
+			event = "unknown"
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

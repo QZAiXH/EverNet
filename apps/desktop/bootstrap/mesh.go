@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -244,7 +245,16 @@ func (b *BootstrapBridge) syncSystemMeshPaused() {
 	}
 }
 
-func (b *BootstrapBridge) GetSystemMesh(raw json.RawMessage) S2Result[MeshStatus] {
+func (b *BootstrapBridge) recordMeshResult(result *S2Result[MeshStatus]) {
+	if !result.OK {
+		b.events.Mesh(result.Reason)
+		return
+	}
+	b.events.Mesh(cmp.Or(result.Value.Detail, result.Value.State))
+}
+
+func (b *BootstrapBridge) GetSystemMesh(raw json.RawMessage) (result S2Result[MeshStatus]) {
+	defer b.recordMeshResult(&result)
 	var input s3Scope
 	if jsonv2.Unmarshal(raw, &input, jsonv2.RejectUnknownMembers(true)) != nil {
 		return S2Result[MeshStatus]{Reason: "REASON_INVALID_REQUEST"}
@@ -252,7 +262,8 @@ func (b *BootstrapBridge) GetSystemMesh(raw json.RawMessage) S2Result[MeshStatus
 	return b.meshCall(input.Generation, nil, false)
 }
 
-func (b *BootstrapBridge) SetSystemMesh(raw json.RawMessage) S2Result[MeshStatus] {
+func (b *BootstrapBridge) SetSystemMesh(raw json.RawMessage) (result S2Result[MeshStatus]) {
+	defer b.recordMeshResult(&result)
 	var input struct {
 		Generation uint64 `json:"session_generation"`
 		Enabled    *bool  `json:"enabled"`
@@ -325,11 +336,6 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 	defer b.mu.Unlock()
 	if b.s2 != s || b.s3 != owner || b.activeS3Locked() != generation || owner.ctx.Err() != nil {
 		return stale
-	}
-	if status.Detail != "" {
-		b.events.Mesh(status.Detail)
-	} else {
-		b.events.Mesh(status.State)
 	}
 	return S2Result[MeshStatus]{OK: true, Value: &status}
 }

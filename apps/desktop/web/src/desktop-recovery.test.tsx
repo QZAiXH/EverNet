@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it } from 'vitest'
+import { primaryCopyIssues } from './primary-copy.test-helpers'
 import { App } from './app'
 import { account, click, mockBridge, mockS2Bridge, ok, pendingS3, ready, writeText } from './desktop-chat-shell.test-helpers'
 
 function plainCopy() {
-  expect(document.body.textContent).not.toMatch(/AccountKeyPin|cross-signing|RevokeDevice|UIAA|REASON_|Matrix 密码|TUN|Permit|fail-closed|KEYRING_LOCKED|Revocation Tombstone|StatusNotifierWatcher|systemd-resolved/i)
+  expect(primaryCopyIssues()).toEqual([])
 }
 
 it.each([false, true])('登录找回按用户选择退出其他设备 %s', async (optIn) => {
