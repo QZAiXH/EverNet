@@ -20,11 +20,11 @@ The desktop client checks control-plane health via `/v1/health` and fetches publ
 
 Sign-in connects to the recommended Matrix server by default. Advanced Service Settings lets users save, probe, or clear a custom server address. Custom addresses are stored per local profile by the desktop host; clearing restores the recommended server. The host permits changing the server only after confirming sign-out from the current session. Registration renders open or token-gated signup based on live server probe results, allowing re-probes when closed or unknown. Sign-in and registration bind to the form's target server and require resubmission if the server changes.
 
-Startup checks the local session first. The workspace unlocks only when the host explicitly reports the current device as `verified`; losing verification or ending the session returns to the corresponding gate while keeping themes and saved settings available. Passwords and registration tokens are scoped strictly to the immediate request and never appear in account snapshots or diagnostics.
+Startup checks the local session first. The workspace unlocks only when the host explicitly reports the current device as `verified`. Losing verification or ending the session returns to the corresponding gate while keeping themes and saved settings available. Passwords, one-time login recovery codes, and registration tokens are scoped strictly to the immediate request and never appear in account snapshots or diagnostics.
 
-A verified first device may enter the workspace immediately and decide when to set up a recovery key. Subsequent devices can verify via emoji/decimal comparison with another verified device or by entering the saved recovery key. Resetting encrypted identity requires confirming potential history loss and authenticating with the Matrix password. After verification, recovery, or reset finishes, the host confirms device status before opening the workspace.
+A verified first device may enter the workspace immediately and decide when to set up a recovery key. Subsequent devices can verify via emoji/decimal comparison with another verified device or by entering the saved recovery key. The verification gate offers identity reset as a last resort. Users must confirm the loss of access to old messages and enter their login password. After verification, recovery, or reset finishes, the host confirms device status before opening the workspace.
 
-Settings provides four sections: General, Account, Security & Devices, and Connectivity & Transfers. Security & Devices displays backup state and device verification status, refreshes the device list periodically while open, refreshes early on host device-change notifications, and supports creating or rotating recovery keys. Keys appear only in a one-time modal during the current session for manual copying. Signing out another device requires confirming the specific device and entering the Matrix password, then displays the host-returned device list. The current device signs out from the Account section.
+Settings groups preferences under General, Account, Security & Devices, and Connectivity & Transfers. Security & Devices displays backup state and device verification status, refreshes the device list periodically while open, refreshes early on host device-change notifications, and supports creating or rotating recovery keys. Keys appear only in a one-time modal during the current session for manual copying. To sign out a lost device, users confirm its name and ID and enter their login password. The device list shows any chat session that still needs attention. The current device signs out from the Account section.
 
 ## User Experience
 
@@ -34,9 +34,9 @@ Grounded in the approved v3.1 prototype and the "Alpine Trail Atlas" visual lang
 
 After Matrix verification, a device completes connectivity enrollment inside the workspace. Space creators can generate join codes with fixed expiration and usage limits. Members enter a join code from the space rail to join a space, while individual connectivity services still require explicit request and approval.
 
-The "Connectivity Services" drawer exposes local TCP services to a space or designated device. Providers approve access per device and shared source with a fixed expiration time. Approved visitors click "Connect Service" to obtain a local loopback address and use "Copy Address" for their game client. Revoking a device or grant terminates affected active connections; reconnecting inherits the original deadline.
+The "Connectivity Services" drawer publishes local TCP, UDP, or TCP+UDP services to a space or designated device. Providers approve access per device and shared source with a fixed expiration time. For services that support TCP, approved visitors click "Connect Service" to obtain a local loopback address and use "Copy Address" for their game client. Revoking a device or grant closes affected connections. Reconnecting under a valid grant preserves its original deadline.
 
-The bottom-left connectivity status displays no-TUN connectivity state and the active relay address, supporting custom relay selection. On sign-out or loss of device verification, the host closes active connectivity entrypoints and reclaims managed child processes; after confirmed logout, the host attempts to unpublish the device's advertised services. Changing the Matrix master key freezes connectivity permissions until a server administrator verifies the account plus old and new fingerprints, after which the desktop client re-enrolls and submits fresh access requests.
+The bottom-left connectivity popover shows connection status and the active relay address. Users can select a custom relay and switch System Mesh on or off independently. On sign-out or loss of device verification, the host closes active connectivity entrypoints and reclaims managed child processes. After confirmed logout, the host attempts to unpublish the device's advertised services. Changing the Matrix master key freezes connectivity and private file access until a server administrator verifies the account plus old and new fingerprints, after which the desktop client re-enrolls and submits fresh access requests.
 
 ## S3 Messaging and Spaces
 
@@ -64,6 +64,42 @@ The bottom-left "Transfer Tasks" popover centralizes progress and pause reasons,
 
 Files sent or published locally seed by default. "Voluntary Seeding" is off by default; when enabled, the device distributes verified ciphertext chunks to peers holding valid permits without decrypting the file. Even after one source's access is revoked, eligible voluntary seeders may continue serving ciphertext for other valid sources.
 
-Under Settings → Connectivity & Transfers, a single rate limit caps upload and download independently (blank means unlimited). The local encrypted cache quota defaults to 2 GiB, evicting least-recently-used eligible items when exceeded. "Pause contribution on battery" and "Pause contribution and background large downloads on metered networks" default to on, depending on OS state availability; users can also manually mark the current network as metered. Metered restrictions apply to background downloads exceeding 10 MiB encrypted.
+Under Settings → Connectivity & Transfers, a single rate limit caps upload and download independently (blank means unlimited). The local encrypted cache quota defaults to 2 GiB, evicting least-recently-used eligible items when exceeded. "Pause contribution on battery" and "Pause contribution and background large downloads on metered networks" default to on and follow the battery and network states reported by the operating system. Users can also mark the current network as metered manually. Metered restrictions apply to background downloads exceeding 10 MiB encrypted.
 
 "Clear Encrypted Cache" removes only idle locally downloaded ciphertext, preserving self-sent/published files, active transfers/previews/saves, resume state, keys, revocation records, and transfer preferences. Items with incomplete recovery, unknown ownership, or unconfirmed seeder unregistration are skipped. After clearing, the UI reports cleared and skipped counts, retaining both counts with a retry prompt on partial failure. Re-downloading remains possible whenever access and a valid source exist.
+
+## S5 Access, Recovery, and Desktop Lifecycle
+
+### S5a Revocation by Source
+
+Chat attachments, private files, local service connections, and System Mesh share one revocation feed. EverNet applies each revocation to the affected source, device, or grant. It immediately closes matching connections, stops transfers and previews, and clears the corresponding decryption keys. Other valid sources for the same content or service remain available.
+
+If the client cannot catch up with revocations within 30 seconds, it pauses protected access. Once the feed catches up, the client checks each grant and its original deadline before restoring access.
+
+### S5b System Mesh
+
+The bottom-left Connectivity Status popover and Settings → Connectivity & Transfers share one "System Mesh" switch. System Mesh is off at every cold start. EverNet requests system permission only when the user turns it on. If the user cancels or setup fails, chat, files, and existing local connections continue working.
+
+"Share Local Service" defaults to TCP and also supports UDP and TCP+UDP. A blank port list exposes only the local target port. An explicit list must contain 1–16 distinct ports, including the target port.
+
+With System Mesh on, visitors can copy an approved service's virtual IP or local `.evernet.internal` hostname and connect from an external app on the original port. The virtual IP remains available if local names are unavailable. TCP and TCP+UDP services also offer a local loopback connection. UDP-only services require System Mesh.
+
+Each device can reach only the approved services and ports until the original grant deadline. Turning off System Mesh removes its mappings. Revocation, sign-out, or loss of verification closes the affected access paths.
+
+### S5c Account and Device Security
+
+- **Recover a login password.** "Forgot Login Password" takes the full account ID, a one-time login recovery code from an administrator, and a new password. Other verified devices stay signed in by default. Selecting "Sign Out Other Devices" revokes their service and file access before ending their chat sessions. Users on a custom server receive instructions to contact its administrator. A password reset alone cannot restore chat history or encrypted identity.
+- **Recover encrypted identity.** On a new device, compare verification codes with another verified device or use the saved recovery key to recover chat history. Request private file and service access separately for the new device.
+- **Replace a recovery key.** On a verified device, use Security & Devices to generate a replacement. The old key expires immediately and the new key appears once. Existing devices, service grants, and file access stay active.
+- **Reset encrypted identity.** "Forget All Keys and Reset Identity" requires a second confirmation and the login password. Old messages become unreadable and EverNet freezes service and private file access. Copy both the old and new fingerprints for an administrator to verify. Once the administrator lifts the freeze, re-enroll the device and request fresh grants.
+- **Sign out a lost device.** EverNet first revokes the device's service access, file access, and seeding permissions, then ends its chat session. If the second step fails, the revocations stand. Retry just the chat sign-out for that device and enter the password again if prompted.
+
+### S5d Desktop Lifecycle and Diagnostics
+
+Settings → General enables "Keep Running in the Background When Closing the Window" by default. Closing hides the window when a system tray is available and minimizes it otherwise. Launching EverNet again brings the existing window to the foreground.
+
+When a transfer, shared service, or System Mesh is active, "Quit EverNet" asks users to confirm the impact. EverNet saves transfer checkpoints, closes connections, and stops child processes. Forced cleanup starts after 8 seconds, with a hard exit deadline of 9.7 seconds.
+
+When the system keyring locks, EverNet keeps the session and waits for unlock. Recovery runs automatically on unlock and users can retry manually. After wake or a network change, EverNet catches up on revocations, resumes chat sync, rebuilds connectivity, and restores eligible connections within their original deadlines. After an unexpected exit, startup checks clear leftover resources and recover interrupted transfers for resumption.
+
+"Diagnostics & Help" on the sign-in screen and in Settings → General exports a single redacted `.zip` that excludes chat content, filenames, passwords, and keys. Authenticated users can upload a bundle manually and copy the report ID for support. "Automatically Upload Redacted Diagnostics After a Crash" defaults to off. When enabled, EverNet sends the report at the next sign-in.
