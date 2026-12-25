@@ -218,21 +218,95 @@ func TestHostStalledShutdown(t *testing.T) {
 	}
 }
 
-func TestHostGracefulQuit(t *testing.T) {
+func isolatedHostSession(t *testing.T) bool {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux test certificate pool")
 	}
 	if os.Getenv("EVERNET_HOST_TEST_SESSION") != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHostGracefulQuit$")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
 		cmd.Env = append(os.Environ(), "EVERNET_HOST_TEST_SESSION=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, output)
 		}
+		return false
+	}
+	return true
+}
+
+func quitWithStalledSnapshot(t *testing.T, b *BootstrapBridge, p *testHost) HostState {
+	t.Helper()
+	quitReturned := make(chan struct{})
+	go func() {
+		p.Quit()
+		close(quitReturned)
+	}()
+	select {
+	case <-quitReturned:
+		return b.GetHostState()
+	case <-time.After(time.Second):
+		t.Fatal("quit blocked on the transfer lock")
+		return HostState{}
+	}
+}
+
+func quitDuringPolicyWrite(t *testing.T, b *BootstrapBridge, p *testHost, writing, release chan struct{}) HostState {
+	t.Helper()
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	result := make(chan S2Result[any], 1)
+	go func() {
+		result <- b.SetS4TransferPolicy([]byte(`{"session_generation":1,"policy":{"contribute":false,"rate_limit_bytes_per_second":null,"cache_quota_bytes":1073741824,"allow_on_battery":false,"allow_metered_network":true}}`))
+	}()
+	select {
+	case <-writing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("policy write did not start")
+	}
+	state := quitWithStalledSnapshot(t, b, p)
+	resume()
+	<-result
+	return state
+}
+
+func TestHostIdleQuitDuringPolicyWrite(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	feed := &feedFixture{helper: func(method string, in, reply map[string]any) error {
+		if method == "file.put_policy" {
+			close(writing)
+			<-release
+		}
+		return nil
+	}}
+	b, _, _ := fileTestSession(t, feed)
+	p := newTestHost()
+	AttachHost(b, p, b.stopS2, func() {})
+	state := quitDuringPolicyWrite(t, b, p, writing, release)
+	if state.Confirmation != "" || !state.Draining {
+		t.Fatalf("idle quit during policy write: %+v", state)
+	}
+	select {
+	case <-p.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("idle quit stalled")
+	}
+}
+
+func TestHostGracefulQuit(t *testing.T) {
+	if !isolatedHostSession(t) {
 		return
 	}
 	uploadStarted := make(chan struct{})
 	continueUpload := make(chan struct{})
 	resume := sync.OnceFunc(func() { close(continueUpload) })
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	persisting := make(chan struct{})
+	continueWrite := make(chan struct{})
+	releaseWrite := sync.OnceFunc(func() { close(continueWrite) })
 	downloadStarted := make(chan struct{})
 	releaseDownload := make(chan struct{})
 	paused := make(chan string, 1)
@@ -263,6 +337,14 @@ func TestHostGracefulQuit(t *testing.T) {
 		return true
 	}}
 	feed.helper = func(method string, in, reply map[string]any) error {
+		if method == "file.put_policy" {
+			close(writing)
+			<-release
+		}
+		if method == "file.put_transfer" && in["status"] == "active" {
+			close(persisting)
+			<-continueWrite
+		}
 		if method == "file.put_transfer" && in["status"] == "paused" {
 			paused <- in["transfer_id"].(string)
 		}
@@ -304,6 +386,7 @@ print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"shutdown":True}}
 	b, _, _ := fileTestSession(t, feed)
 	defer resume()
 	defer close(releaseDownload)
+	defer releaseWrite()
 	p := newTestHost()
 	AttachHost(b, p, stop, func() {})
 	choose := b.ChooseS4File([]byte(`{"session_generation":1,"media_kind":"image"}`))
@@ -328,7 +411,22 @@ print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"shutdown":True}}
 	if result := <-sent; !result.OK {
 		t.Fatal(result.Reason)
 	}
-	download := b.StartFileDownload([]byte(`{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1"}`))
+	// The first durable write holds the snapshot lock before the worker launches.
+	started := make(chan S2Result[any], 1)
+	go func() {
+		started <- b.StartFileDownload([]byte(`{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1"}`))
+	}()
+	select {
+	case <-persisting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("download did not reach first checkpoint")
+	}
+	pending = quitWithStalledSnapshot(t, b, p)
+	if !pending.Transfers || !b.ResolveQuit(pending.Confirmation, false) {
+		t.Fatalf("quit during download startup: %+v", pending)
+	}
+	releaseWrite()
+	download := <-started
 	if !download.OK {
 		t.Fatal(download.Reason)
 	}
@@ -337,6 +435,10 @@ print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"shutdown":True}}
 	case <-downloadStarted:
 	case <-time.After(3 * time.Second):
 		t.Fatal("download did not start")
+	}
+	pending = quitDuringPolicyWrite(t, b, p, writing, release)
+	if !pending.Transfers || !b.ResolveQuit(pending.Confirmation, false) {
+		t.Fatalf("quit after download startup: %+v", pending)
 	}
 	if !b.GetS2Registration().OK {
 		t.Fatal("registration failed")

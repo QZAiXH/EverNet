@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	core "github.com/QZAiXH/EverNet/core/go"
@@ -47,10 +48,32 @@ func filePermitKey(ctx context.Context, origin string) (string, ed25519.PublicKe
 }
 
 type fileService struct {
+	snapshotMu  sync.Mutex
+	starting    atomic.Int32
 	downloading atomic.Bool
 	ctx         context.Context
 	chat        *core.S4Chat
 	done        chan struct{}
+}
+
+// Serialize sampling and publication so a delayed watcher cannot overwrite
+// the snapshot taken at the end of a start or resume.
+func (s *fileService) observeDownloads() <-chan struct{} {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	snapshot, changed := s.chat.WatchTransfers()
+	s.downloading.Store(snapshot.Capsule.Active > 0)
+	return changed
+}
+
+// S4 persists the active row under its snapshot lock before notifying watchers.
+// Keep the start visible to Quit until a fresh snapshot takes over.
+func (s *fileService) trackDownload() func() {
+	s.starting.Add(1)
+	return func() {
+		s.observeDownloads()
+		s.starting.Add(-1)
+	}
 }
 
 func fileCacheDir(origin, mxid, device string) string {
@@ -106,6 +129,8 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 		return nil, err
 	}
 	service := &fileService{ctx: lifetime, chat: chat, done: make(chan struct{})}
+	// Include restored tasks before publishing this session to the host.
+	changed := service.observeDownloads()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if ctx.Err() != nil || b.activeS3Locked() != generation {
@@ -117,12 +142,11 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	b.s2Sessions.Go(func() {
 		defer b.host.files.CompareAndSwap(service, nil)
 		for lifetime.Err() == nil {
-			snapshot, changed := chat.WatchTransfers()
-			service.downloading.Store(snapshot.Capsule.Active > 0)
 			select {
 			case <-lifetime.Done():
 				return
 			case <-changed:
+				changed = service.observeDownloads()
 			}
 		}
 	})
@@ -142,6 +166,12 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 }
 
 func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(context.Context, *desktopFiles, *core.S4Chat, I) (any, error)) S2Result[any] {
+	return serviceCall(b, raw, func(s *fileService, f *desktopFiles, in I) (any, error) {
+		return call(s.ctx, f, s.chat, in)
+	})
+}
+
+func serviceCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(*fileService, *desktopFiles, I) (any, error)) S2Result[any] {
 	return fileCall(b, raw, func(ctx context.Context, f *desktopFiles, in I) (any, error) {
 		f.init.Lock()
 		var err error
@@ -160,7 +190,7 @@ func chatCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(con
 		if service == nil {
 			return nil, context.Canceled
 		}
-		return call(service.ctx, f, service.chat, in)
+		return call(service, f, in)
 	})
 }
 

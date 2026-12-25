@@ -171,8 +171,12 @@ func (b *BootstrapBridge) RevokeChatAttachment(raw json.RawMessage) S2Result[any
 }
 
 func (b *BootstrapBridge) StartFileDownload(raw json.RawMessage) S2Result[any] {
-	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in fileInput) (any, error) {
-		id, err := chat.StartFileDownload(ctx, in.S4SourceRef)
+	return serviceCall(b, raw, func(s *fileService, _ *desktopFiles, in fileInput) (any, error) {
+		if !in.S4SourceRef.Valid() {
+			return nil, invalidFileInput
+		}
+		defer s.trackDownload()()
+		id, err := s.chat.StartFileDownload(s.ctx, in.S4SourceRef)
 		return map[string]string{"task_id": id}, err
 	})
 }
@@ -184,19 +188,23 @@ type taskInput struct {
 }
 
 func (b *BootstrapBridge) SetFileTaskAction(raw json.RawMessage) S2Result[any] {
-	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in taskInput) (any, error) {
-		return nil, chat.SetFileTaskAction(ctx, in.TaskID, in.Action)
+	return serviceCall(b, raw, func(s *fileService, _ *desktopFiles, in taskInput) (any, error) {
+		if in.Action == "resume" || in.Action == "retry" {
+			defer s.trackDownload()()
+		}
+		return nil, s.chat.SetFileTaskAction(s.ctx, in.TaskID, in.Action)
 	})
 }
 
 // A card can be opened before the ciphertext has reached this device.
 // Join the core's task so the capsule can pause or cancel it while waiting.
-func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4SourceRef, read func() (T, error)) (T, error) {
+func readAttachment[T any](s *fileService, ref core.S4SourceRef, read func() (T, error)) (T, error) {
 	value, err := read()
 	if !os.IsNotExist(err) {
 		return value, err
 	}
-	err = chat.WithDownloadedFile(ctx, ref, func() error {
+	defer s.trackDownload()()
+	err = s.chat.WithDownloadedFile(s.ctx, ref, func() error {
 		var readErr error
 		value, readErr = read()
 		return readErr
@@ -211,7 +219,7 @@ func readAttachment[T any](ctx context.Context, chat *core.S4Chat, ref core.S4So
 }
 
 func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {
-	return chatCall(b, raw, func(ctx context.Context, _ *desktopFiles, chat *core.S4Chat, in fileInput) (any, error) {
+	return serviceCall(b, raw, func(s *fileService, _ *desktopFiles, in fileInput) (any, error) {
 		if !in.S4SourceRef.Valid() {
 			return nil, invalidFileInput
 		}
@@ -219,11 +227,11 @@ func (b *BootstrapBridge) SaveS4File(raw json.RawMessage) S2Result[any] {
 		if err != nil || path == "" {
 			return map[string]string{"status": "canceled"}, err
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if s.ctx.Err() != nil {
+			return nil, s.ctx.Err()
 		}
-		return readAttachment(ctx, chat, in.S4SourceRef, func() (map[string]string, error) {
-			return map[string]string{"status": "saved"}, chat.SaveFileToPath(ctx, in.S4SourceRef, path)
+		return readAttachment(s, in.S4SourceRef, func() (map[string]string, error) {
+			return map[string]string{"status": "saved"}, s.chat.SaveFileToPath(s.ctx, in.S4SourceRef, path)
 		})
 	})
 }

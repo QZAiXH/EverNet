@@ -179,14 +179,18 @@ func (h *desktopHost) quitImpact() QuitImpact {
 		Transfers:  h.uploads.Load() > 0,
 	}
 	if service := h.activeFiles(); service != nil && !impact.Transfers {
+		if service.starting.Load() > 0 {
+			impact.Transfers = true
+			return impact
+		}
 		// Prefer a current snapshot. If a worker holds the chat lock during
-		// an RPC, fall back to the last observed transfer count.
+		// an RPC, include starts still handing off to the snapshot.
 		active := make(chan bool, 1)
 		go func() { active <- service.chat.GetS4TransferSnapshot().Capsule.Active > 0 }()
 		select {
 		case impact.Transfers = <-active:
 		case <-time.After(100 * time.Millisecond):
-			impact.Transfers = service.downloading.Load()
+			impact.Transfers = service.starting.Load() > 0 || service.downloading.Load()
 		}
 	}
 	return impact

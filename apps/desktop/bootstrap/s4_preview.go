@@ -34,9 +34,9 @@ type filePreview struct {
 }
 
 func (b *BootstrapBridge) OpenFilePreview(raw json.RawMessage) S2Result[any] {
-	return chatCall(b, raw, func(ctx context.Context, f *desktopFiles, chat *core.S4Chat, in fileInput) (any, error) {
-		stream, err := readAttachment(ctx, chat, in.S4SourceRef, func() (*core.S4Preview, error) {
-			return chat.OpenPreview(ctx, in.S4SourceRef)
+	return serviceCall(b, raw, func(s *fileService, f *desktopFiles, in fileInput) (any, error) {
+		stream, err := readAttachment(s, in.S4SourceRef, func() (*core.S4Preview, error) {
+			return s.chat.OpenPreview(s.ctx, in.S4SourceRef)
 		})
 		if err != nil {
 			return nil, err
@@ -70,7 +70,7 @@ func (b *BootstrapBridge) OpenFilePreview(raw json.RawMessage) S2Result[any] {
 		go func() {
 			select {
 			case <-p.Revoked():
-			case <-ctx.Done():
+			case <-s.ctx.Done():
 			case <-time.After(time.Until(p.expires)):
 			}
 			f.closePreview(token)
