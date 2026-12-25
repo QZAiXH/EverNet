@@ -167,7 +167,7 @@ function Diagnostics({ desktop: { state, host, generation, refresh }, settings }
         aria-disabled={busy} onChange={enabled => change(() => host.setCrashUpload(scope, enabled))} />}
     </>}
     <Button variant="link" onClick={() => { setOpen(true); setNotice(''); setDetail('') }}>诊断与帮助</Button>
-    {settings && <p className={open || !notice ? 'sr-only' : undefined} role="status">{open ? '' : notice}</p>}
+    <p className={open || !notice ? 'sr-only' : undefined} role="status">{open ? '' : notice}</p>
     {open && <Dialog title="诊断与帮助" onClose={() => setOpen(false)}>
       <div className="lifecycle-body">
         <p>诊断包包含运行状态，以及应用、聊天、联机和系统组网的脱敏记录。</p>

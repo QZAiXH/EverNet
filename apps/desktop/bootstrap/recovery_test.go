@@ -45,7 +45,8 @@ func TestLoginRecovery(t *testing.T) {
 				return
 			}
 		}
-		http.Error(w, body.RecoveryToken+password, 400)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"code":400,"reason":"REASON_LOGIN_RECOVERY_INVALID","message":%q}`, body.RecoveryToken+password)
 	}))
 	defer server.Close()
 	b := newBootstrapBridge(t.Context(), true)
@@ -105,4 +106,45 @@ func recoveryEvents(t *testing.T, b *BootstrapBridge, codes ...string) string {
 		}
 	}
 	return string(log)
+}
+
+func TestLoginRecoveryProtocolReasons(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		reason, want string
+	}{
+		{400, "REASON_LOGIN_RECOVERY_INVALID", "REASON_LOGIN_RECOVERY_INVALID"},
+		{400, "REASON_INVALID_REQUEST", "REASON_INVALID_REQUEST"},
+		{429, "REASON_RATE_LIMITED", "REASON_RATE_LIMITED"},
+		{503, "REASON_UNAVAILABLE", "REASON_UNAVAILABLE"},
+		{400, "REASON_PRIVATE_DATA", "LOGIN_RESET_UNCONFIRMED"},
+		{503, "REASON_LOGIN_RECOVERY_INVALID", "LOGIN_RESET_UNCONFIRMED"},
+	} {
+		t.Run(fmt.Sprintf("%d/%s", tc.status, tc.reason), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, `{"code":%d,"reason":%q,"message":"private-password","metadata":{"token":"private-token"}}`, tc.status, tc.reason)
+			}))
+			defer server.Close()
+			b := newBootstrapBridge(t.Context(), true)
+			b.restoring = false
+			b.logout = logoutIdle
+			b.s2Config.origin = server.URL
+			b.homeserver.DefaultURL = "https://matrix.test"
+			err := b.ResetLoginPassword("@a:test", "private-token", "private-password", false)
+			if err == nil {
+				t.Fatal("expected reset failure")
+			}
+			if tc.want != "LOGIN_RESET_UNCONFIRMED" && tc.want != "REASON_LOGIN_RECOVERY_INVALID" && err.Error() != tc.want {
+				t.Error("bridge lost server reason")
+			}
+			events := recoveryEvents(t, b, tc.want)
+			for _, secret := range []string{"private-password", "private-token", "REASON_PRIVATE_DATA"} {
+				if strings.Contains(events+err.Error(), secret) {
+					t.Fatal("server input leaked")
+				}
+			}
+		})
+	}
 }

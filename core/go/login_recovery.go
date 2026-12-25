@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -42,14 +43,38 @@ func (c *ControlPlaneClient) ResetLoginPassword(ctx context.Context, mxid, token
 		return &HTTPError{Kind: HTTPNetwork}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		return ErrLoginRecoveryInvalid
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
+	if err != nil || len(data) > maxHTTPBodyBytes {
+		return &HTTPError{Kind: HTTPInvalidResponse}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return &HTTPError{Kind: HTTPStatus, StatusCode: resp.StatusCode}
+		// Only accept reset-specific status/reason pairs. Never propagate
+		// the server's message, metadata, or unrecognized reason.
+		failure := &HTTPError{Kind: HTTPStatus, StatusCode: resp.StatusCode}
+		var wire v1.ErrorResponse
+		if json.Unmarshal(data, &wire) != nil || (wire.Code != 0 && int(wire.Code) != resp.StatusCode) {
+			return failure
+		}
+		switch resp.StatusCode {
+		case http.StatusBadRequest:
+			if wire.Reason == v1.Reason_REASON_LOGIN_RECOVERY_INVALID.String() {
+				return ErrLoginRecoveryInvalid
+			}
+			if wire.Reason == v1.Reason_REASON_INVALID_REQUEST.String() {
+				failure.Reason = wire.Reason
+			}
+		case http.StatusTooManyRequests:
+			if wire.Reason == v1.Reason_REASON_RATE_LIMITED.String() {
+				failure.Reason = wire.Reason
+			}
+		case http.StatusServiceUnavailable:
+			if wire.Reason == v1.Reason_REASON_UNAVAILABLE.String() {
+				failure.Reason = wire.Reason
+			}
+		}
+		return failure
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
-	if err != nil || len(data) > maxHTTPBodyBytes || protojson.Unmarshal(data, &v1.ResetLoginPasswordResponse{}) != nil {
+	if protojson.Unmarshal(data, &v1.ResetLoginPasswordResponse{}) != nil {
 		return &HTTPError{Kind: HTTPInvalidResponse}
 	}
 	return nil

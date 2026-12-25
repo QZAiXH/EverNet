@@ -9,11 +9,19 @@ function hostMessage(error: unknown) {
   return error && typeof error === 'object' && 'message' in error ? error.message : error
 }
 
-export function loginRecoveryRejected(error: unknown) {
-  if (error && typeof error === 'object' && 'reason' in error) {
-    return error.reason === 'REASON_LOGIN_RECOVERY_INVALID'
+export function loginRecoveryReason(error: unknown) {
+  const reason = error && typeof error === 'object' && 'reason' in error ? error.reason : hostMessage(error)
+  switch (reason) {
+    case '登录恢复口令无效，请核对账号和口令或联系管理员重新获取':
+    case 'REASON_LOGIN_RECOVERY_INVALID':
+      return 'REASON_LOGIN_RECOVERY_INVALID'
+    case 'REASON_INVALID_REQUEST':
+    case 'REASON_RATE_LIMITED':
+    case 'REASON_UNAVAILABLE':
+      return reason
+    default:
+      return 'LOGIN_RESET_UNCONFIRMED'
   }
-  return hostMessage(error) === '登录恢复口令无效，请核对账号和口令或联系管理员重新获取'
 }
 
 export function devicePasswordRequired(error: unknown) {

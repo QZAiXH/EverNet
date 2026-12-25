@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode, RefObject } from 'react'
+import type { FormEvent, ReactNode, Ref, RefObject } from 'react'
 import { strongLoginPassword } from '@evernet/shared-ts'
 import { LoaderCircle } from 'lucide-react'
 import type { BootstrapBridge } from '@evernet/shared-ts'
-import { devicePasswordRequired, loginRecoveryRejected } from './bridge'
+import { devicePasswordRequired, loginRecoveryReason } from './bridge'
 import { Button, Dialog, Field, submitOnEnter } from './ui'
 import type { SecurityActions } from './device-verification'
 
@@ -112,11 +112,11 @@ export function RecoveryKeyDialog({ mode, security, verifySession, lock, onClose
   </Dialog>
 }
 
-type RecoveryCode = 'REASON_LOGIN_RECOVERY_INVALID' | 'LOGIN_RESET_UNCONFIRMED'
+type RecoveryCode = ReturnType<typeof loginRecoveryReason>
   | 'DEVICE_SIGN_OUT_FAILED' | 'DEVICE_SIGN_OUT_PENDING' | 'DEVICE_PASSWORD_REQUIRED'
 
-export function RecoveryDetail({ code }: { code: RecoveryCode }) {
-  return <details key={code}><summary>查看详情</summary><code>{code}</code></details>
+export function RecoveryDetail({ code, summaryRef }: { code: RecoveryCode; summaryRef?: Ref<HTMLElement> }) {
+  return <details key={code}><summary ref={summaryRef}>查看详情</summary><code>{code}</code></details>
 }
 
 export function SecurityCredentialDialog({ action, passwordChallenge, title, description, continueLabel, submitLabel, failureCopy, onSubmit, onClose }: {
@@ -245,11 +245,17 @@ export function LoginRecovery({ resetPassword, managed, guidance, busy, onClose 
       if (form.current === element) setDone(true)
     } catch (error) {
       if (form.current !== element) return
-      const rejected = loginRecoveryRejected(error)
-      fail('token', rejected
-        ? '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。'
-        : '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。',
-        rejected ? 'REASON_LOGIN_RECOVERY_INVALID' : 'LOGIN_RESET_UNCONFIRMED')
+      const code = loginRecoveryReason(error)
+      switch (code) {
+        case 'REASON_LOGIN_RECOVERY_INVALID':
+          return fail('token', '账号或口令有误，口令也可能已过期或使用过。请核对后重试或联系管理员重新获取。', code)
+        case 'REASON_INVALID_REQUEST':
+          return fail('token', '重设信息不符合要求。请核对账号和新密码后重试。', code)
+        case 'REASON_RATE_LIMITED':
+          return fail('token', '重设次数过多，请稍后再试。', code)
+        default:
+          return fail('token', '暂时无法确认密码是否已重设。请尝试用新密码登录或联系管理员。', code)
+      }
     } finally {
       submitting.current = false
     }

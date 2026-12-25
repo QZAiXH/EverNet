@@ -66,14 +66,17 @@ it.each([true, false])('重设密码等待时移至关闭按钮，完成后保�
 })
 
 it.each([
-  ['错口令', invalidToken, rejectedToken],
-  ['过期', invalidToken, rejectedToken],
-  ['重放', invalidToken, rejectedToken],
-  ['错账号', invalidToken, rejectedToken],
-  ['明确拒绝', { reason: 'REASON_LOGIN_RECOVERY_INVALID' }, rejectedToken],
-  ['响应丢失', new Error('无法确认密码是否已重设，请尝试登录或联系管理员'), uncertainReset],
-  ['未知失败', new Error('REASON_UNAVAILABLE'), uncertainReset],
-] as const)('%s 时区分拒绝与送达不确定并清空凭据', async (reason, error, expected) => {
+  ['错口令', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
+  ['过期', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
+  ['重放', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
+  ['错账号', invalidToken, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
+  ['明确拒绝', { reason: 'REASON_LOGIN_RECOVERY_INVALID' }, rejectedToken, 'REASON_LOGIN_RECOVERY_INVALID'],
+  ['响应丢失', new Error('无法确认密码是否已重设，请尝试登录或联系管理员'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
+  ['未知失败', new Error('REASON_PRIVATE_DATA'), uncertainReset, 'LOGIN_RESET_UNCONFIRMED'],
+  ['服务不可用', new Error('REASON_UNAVAILABLE'), uncertainReset, 'REASON_UNAVAILABLE'],
+  ['请求无效', new Error('REASON_INVALID_REQUEST'), '重设信息不符合要求。请核对账号和新密码后重试。', 'REASON_INVALID_REQUEST'],
+  ['操作频繁', new Error('REASON_RATE_LIMITED'), '重设次数过多，请稍后再试。', 'REASON_RATE_LIMITED'],
+] as const)('%s 时区分拒绝与送达不确定并清空凭据', async (reason, error, expected, protocolCode) => {
   const bridge = mockBridge()
   bridge.resetLoginPassword.mockRejectedValue(error)
   render(<App bridge={bridge} />)
@@ -85,8 +88,7 @@ it.each([
   fireEvent.input(password, { target: { value: 'new-password1' } })
   await act(async () => click('重设登录密码'))
   expect(screen.getByText(expected)).toBeTruthy()
-  const code = expected === rejectedToken ? 'REASON_LOGIN_RECOVERY_INVALID' : 'LOGIN_RESET_UNCONFIRMED'
-  expect(screen.getByText(code).closest('details')?.open).toBe(false)
+  expect(screen.getByText(protocolCode).closest('details')?.open).toBe(false)
   expect(screen.queryByText(expected === rejectedToken ? uncertainReset : rejectedToken)).toBeNull()
   expect(document.activeElement).toBe(token)
   expect([token.value, password.value]).toEqual(['', ''])
@@ -364,4 +366,14 @@ it('业务撤权失败的排障详情仅显示安全错误码', async () => {
   expect(screen.getByText('DEVICE_SIGN_OUT_FAILED').closest('details')?.open).toBe(false)
   expect(document.body.textContent).not.toContain('private-path')
   plainCopy()
+})
+
+it('待注销设备被移除后将详情焦点交给设备标题', async () => {
+  const bridge = mockBridge({ account: managed, pendingMatrixSignOuts: ['B'] })
+  const group = await openSecurity(bridge)
+  const summary = group.getByText('查看详情')
+  summary.focus()
+  bridge.getSnapshot.mockResolvedValue({ ...ready, account: managed })
+  await waitFor(() => expect(summary.isConnected).toBe(false), { timeout: 2200 })
+  expect(document.activeElement).toBe(group.getByRole('heading'))
 })

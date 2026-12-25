@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { monitorPrimaryCopy, primaryCopyIssues } from './primary-copy.test-helpers'
 import { App } from './app'
-import { account, click, mockBridge, writeText } from './desktop-chat-shell.test-helpers'
+import { account, click, mockBridge, pendingS3, writeText } from './desktop-chat-shell.test-helpers'
 import type { HostState } from '@evernet/shared-ts'
 
 it('文案检查保留已关闭弹窗与可见摘要，排除折叠的技术详情', async () => {
@@ -130,4 +130,18 @@ it('锁屏退出确认将焦点从退出登录移到取消', async () => {
   logout.focus()
   fireEvent.click(logout)
   expect(document.activeElement).toBe(screen.getByText('取消'))
+})
+
+it('登录页关闭诊断对话框后仍播报导出完成', async () => {
+  const { host } = fixture(true)
+  const exporting = pendingS3<{ ok: boolean }>()
+  host.exportDiagnosticBundle.mockReturnValueOnce(exporting.promise)
+  const trigger = await screen.findByText('诊断与帮助')
+  const regions = screen.getAllByRole('status')
+  fireEvent.click(trigger)
+  click('导出诊断包')
+  click('关闭诊断与帮助')
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '诊断与帮助' })).toBeNull())
+  await act(async () => exporting.finish({ ok: true }))
+  expect(regions).toContain(screen.getByText('诊断包已保存。'))
 })

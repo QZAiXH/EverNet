@@ -66,6 +66,7 @@ declare global {
       registrationFailureReason?: S2Reason
       serviceFailure?: { scope: 'own' | 'space'; reason: S2Reason }
       clearSpaces(): void
+      clearPendingSignOuts(): void
       inviteExpiresAt: string
       grantHardExp: string
       connectionHardExp: string
@@ -1854,6 +1855,7 @@ async function withDesktop(viewport: ViewportSize, exercise: (page: Page) => Pro
         }
       }
       window.browserFixture = {
+        clearPendingSignOuts() { snapshot.pendingMatrixSignOuts = [] },
         setReadiness: (value) => { Object.assign(snapshot, value) },
         setSession: (state, verificationState) => {
           snapshot.sessionState = state
@@ -2200,6 +2202,12 @@ it('320px 待注销设备长编号在设置内换行', async () => {
     const identifier = settings.getByText(id, { exact: true })
     expect(await identifier.evaluate(node => node.getClientRects().length)).toBeGreaterThan(1)
     expect(await settings.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    const group = settings.getByRole('region', { name: '设备' })
+    await group.getByText('查看详情').focus()
+    await page.evaluate(() => window.browserFixture.clearPendingSignOuts())
+    await page.clock.runFor(1000)
+    await identifier.waitFor({ state: 'detached' })
+    await expectFocus(group.getByRole('heading', { name: '设备' }))
   }, { controlDeviceReads: true, pendingMatrixSignOuts: [id] })
 })
 

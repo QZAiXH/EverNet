@@ -230,7 +230,7 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
   const [feedback, setFeedback] = useState('')
   const deviceHeading = useRef<HTMLHeadingElement>(null)
   const revokeTrigger = useRef<HTMLButtonElement>(null)
-  const detachedAction = useRef<HTMLButtonElement>(null)
+  const detachedAction = useRef<HTMLElement>(null)
   const backupHeading = useId()
   const deviceHeadingId = useId()
   const rotating = account.recoveryState === 'enabled' || account.recoveryState === 'incomplete'
@@ -264,10 +264,10 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
     }
   }
 
-  const trackDeviceAction = useCallback((button: HTMLButtonElement | null) => {
-    if (!button) return
+  const trackDeviceAction = useCallback((action: HTMLElement | null) => {
+    if (!action) return
     return () => {
-      if (button.ownerDocument.activeElement === button) detachedAction.current = button
+      if (action.ownerDocument.activeElement === action) detachedAction.current = action
     }
   }, [])
 
@@ -318,7 +318,7 @@ function SecuritySettings({ account, busy, deviceList, openRecovery }: {
         listReady && !pending.length && devices?.length === 0 ? <p className="dialog-note">暂无设备。</p> : null}
       {pending.map(id => <div key={id} className="security-steps">
         <p role="status">设备 <span className="wrap-anywhere" translate="no">{id}</span> 已撤销联机和文件权限，聊天会话仍需注销。请重试。</p>
-        <RecoveryDetail code="DEVICE_SIGN_OUT_PENDING" />
+        <RecoveryDetail code="DEVICE_SIGN_OUT_PENDING" summaryRef={trackDeviceAction} />
         <div className="security-actions">
           <Button ref={trackDeviceAction} aria-disabled={busy} aria-label={`重试注销聊天会话 ${id}`}
             onClick={event => void retryChat(id, event.currentTarget)}>重试注销聊天会话</Button>

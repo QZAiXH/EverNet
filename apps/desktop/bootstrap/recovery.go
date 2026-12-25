@@ -27,6 +27,10 @@ func (b *BootstrapBridge) ResetLoginPassword(mxid, token, newPassword string, si
 		b.events.Host("REASON_LOGIN_RECOVERY_INVALID")
 		return err
 	}
+	if failure, ok := errors.AsType[*core.HTTPError](err); ok && failure.Reason != "" {
+		b.events.Host(failure.Reason)
+		return errors.New(failure.Reason)
+	}
 	if err != nil {
 		b.events.Host("LOGIN_RESET_UNCONFIRMED")
 		return errors.New("无法确认密码是否已重设，请尝试登录或联系管理员")
