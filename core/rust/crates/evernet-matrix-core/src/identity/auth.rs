@@ -3,6 +3,7 @@ use matrix_sdk::{
     Client, HttpError, SessionMeta,
     authentication::{SessionTokens, matrix::MatrixSession as SdkSession},
     config::RequestConfig,
+    deserialized_responses::ProcessedToDeviceEvent,
     ruma::{
         UserId,
         api::client::{account::register, uiaa},
@@ -69,6 +70,15 @@ pub(super) async fn probe(homeserver: &str) -> RpcResult {
     Ok(json!({"registrationMode": mode, "uiaaStages": stages}))
 }
 
+// Until the keyring accepts the session, the authenticated SDK client owns
+// the tokens. Keep only the inputs needed to finish activation after unlock.
+pub(super) struct PendingLogin {
+    display_name: String,
+    homeserver: String,
+    first: bool,
+    to_device: Vec<ProcessedToDeviceEvent>,
+}
+
 impl MatrixService {
     pub(super) async fn authenticate(&mut self, method: &str, params: &Value) -> RpcResult {
         if self.storage.is_some() || matches!(self.logout, LogoutState::Pending(_)) {
@@ -117,7 +127,7 @@ impl MatrixService {
                 homeserver,
             )
             .await;
-        if result.is_err() && result != Err(OUTPUT_STALLED) {
+        if !matches!(result, Ok(_) | Err(OUTPUT_STALLED | KEYRING_LOCKED)) {
             if let Ok(storage) = self.storage() {
                 let client = storage.client();
                 if client.user_id().is_some() {
@@ -168,13 +178,7 @@ impl MatrixService {
                 .await
                 .map_err(|_| MATRIX_ERROR)?;
         }
-        let sdk_session = client.matrix_auth().session().ok_or(AUTH_ERROR)?;
-        let session = MatrixSession {
-            access_token: Zeroizing::new(sdk_session.tokens.access_token),
-            refresh_token: sdk_session.tokens.refresh_token.map(Zeroizing::new),
-            user_id: sdk_session.meta.user_id.to_string(),
-            device_id: sdk_session.meta.device_id.to_string(),
-        };
+        let meta = client.session_meta().ok_or(AUTH_ERROR)?;
         let display_name = current_display_name(client).await;
         client
             .state_store()
@@ -186,26 +190,51 @@ impl MatrixService {
             .save_metadata(&ProfileMetadata {
                 profile_id: self.profile_id.clone(),
                 homeserver_url: homeserver.to_owned(),
-                mxid: session.user_id.clone(),
-                device_id: session.device_id.clone(),
+                mxid: meta.user_id.to_string(),
+                device_id: meta.device_id.to_string(),
             })
             .map_err(|_| STORAGE_ERROR)?;
+        self.pending_login = Some(PendingLogin {
+            display_name,
+            homeserver: homeserver.to_owned(),
+            first,
+            to_device: initial_sync.to_device,
+        });
+        self.logout = LogoutState::Idle;
+        self.finish_login().await
+    }
+
+    async fn finish_login(&mut self) -> RpcResult {
+        let storage = self.storage()?;
+        let client = storage.client();
+        let sdk_session = client.matrix_auth().session().ok_or(AUTH_ERROR)?;
+        let session = MatrixSession {
+            access_token: Zeroizing::new(sdk_session.tokens.access_token),
+            refresh_token: sdk_session.tokens.refresh_token.map(Zeroizing::new),
+            user_id: sdk_session.meta.user_id.to_string(),
+            device_id: sdk_session.meta.device_id.to_string(),
+        };
         storage
             .profile()
             .save_session(self.secrets()?, &session)
             .map_err(secret_error)?;
+        drop(session);
+        let login = self.pending_login.take().ok_or(NO_SESSION)?;
         let result = self
-            .activate(display_name, homeserver.to_owned(), first, true)
+            .activate(login.display_name, login.homeserver, login.first, true)
             .await?;
         self.messaging
             .as_ref()
             .ok_or(NO_SESSION)?
-            .ingest_sync(initial_sync.to_device)
+            .ingest_sync(login.to_device)
             .await;
         Ok(result)
     }
 
     pub(super) async fn restore(&mut self) -> RpcResult {
+        if self.pending_login.is_some() {
+            return self.finish_login().await;
+        }
         if let Some(account) = &self.account {
             if account.needs_validation.load(Ordering::Relaxed) {
                 match check_session(self.client()?).await {
@@ -316,6 +345,9 @@ impl MatrixService {
 
     pub(super) async fn logout(&mut self) -> RpcResult {
         match self.logout {
+            LogoutState::Idle if self.pending_login.is_some() => {
+                logout_remote(self.storage()?.client()).await?;
+            }
             LogoutState::Idle => logout_remote(self.client()?).await?,
             LogoutState::Pending(_) => {}
             LogoutState::Complete => return Ok(json!({"loggedOut": true})),
@@ -375,7 +407,7 @@ impl MatrixService {
         let profile = self.cleanup_profile.take().ok_or(STORAGE_ERROR)?;
         let result = self.secrets().and_then(|secrets| {
             profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
-            profile.clear(secrets).map_err(|_| STORAGE_ERROR)
+            profile.clear(secrets).map_err(profile_error)
         });
         if let Err(error) = result {
             self.cleanup_profile = Some(profile);

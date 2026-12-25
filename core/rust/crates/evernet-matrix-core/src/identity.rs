@@ -63,6 +63,7 @@ pub struct MatrixService {
     data_dir: Option<PathBuf>,
     secrets: Result<Box<dyn SecretStore>, RpcError>,
     storage: Option<MatrixStorage>,
+    pending_login: Option<auth::PendingLogin>,
     account: Option<Arc<AccountIdentity>>,
     runtime: SessionRuntime,
     reveal: recovery::OneTimeRecoverySlot,
@@ -144,6 +145,7 @@ impl MatrixService {
             data_dir,
             secrets,
             storage: None,
+            pending_login: None,
             account: None,
             runtime: SessionRuntime::default(),
             reveal: recovery::OneTimeRecoverySlot::default(),
@@ -205,6 +207,7 @@ impl MatrixService {
     }
 
     async fn release_storage(&mut self) -> Result<Option<Profile>, RpcError> {
+        self.pending_login = None;
         self.messaging = None;
         if let Some(storage) = self.storage.as_ref() {
             storage
@@ -302,8 +305,7 @@ impl MatrixService {
         if empty
             && matches!(method, "auth.restore_session" | "auth.logout")
             && matches!(self.logout, LogoutState::Pending(_))
-            && result.is_err()
-            && result != Err(OUTPUT_STALLED)
+            && matches!(result, Err(error) if !matches!(error, OUTPUT_STALLED | KEYRING_LOCKED | UNSUPPORTED_STORAGE))
         {
             return Err(LOGOUT_CLEANUP_PENDING);
         }
