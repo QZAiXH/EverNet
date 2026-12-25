@@ -50,6 +50,12 @@ const REGISTRATION_DISABLED: RpcError = (-32013, "Matrix registration is disable
 const LOGOUT_CLEANUP_PENDING: RpcError = (-32014, "Local logout cleanup is pending");
 const FIRST_DEVICE_KEY: &[u8] = b"evernet.first-device";
 
+enum DeviceOperation {
+    ConfirmPassword,
+    DeleteWithPassword,
+    RetryWithSession,
+}
+
 pub struct MatrixService {
     events: Events,
     profile_id: String,
@@ -241,8 +247,16 @@ impl MatrixService {
             "auth.logout" if empty => self.logout().await,
             "session.status" if empty => Ok(self.status().await),
             "devices.list" if empty => self.devices().await,
-            "devices.confirm_password" | "devices.delete" => {
-                self.delete_device(params, method == "devices.confirm_password")
+            "devices.confirm_password" => {
+                self.device_operation(params, DeviceOperation::ConfirmPassword)
+                    .await
+            }
+            "devices.delete" => {
+                self.device_operation(params, DeviceOperation::DeleteWithPassword)
+                    .await
+            }
+            "devices.retry_delete" => {
+                self.device_operation(params, DeviceOperation::RetryWithSession)
                     .await
             }
             "business.getPublicKey" if empty => self.business_public_key().await,
@@ -401,28 +415,42 @@ impl MatrixService {
         Ok(json!(devices))
     }
 
-    async fn delete_device(&self, params: &Value, confirm_only: bool) -> RpcResult {
+    async fn device_operation(&self, params: &Value, operation: DeviceOperation) -> RpcResult {
         if let Some(generation) = params.get("sessionGeneration")
             && !self.is_current_generation(generation.as_u64().ok_or(INVALID_PARAMS)?)
         {
             return Err(NO_SESSION);
         }
         let device: OwnedDeviceId = required(params, "deviceId", 255)?.into();
-        let password = secret(params, "password")?;
         let client = self.client()?;
         let meta = client.session_meta().ok_or(NO_SESSION)?;
         if device == meta.device_id {
             return Err(INVALID_PARAMS);
         }
-        let auth = auth::device_deletion_auth(client, &password).await?;
-        if confirm_only {
-            return Ok(json!(true));
+        let auth = match operation {
+            DeviceOperation::RetryWithSession => {
+                if params.get("sessionGeneration").is_none() || params.get("password").is_some() {
+                    return Err(INVALID_PARAMS);
+                }
+                None
+            }
+            DeviceOperation::ConfirmPassword | DeviceOperation::DeleteWithPassword => {
+                let password = secret(params, "password")?;
+                let auth = auth::device_deletion_auth(client, &password).await?;
+                if matches!(operation, DeviceOperation::ConfirmPassword) {
+                    return Ok(json!(true));
+                }
+                Some(auth)
+            }
+        };
+        if let Err(error) = client.delete_devices(&[device], auth).await {
+            if matches!(operation, DeviceOperation::RetryWithSession) {
+                let challenge = error.as_uiaa_response().ok_or(MATRIX_ERROR)?;
+                password_session(challenge)?;
+                return Err(AUTH_ERROR);
+            }
+            return Err(auth::password_request_error(error));
         }
-        let devices = [device];
-        client
-            .delete_devices(&devices, Some(auth))
-            .await
-            .map_err(auth::password_request_error)?;
         self.events
             .send_bounded("event.devices_changed", json!({}))
             .await?;
@@ -541,6 +569,10 @@ fn password_auth(
     challenge: &uiaa::UiaaInfo,
     password: &str,
 ) -> Result<uiaa::AuthData, RpcError> {
+    direct_password_auth(client, password, Some(password_session(challenge)?))
+}
+
+fn password_session(challenge: &uiaa::UiaaInfo) -> Result<&str, RpcError> {
     if challenge.completed.contains(&uiaa::AuthType::Password)
         || challenge.auth_error.is_some()
         || !challenge
@@ -550,12 +582,11 @@ fn password_auth(
     {
         return Err(UNSUPPORTED_AUTH);
     }
-    let session = challenge
+    challenge
         .session
         .as_deref()
         .filter(|session| !session.is_empty())
-        .ok_or(UNSUPPORTED_AUTH)?;
-    direct_password_auth(client, password, Some(session))
+        .ok_or(UNSUPPORTED_AUTH)
 }
 
 fn direct_password_auth(

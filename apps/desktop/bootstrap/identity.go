@@ -582,14 +582,17 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	}
 	if resetting && account.VerificationState == "verified" && managedS3Homeserver(account.HomeserverURL, b.homeserver.DefaultURL) {
 		// Resolve the new master key before restarting business sessions. If the
-		// service is unavailable, leave access blocked until explicit registration.
+		// service is unavailable, registration reads retry the unresolved reset.
 		revision = b.sessionRevision
 		b.blockS3Locked()
 		b.mu.Unlock()
-		s2CallLocked(b, false, &revision, b.registerS2Device)
+		registration := s2CallLocked(b, false, &revision, b.registerS2Device)
 		b.mu.Lock()
 		if b.sessionRevision != revision || b.logout != logoutIdle {
 			return Account{}, errMatrixSessionEnded
+		}
+		if !registration.OK {
+			b.pendingIdentityResetReason = registration.Reason
 		}
 	}
 	account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
@@ -624,6 +627,7 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 		b.cancelS2Locked()
 		b.s2Withdrawal = nil
 		b.pendingMatrixSignOuts = nil
+		b.pendingIdentityResetReason = ""
 		b.sessionRevision++
 	}
 	if account == nil || newSession {

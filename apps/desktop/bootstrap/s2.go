@@ -222,6 +222,12 @@ func registrationView(reply *v1.RegisterDeviceResponse) S2Registration {
 
 func (b *BootstrapBridge) GetS2Registration() S2Result[S2Registration] {
 	return s2Call(b, false, func(session *s2Session) (S2Registration, error) {
+		b.mu.Lock()
+		retryReset := b.s2 == session && b.pendingIdentityResetReason != ""
+		b.mu.Unlock()
+		if retryReset {
+			return b.registerS2Device(session)
+		}
 		if session.registration.State == "registered" {
 			if _, err := session.client.ListSpaces(session.ctx); err != nil {
 				return S2Registration{}, err
@@ -265,6 +271,7 @@ func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S
 	if b.s2 != session {
 		return
 	}
+	b.pendingIdentityResetReason = ""
 	b.activeS3Locked()
 	if registration.State == "frozen" {
 		b.blockS3Locked()

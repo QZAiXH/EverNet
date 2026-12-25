@@ -58,7 +58,8 @@ type BootstrapBridge struct {
 	s3Blocked       bool
 	matrixHealth    *http.Client
 
-	pendingMatrixSignOuts []string
+	pendingIdentityResetReason string
+	pendingMatrixSignOuts      []string
 }
 
 type Readiness struct {
@@ -71,7 +72,8 @@ type Readiness struct {
 }
 
 type Snapshot struct {
-	PendingMatrixSignOuts []string `json:"pendingMatrixSignOuts,omitempty"`
+	PendingIdentityResetReason string   `json:"pendingIdentityResetReason,omitempty"`
+	PendingMatrixSignOuts      []string `json:"pendingMatrixSignOuts,omitempty"`
 	Diagnostics
 	Account            *Account           `json:"account"`
 	SessionState       string             `json:"sessionState"`
@@ -436,6 +438,7 @@ func (b *BootstrapBridge) snapshotLocked() Snapshot {
 		account := *b.account
 		account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 		snapshot.Account = &account
+		snapshot.PendingIdentityResetReason = b.pendingIdentityResetReason
 		snapshot.PendingMatrixSignOuts = slices.Clone(b.pendingMatrixSignOuts)
 		snapshot.SessionGeneration = b.activeS3Locked()
 	}

@@ -1276,6 +1276,30 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
         assert_eq!(state.logout_attempts, 0);
     }
 
+    let status = rpc(&mut first, "session.status", Value::Null).await;
+    let retry = json!({"deviceId":"C", "sessionGeneration":status["result"]["sessionGeneration"]});
+    assert_eq!(
+        rpc(&mut first, "devices.retry_delete", retry.clone()).await["error"]["code"],
+        AUTH_ERROR.0
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.deleted_devices, ["B"]);
+        state.skip_delete_uiaa = true;
+    }
+    let mut stale = retry.clone();
+    stale["sessionGeneration"] = json!(0);
+    assert_eq!(
+        rpc(&mut first, "devices.retry_delete", stale).await["error"]["code"],
+        NO_SESSION.0
+    );
+    assert!(rpc(&mut first, "devices.retry_delete", retry).await["result"].is_array());
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.deleted_devices, ["B", "C"]);
+        assert_eq!(state.target_deletion_auth, ["m.login.password", "", ""]);
+    }
+
     server.state.lock().unwrap().reject_logout = true;
     assert_eq!(
         rpc(&mut first, "auth.logout", Value::Null).await["error"]["code"],

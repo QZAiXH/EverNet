@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
 )
 
 // Isolate the process-wide TLS root pool used by the signed S2 client.
@@ -38,7 +40,7 @@ func TestDeviceRecovery(t *testing.T) {
 	sig := encode(make([]byte, 64))
 	digest := sha256.Sum256([]byte("evernet.s2.register-device.v1\n" + encode([]byte(mxid)) + "\n" + encode([]byte("DEVICE")) + "\n" + pub + "\n"))
 	var confirmations, revocations, registrations atomic.Int32
-	var reset atomic.Bool
+	var reset, offline atomic.Bool
 	previous := encode(digest[:])
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/protojson")
@@ -48,6 +50,10 @@ func TestDeviceRecovery(t *testing.T) {
 		case "/v1/s2/devices":
 			registrations.Add(1)
 			if reset.Load() {
+				if offline.Load() {
+					http.Error(w, "private upstream details", http.StatusServiceUnavailable)
+					return
+				}
 				fmt.Fprintf(w, `{"frozen":{"reason":"REASON_ACCOUNT_KEY_FROZEN","previousFingerprint":"%s","currentFingerprint":"%s"}}`, previous, pub)
 				return
 			}
@@ -95,8 +101,12 @@ func TestDeviceRecovery(t *testing.T) {
 			if revocations.Load() != 2 {
 				t.Fatal("Matrix deletion before successful revocation")
 			}
-			if deletes == 1 {
-				return errors.New("network failure")
+			return errors.New("network failure")
+		case "devices.retry_delete":
+			deletes++
+			fields := params.(map[string]any)
+			if _, sent := fields["password"]; sent || fields["deviceId"] != "lost" || fields["sessionGeneration"] != uint64(1) {
+				t.Fatal("retry must use only the active session and pending target")
 			}
 			return json.Unmarshal([]byte(`[{"deviceId":"DEVICE"}]`), result)
 		}
@@ -120,10 +130,10 @@ func TestDeviceRecovery(t *testing.T) {
 	if !slices.Equal(b.GetSnapshot().PendingMatrixSignOuts, []string{"lost"}) {
 		t.Fatal("missing pending sign-out")
 	}
-	if _, err := b.RetryDeviceSignOut("other", "password"); err == nil {
+	if _, err := b.RetryDeviceSignOut("other"); err == nil {
 		t.Fatal("retried another device")
 	}
-	devices, err := b.RetryDeviceSignOut("lost", "password")
+	devices, err := b.RetryDeviceSignOut("lost")
 	if err != nil || len(devices) != 1 || deletes != 2 || revocations.Load() != 2 || confirmations.Load() != 2 || len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
 		t.Fatal("retry must complete Matrix only")
 	}
@@ -131,11 +141,22 @@ func TestDeviceRecovery(t *testing.T) {
 	if _, err := b.ResetRecoveryKey(); err != nil || registrations.Load() != 1 {
 		t.Fatal("rotation changed business registration")
 	}
+	offline.Store(true)
 	if _, err := b.ResetCryptoIdentity("password"); err != nil {
 		t.Fatal(err)
 	}
+	if b.GetSnapshot().PendingIdentityResetReason != "REASON_UNAVAILABLE" {
+		t.Fatal("registration failure after reset was lost")
+	}
+	if b.ListSpaces().OK {
+		t.Fatal("unresolved identity allowed business access")
+	}
+	if pending := b.GetS2Registration(); pending.OK || pending.Reason != "REASON_UNAVAILABLE" {
+		t.Fatal("missing retryable failure")
+	}
+	offline.Store(false)
 	frozen := b.GetS2Registration()
-	if !frozen.OK || frozen.Value.State != "frozen" || frozen.Value.PreviousFingerprint != previous || frozen.Value.CurrentFingerprint != pub {
+	if b.GetSnapshot().PendingIdentityResetReason != "" || !frozen.OK || frozen.Value.State != "frozen" || frozen.Value.PreviousFingerprint != previous || frozen.Value.CurrentFingerprint != pub {
 		t.Fatal("identity reset lost frozen registration fingerprints")
 	}
 	if b.ListSpaces().Reason != "REASON_ACCOUNT_KEY_FROZEN" {
@@ -157,7 +178,52 @@ func TestPendingSignOutCannotCrossSessions(t *testing.T) {
 	if len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
 		t.Fatal("pending state leaked")
 	}
-	if _, err := b.RetryDeviceSignOut("lost", "password"); err == nil {
+	if _, err := b.RetryDeviceSignOut("lost"); err == nil {
 		t.Fatal("retry allowed for replacement session")
+	}
+}
+
+func TestCustomHomeserverDeletesOnlyMatrixDevice(t *testing.T) {
+	b := newS2TestBridge(t, matrixFixture(func(method string, params, result any) error {
+		if method != "devices.delete" || params.(map[string]any)["deviceId"] != "other" {
+			t.Fatalf("unexpected custom homeserver call %s", method)
+		}
+		return json.Unmarshal([]byte(`[{"deviceId":"DEVICE"}]`), result)
+	}))
+	b.restoring = false
+	b.homeserver.DefaultURL = "https://matrix.test"
+	b.homeserver.CustomURL = "https://custom.test"
+	b.account.HomeserverURL = b.homeserver.CustomURL
+	b.account.VerificationState = "unverified"
+	devices, err := b.DeleteDevice("other", "password")
+	if err != nil || len(devices) != 1 || len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
+		t.Fatal("custom Matrix deletion failed")
+	}
+}
+
+func TestRetryDeviceSignOutRequestsPasswordOnlyOnChallenge(t *testing.T) {
+	b := newS2TestBridge(t, matrixFixture(func(method string, params, result any) error {
+		switch method {
+		case "devices.retry_delete":
+			return &core.HelperRPCError{Code: matrixAuthenticationFailed}
+		case "devices.delete":
+			if params.(map[string]any)["password"] != "renewed" {
+				t.Fatal("missing fresh confirmation")
+			}
+			return json.Unmarshal([]byte("[]"), result)
+		default:
+			t.Fatalf("unexpected RPC %s", method)
+			return nil
+		}
+	}))
+	b.restoring = false
+	b.homeserver.DefaultURL = "https://matrix.test"
+	b.account.HomeserverURL = b.homeserver.DefaultURL
+	b.pendingMatrixSignOuts = []string{"lost"}
+	if _, err := b.RetryDeviceSignOut("lost"); !errors.Is(err, errDevicePasswordRequired) || len(b.GetSnapshot().PendingMatrixSignOuts) != 1 {
+		t.Fatal("missing renewed confirmation request")
+	}
+	if _, err := b.DeleteDevice("lost", "renewed"); err != nil || len(b.GetSnapshot().PendingMatrixSignOuts) != 0 {
+		t.Fatal("renewed confirmation failed")
 	}
 }

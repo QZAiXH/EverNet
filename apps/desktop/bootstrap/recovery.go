@@ -32,16 +32,23 @@ func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo,
 	return b.signOutDevice(deviceID, password, false)
 }
 
-func (b *BootstrapBridge) RetryDeviceSignOut(deviceID, password string) ([]DeviceInfo, error) {
-	return b.signOutDevice(deviceID, password, true)
+var errDevicePasswordRequired = errors.New("聊天服务器要求重新验证，请输入密码完成注销")
+
+func (b *BootstrapBridge) RetryDeviceSignOut(deviceID string) ([]DeviceInfo, error) {
+	return b.signOutDevice(deviceID, "", true)
 }
 
 func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly bool) ([]DeviceInfo, error) {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	if b.account == nil || b.logout != logoutIdle || b.restoring || b.account.VerificationState != "verified" ||
-		!managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL) {
+	if b.account == nil || b.logout != logoutIdle || b.restoring {
+		b.mu.Unlock()
+		return nil, errMatrixSessionEnded
+	}
+	managed := managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL)
+	custom := !managed && managedS3Homeserver(b.account.HomeserverURL, b.homeserver.CustomURL)
+	if !custom && (!managed || b.account.VerificationState != "verified") {
 		b.mu.Unlock()
 		return nil, errMatrixSessionEnded
 	}
@@ -49,11 +56,16 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 	pending := slices.Contains(b.pendingMatrixSignOuts, deviceID)
 	current := b.account.DeviceID
 	b.mu.Unlock()
-	if deviceID == "" || deviceID == current || password == "" || (retryOnly && !pending) {
+	if deviceID == "" || deviceID == current || (!retryOnly && password == "") || (retryOnly && (!managed || !pending)) {
 		return nil, errors.New("请核对要注销的设备和密码")
 	}
-	params := map[string]any{"deviceId": deviceID, "password": password, "sessionGeneration": generation}
-	if !pending {
+	params := map[string]any{"deviceId": deviceID, "sessionGeneration": generation}
+	method := "devices.retry_delete"
+	if !retryOnly {
+		method = "devices.delete"
+		params["password"] = password
+	}
+	if managed && !pending {
 		var confirmed bool
 		if err := b.callMatrix("devices.confirm_password", params, &confirmed); err != nil {
 			return nil, err
@@ -74,16 +86,22 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 		return nil, errMatrixSessionEnded
 	}
 	// From this point the revocation is final. Keep only the target ID for retry.
-	if !pending {
+	if managed && !pending {
 		b.pendingMatrixSignOuts = append(b.pendingMatrixSignOuts, deviceID)
 	}
 	b.mu.Unlock()
 	var devices []DeviceInfo
-	err := b.callMatrix("devices.delete", params, &devices)
+	err := b.callMatrix(method, params, &devices)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sessionRevision != revision || b.logout != logoutIdle {
 		return nil, errMatrixSessionEnded
+	}
+	if custom {
+		return devices, err
+	}
+	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixAuthenticationFailed {
+		return nil, errDevicePasswordRequired
 	}
 	if err != nil {
 		return nil, errors.New("业务权限已撤销，聊天会话尚未确认注销，请重试")

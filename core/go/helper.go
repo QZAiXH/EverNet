@@ -86,7 +86,7 @@ func (err *HelperRPCError) Error() string { return fmt.Sprintf("Matrix RPC faile
 var helperMethods = []string{
 	pingMethod, capabilityMethod, shutdownMethod,
 	"auth.probe_homeserver", "auth.restore_session", "auth.login", "auth.register", "auth.logout",
-	"session.status", "devices.list", "devices.confirm_password", "devices.delete",
+	"session.status", "devices.list", "devices.confirm_password", "devices.delete", "devices.retry_delete",
 	"verification.request_self", "verification.accept", "verification.start_sas",
 	"verification.confirm_sas", "verification.mismatch_sas", "verification.cancel",
 	"recovery.setup", "recovery.reset_key", "recovery.claim_one_time_key",

@@ -40,6 +40,7 @@ const METHODS: &[&str] = &[
     "devices.list",
     "devices.confirm_password",
     "devices.delete",
+    "devices.retry_delete",
     "verification.request_self",
     "verification.accept",
     "verification.start_sas",
