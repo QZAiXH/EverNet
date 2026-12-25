@@ -40,12 +40,38 @@ func (s s4SnapshotSink) Put(ctx context.Context, state S4FileState) error {
 	return nil
 }
 
-func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4DownloadOptions, *atomic.Int32, <-chan struct{}) {
+func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4DownloadOptions, *atomic.Int32, <-chan struct{}, func(string) error) {
 	saved := make(chan struct{}, 1)
 	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() { cancel(); syncer.Close() })
+	// Model a single ordered feed. A save can wake catch-up while the
+	// revocation at cursor 2 is still being committed.
+	var feedMu sync.Mutex
+	var head uint64 = 1
+	revokeDevice := func(ref string) error {
+		feedMu.Lock()
+		defer feedMu.Unlock()
+		const revokedAt = 2
+		err := syncer.ApplyBatch(S4RevocationBatch{
+			ScannedThrough: revokedAt, Head: revokedAt,
+			Events: []S4RevocationEvent{{
+				Cursor: revokedAt, Domain: "file", SourceKind: "private_file", SourceID: "s",
+				ContentID: b.id, VisitorDeviceRef: ref, Reason: v1.Reason_REASON_DEVICE_REVOKED,
+			}},
+		})
+		if err == nil {
+			head = revokedAt
+		}
+		return err
+	}
+	stopped := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+		syncer.Close()
+	})
 	go func() {
+		defer close(stopped)
 		for {
 			select {
 			case <-ctx.Done():
@@ -58,10 +84,10 @@ func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4Downl
 					case <-catchUp:
 					}
 				}
-				syncer.mu.Lock()
-				cursor := maxS4(1, syncer.cursor)
-				syncer.mu.Unlock()
-				if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: cursor, Head: cursor}); err != nil {
+				feedMu.Lock()
+				err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: head, Head: head})
+				feedMu.Unlock()
+				if err != nil {
 					t.Error(err)
 				}
 			}
@@ -157,7 +183,7 @@ func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4Downl
 			t.Error(r.URL.Path)
 		}
 	})
-	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase, renewed
+	return S4DownloadOptions{SharingEnabled: true, Seeding: &S4Seeding{Client: client, Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}, Self: v1.S4FilePermitClaims{VisitorDeviceRef: "self"}, Sync: syncer}}, &phase, renewed, revokeDevice
 }
 
 type observedSeed struct {
@@ -205,7 +231,7 @@ func TestS4Swarm(t *testing.T) {
 	}}, a.id, false, nil)
 	defer close(next)
 	catchUp := make(chan struct{})
-	opt, phase, renewed := sharingFixture(t, b, catchUp)
+	opt, phase, renewed, revokeDevice := sharingFixture(t, b, catchUp)
 	relay := startGate(t, b, b.id, true, opt.Seeding.Sync)
 	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 	defer cancel()
@@ -262,7 +288,7 @@ func TestS4Swarm(t *testing.T) {
 	if err != nil || !bytes.Equal(out, plain) {
 		t.Fatal("relay", err)
 	}
-	if err = relay.syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: b.id, VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
+	if err = revokeDevice("visitor"); err != nil {
 		t.Fatal(err)
 	}
 	expectClosed(t, c)
@@ -277,7 +303,7 @@ func TestS4ResumeAfterRevocationOrCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		opt, phase, _ := sharingFixture(t, b, nil)
+		opt, phase, _, revokeDevice := sharingFixture(t, b, nil)
 		unblock := make(chan struct{})
 		h := startGate(t, observedSeed{S4Blocks: a, before: func(i uint32) {
 			if i > 0 {
@@ -296,7 +322,7 @@ func TestS4ResumeAfterRevocationOrCancel(t *testing.T) {
 		want := context.Canceled
 		if revoke {
 			want = errS4PermitRevoked
-			if err = opt.Seeding.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: b.id, VisitorDeviceRef: "self", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
+			if err = revokeDevice("self"); err != nil {
 				t.Fatal(err)
 			}
 		} else {
@@ -337,7 +363,7 @@ func TestS4ConcurrentCorruptSource(t *testing.T) {
 		}
 	}, true}, seed.id, false, nil)
 	good := startGate(t, observedSeed{seed, func(i uint32) { goodCalls.Add(1) }, false}, seed.id, true, nil)
-	opt, _, _ := sharingFixture(t, b, nil)
+	opt, _, _, _ := sharingFixture(t, b, nil)
 	sources := []S4Source{{Dial: bad.dial}, {Dial: func(ctx context.Context, share bool) (*S4Peer, error) {
 		select {
 		case <-started:
@@ -506,7 +532,7 @@ func TestS4B1Idle(t *testing.T) {
 func TestS4StopWhileVerifying(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		b := mustS4Seed(t, []byte("verified"))
-		opt, phase, _ := sharingFixture(t, b, nil)
+		opt, phase, _, revokeDevice := sharingFixture(t, b, nil)
 		ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 		defer cancel()
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -528,7 +554,7 @@ func TestS4StopWhileVerifying(t *testing.T) {
 		want := context.Canceled
 		if revoke {
 			want = errS4PermitRevoked
-			if err := opt.Seeding.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: b.id, VisitorDeviceRef: "self", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
+			if err := revokeDevice("self"); err != nil {
 				close(release)
 				t.Fatal(err)
 			}
