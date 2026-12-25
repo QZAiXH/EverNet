@@ -1,0 +1,93 @@
+package bootstrap
+
+import (
+	"errors"
+	"slices"
+
+	core "github.com/QZAiXH/EverNet/core/go"
+)
+
+func (b *BootstrapBridge) ResetLoginPassword(mxid, token, newPassword string, signOutOtherDevices bool) error {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	origin, ctx := b.s2Config.origin, b.ctx
+	ready := b.account == nil && b.logout == logoutIdle && !b.restoring && managedS3Homeserver(b.effectiveHomeserverLocked(), b.homeserver.DefaultURL)
+	b.mu.Unlock()
+	if !ready {
+		return errors.New("请先回到默认服务器的登录页再重设密码")
+	}
+	client, err := core.NewControlPlaneClient(origin, identityTimeout)
+	if err == nil {
+		defer client.Close()
+		err = client.ResetLoginPassword(ctx, mxid, token, newPassword, signOutOtherDevices)
+	}
+	if err != nil && !errors.Is(err, core.ErrLoginRecoveryInvalid) {
+		return errors.New("无法确认密码是否已重设，请尝试登录或联系管理员")
+	}
+	return err
+}
+
+func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo, error) {
+	return b.signOutDevice(deviceID, password, false)
+}
+
+func (b *BootstrapBridge) RetryDeviceSignOut(deviceID, password string) ([]DeviceInfo, error) {
+	return b.signOutDevice(deviceID, password, true)
+}
+
+func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly bool) ([]DeviceInfo, error) {
+	b.operations.Lock()
+	defer b.operations.Unlock()
+	b.mu.Lock()
+	if b.account == nil || b.logout != logoutIdle || b.restoring || b.account.VerificationState != "verified" ||
+		!managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL) {
+		b.mu.Unlock()
+		return nil, errMatrixSessionEnded
+	}
+	revision, generation := b.sessionRevision, b.generation
+	pending := slices.Contains(b.pendingMatrixSignOuts, deviceID)
+	current := b.account.DeviceID
+	b.mu.Unlock()
+	if deviceID == "" || deviceID == current || password == "" || (retryOnly && !pending) {
+		return nil, errors.New("请核对要注销的设备和密码")
+	}
+	params := map[string]any{"deviceId": deviceID, "password": password, "sessionGeneration": generation}
+	if !pending {
+		var confirmed bool
+		if err := b.callMatrix("devices.confirm_password", params, &confirmed); err != nil {
+			return nil, err
+		}
+		if !confirmed {
+			return nil, errors.New("请重新确认密码")
+		}
+		receipt := s2CallLocked(b, false, &revision, func(session *s2Session) (struct{}, error) {
+			return struct{}{}, session.client.RevokeDevice(session.ctx, deviceID)
+		})
+		if !receipt.OK {
+			return nil, errors.New("未确认业务权限已撤销，请稍后重试")
+		}
+	}
+	b.mu.Lock()
+	if b.sessionRevision != revision || b.logout != logoutIdle {
+		b.mu.Unlock()
+		return nil, errMatrixSessionEnded
+	}
+	// From this point the revocation is final. Keep only the target ID for retry.
+	if !pending {
+		b.pendingMatrixSignOuts = append(b.pendingMatrixSignOuts, deviceID)
+	}
+	b.mu.Unlock()
+	var devices []DeviceInfo
+	err := b.callMatrix("devices.delete", params, &devices)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessionRevision != revision || b.logout != logoutIdle {
+		return nil, errMatrixSessionEnded
+	}
+	if err != nil {
+		return nil, errors.New("业务权限已撤销，聊天会话尚未确认注销，请重试")
+	}
+	b.pendingMatrixSignOuts = slices.DeleteFunc(b.pendingMatrixSignOuts, func(id string) bool { return id == deviceID })
+	return devices, nil
+}

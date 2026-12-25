@@ -132,7 +132,16 @@ func s2Reason(err error) v1.Reason {
 func s2Call[Value any](b *BootstrapBridge, registered bool, action func(*s2Session) (Value, error)) S2Result[Value] {
 	b.operations.Lock()
 	defer b.operations.Unlock()
+	return s2CallLocked(b, registered, nil, action)
+}
+
+// Caller holds operations across the full desktop action.
+func s2CallLocked[Value any](b *BootstrapBridge, registered bool, revision *uint64, action func(*s2Session) (Value, error)) S2Result[Value] {
 	b.mu.Lock()
+	if revision != nil && b.sessionRevision != *revision {
+		b.mu.Unlock()
+		return S2Result[Value]{Reason: v1.Reason_REASON_DEVICE_AUTH_REQUIRED.String()}
+	}
 	session, err := b.s2SessionLocked()
 	b.mu.Unlock()
 	if err != nil {
@@ -266,15 +275,17 @@ func (b *BootstrapBridge) applyS2Registration(session *s2Session, registration S
 }
 
 func (b *BootstrapBridge) RegisterS2Device() S2Result[S2Registration] {
-	return s2Call(b, false, func(session *s2Session) (S2Registration, error) {
-		reply, err := session.client.RegisterDevice(session.ctx)
-		if err != nil {
-			return S2Registration{}, err
-		}
-		registration := registrationView(reply)
-		b.applyS2Registration(session, registration, true)
-		return registration, nil
-	})
+	return s2Call(b, false, b.registerS2Device)
+}
+
+func (b *BootstrapBridge) registerS2Device(session *s2Session) (S2Registration, error) {
+	reply, err := session.client.RegisterDevice(session.ctx)
+	if err != nil {
+		return S2Registration{}, err
+	}
+	registration := registrationView(reply)
+	b.applyS2Registration(session, registration, true)
+	return registration, nil
 }
 
 func (b *BootstrapBridge) RevokeS2Device(deviceID string) S2Result[any] {

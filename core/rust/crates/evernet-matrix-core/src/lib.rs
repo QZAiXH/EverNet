@@ -38,6 +38,7 @@ const METHODS: &[&str] = &[
     "auth.logout",
     "session.status",
     "devices.list",
+    "devices.confirm_password",
     "devices.delete",
     "verification.request_self",
     "verification.accept",

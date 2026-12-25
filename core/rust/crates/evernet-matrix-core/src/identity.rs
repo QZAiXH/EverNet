@@ -241,7 +241,10 @@ impl MatrixService {
             "auth.logout" if empty => self.logout().await,
             "session.status" if empty => Ok(self.status().await),
             "devices.list" if empty => self.devices().await,
-            "devices.delete" => self.delete_device(params).await,
+            "devices.confirm_password" | "devices.delete" => {
+                self.delete_device(params, method == "devices.confirm_password")
+                    .await
+            }
             "business.getPublicKey" if empty => self.business_public_key().await,
             "business.signRegistrationChallenge" => self.sign_registration_challenge(params).await,
             "business.sign" => self.sign_business_request(params).await,
@@ -398,7 +401,12 @@ impl MatrixService {
         Ok(json!(devices))
     }
 
-    async fn delete_device(&self, params: &Value) -> RpcResult {
+    async fn delete_device(&self, params: &Value, confirm_only: bool) -> RpcResult {
+        if let Some(generation) = params.get("sessionGeneration")
+            && !self.is_current_generation(generation.as_u64().ok_or(INVALID_PARAMS)?)
+        {
+            return Err(NO_SESSION);
+        }
         let device: OwnedDeviceId = required(params, "deviceId", 255)?.into();
         let password = secret(params, "password")?;
         let client = self.client()?;
@@ -407,6 +415,9 @@ impl MatrixService {
             return Err(INVALID_PARAMS);
         }
         let auth = auth::device_deletion_auth(client, &password).await?;
+        if confirm_only {
+            return Ok(json!(true));
+        }
         let devices = [device];
         client
             .delete_devices(&devices, Some(auth))

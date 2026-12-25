@@ -393,10 +393,6 @@ func (b *BootstrapBridge) ListDevices() ([]DeviceInfo, error) {
 	return bridgeCall[[]DeviceInfo](b, "devices.list", nil)
 }
 
-func (b *BootstrapBridge) DeleteDevice(deviceID, password string) ([]DeviceInfo, error) {
-	return bridgeCall[[]DeviceInfo](b, "devices.delete", map[string]string{"deviceId": deviceID, "password": password})
-}
-
 func (b *BootstrapBridge) RequestSelfVerification() (VerificationState, error) {
 	return b.updateVerification("verification.request_self", "")
 }
@@ -584,6 +580,18 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	if !b.setAccountLocked(&account) {
 		return Account{}, errMatrixSessionEnded
 	}
+	if resetting && account.VerificationState == "verified" && managedS3Homeserver(account.HomeserverURL, b.homeserver.DefaultURL) {
+		// Resolve the new master key before restarting business sessions. If the
+		// service is unavailable, leave access blocked until explicit registration.
+		revision = b.sessionRevision
+		b.blockS3Locked()
+		b.mu.Unlock()
+		s2CallLocked(b, false, &revision, b.registerS2Device)
+		b.mu.Lock()
+		if b.sessionRevision != revision || b.logout != logoutIdle {
+			return Account{}, errMatrixSessionEnded
+		}
+	}
 	account.NeedsRecoveryPrompt = account.NeedsRecoveryPrompt && !b.promptDismissed
 	return account.Account, nil
 }
@@ -615,6 +623,7 @@ func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
 	if newSession || trustChanged || (account == nil && b.account != nil) {
 		b.cancelS2Locked()
 		b.s2Withdrawal = nil
+		b.pendingMatrixSignOuts = nil
 		b.sessionRevision++
 	}
 	if account == nil || newSession {

@@ -1219,6 +1219,16 @@ async fn register_drives_token_then_dummy_login_keeps_the_existing_identity_and_
         AUTH_ERROR.0
     );
     assert!(server.state.lock().unwrap().deleted_devices.is_empty());
+    for (password, expected) in [("wrong", json!(AUTH_ERROR.0)), (PASSWORD, Value::Null)] {
+        let reply = rpc(
+            &mut first,
+            "devices.confirm_password",
+            json!({"deviceId": "B", "password": password}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], expected);
+        assert!(server.state.lock().unwrap().deleted_devices.is_empty());
+    }
     server.state.lock().unwrap().skip_delete_uiaa = true;
     assert_eq!(
         rpc(
@@ -1990,7 +2000,13 @@ async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endp
                 .any(|value| value.to_string().contains(original_key.as_str()))
         );
     }
+    let master = server.state.lock().unwrap().signing_keys["master_key"].clone();
+    assert!(master.is_object());
     let rotated = rpc(&mut first, "recovery.reset_key", Value::Null).await;
+    assert_eq!(
+        server.state.lock().unwrap().signing_keys["master_key"],
+        master
+    );
     let claimed = rpc(
         &mut first,
         "recovery.claim_one_time_key",
@@ -2010,6 +2026,10 @@ async fn sdk_transports_sas_and_encrypts_single_key_recovery_through_matrix_endp
     assert_eq!(
         rpc(&mut second, "auth.login", credentials).await["result"]["verificationState"],
         "unverified"
+    );
+    assert_eq!(
+        rpc(&mut second, "recovery.reset_key", Value::Null).await["error"]["code"],
+        VERIFICATION_ERROR.0
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         let client = first.client().unwrap();

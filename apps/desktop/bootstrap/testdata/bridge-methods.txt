@@ -74,10 +74,12 @@ RequestFileGrant
 RequestGrant
 RequestSelfVerification
 ResetCryptoIdentity
+ResetLoginPassword
 ResetRecoveryKey
 RestoreRoomHistory
 Retry
 RetryChatOperation
+RetryDeviceSignOut
 RevokeChatAttachment
 RevokeFileGrant
 RevokeFileSource
