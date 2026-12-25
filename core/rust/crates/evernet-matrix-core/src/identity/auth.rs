@@ -219,10 +219,18 @@ impl MatrixService {
             .save_session(self.secrets()?, &session)
             .map_err(secret_error)?;
         drop(session);
-        let login = self.pending_login.take().ok_or(NO_SESSION)?;
+        // A successful keyring write can still be followed by a failed
+        // messaging startup. Keep the initial sync available for the retry.
+        let login = self.pending_login.as_ref().ok_or(NO_SESSION)?;
         let result = self
-            .activate(login.display_name, login.homeserver, login.first, true)
+            .activate(
+                login.display_name.clone(),
+                login.homeserver.clone(),
+                login.first,
+                true,
+            )
             .await?;
+        let login = self.pending_login.take().ok_or(NO_SESSION)?;
         self.messaging
             .as_ref()
             .ok_or(NO_SESSION)?

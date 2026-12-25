@@ -80,7 +80,7 @@ async fn contact_account_at(
     }
     let generation = service.runtime.start().await.unwrap();
     service.storage = Some(storage);
-    service.account = Some(Arc::new(AccountIdentity {
+    let account = Arc::new(AccountIdentity {
         mxid: mxid.into(),
         device_id: device.into(),
         display_name: device.into(),
@@ -89,8 +89,9 @@ async fn contact_account_at(
         session_generation: generation,
         backup_error: AtomicBool::new(false),
         needs_validation: AtomicBool::new(false),
-    }));
-    service.start_messaging(generation).await.unwrap();
+    });
+    let messaging = service.prepare_messaging(account).await.unwrap();
+    service.start_messaging(messaging);
     service
 }
 
@@ -1551,6 +1552,82 @@ async fn locked_registration(sign_out: bool) {
         rpc(&mut service, "auth.restore_session", Value::Null).await["result"]["deviceId"],
         "A"
     );
+    assert_eq!(server.state.lock().unwrap().logout_attempts, 0);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unlock_retries_failed_messaging_start() {
+    use matrix_sdk::{
+        ThreadingSupport, config::StoreConfig, cross_process_lock::CrossProcessLockConfig,
+    };
+    use matrix_sdk_base::{BaseClient, DmRoomDefinition};
+
+    let server = MatrixFixture::start();
+    let root = rpc_profile_root();
+    let secrets = FailingSecretStore::default();
+    let (sender, _events) = mpsc::channel(128);
+    let mut service = MatrixService::new(
+        sender,
+        "first".into(),
+        Some(root.path().to_owned()),
+        Ok(Box::new(secrets.clone())),
+    );
+    secrets.locked.store(true, Ordering::Relaxed);
+    let credentials = json!({
+        "homeserverUrl": format!("http://{}", server.address),
+        "username": "alice", "password": PASSWORD, "registrationToken": TOKEN,
+    });
+    assert_eq!(
+        rpc(&mut service, "auth.register", credentials).await["error"]["code"],
+        -32022
+    );
+    secrets.locked.store(false, Ordering::Relaxed);
+
+    // Keep the authenticated client intact but make its messaging Olm machine
+    // unavailable for exactly one activation attempt.
+    let mut base = BaseClient::new(
+        StoreConfig::new(CrossProcessLockConfig::multi_process("main")),
+        ThreadingSupport::Disabled,
+        DmRoomDefinition::MatrixSpec,
+    );
+    service
+        .storage
+        .as_mut()
+        .unwrap()
+        .test_swap_base_client(&mut base);
+    let failed = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    assert_eq!(failed["error"]["code"], -32006);
+    let status = rpc(&mut service, "session.status", Value::Null).await;
+    service
+        .storage
+        .as_mut()
+        .unwrap()
+        .test_swap_base_client(&mut base);
+    let syncs = server.state.lock().unwrap().offline_syncs;
+    let retry = rpc(&mut service, "auth.restore_session", Value::Null).await;
+    assert_eq!(retry["result"]["deviceId"], "A");
+    let generation = retry["result"]["sessionGeneration"].as_u64().unwrap();
+    let messages = rpc(
+        &mut service,
+        "message.list",
+        json!({
+            "session_generation": generation, "room_id": MESSAGING_ROOM,
+        }),
+    )
+    .await;
+    assert_eq!(
+        messages["result"]["session_generation"], generation,
+        "{messages}"
+    );
+    assert_eq!(status.get("result"), Some(&Value::Null));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.state.lock().unwrap().offline_syncs == syncs {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session sync did not restart");
     assert_eq!(server.state.lock().unwrap().logout_attempts, 0);
     service.close().await.unwrap();
 }

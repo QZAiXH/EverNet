@@ -195,25 +195,32 @@ struct Invite {
 }
 
 impl MatrixService {
-    pub(super) async fn start_messaging(&mut self, generation: u64) -> Result<(), RpcError> {
+    pub(super) async fn prepare_messaging(
+        &self,
+        account: Arc<AccountIdentity>,
+    ) -> Result<Messaging, RpcError> {
         let storage = self.storage()?;
         let olm = storage.messaging_olm().await.ok_or(CRYPTO_ERROR)?;
-        let messaging = Messaging {
+        Ok(Messaging {
             client: storage.client().clone(),
             olm,
             local: storage.shared_local(),
-            account: self.account.clone().ok_or(super::NO_SESSION)?,
-            generation,
+            generation: account.session_generation,
+            account,
             revision: Arc::new(AtomicU64::new(0)),
             wake: Default::default(),
             cursors: Default::default(),
             rotations: Default::default(),
             sending: Default::default(),
             admission_locks: Default::default(),
-        };
-        self.runtime.spawn(generation, messaging.clone().run());
+        })
+    }
+
+    pub(super) fn start_messaging(&mut self, messaging: Messaging) {
+        self.runtime
+            .spawn(messaging.generation, messaging.clone().run());
+        self.account = Some(messaging.account.clone());
         self.messaging = Some(messaging);
-        Ok(())
     }
 }
 

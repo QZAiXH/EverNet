@@ -334,13 +334,13 @@ impl MatrixService {
             backup_error: AtomicBool::new(false),
             needs_validation: AtomicBool::new(!online),
         });
-        self.account = Some(account.clone());
-        self.start_messaging(generation).await?;
-        self.install_verification_handler(&client, &mxid);
+        let messaging = self.prepare_messaging(account.clone()).await?;
         let initial = account_status(&client, &account, online).await;
         self.events
             .send_bounded("event.session_changed", initial.clone())
             .await?;
+        self.start_messaging(messaging.clone());
+        self.install_verification_handler(&client, &mxid);
         self.runtime.spawn(
             generation,
             project_session(client.clone(), account, self.events.clone()),
@@ -353,7 +353,6 @@ impl MatrixService {
         );
         self.runtime.spawn(generation, self.reveal.clone().expire());
         let revoked = self.revocations.0.clone();
-        let messaging = self.messaging.clone().ok_or(NO_SESSION)?;
         self.runtime.spawn(generation, async move {
             let settings = loop {
                 match crate::matrix_transport::sdk_sync_settings(&client).await {

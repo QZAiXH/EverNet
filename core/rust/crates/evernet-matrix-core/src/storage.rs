@@ -192,6 +192,11 @@ impl MatrixStorage {
         &self.base_client
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_swap_base_client(&mut self, other: &mut BaseClient) {
+        std::mem::swap(&mut self.base_client, other);
+    }
+
     pub(crate) async fn olm_machine(&self) -> Option<matrix_sdk_crypto::OlmMachine> {
         self.base_client.olm_machine().await.clone()
     }
