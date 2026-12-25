@@ -83,10 +83,8 @@ func (s *s2Session) replayWithdrawals(device string) {
 		return
 	}
 	s.replayed = device
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-	defer cancel()
 	for _, entry := range entries {
-		if ctx.Err() != nil {
+		if s.ctx.Err() != nil {
 			return
 		}
 		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".json" {
@@ -99,8 +97,11 @@ func (s *s2Session) replayWithdrawals(device string) {
 			path != withdrawalPath(s.fileCacheDir, device, item.ResourceRef) || s.gates[item.ResourceRef] != nil {
 			continue
 		}
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		send, err := s.client.PrepareServiceClosures(ctx, device, []string{item.ResourceRef})
-		if err == nil && send != nil && send() == nil {
+		acknowledged := err == nil && send != nil && send() == nil
+		cancel()
+		if acknowledged {
 			acknowledgeWithdrawal(s.fileCacheDir, device, item.ResourceRef)
 		} else {
 			slog.Warn("上次的联机服务暂未确认关闭")

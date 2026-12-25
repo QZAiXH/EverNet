@@ -139,9 +139,15 @@ func (session *s2Session) withdrawServices() {
 	}
 }
 
+func closeVisitorProxy(proxy *core.VisitorProxy) {
+	if err := proxy.Close(); err != nil {
+		slog.Warn("未能关闭访问代理", "reason", s2Reason(err).String())
+	}
+}
+
 func (session *s2Session) closeVisitor(grantID string) {
 	if proxy := session.visitors[grantID]; proxy != nil {
-		_ = proxy.Close()
+		closeVisitorProxy(proxy)
 		delete(session.visitors, grantID)
 	}
 }
@@ -220,7 +226,7 @@ func (session *s2Session) connect(grant *v1.Grant) (S2ServiceConnection, error) 
 			return S2ServiceConnection{}, err
 		}
 		if proxy.HardExp().After(grant.HardExp.AsTime()) {
-			_ = proxy.Close()
+			closeVisitorProxy(proxy)
 			return S2ServiceConnection{}, s2Failure(v1.Reason_REASON_GRANT_EXPIRED)
 		}
 		session.visitors[grantID] = proxy

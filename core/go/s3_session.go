@@ -189,6 +189,41 @@ func (core *S3Core) Refresh(generation uint64) {
 	}
 }
 
+// RefreshAndWait reconciles the current generation after reconnect. A
+// background notification or a refresh started before restore cannot satisfy it.
+func (core *S3Core) RefreshAndWait(ctx context.Context, generation uint64) error {
+	core.mu.Lock()
+	session := core.session
+	core.mu.Unlock()
+	if session == nil || session.generation != generation {
+		return errS3StaleSession
+	}
+	ctx, cancel := context.WithTimeout(ctx, s3RequestTimeout)
+	defer cancel()
+	stop := context.AfterFunc(session.ctx, cancel)
+	defer stop()
+
+	var cursor string
+	for {
+		next, _, err := session.refreshDirectConfirmations(ctx, cursor)
+		if err != nil {
+			if s3SessionInvalid(err) {
+				core.EndSession(generation)
+			}
+			return err
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	core.refreshDepartures(ctx, session)
+	if session.ctx.Err() != nil {
+		return errS3StaleSession
+	}
+	return ctx.Err()
+}
+
 func (core *S3Core) Watch(generation uint64) (S3Version, <-chan struct{}, bool) {
 	core.mu.Lock()
 	defer core.mu.Unlock()

@@ -124,10 +124,16 @@ func AttachHost(b *BootstrapBridge, p HostPlatform, stop, force func()) {
 		stop()
 	}
 	p.Listen(HostEvents{
-		Suspend:        func() { b.changeConnectivity(true, false) },
-		Resume:         func() { b.changeConnectivity(true, true) },
-		NetworkChanged: func(online bool) { b.changeConnectivity(false, online) },
-		LockScreen:     func() { SetSystemMeshPaused(b, true) },
+		Suspend: func() { b.changeConnectivity(systemSuspended) },
+		Resume:  func() { b.changeConnectivity(systemResumed) },
+		NetworkChanged: func(online bool) {
+			if online {
+				b.changeConnectivity(networkOnline)
+			} else {
+				b.changeConnectivity(networkOffline)
+			}
+		},
+		LockScreen: func() { SetSystemMeshPaused(b, true) },
 		UnlockScreen: func() {
 			SetSystemMeshPaused(b, false)
 			if h.locked.Load() {
@@ -345,16 +351,12 @@ func (b *BootstrapBridge) RetryUnlock() HostState {
 	defer b.operations.Unlock()
 	if b.host.locked.Load() && !b.host.draining.Load() {
 		b.host.setKeyring("probing_keyring")
-		if err := b.restoreSession(); errors.Is(err, errKeyringLocked) {
+		if err := b.restoreSession(); err != nil {
 			b.host.setKeyring("awaiting_unlock")
 		} else {
 			b.finishUnlock()
 			b.mu.Lock()
-			if err != nil {
-				b.requestProbeLocked()
-			} else {
-				b.startS3Locked()
-			}
+			b.startS3Locked()
 			b.mu.Unlock()
 		}
 	}

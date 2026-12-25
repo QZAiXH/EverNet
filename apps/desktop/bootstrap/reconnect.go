@@ -9,18 +9,28 @@ import (
 
 func (h *desktopHost) admissionPaused() bool { return h.locked.Load() || h.paused.Load() }
 
+type connectivityEvent uint8
+
+const (
+	systemSuspended connectivityEvent = iota
+	systemResumed
+	networkOffline
+	networkOnline
+)
+
 // Native callbacks close admission immediately. Only the newest online
 // transition may reopen it, even if an earlier RPC is still completing.
-func (b *BootstrapBridge) changeConnectivity(power, online bool) {
+func (b *BootstrapBridge) changeConnectivity(event connectivityEvent) {
 	h := &b.host
 	h.mu.Lock()
 	if h.cancelRecovery != nil {
 		h.cancelRecovery()
 	}
-	if power {
-		h.suspended = !online
-	} else {
-		h.offline = !online
+	switch event {
+	case systemSuspended, systemResumed:
+		h.suspended = event == systemSuspended
+	case networkOffline, networkOnline:
+		h.offline = event == networkOffline
 	}
 	h.paused.Store(true)
 	h.state.Reconnecting = true
@@ -111,10 +121,23 @@ func (b *BootstrapBridge) reconnect(ctx context.Context) error {
 		if b.s2 != s {
 			s = nil
 		}
-		if generation := b.activeS3Locked(); generation != 0 {
-			b.s3Core.Refresh(generation)
+		if s != nil && b.logout == logoutIdle && !b.s2LogoutUnknown && b.account != nil && b.account.VerificationState == "verified" {
+			b.startS3WithSessionLocked(s)
 		}
+		messaging := b.s3
 		b.mu.Unlock()
+		if messaging != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-messaging.ctx.Done():
+				return messaging.ctx.Err()
+			case <-messaging.ready:
+			}
+			if err := b.s3Core.RefreshAndWait(ctx, messaging.generation); err != nil {
+				return err
+			}
+		}
 	}
 	var grants []*v1.Grant
 	if s != nil {

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -96,14 +95,7 @@ func TestHostHelperCrashRecovery(t *testing.T) {
 	}
 	secrets.locked.Store(false)
 	p.UnlockScreen()
-	deadline := time.After(4 * time.Second)
-	for b.GetHostState().Keyring != "ready" {
-		select {
-		case <-p.changed:
-		case <-deadline:
-			t.Fatal("unlock timed out")
-		}
-	}
+	waitForKeyringReady(t, b, p)
 	if secrets.reads.Load() != reads+1 || b.GetSnapshot().SessionState != "ready" {
 		t.Fatal("unexpected keyring retry")
 	}

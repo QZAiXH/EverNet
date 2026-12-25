@@ -50,6 +50,8 @@ func TestDesktopMesh(t *testing.T) {
 	var revoked, extended atomic.Bool
 	var permits atomic.Int32
 	var phase atomic.Int32
+	var failRefresh atomic.Bool
+	failedRefresh := make(chan struct{}, 1)
 	host := newTestHost()
 	feed := &feedFixture{binding: binding, permitPub: pub, handle: func(w http.ResponseWriter, r *http.Request) bool {
 		deadlineAt := time.Unix(expiration.Load(), 0)
@@ -58,7 +60,7 @@ func TestDesktopMesh(t *testing.T) {
 			phase.CompareAndSwap(1, 2)
 			return false
 		case "/v1/s2/grants":
-			if phase.Load() != 0 && !phase.CompareAndSwap(3, 4) {
+			if phase.Load() != 0 && !phase.CompareAndSwap(4, 5) {
 				t.Error("grants before Matrix recovery")
 			}
 			expiry := deadlineAt
@@ -108,6 +110,16 @@ func TestDesktopMesh(t *testing.T) {
 		return true
 	}}
 	feed.helper = func(method string, _, out map[string]any) error {
+		if method == "rooms.list" && phase.Load() == 3 {
+			if failRefresh.Load() {
+				select {
+				case failedRefresh <- struct{}{}:
+				default:
+				}
+				return context.DeadlineExceeded
+			}
+			phase.Store(4)
+		}
 		if method == "auth.restore_session" {
 			if !phase.CompareAndSwap(2, 3) {
 				t.Error("Matrix before fresh revocation pull")
@@ -215,7 +227,7 @@ func TestDesktopMesh(t *testing.T) {
 		phase.Store(1)
 		resume()
 		deadline := time.After(4 * time.Second)
-		for phase.Load() != 4 || b.GetHostState().Reconnecting {
+		for phase.Load() != 5 || b.GetHostState().Reconnecting {
 			select {
 			case <-host.changed:
 			case <-deadline:
@@ -232,6 +244,23 @@ func TestDesktopMesh(t *testing.T) {
 	if b.ConnectService("grant").OK {
 		t.Fatal("admitted during suspension")
 	}
+	failRefresh.Store(true)
+	phase.Store(1)
+	host.Resume()
+	select {
+	case <-failedRefresh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no post-restore Matrix refresh")
+	}
+	deadline = time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !b.GetHostState().Reconnecting || !b.host.admissionPaused() {
+			t.Fatal("failed Matrix refresh reopened admission")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	host.Suspend()
+	failRefresh.Store(false)
 	recoverNetwork(host.Resume)
 	waitForAddress(true)
 	if !gateAvailable(proxy.Value.LocalAddress) {

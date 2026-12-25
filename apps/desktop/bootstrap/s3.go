@@ -19,6 +19,7 @@ import (
 
 type desktopS3Session struct {
 	files         desktopFiles
+	ready         chan struct{}
 	generation    uint64
 	cancel        context.CancelFunc
 	ctx           context.Context
@@ -112,14 +113,22 @@ func (b *BootstrapBridge) checkS3MatrixHealth(session *desktopS3Session) {
 }
 
 func (b *BootstrapBridge) startS3Locked() {
+	b.startS3WithSessionLocked(nil)
+}
+
+// Recovery can reuse the verified session while new admissions are paused.
+func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 	b.activeS3Locked()
 	if b.s3 != nil || b.s3Blocked || !b.s3Capable || b.s3Suspended || b.restoring || b.account == nil || b.generation == 0 ||
 		b.diagnostics.ServerConfigInvalid || !managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL) {
 		return
 	}
-	session, err := b.s2SessionLocked()
-	if err != nil {
-		return
+	if session == nil {
+		var err error
+		session, err = b.s2SessionLocked()
+		if err != nil {
+			return
+		}
 	}
 	identity := core.S3SessionIdentity{
 		HelperGeneration: b.generation,
@@ -129,9 +138,10 @@ func (b *BootstrapBridge) startS3Locked() {
 	lifetime, stop := context.WithCancel(session.ctx)
 	ctx, cancel := context.WithTimeout(lifetime, 5*time.Second)
 	caller := b.matrix
-	messaging := &desktopS3Session{cancel: stop, ctx: lifetime, origin: identity.ManagedHomeserverURL}
+	messaging := &desktopS3Session{ready: make(chan struct{}), cancel: stop, ctx: lifetime, origin: identity.ManagedHomeserverURL}
 	b.s3 = messaging
 	b.s2Sessions.Go(func() {
+		defer close(messaging.ready)
 		defer cancel()
 		var reply struct {
 			core.S3Version
@@ -183,7 +193,14 @@ func (b *BootstrapBridge) startS3Locked() {
 				b.s3Core.BindRevocations(generation, state)
 				// Existing caches may contain interrupted transfers. Open them even
 				// if the restored window never visits the transfer screen.
-				if info, err := os.Stat(session.fileCacheDir); err == nil && info.IsDir() && !b.host.admissionPaused() {
+				info, err := os.Stat(session.fileCacheDir)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						reportFileWorkerError(lifetime, "stat_transfer_cache", err)
+					}
+					return
+				}
+				if info.IsDir() && !b.host.admissionPaused() {
 					_, err = messaging.files.ensureService(lifetime)
 					reportFileWorkerError(lifetime, "restore_transfers", err)
 				}

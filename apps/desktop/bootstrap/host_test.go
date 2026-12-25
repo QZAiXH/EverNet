@@ -21,13 +21,12 @@ import (
 type testHost struct {
 	HostEvents
 	battery, metered atomic.Bool
-	batteryReads     atomic.Int32
 	window           string
 	changed          chan HostState
 	exited           chan bool
 }
 
-func (p *testHost) IsOnBattery() bool   { p.batteryReads.Add(1); return p.battery.Load() }
+func (p *testHost) IsOnBattery() bool   { return p.battery.Load() }
 func (p *testHost) Metered() bool       { return p.metered.Load() }
 func (p *testHost) Listen(e HostEvents) { p.HostEvents = e }
 func (p *testHost) Hide()               { p.window = "hidden" }
@@ -555,7 +554,7 @@ func TestHostUnreadablePreference(t *testing.T) {
 }
 
 func TestHostLockedLogin(t *testing.T) {
-	for _, action := range []string{"unlock", "manual", "logout"} {
+	for _, action := range []string{"unlock", "manual", "logout", "transient"} {
 		t.Run(action, func(t *testing.T) {
 			b := newBootstrapBridge(t.Context(), false)
 			b.diagnostics = summarize(healthyDiagnosis(), true)
@@ -569,6 +568,9 @@ func TestHostLockedLogin(t *testing.T) {
 				case "auth.login":
 					return &core.HelperRPCError{Code: -32022}
 				case "auth.restore_session":
+					if action == "transient" && calls.Load() == 2 {
+						return context.DeadlineExceeded
+					}
 					return json.Unmarshal([]byte(`{"mxid":"@alice:example","deviceId":"D","sessionGeneration":1}`), out)
 				case "auth.logout":
 					return json.Unmarshal([]byte(`{"loggedOut":true}`), out)
@@ -582,7 +584,14 @@ func TestHostLockedLogin(t *testing.T) {
 			if _, err := b.SignIn("alice", "pass"); err == nil || calls.Load() != 1 {
 				t.Fatal("duplicate login while waiting")
 			}
+			wantCalls := int32(2)
 			switch action {
+			case "transient":
+				if state := b.RetryUnlock(); state.Keyring != "awaiting_unlock" || !b.host.admissionPaused() {
+					t.Fatalf("failed restore reopened admission: %+v", state)
+				}
+				wantCalls++
+				b.RetryUnlock()
 			case "logout":
 				if err := b.SignOut(); err != nil {
 					t.Fatal(err)
@@ -592,19 +601,61 @@ func TestHostLockedLogin(t *testing.T) {
 			case "unlock":
 				p.UnlockScreen()
 			}
-			deadline := time.After(2 * time.Second)
-			for b.GetHostState().Keyring != "ready" {
-				select {
-				case <-p.changed:
-				case <-deadline:
-					t.Fatal("stuck waiting")
-				}
-			}
-			if calls.Load() != 2 || (b.GetSnapshot().Account == nil) != (action == "logout") {
+			waitForKeyringReady(t, b, p)
+			if calls.Load() != wantCalls || (b.GetSnapshot().Account == nil) != (action == "logout") {
 				t.Fatal("incorrect recovery or logout")
 			}
 		})
 	}
+}
+
+func TestHostBatteryPausesContribution(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	p := newTestHost()
+	// A downloaded cache entry can contribute independently of sender-owned seeds.
+	data := []byte("cached ciphertext")
+	seed, err := core.NewS4Seed(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := &feedFixture{start: func(b *BootstrapBridge) {
+		AttachHost(b, p, b.stopS2, func() {})
+		cache := fileCacheDir(b.s2Config.origin, "@fixture:matrix.example", "fixture")
+		if err := os.MkdirAll(cache, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache, seed.ContentID()+".age"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}, helper: func(method string, _, reply map[string]any) error {
+		if method == "file.list_cache" {
+			reply["items"] = []map[string]any{{"content_id": seed.ContentID(), "ciphertext_size": len(data), "accessed_at": 1}}
+		}
+		return nil
+	}}
+	b, _, _ := fileTestSession(t, feed)
+	policy := []byte(`{"session_generation":1,"policy":{"contribute":true,"rate_limit_bytes_per_second":null,"cache_quota_bytes":1073741824,"allow_on_battery":false,"allow_metered_network":true}}`)
+	if result := b.SetS4TransferPolicy(policy); !result.OK {
+		t.Fatal(result.Reason)
+	}
+	wait := func(name string, ready func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", name)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	wait("seed publication", func() bool { return feed.registrations.Load() > 0 })
+	p.battery.Store(true)
+	wait("seed withdrawal on battery", feed.withdrawn.Load)
+	before := feed.registrations.Load()
+	p.battery.Store(false)
+	wait("seed republication on AC", func() bool { return feed.registrations.Load() > before })
 }
 
 func TestHostTransferProbes(t *testing.T)      { hostTransfer(t, false) }
@@ -615,7 +666,6 @@ func hostTransfer(t *testing.T, restart bool) {
 	}
 	p := newTestHost()
 	p.metered.Store(true)
-	p.battery.Store(true)
 	paused := make(chan struct{}, 1)
 	b, _, _ := fileTestSession(t, &feedFixture{helper: func(method string, in, _ map[string]any) error {
 		if method == "file.put_transfer" && in["status"] == "paused" {
@@ -648,7 +698,7 @@ func hostTransfer(t *testing.T, restart bool) {
 		}
 		return (*r.Value).(core.S4TransferSnapshot).Tasks[0]
 	}
-	if task := snapshot(); task.PauseReason != "metered_network" || p.batteryReads.Load() == 0 {
+	if task := snapshot(); task.PauseReason != "metered_network" {
 		t.Fatal(task)
 	}
 	if restart {
@@ -688,20 +738,32 @@ func TestHostReplaysOnlyRegisteredDevice(t *testing.T) {
 		return
 	}
 	var attempts atomic.Int32
-	var cache string
+	var cache, slow, fast string
 	feed := &feedFixture{start: func(b *BootstrapBridge) {
 		cache = fileCacheDir(b.s2Config.origin, "@fixture:matrix.example", "fixture")
 		if err := os.MkdirAll(cache+".withdrawals", 0700); err != nil {
 			t.Fatal(err)
 		}
-		for _, device := range []string{"fixture", "other"} {
-			data := fmt.Appendf(nil, `{"deviceRef":"%s","resourceRef":"game"}`, device)
-			if err := os.WriteFile(withdrawalPath(cache, device, "game"), data, 0600); err != nil {
+		slow, fast = "game", "second"
+		if withdrawalPath(cache, "fixture", slow) > withdrawalPath(cache, "fixture", fast) {
+			slow, fast = fast, slow
+		}
+		for _, item := range []pendingWithdrawal{{"fixture", slow}, {"fixture", fast}, {"other", "game"}} {
+			data, err := json.Marshal(item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(withdrawalPath(cache, item.DeviceRef, item.ResourceRef), data, 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}, handle: func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != "/v1/s2/services/game" {
+		if r.URL.Path == "/v1/s2/services/"+slow {
+			attempts.Add(1)
+			<-r.Context().Done()
+			return true
+		}
+		if r.URL.Path != "/v1/s2/services/"+fast {
 			return false
 		}
 		if r.Method != http.MethodDelete {
@@ -718,10 +780,13 @@ func TestHostReplaysOnlyRegisteredDevice(t *testing.T) {
 	if r := b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`)); !r.OK {
 		t.Fatal(r.Reason)
 	}
-	if attempts.Load() != 1 {
+	if attempts.Load() != 2 {
 		t.Fatalf("attempts %d", attempts.Load())
 	}
-	if _, err := os.Stat(withdrawalPath(cache, "fixture", "game")); !os.IsNotExist(err) {
+	if _, err := os.Stat(withdrawalPath(cache, "fixture", slow)); err != nil {
+		t.Fatal("timed-out withdrawal lost")
+	}
+	if _, err := os.Stat(withdrawalPath(cache, "fixture", fast)); !os.IsNotExist(err) {
 		t.Fatal("missing acknowledgment")
 	}
 	if _, err := os.Stat(withdrawalPath(cache, "other", "game")); err != nil {
@@ -765,15 +830,72 @@ func TestHostLockedStartupKeepsHelper(t *testing.T) {
 	}
 	unlocked.Store(true)
 	p.UnlockScreen()
-	deadline := time.After(2 * time.Second)
+	waitForKeyringReady(t, b, p)
+	if starts.Load() != 1 || restores.Load() != 3 || b.GetSnapshot().Account == nil {
+		t.Fatal("helper replaced or session lost")
+	}
+}
+
+func waitForKeyringReady(t *testing.T, b *BootstrapBridge, p *testHost) {
+	t.Helper()
+	deadline := time.After(4 * time.Second)
 	for b.GetHostState().Keyring != "ready" {
 		select {
 		case <-p.changed:
 		case <-deadline:
-			t.Fatal("automatic unlock timeout")
+			t.Fatal("unlock timed out")
 		}
 	}
-	if starts.Load() != 1 || restores.Load() != 3 || b.GetSnapshot().Account == nil {
-		t.Fatal("helper replaced or session lost")
+}
+
+func TestHostReconnectAfterRestoreFailure(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	p := newTestHost()
+	failed := make(chan struct{})
+	var restores atomic.Int32
+	var refreshed atomic.Bool
+	b, _, _ := fileTestSession(t, &feedFixture{helper: func(method string, _, out map[string]any) error {
+		switch method {
+		case "auth.restore_session":
+			if restores.Add(1) == 1 {
+				close(failed)
+				return context.DeadlineExceeded
+			}
+			out["mxid"], out["deviceId"], out["sessionGeneration"] = "@fixture:matrix.example", "fixture", 1
+			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+		case "rooms.list":
+			if restores.Load() >= 2 {
+				refreshed.Store(true)
+			}
+		}
+		return nil
+	}})
+	AttachHost(b, p, b.stopS2, func() {})
+	if !b.GetS2Registration().OK {
+		t.Fatal("registration")
+	}
+	p.Suspend()
+	p.Resume()
+	deadline := time.After(5 * time.Second)
+	select {
+	case <-failed:
+	case <-deadline:
+		t.Fatal("restore timed out")
+	}
+	p.NetworkChanged(true)
+	for {
+		select {
+		case state := <-p.changed:
+			if !state.Reconnecting {
+				if !refreshed.Load() {
+					t.Fatal("admission reopened before replacement Matrix session refreshed")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("recovery timed out")
+		}
 	}
 }
