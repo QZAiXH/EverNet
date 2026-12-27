@@ -2,6 +2,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { monitorPrimaryCopy, primaryCopyIssues } from './primary-copy.test-helpers'
+import { plainCopy, watchForUnexpected } from './desktop-contract.test-helpers'
 import { App } from './app'
 import { account, click, mockBridge, pendingS3, writeText } from './desktop-chat-shell.test-helpers'
 import type { HostState } from '@evernet/shared-ts'
@@ -13,6 +14,24 @@ it('文案检查保留已关闭弹窗与可见摘要，排除折叠的技术详�
   document.body.append(prompt)
   prompt.remove()
   expect(window.finishCopyAudit()).toEqual(['REASON_UNAVAILABLE', 'KEYRING_LOCKED'])
+})
+
+it('文案检查拦截瞬态提示的内部错误码，允许联机配置值', () => {
+  monitorPrimaryCopy()
+  const hint = document.createElement('span')
+  hint.textContent = 'TCP / UDP / IP'
+  document.body.append(hint)
+  hint.setAttribute('aria-label', 'REASON_RATE_LIMITED')
+  hint.setAttribute('aria-label', '请稍后重试')
+  hint.remove()
+  expect(window.finishCopyAudit()).toEqual(['REASON_RATE_LIMITED'])
+})
+
+it('文案守卫只允许在折叠详情中显示钥匙串内部状态', () => {
+  const { container } = render(<details><summary>查看详情</summary><code>probing_keyring</code></details>)
+  plainCopy()
+  container.append('probing_keyring / awaiting_unlock')
+  expect(primaryCopyIssues()).toEqual(['probing_keyring', 'awaiting_unlock'])
 })
 
 function fixture(login = false) {
@@ -37,9 +56,24 @@ function fixture(login = false) {
   return { host, state, update: () => act(async () => notify()) }
 }
 
-function plainCopy() {
-  expect(primaryCopyIssues()).toEqual([])
-}
+it('瞬态守卫捕获同一轮更新中出现又消失的弹窗', () => {
+  const check = watchForUnexpected('dialog')
+  const wrapper = document.createElement('div')
+  wrapper.innerHTML = '<div role="dialog">诊断与帮助</div>'
+  document.body.append(wrapper)
+  wrapper.remove()
+  expect(check).toThrow(/dialog/)
+})
+
+it('瞬态守卫捕获原生弹窗同步开关', () => {
+  const dialog = document.createElement('dialog')
+  document.body.append(dialog)
+  const check = watchForUnexpected('dialog')
+  dialog.open = true
+  dialog.open = false
+  dialog.remove()
+  expect(check).toThrow(/dialog/)
+})
 
 it('登录页只允许本地导出，预览后报告取消、失败与成功', async () => {
   const { host } = fixture(true)
@@ -142,6 +176,8 @@ it('登录页关闭诊断对话框后仍播报导出完成', async () => {
   click('导出诊断包')
   click('关闭诊断与帮助')
   await waitFor(() => expect(screen.queryByRole('dialog', { name: '诊断与帮助' })).toBeNull())
+  const expectNoReopen = watchForUnexpected('dialog', 'alertdialog')
   await act(async () => exporting.finish({ ok: true }))
+  expectNoReopen()
   expect(regions).toContain(screen.getByText('诊断包已保存。'))
 })

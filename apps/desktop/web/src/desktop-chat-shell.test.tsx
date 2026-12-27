@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest'
 import type { DeviceInfo, S2Grant, S2NetworkStatus, S2Registration, S2Result, S2Service, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import type { S3Bridge, S3ChatAction, S3Operation, S3Result, S3Room, S3RoomMember, S3RoomSendState, S3SpaceDeparture, S3SpaceMember, S3TimelineItem } from '@evernet/shared-ts'
+import { plainCopy } from './desktop-contract.test-helpers'
 import { App } from './app'
 import { AuthScreen } from './auth'
 import { readTheme } from './theme'
@@ -7777,9 +7778,7 @@ describe('聊天工作区', () => {
     const details = within(panel).getByText('查看详情').closest('details')!
     expect(details.open).toBe(false)
     expect(details.textContent).toContain('mesh_cancelled')
-    const main = panel.cloneNode(true) as HTMLElement
-    main.querySelector('details')!.remove()
-    expect(main.textContent).not.toMatch(/TUN|no-TUN|fail-closed|Permit|PoP|systemd-resolved|REASON_|mesh_|stale_session/i)
+    plainCopy()
     fireEvent.click(within(panel).getByRole('button', { name: '重试' }))
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
     expect(document.activeElement).toBe(toggle)

@@ -16,6 +16,7 @@ import type { Account, DeviceInfo, Readiness, S2Grant, S2NetworkStatus, S2Reason
 import type { S3ChatAction, S3DirectTrust, S3Operation, S3Room, S3SpaceDeparture, S3SpaceInvite, S3TimelineItem } from '@evernet/shared-ts'
 import { executableChromiumPaths, launchFirstChromium, launchTimeout } from './chromium-launch.mjs'
 import { s4DesktopCSP } from '@evernet/shared-ts'
+import { expectBusyControl } from './desktop-contract.test-helpers'
 import { monitorPrimaryCopy } from './primary-copy.test-helpers'
 import { preferenceKey } from './theme'
 
@@ -3457,13 +3458,8 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     const checked = await toggle.getAttribute('aria-checked')
     await page.evaluate(() => window.browserFixture.setReadiness({ service: 'degraded' }))
     await expect.poll(() => toggle.getAttribute('aria-disabled')).toBe('true')
-    await expectFocus(toggle)
+    await expectBusyControl(page, toggle, { kind: 'switch', checked })
     expect(await panel.evaluate((element) => element.contains(document.activeElement))).toBe(true)
-    await toggle.click({ force: true })
-    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
-    await page.keyboard.press('Space')
-    await expectFocus(toggle)
-    expect(await toggle.getAttribute('aria-checked')).toBe(checked)
     expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
 
     // Move focus inside the native popover before its queued opening toggle fires.
@@ -3852,6 +3848,21 @@ it('键盘找回限流时保留密码框焦点，切换退出选项即清除表�
   }, { loggedOut: true })
 })
 
+it('忙碌态守卫拒绝仅用 aria-disabled 和事件拦截锁定的文本框', async () => {
+  await withDesktop({ width: 320, height: 640 }, async page => {
+    await page.evaluate(() => {
+      const input = document.createElement('input')
+      input.setAttribute('aria-label', '测试文本框')
+      input.setAttribute('aria-disabled', 'true')
+      input.addEventListener('beforeinput', event => event.preventDefault())
+      document.body.prepend(input)
+      input.focus()
+    })
+    const field = page.getByLabel('测试文本框')
+    await expect(expectBusyControl(page, field, { kind: 'text', value: '' })).rejects.toThrow(/readOnly/)
+  }, { loggedOut: true })
+})
+
 it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁定选项，失败后可取消勾选清错', async () => {
   await withDesktop({ width: 320, height: 640 }, async (page) => {
     await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
@@ -3863,12 +3874,14 @@ it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁
     await choice.press('Space')
     await page.keyboard.press('Enter')
     await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.rejectLoginReset))).toBe(true)
-    await expectFocus(choice)
-    expect(await choice.getAttribute('aria-disabled')).toBe('true')
-    await page.keyboard.press('Space')
-    expect(await choice.isChecked()).toBe(true)
-    await choice.click({ force: true })
-    expect(await choice.isChecked()).toBe(true)
+    await expectBusyControl(page, choice, { kind: 'checkbox', checked: true })
+    await page.keyboard.press('Shift+Tab')
+    await expectBusyControl(page, dialog.getByLabel('新登录密码'), { kind: 'text', value: '' })
+    await page.keyboard.press('Shift+Tab')
+    await expectBusyControl(page, dialog.getByLabel('登录恢复口令'), { kind: 'text', value: '' })
+    await page.keyboard.press('Shift+Tab')
+    await expectBusyControl(page, dialog.getByLabel('完整账号'), { kind: 'text', value: '@test:recommended.example' })
+    await choice.focus()
     await page.evaluate(() => window.browserFixture.rejectLoginReset!())
     const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })
     await alert.waitFor()
