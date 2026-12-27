@@ -266,6 +266,28 @@ verify-s4:
 		-verify-s4-helper "$(VERIFY_S4_HELPER)" \
 		-verify-s4-easytier "$(VERIFY_S4_EASYTIER)"
 
+s5_run := ^TestS5a$$
+ifneq ($(strip $(value VERIFY_S5_RUN)),)
+s5_run := $(s5_run)/^($(subst ','"'"',$(value VERIFY_S5_RUN)))$$
+endif
+
+.PHONY: verify-s5
+verify-s5:
+	@test -n "$$VERIFY_S5_SERVER" || { printf '%s\n' 'VERIFY_S5_SERVER is required' >&2; exit 2; }
+	@test -n "$$VERIFY_S5_IMAGE" || { printf '%s\n' 'VERIFY_S5_IMAGE is required' >&2; exit 2; }
+	@test -n "$$VERIFY_S5_ENTRY" || { printf '%s\n' 'VERIFY_S5_ENTRY is required' >&2; exit 2; }
+	@test -n "$$VERIFY_S5_HELPER" || { printf '%s\n' 'VERIFY_S5_HELPER is required' >&2; exit 2; }
+	@test -n "$$VERIFY_S5_PRODUCTION_HELPER" || { printf '%s\n' 'VERIFY_S5_PRODUCTION_HELPER is required' >&2; exit 2; }
+	@test -n "$$VERIFY_S5_EASYTIER" || { printf '%s\n' 'VERIFY_S5_EASYTIER is required' >&2; exit 2; }
+	@GOWORK=off go test -mod=readonly -count=1 -timeout=25m ./tools/verify-s5 -run '$(s5_run)' -args \
+		-verify-s5 \
+		-verify-s5-server "$$VERIFY_S5_SERVER" \
+		-verify-s5-image "$$VERIFY_S5_IMAGE" \
+		-verify-s5-entry "$$VERIFY_S5_ENTRY" \
+		-verify-s5-helper "$$VERIFY_S5_HELPER" \
+		-verify-s5-production-helper "$$VERIFY_S5_PRODUCTION_HELPER" \
+		-verify-s5-easytier "$$VERIFY_S5_EASYTIER"
+
 # Stage for the OS package. Install the staged file and its directories as
 # root-owned 0755, without setuid or polkit authorization overrides.
 # On macOS also install the cleanup LaunchDaemons as root:wheel 0644.
