@@ -944,6 +944,13 @@ func waitForKeyringReady(t *testing.T, b *BootstrapBridge, p *testHost) {
 	}
 }
 
+func revokeRoomMembership(stream *core.RevocationSync) error {
+	return stream.ApplyBatch(core.RevocationBatch{ScannedThrough: 1, Head: 1, Events: []core.RevocationEvent{{
+		Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding", SpaceID: "space",
+		VisitorDeviceRef: "fixture", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED,
+	}}})
+}
+
 func TestHostReconnectChatRevocations(t *testing.T) {
 	if !isolatedHostSession(t) {
 		return
@@ -1020,10 +1027,7 @@ func TestHostReconnectChatRevocations(t *testing.T) {
 			stream := b.s2.revocations
 			b.s2.mu.Unlock()
 			before, _, _ := b.s3Core.Watch(generation)
-			err := stream.ApplyBatch(core.RevocationBatch{ScannedThrough: 1, Head: 1, Events: []core.RevocationEvent{{
-				Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding", SpaceID: "space",
-				VisitorDeviceRef: "fixture", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED,
-			}}})
+			err := revokeRoomMembership(stream)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1328,9 +1332,12 @@ func TestHostVerifiedUnlock(t *testing.T) {
 	checkWaiting()
 	b.RetryUnlock()
 	checkWaiting()
+	p.LockScreen()
 	if state := b.RetryUnlock(); state.Keyring != "ready" || attempts.Load() != 4 {
 		t.Fatal(state)
 	}
+	checkMesh("paused")
+	p.UnlockScreen()
 	checkMesh("on")
 	if result := b.ConnectService("grant"); !result.OK || result.Value.LocalAddress != proxy.Value.LocalAddress {
 		t.Fatal(result)
@@ -1338,5 +1345,98 @@ func TestHostVerifiedUnlock(t *testing.T) {
 	checkVisitor(true)
 	if permits.requests.Load() != 2 {
 		t.Fatal("expected permit renewal on the unlocked visitor")
+	}
+}
+
+type unlockBarrierHost struct {
+	*testHost
+	probing chan struct{}
+	resume  chan struct{}
+}
+
+func (p *unlockBarrierHost) Notify(state HostState) {
+	p.testHost.Notify(state)
+	if state.Keyring == "probing_keyring" {
+		close(p.probing)
+		<-p.resume
+	}
+}
+
+func TestHostRevocationDuringUnlockAndLogout(t *testing.T) {
+	if !isolatedHostSession(t) {
+		return
+	}
+	b, _, _ := fileTestSession(t, &feedFixture{helper: func(method string, _, out map[string]any) error {
+		switch method {
+		case "devices.list":
+			return &core.HelperRPCError{Code: matrixKeyringLocked}
+		case "auth.restore_session":
+			out["mxid"], out["deviceId"], out["sessionGeneration"] = "@fixture:matrix.example", "fixture", 1
+			out["verificationState"], out["homeserverUrl"] = "verified", "https://matrix.example"
+		}
+		return nil
+	}})
+	p := &unlockBarrierHost{newTestHost(), make(chan struct{}), make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(p.resume) })
+	defer resume()
+	AttachHost(b, p, b.stopS2, func() {})
+	generation := b.GetSnapshot().SessionGeneration
+	if !b.GetS4TransferSnapshot([]byte(`{"session_generation":1}`)).OK || !b.GetS2Registration().OK {
+		t.Fatal("expected an active registered session")
+	}
+	b.s2.mu.Lock()
+	stream := b.s2.revocations
+	b.s2.mu.Unlock()
+	if _, err := b.ListDevices(); err == nil || b.GetHostState().Keyring != "awaiting_unlock" {
+		t.Fatal("expected locked keyring")
+	}
+	deadline := time.After(5 * time.Second)
+	unlocked := make(chan HostState, 1)
+	go func() { unlocked <- b.RetryUnlock() }()
+	select {
+	case <-p.probing:
+	case <-deadline:
+		t.Fatal("unlock did not start")
+	}
+	// Logout must wait for the probe. The stream must still notify chat.
+	logout := make(chan error, 1)
+	go func() { logout <- b.SignOut() }()
+	before, _, _ := b.s3Core.Watch(generation)
+	revoked := make(chan error, 1)
+	go func() {
+		revoked <- revokeRoomMembership(stream)
+	}()
+	select {
+	case err := <-revoked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-logout:
+		t.Fatalf("logout overtook unlock: %v", err)
+	case <-deadline:
+		t.Fatal("revocation stalled behind unlock")
+	}
+	if after, _, active := b.s3Core.Watch(generation); !active || after.Revision <= before.Revision {
+		t.Fatal("chat missed revocation during unlock")
+	}
+	resume()
+	select {
+	case state := <-unlocked:
+		if state.Keyring != "ready" {
+			t.Fatal(state)
+		}
+	case <-deadline:
+		t.Fatal("unlock stalled")
+	}
+	select {
+	case err := <-logout:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-deadline:
+		t.Fatal("logout stalled")
+	}
+	if snapshot := b.GetSnapshot(); snapshot.Account != nil || snapshot.SessionGeneration != 0 || snapshot.SessionState != "ready" {
+		t.Fatal("session survived logout")
 	}
 }

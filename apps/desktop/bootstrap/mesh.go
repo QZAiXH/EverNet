@@ -222,29 +222,6 @@ func (m *desktopMesh) status() MeshStatus {
 	return status
 }
 
-// SetSystemMeshPaused is native-only. A locked desktop cannot admit new flows.
-func SetSystemMeshPaused(b *BootstrapBridge, paused bool) {
-	b.mu.Lock()
-	b.meshPaused = paused
-	b.mu.Unlock()
-	b.syncSystemMeshPaused()
-}
-
-func (b *BootstrapBridge) syncSystemMeshPaused() {
-	if m := b.host.mesh.Load(); m != nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		// Read both inputs under the mesh lock so concurrent events cannot
-		// overwrite a newer pause decision with an older snapshot.
-		b.mu.Lock()
-		m.paused = b.meshPaused || b.host.locked.Load()
-		b.mu.Unlock()
-		if m.engine != nil {
-			m.engine.SetPaused(m.paused)
-		}
-	}
-}
-
 func (b *BootstrapBridge) recordMeshResult(result *S2Result[MeshStatus]) {
 	if !result.OK {
 		b.events.Mesh(result.Reason)
@@ -300,10 +277,7 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 			if s.registration.State != "registered" {
 				return S2Result[MeshStatus]{Reason: s.registrationFailure().String()}
 			}
-			b.mu.Lock()
-			paused := b.meshPaused
-			b.mu.Unlock()
-			if paused || b.host.admissionPaused() || s.fileCacheDir == "" {
+			if b.meshStartBlocked() || s.fileCacheDir == "" {
 				return S2Result[MeshStatus]{Reason: "REASON_UNAVAILABLE"}
 			}
 			if err := s.stopMesh(); err != nil {

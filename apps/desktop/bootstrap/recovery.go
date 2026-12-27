@@ -12,7 +12,7 @@ func (b *BootstrapBridge) ResetLoginPassword(mxid, token, newPassword string, si
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	origin, ctx := b.s2Config.origin, b.ctx
-	ready := b.account == nil && b.logout == logoutIdle && !b.restoring && managedS3Homeserver(b.effectiveHomeserverLocked(), b.homeserver.DefaultURL)
+	ready := b.account == nil && b.sessionStateLocked() == "ready" && managedS3Homeserver(b.effectiveHomeserverLocked(), b.homeserver.DefaultURL)
 	b.mu.Unlock()
 	if !ready {
 		b.events.Host("LOGIN_RESET_UNCONFIRMED")
@@ -58,12 +58,12 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	if b.account == nil || b.logout != logoutIdle || b.restoring || b.account.VerificationState != "verified" ||
+	if b.restoring || !b.verifiedLocked() ||
 		!managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL) {
 		b.mu.Unlock()
 		return nil, errMatrixSessionEnded
 	}
-	revision, generation := b.sessionRevision, b.generation
+	revision, generation := b.sessionRevision, b.sessionGeneration
 	pending := slices.Contains(b.pendingMatrixSignOuts, deviceID)
 	current := b.account.DeviceID
 	b.mu.Unlock()
@@ -92,7 +92,7 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 		}
 	}
 	b.mu.Lock()
-	if b.sessionRevision != revision || b.logout != logoutIdle {
+	if !b.currentRevisionLocked(revision) {
 		b.mu.Unlock()
 		return nil, errMatrixSessionEnded
 	}
@@ -105,7 +105,7 @@ func (b *BootstrapBridge) signOutDevice(deviceID, password string, retryOnly boo
 	err = b.callMatrix(method, params, &devices)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.sessionRevision != revision || b.logout != logoutIdle {
+	if !b.currentRevisionLocked(revision) {
 		return nil, errMatrixSessionEnded
 	}
 	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixAuthenticationFailed {
