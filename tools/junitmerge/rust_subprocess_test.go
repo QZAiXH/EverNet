@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,6 +23,19 @@ func TestRustSubprocessGuard(t *testing.T) {
 		unsafe       bool
 	}{
 		{"self", `std::process::Command::new(env::current_exe().unwrap()).status().unwrap();`, true},
+		{"bound self", `let mut child = Command::new(std::env::current_exe().unwrap());
+			child.arg("--exact").arg("child").status().unwrap();`, true},
+		{"bound dbus", `let mut bus = std::process::Command::new("dbus-run-session");
+			bus.arg("--");
+			let status = bus.status().unwrap();`, true},
+		{"bound captured", `let mut child = Command::new(current_exe().unwrap());
+			child.output().unwrap();
+			response.status();`, false},
+		{"shadowed", `let mut child = Command::new(current_exe().unwrap());
+			let mut child = Command::new("other");
+			child.status();`, false},
+		{"separate blocks", `{ let mut child = Command::new(current_exe().unwrap()); }
+			fn check(child: Response) { child.status(); }`, false},
 		{"dbus", `Command::new("dbus-run-session")
 			.arg("--")
 			.args(["--exact", "child"])
@@ -53,13 +67,53 @@ func TestRustSubprocessGuard(t *testing.T) {
 	}
 }
 
-// Check direct Command builder chains, including inline unit tests and shared
-// test support. Keep line numbers intact when masking comments and strings.
+// Keep line numbers intact when masking comments and strings.
 var (
-	rustLiteral = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"`)
-	rustStatus  = regexp.MustCompile(`\bCommand\s*::\s*new\s*\([^;]*?\.\s*status\s*\(\s*\)`)
-	rustSelf    = regexp.MustCompile(`\bcurrent_exe\s*\(|"dbus-run-session"`)
+	rustLiteral     = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"`)
+	rustStatus      = regexp.MustCompile(`\bCommand\s*::\s*new\s*\([^;]*?\.\s*status\s*\(\s*\)`)
+	rustSelf        = regexp.MustCompile(`\bcurrent_exe\s*\(|"dbus-run-session"`)
+	rustStatement   = regexp.MustCompile(`[^;{}]+|[{}]`)
+	rustBinding     = regexp.MustCompile(`(?s)^\s*(?:let\s+(?:mut\s+)?)?(\w+)\s*(?::[^=]+)?=\s*([^=].*)`)
+	rustCommand     = regexp.MustCompile(`^(?:::)?(?:std\s*::\s*process\s*::\s*)?Command\s*::\s*new\s*\(`)
+	rustLaunch      = regexp.MustCompile(`\.\s*(?:output|spawn|status)\s*\(`)
+	rustBoundStatus = regexp.MustCompile(`\b(\w+)\s*(?:\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\)\s*)*\.\s*status\s*\(\s*\)`)
 )
+
+// Follow simple local Command bindings until reassignment or block exit.
+// A launch returns a result, so its binding is no longer a Command.
+func boundRustStatuses(code []byte) []int {
+	var offsets []int
+	commands := make(map[string]bool)
+	var scopes []map[string]bool
+	for _, span := range rustStatement.FindAllIndex(code, -1) {
+		stmt := code[span[0]:span[1]]
+		switch string(stmt) {
+		case "{":
+			scopes = append(scopes, commands)
+			commands = maps.Clone(commands)
+		case "}":
+			if len(scopes) > 0 {
+				commands = scopes[len(scopes)-1]
+				scopes = scopes[:len(scopes)-1]
+			}
+		default:
+			for _, call := range rustBoundStatus.FindAllSubmatchIndex(stmt, -1) {
+				if commands[string(stmt[call[2]:call[3]])] {
+					offsets = append(offsets, span[0]+call[0])
+				}
+			}
+			if binding := rustBinding.FindSubmatch(stmt); binding != nil {
+				name, value := string(binding[1]), binding[2]
+				if rustCommand.Match(value) && rustSelf.Match(value) && !rustLaunch.Match(value) {
+					commands[name] = true
+				} else {
+					delete(commands, name)
+				}
+			}
+		}
+	}
+	return offsets
+}
 
 func inheritedRustOutput(t *testing.T, root string) []string {
 	t.Helper()
@@ -87,11 +141,15 @@ func inheritedRustOutput(t *testing.T, root string) []string {
 			}
 			return append([]byte(" "), bytes.Repeat([]byte("\n"), bytes.Count(literal, []byte("\n")))...)
 		})
+		offsets := boundRustStatuses(code)
 		for _, match := range rustStatus.FindAllIndex(code, -1) {
 			if rustSelf.Match(code[match[0]:match[1]]) {
-				line := 1 + bytes.Count(code[:match[0]], []byte("\n"))
-				findings = append(findings, fmt.Sprintf("%s:%d", path, line))
+				offsets = append(offsets, match[0])
 			}
+		}
+		for _, offset := range offsets {
+			line := 1 + bytes.Count(code[:offset], []byte("\n"))
+			findings = append(findings, fmt.Sprintf("%s:%d", path, line))
 		}
 		return nil
 	})
