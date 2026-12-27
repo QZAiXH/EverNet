@@ -22,6 +22,16 @@ func TestRustSubprocessGuard(t *testing.T) {
 		name, source string
 		unsafe       bool
 	}{
+		{"converted executable", `let exe = std::env::current_exe().unwrap();
+			Command::new(exe.to_str().unwrap()).status();`, true},
+		{"converted bound command", `let exe = current_exe()?;
+			let mut child = Command::new(exe.as_path()
+				.to_str().expect("UTF-8 executable"));
+			child.arg("--exact").status();`, true},
+		{"converted captured", `let exe = current_exe().unwrap();
+			Command::new(exe.to_str().unwrap()).output().unwrap();`, false},
+		{"converted sibling", `let exe = current_exe().unwrap();
+			Command::new(exe.with_file_name("helper").to_str().unwrap()).status();`, false},
 		{"local executable", `let exe = std::env::current_exe().unwrap();
 			Command::new(exe).arg("--exact").arg("child").status().unwrap();`, true},
 		{"borrowed executable and bound command", `let path: PathBuf = env::current_exe()?;
@@ -98,7 +108,9 @@ var (
 	rustCommand    = regexp.MustCompile(`^(?:::)?(?:std\s*::\s*process\s*::\s*)?Command\s*::\s*new\s*\(`)
 	rustExecutable = regexp.MustCompile(`^&?\s*(?:"dbus-run-session"|(?:std\s*::\s*)?(?:env\s*::\s*)?current_exe\s*\(\s*\)\s*` +
 		`(?:\?|\.\s*(?:unwrap|expect)\s*\([^()]*\)))\s*$`)
-	rustProgram     = regexp.MustCompile(`^\s*&?\s*(\w+)\s*(?:\.\s*(?:as_path|as_os_str|clone)\s*\(\s*\)\s*)?\)`)
+	// Follow conversions that preserve the executable, excluding path edits like with_file_name.
+	rustProgram = regexp.MustCompile(`^\s*&?\s*(\w+)\s*(?:\.\s*(?:as_path|as_os_str|clone)\s*\(\s*\)\s*)*` +
+		`(?:\.\s*to_str\s*\(\s*\)\s*(?:\?|\.\s*(?:unwrap|expect)\s*\([^()]*\))\s*)?\)`)
 	rustLaunch      = regexp.MustCompile(`\.\s*(?:output|spawn|status)\s*\(`)
 	rustBoundStatus = regexp.MustCompile(`\b(\w+)\s*(?:\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\)\s*)*\.\s*status\s*\(\s*\)`)
 )
