@@ -146,14 +146,14 @@ func TestGoRustSubprocess(t *testing.T) {
 				t.Fatalf("%s without a session = %s, %v", method, reply, err)
 			}
 		}
-		store := core.NewHelperS4RevocationStore(helper)
+		store := core.NewHelperRevocationStore(helper)
 		err = store.Put(t.Context(), core.S4FileState{
 			"stream": "global", "cursor": "1", "snapshot_cursor": "1", "head_cursor": "1",
 			"snapshot": core.S4FileState{},
 		})
 		var rejected *core.HelperRPCError
 		if !errors.As(err, &rejected) || rejected.Code != -32002 {
-			t.Fatalf("HelperS4RevocationStore RPC = %v", err)
+			t.Fatalf("HelperRevocationStore RPC = %v", err)
 		}
 	})
 	t.Run("homeserver_probe_roundtrip", func(t *testing.T) {

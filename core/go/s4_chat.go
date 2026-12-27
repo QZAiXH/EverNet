@@ -62,7 +62,7 @@ type S4ChatConfig struct {
 	CacheDir  string
 	PermitKey ed25519.PublicKey
 	Tier      *EasyTier
-	Sync      *S4RevocationSynchronizer
+	Sync      *RevocationSync
 	// Publish registers locally sent seeds with the host's running file gate.
 	Publish func(context.Context, *S4Blocks) error
 }
@@ -160,12 +160,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		s.client.mu.Lock()
 		ref := s.client.registration.GetDevice().GetDeviceRef()
 		s.client.mu.Unlock()
-		cfg.Sync.mu.Lock()
-		if cfg.Sync.deviceRef == "" {
-			cfg.Sync.deviceRef = ref
-		}
-		cfg.Sync.chats[c] = struct{}{}
-		cfg.Sync.mu.Unlock()
+		cfg.Sync.subscribeChat(c, ref)
 	}
 	context.AfterFunc(lifetime, c.Close)
 	go c.watchRevocations()
@@ -175,9 +170,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 
 func (c *S4Chat) Close() {
 	if syncer := c.cfg.Sync; syncer != nil {
-		syncer.mu.Lock()
-		delete(syncer.chats, c)
-		syncer.mu.Unlock()
+		syncer.unsubscribeChat(c)
 	}
 	c.cancel()
 	c.mu.Lock()
@@ -393,14 +386,14 @@ func (h *attachmentHistory) reconcile(ctx context.Context, s *RevocationSync, ro
 		return nil
 	}
 	if s.feed == nil {
-		return errS4RevocationsUnavailable
+		return errFileRevocationsUnavailable
 	}
 	cut, err := s.feed.Snapshot(ctx, "")
 	if err != nil {
 		return err
 	}
 	if cut.SnapshotCursor != cut.HeadCursor || cut.SnapshotCursor < cursor {
-		return errS4RevocationsUnavailable
+		return errFileRevocationsUnavailable
 	}
 	withdrawn := make(map[string]bool)
 	for _, e := range cut.Events {

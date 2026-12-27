@@ -121,7 +121,7 @@ func testS3SignedRevocationGate(t *testing.T, grace time.Duration, realTCP bool)
 			t.Fatal(err)
 		}
 	} else {
-		state = startRevocationSync(syncContext, NewS4RevocationFeed(client, "provider"), "provider", grace)
+		state = startRevocationSync(syncContext, NewRevocationFeed(client, "provider"), "provider", grace)
 	}
 	t.Cleanup(func() { cancel(); _ = state.Close() })
 	issuer := makeTestPermitIssuer(t)

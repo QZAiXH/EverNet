@@ -15,7 +15,7 @@ import (
 type S4Seeding struct {
 	Client    *S2Client
 	Endpoints *v1.S4SeederEndpoints
-	Sync      *S4RevocationSynchronizer
+	Sync      *RevocationSync
 	Self      v1.S4FilePermitClaims
 	SeederID  string
 }

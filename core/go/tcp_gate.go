@@ -28,7 +28,7 @@ const (
 )
 
 type TCPGate struct {
-	state    *RevocationSync
+	state    NetworkRevocations
 	keys     *PermitKeys
 	resource string
 	target   string
@@ -82,8 +82,8 @@ func (gate *OverlayGateListener) release() {
 	gate.users--
 }
 
-func NewTCPGate(state *RevocationSync, keys *PermitKeys, resource, localTarget string) (*TCPGate, error) {
-	if state == nil || keys == nil || !validS2Ref(resource) || !loopbackEndpoint(localTarget) {
+func NewTCPGate(state NetworkRevocations, keys *PermitKeys, resource, localTarget string) (*TCPGate, error) {
+	if state == nil || state == (*RevocationSync)(nil) || keys == nil || !validS2Ref(resource) || !loopbackEndpoint(localTarget) {
 		return nil, errors.New("S2 Gate requires revocation state, Permit keys, a service and a loopback TCP target")
 	}
 	return &TCPGate{state: state, keys: keys, resource: resource, target: localTarget}, nil
@@ -91,7 +91,7 @@ func NewTCPGate(state *RevocationSync, keys *PermitKeys, resource, localTarget s
 
 // NewServiceGate pins the loopback host and published ports. localTarget
 // selects the default port for the original single-port TCP proxy.
-func NewServiceGate(state *RevocationSync, keys *PermitKeys, resource, localTarget string, access *v1.ServiceAccess) (*TCPGate, error) {
+func NewServiceGate(state NetworkRevocations, keys *PermitKeys, resource, localTarget string, access *v1.ServiceAccess) (*TCPGate, error) {
 	gate, err := NewTCPGate(state, keys, resource, localTarget)
 	if err != nil {
 		return nil, err
@@ -214,7 +214,7 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 		if _, err := io.ReadFull(conn, visitorNonce[:]); err != nil {
 			return
 		}
-		proof := gateOverlayProof(overlayKey, nonce, visitorNonce, gate.state.deviceRef, gate.resource)
+		proof := gateOverlayProof(overlayKey, nonce, visitorNonce, gate.state.DeviceRef(), gate.resource)
 		if _, err := conn.Write(proof); err != nil {
 			return
 		}
@@ -243,7 +243,7 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 	if err != nil {
 		return
 	}
-	claims, err := gate.keys.verify(permit, gate.state.deviceRef, gate.resource, time.Now())
+	claims, err := gate.keys.verify(permit, gate.state.DeviceRef(), gate.resource, time.Now())
 	if err != nil || !claims.Access.Allows(protocol, uint32(port)) {
 		return
 	}
@@ -255,14 +255,14 @@ func (gate *TCPGate) handle(ctx context.Context, raw net.Conn, config *tls.Confi
 
 	lifetime, closeFlow := context.WithDeadline(ctx, time.Unix(claims.HardExp, 0))
 	defer closeFlow()
-	flow := &gateFlow{cancel: func() {
+	unsubscribe, err := gate.state.SubscribePermit(handshake, claims, func() {
 		closeFlow()
 		raw.Close()
-	}}
-	if gate.state.admit(handshake, claims, flow) != nil {
+	})
+	if err != nil {
 		return
 	}
-	defer gate.state.remove(flow)
+	defer unsubscribe()
 	stopClosingRaw := context.AfterFunc(lifetime, func() { raw.Close() })
 	defer stopClosingRaw()
 	dial, stopDial := context.WithDeadline(lifetime, deadline)

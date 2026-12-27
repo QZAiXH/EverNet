@@ -15,7 +15,7 @@ import (
 )
 
 type poolProbes struct {
-	core.S4RevocationFeed
+	core.RevocationFeed
 	pool                          *core.S4SeedPool
 	battery, metered, unavailable atomic.Bool
 	hold                          atomic.Bool
@@ -42,16 +42,16 @@ func (p *poolProbes) wait(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (p *poolProbes) List(ctx context.Context, cursor uint64) (core.S4RevocationBatch, error) {
-	b, err := p.S4RevocationFeed.List(ctx, cursor)
+func (p *poolProbes) List(ctx context.Context, cursor uint64) (core.RevocationBatch, error) {
+	b, err := p.RevocationFeed.List(ctx, cursor)
 	if err == nil {
 		err = p.wait(ctx)
 	}
 	return b, err
 }
 
-func (p *poolProbes) delivery(ctx context.Context, apply func(core.S4RevocationBatch) error) func(core.S4RevocationBatch) error {
-	return func(b core.S4RevocationBatch) error {
+func (p *poolProbes) delivery(ctx context.Context, apply func(core.RevocationBatch) error) func(core.RevocationBatch) error {
+	return func(b core.RevocationBatch) error {
 		if err := p.wait(ctx); err != nil {
 			return err
 		}
@@ -59,12 +59,12 @@ func (p *poolProbes) delivery(ctx context.Context, apply func(core.S4RevocationB
 	}
 }
 
-func (p *poolProbes) WatchSSE(ctx context.Context, cursor uint64, apply func(core.S4RevocationBatch) error) error {
-	return p.S4RevocationFeed.WatchSSE(ctx, cursor, p.delivery(ctx, apply))
+func (p *poolProbes) WatchSSE(ctx context.Context, cursor uint64, apply func(core.RevocationBatch) error) error {
+	return p.RevocationFeed.WatchSSE(ctx, cursor, p.delivery(ctx, apply))
 }
 
-func (p *poolProbes) WatchWS(ctx context.Context, cursor uint64, apply func(core.S4RevocationBatch) error) error {
-	return p.S4RevocationFeed.WatchWS(ctx, cursor, p.delivery(ctx, apply))
+func (p *poolProbes) WatchWS(ctx context.Context, cursor uint64, apply func(core.RevocationBatch) error) error {
+	return p.RevocationFeed.WatchWS(ctx, cursor, p.delivery(ctx, apply))
 }
 
 func (f *fixture) poolDevice(t *testing.T) *chatDevice {
@@ -102,7 +102,7 @@ func storedCursor(t *testing.T, row core.S4FileState, key string) uint64 {
 	return cursor
 }
 
-func globalCursor(t *testing.T, store *core.HelperS4RevocationStore) uint64 {
+func globalCursor(t *testing.T, store *core.HelperRevocationStore) uint64 {
 	t.Helper()
 	row, found, err := store.Load(t.Context(), core.S4FileState{"stream": "global"})
 	require(t, "read global cursor", err)
@@ -116,7 +116,7 @@ func (d *chatDevice) checkCatchup(t *testing.T, reader *chatDevice, grant core.S
 	ref := d.deviceRef(t)
 	var remote *v1.S4Seeder
 	var target uint64
-	store := core.NewHelperS4RevocationStore(d.helper)
+	store := core.NewHelperRevocationStore(d.helper)
 	awaitChat(t, "registered and persisted content snapshot", func() bool {
 		remote = seeder(reader.discover(t, id, token), ref)
 		row, found, err := store.Load(t.Context(), core.S4FileState{"stream": "content:" + id})
@@ -234,7 +234,7 @@ func (f *fixture) neutralSeeding(t *testing.T) {
 	a = a.restartWithProbes(t, cold)
 	valid, _ := b.checkPermit(t, gb, 200, "")
 	remote := a.checkCatchup(t, b, gb, valid, id, "")
-	rows := readRows(t, core.NewHelperS4RevocationStore(a.helper), id)
+	rows := readRows(t, core.NewHelperRevocationStore(a.helper), id)
 	snapshot := rows[1]["snapshot"].(map[string]any)
 	for _, grant := range []string{ga.GrantID, gr.GrantID} {
 		if !containsRef(snapshot["active_revoked_grant_ids"], grant) {

@@ -10,10 +10,10 @@ import (
 	"testing"
 )
 
-// strictS4RevocationRPC independently models the validation and UPSERT
+// strictRevocationRPC independently models the validation and UPSERT
 // predicate in local/files.rs. It deliberately does not call the production
 // canonicalizer so the adapter tests exercise the boundary contract.
-type strictS4RevocationRPC struct {
+type strictRevocationRPC struct {
 	puts         []S4FileState
 	putCalls     int
 	stored       map[string]S4FileState
@@ -21,7 +21,7 @@ type strictS4RevocationRPC struct {
 	getNull      bool
 }
 
-func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4FileState) error {
+func (f *strictRevocationRPC) PutRevocationState(_ context.Context, value S4FileState) error {
 	f.putCalls++
 	reset := value["authoritative_reset"] == true
 	if reset {
@@ -62,7 +62,7 @@ func (f *strictS4RevocationRPC) PutS4RevocationState(_ context.Context, value S4
 	return nil
 }
 
-func (f *strictS4RevocationRPC) GetS4RevocationState(_ context.Context, value S4FileState) (S4FileState, error) {
+func (f *strictRevocationRPC) GetRevocationState(_ context.Context, value S4FileState) (S4FileState, error) {
 	stream, ok := value["stream"].(string)
 	if len(value) != 1 || !ok || !strictS4Token(stream) {
 		return nil, errors.New("rust stream query rejected")
@@ -114,7 +114,7 @@ func validateStrictRustS4State(value S4FileState) (string, uint64, uint64, uint6
 		return "", 0, 0, 0, nil, errors.New("rust snapshot must be an object")
 	}
 	snapshotJSON, err := json.Marshal(snapshot)
-	if err != nil || len(snapshotJSON) > maxS4RevocationSnapshotBytes || len(snapshotJSON) == 0 || snapshotJSON[0] != '{' {
+	if err != nil || len(snapshotJSON) > maxRevocationSnapshotBytes || len(snapshotJSON) == 0 || snapshotJSON[0] != '{' {
 		return "", 0, 0, 0, nil, errors.New("rust snapshot rejected")
 	}
 	return stream, cursor, snapshotCursor, headCursor, snapshotJSON, nil
@@ -139,7 +139,7 @@ func cloneTestS4State(value S4FileState) S4FileState {
 	return out
 }
 
-func TestStrictS4RevocationRPCMatchesRustValidation(t *testing.T) {
+func TestStrictRevocationRPCMatchesRustValidation(t *testing.T) {
 	base := func() S4FileState {
 		return S4FileState{
 			"stream": "content:abc", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "7",
@@ -157,31 +157,31 @@ func TestStrictS4RevocationRPCMatchesRustValidation(t *testing.T) {
 		{name: "cursor after head", edit: func(value S4FileState) { value["head_cursor"] = "4" }},
 		{name: "snapshot is not object", edit: func(value S4FileState) { value["snapshot"] = []string{"bad"} }},
 		{name: "snapshot too large", edit: func(value S4FileState) {
-			value["snapshot"] = S4FileState{"large": strings.Repeat("x", maxS4RevocationSnapshotBytes)}
+			value["snapshot"] = S4FileState{"large": strings.Repeat("x", maxRevocationSnapshotBytes)}
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			value := base()
 			test.edit(value)
-			if err := (&strictS4RevocationRPC{}).PutS4RevocationState(t.Context(), value); err == nil {
+			if err := (&strictRevocationRPC{}).PutRevocationState(t.Context(), value); err == nil {
 				t.Fatal("strict Rust fake accepted invalid state")
 			}
 		})
 	}
 }
 
-func TestStrictS4RevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
-	rpc := new(strictS4RevocationRPC)
+func TestStrictRevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
+	rpc := new(strictRevocationRPC)
 	state := S4FileState{
 		"stream": "global", "cursor": "9", "snapshot_cursor": "9", "head_cursor": "10",
 		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device"}},
 	}
-	if err := rpc.PutS4RevocationState(t.Context(), state); err != nil {
+	if err := rpc.PutRevocationState(t.Context(), state); err != nil {
 		t.Fatal(err)
 	}
 	conflict := cloneTestS4State(state)
 	conflict["snapshot"] = S4FileState{"active_revoked_device_refs": []string{"other"}}
-	if err := rpc.PutS4RevocationState(t.Context(), conflict); err != nil {
+	if err := rpc.PutRevocationState(t.Context(), conflict); err != nil {
 		t.Fatal(err)
 	}
 	if len(rpc.puts) != 1 || rpc.stored["global"]["snapshot"].(map[string]any)["active_revoked_device_refs"].([]any)[0] != "device" {
@@ -189,29 +189,29 @@ func TestStrictS4RevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
 	}
 	rollback := cloneTestS4State(state)
 	rollback["cursor"], rollback["snapshot_cursor"], rollback["head_cursor"] = "8", "8", "9"
-	if err := rpc.PutS4RevocationState(t.Context(), rollback); err != nil {
+	if err := rpc.PutRevocationState(t.Context(), rollback); err != nil {
 		t.Fatal(err)
 	}
 	if len(rpc.puts) != 1 {
 		t.Fatalf("rollback was persisted: %d writes", len(rpc.puts))
 	}
-	loaded, err := rpc.GetS4RevocationState(t.Context(), S4FileState{"stream": "global"})
+	loaded, err := rpc.GetRevocationState(t.Context(), S4FileState{"stream": "global"})
 	if err != nil || loaded == nil || loaded["head_cursor"] != "10" {
 		t.Fatalf("loaded = %#v, err=%v", loaded, err)
 	}
-	cold := &strictS4RevocationRPC{getNull: true}
-	loaded, err = cold.GetS4RevocationState(t.Context(), S4FileState{"stream": "global"})
+	cold := &strictRevocationRPC{getNull: true}
+	loaded, err = cold.GetRevocationState(t.Context(), S4FileState{"stream": "global"})
 	if err != nil || loaded != nil {
 		t.Fatalf("cold load = %#v, err=%v", loaded, err)
 	}
-	if _, err := cold.GetS4RevocationState(t.Context(), S4FileState{"stream": "bad/value"}); err == nil {
+	if _, err := cold.GetRevocationState(t.Context(), S4FileState{"stream": "bad/value"}); err == nil {
 		t.Fatal("invalid cold-start stream was accepted")
 	}
 }
 
-func TestHelperS4RevocationStoreNormalizesAndUsesFixedSnapshotWire(t *testing.T) {
-	rpc := new(strictS4RevocationRPC)
-	store := NewHelperS4RevocationStore(rpc)
+func TestHelperRevocationStoreNormalizesAndUsesFixedSnapshotWire(t *testing.T) {
+	rpc := new(strictRevocationRPC)
+	store := NewHelperRevocationStore(rpc)
 	state := S4FileState{
 		"stream": "content:abc", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "7",
 		"snapshot": S4FileState{
@@ -237,9 +237,9 @@ func TestHelperS4RevocationStoreNormalizesAndUsesFixedSnapshotWire(t *testing.T)
 	}
 }
 
-func TestHelperS4RevocationStoreProtectsRollbackAndDistinguishesColdStart(t *testing.T) {
-	rpc := new(strictS4RevocationRPC)
-	store := NewHelperS4RevocationStore(rpc)
+func TestHelperRevocationStoreProtectsRollbackAndDistinguishesColdStart(t *testing.T) {
+	rpc := new(strictRevocationRPC)
+	store := NewHelperRevocationStore(rpc)
 	state := S4FileState{
 		"stream": "global", "cursor": "9", "snapshot_cursor": "9", "head_cursor": "10",
 		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device"}},
@@ -261,16 +261,16 @@ func TestHelperS4RevocationStoreProtectsRollbackAndDistinguishesColdStart(t *tes
 	if err != nil || !found || loaded["head_cursor"] != "10" {
 		t.Fatalf("loaded = %#v, found=%v, err=%v", loaded, found, err)
 	}
-	cold := NewHelperS4RevocationStore(&strictS4RevocationRPC{getNull: true})
+	cold := NewHelperRevocationStore(&strictRevocationRPC{getNull: true})
 	loaded, found, err = cold.Load(t.Context(), S4FileState{"stream": "global"})
 	if err != nil || found || loaded != nil {
 		t.Fatalf("cold load = %#v, found=%v, err=%v", loaded, found, err)
 	}
 }
 
-func TestHelperS4RevocationStoreSkipsPartialCursorRollback(t *testing.T) {
-	rpc := new(strictS4RevocationRPC)
-	store := NewHelperS4RevocationStore(rpc)
+func TestHelperRevocationStoreSkipsPartialCursorRollback(t *testing.T) {
+	rpc := new(strictRevocationRPC)
+	store := NewHelperRevocationStore(rpc)
 	initial := S4FileState{
 		"stream": "global", "cursor": "5", "snapshot_cursor": "5", "head_cursor": "10",
 		"snapshot": S4FileState{"active_revoked_device_refs": []string{"device"}},
@@ -290,15 +290,15 @@ func TestHelperS4RevocationStoreSkipsPartialCursorRollback(t *testing.T) {
 	}
 }
 
-type mismatchedStreamRPC struct{ strictS4RevocationRPC }
+type mismatchedStreamRPC struct{ strictRevocationRPC }
 
-func (*mismatchedStreamRPC) GetS4RevocationState(context.Context, S4FileState) (S4FileState, error) {
+func (*mismatchedStreamRPC) GetRevocationState(context.Context, S4FileState) (S4FileState, error) {
 	return S4FileState{"stream": "content:other", "cursor": "0", "snapshot_cursor": "0", "head_cursor": "0", "snapshot": map[string]any{}}, nil
 }
 
-func TestHelperS4RevocationStoreRejectsDifferentResponseStream(t *testing.T) {
-	store := NewHelperS4RevocationStore(new(mismatchedStreamRPC))
-	if _, found, err := store.Load(t.Context(), S4FileState{"stream": "global"}); found || !errors.Is(err, errInvalidS4RevocationState) {
+func TestHelperRevocationStoreRejectsDifferentResponseStream(t *testing.T) {
+	store := NewHelperRevocationStore(new(mismatchedStreamRPC))
+	if _, found, err := store.Load(t.Context(), S4FileState{"stream": "global"}); found || !errors.Is(err, errInvalidRevocationState) {
 		t.Fatalf("mismatched stream: found=%t err=%v", found, err)
 	}
 }

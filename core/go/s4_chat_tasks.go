@@ -380,7 +380,7 @@ func (c *S4Chat) StartFileDownload(ctx context.Context, ref S4SourceRef) (string
 	c.actions.Lock()
 	defer c.actions.Unlock()
 	if ready, _ := c.cfg.Sync.readerReady(); !ready {
-		return "", errS4RevocationsUnavailable
+		return "", errFileRevocationsUnavailable
 	}
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
@@ -468,7 +468,7 @@ func (c *S4Chat) WithDownloadedFile(ctx context.Context, ref S4SourceRef, read f
 		row := task.row
 		c.mu.Unlock()
 		if ready, _ := c.cfg.Sync.readerReady(); !ready {
-			return errS4RevocationsUnavailable
+			return errFileRevocationsUnavailable
 		}
 		switch row.Status {
 		case "completed":
@@ -604,7 +604,7 @@ func (c *S4Chat) SetFileTaskAction(ctx context.Context, id, action string) error
 	r := t.row
 	if ready, _ := c.cfg.Sync.readerReady(); !ready && (action == "retry" || action == "resume") {
 		c.mu.Unlock()
-		return errS4RevocationsUnavailable
+		return errFileRevocationsUnavailable
 	}
 	if action == "verify" && r.Status == "completed" && !t.missing {
 		c.mu.Unlock()
@@ -731,7 +731,7 @@ func (c *S4Chat) interruptDownloadsLocked(reconnect bool) {
 	c.notifyLocked()
 }
 
-func (c *S4Chat) applyRevocations(batch S4RevocationBatch, snapshot bool) error {
+func (c *S4Chat) applyRevocations(batch RevocationBatch, snapshot bool) error {
 	s := c.cfg.Sync
 	c.mu.Lock()
 	defer c.mu.Unlock()

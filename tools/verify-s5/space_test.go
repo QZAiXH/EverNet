@@ -114,7 +114,7 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	}
 	guest.waitKey(t, absent.card.S4SourceRef, "missing")
 	require(t, "withdraw while absent", owner.client.RevokeChatAttachmentSource(ctx, absent.meta.Source))
-	hidden, err := core.NewS4RevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
+	hidden, err := core.NewRevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
 	require(t, "absent recipient snapshot", err)
 	for _, e := range hidden.Events {
 		if e.SourceID == absent.meta.Source {
@@ -123,7 +123,7 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 	}
 	stream := "s5:" + digest([]byte(f.origin+"\x00"+guest.MXID+"\x00"+guest.ref)) + ":global"
 	awaitChat(t, "advance past hidden withdrawal", func() bool {
-		row, err := guest.helper.GetS4RevocationState(ctx, core.S4FileState{"stream": stream})
+		row, err := guest.helper.GetRevocationState(ctx, core.S4FileState{"stream": stream})
 		require(t, "read absent checkpoint", err)
 		cursor, _ := row["cursor"].(string)
 		seq, err := strconv.ParseUint(cursor, 10, 64)
@@ -155,7 +155,7 @@ func (f *fixture) departure(t *testing.T, remove bool) {
 
 // Check the first post-departure cut, before polling any client for convergence.
 func (d *chatDevice) assertCut(t *testing.T, room, space, permit string, want map[string]string) uint64 {
-	snap, err := core.NewS4RevocationFeed(d.client, d.ref).Snapshot(t.Context(), "")
+	snap, err := core.NewRevocationFeed(d.client, d.ref).Snapshot(t.Context(), "")
 	require(t, "atomic departure snapshot", err)
 	var roomSeq uint64
 	permitDomains := map[string]bool{}

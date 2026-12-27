@@ -1020,7 +1020,7 @@ func TestHostReconnectChatRevocations(t *testing.T) {
 			stream := b.s2.revocations
 			b.s2.mu.Unlock()
 			before, _, _ := b.s3Core.Watch(generation)
-			err := stream.ApplyBatch(core.S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []core.S4RevocationEvent{{
+			err := stream.ApplyBatch(core.RevocationBatch{ScannedThrough: 1, Head: 1, Events: []core.RevocationEvent{{
 				Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding", SpaceID: "space",
 				VisitorDeviceRef: "fixture", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED,
 			}}})

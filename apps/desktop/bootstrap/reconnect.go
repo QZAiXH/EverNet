@@ -73,7 +73,7 @@ func (b *BootstrapBridge) reconnect(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	s, active := b.s2, b.account != nil
-	_, supportsRevocations := b.matrix.(core.S4RevocationStateRPC)
+	_, supportsRevocations := b.matrix.(core.RevocationStateRPC)
 	autoRegister := supportsRevocations && !b.s3Blocked && b.s3Capable && active &&
 		b.logout == logoutIdle && !b.s2LogoutUnknown && b.account.VerificationState == "verified" &&
 		managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL)

@@ -170,7 +170,7 @@ func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 		}
 		messaging.generation = generation
 		b.startDiagnosticsLocked(session.fileCacheDir, generation)
-		if _, ok := caller.(core.S4RevocationStateRPC); ok {
+		if _, ok := caller.(core.RevocationStateRPC); ok {
 			b.s2Sessions.Go(func() {
 				registration, err := session.client.EnsureRegistered(lifetime)
 				if err == nil && registration.GetDevice() == nil {

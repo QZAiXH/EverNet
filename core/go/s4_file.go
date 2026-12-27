@@ -212,8 +212,7 @@ type S4FileGateConfig struct {
 	SeederRef       string
 	ContentIDs      map[string]struct{}
 	Now             func() time.Time
-	Synchronizer    *S4RevocationSynchronizer
-	RevocationSync  *S4RevocationSynchronizer
+	Revocations     FileGateRevocations
 	NewTimer        func(time.Duration) *time.Timer
 	BlockStore      S4BlockStore
 	Scheduler       *S4GateUploadScheduler
@@ -240,8 +239,8 @@ func NewS4FileGate(cfg S4FileGateConfig) *S4FileGate {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.Synchronizer == nil {
-		cfg.Synchronizer = cfg.RevocationSync
+	if cfg.Revocations == (*RevocationSync)(nil) {
+		cfg.Revocations = nil
 	}
 	if cfg.NewTimer == nil {
 		cfg.NewTimer = time.NewTimer
@@ -283,10 +282,10 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 		return nil, nil, errors.New("invalid S4 state_version")
 	}
 	flow := &S4FileConnection{ResourceRef: claims.ResourceRef, PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: claims.GrantID, VisitorDeviceRef: claims.VisitorDeviceRef, ContentID: claims.ContentID, StateVersion: stateVersion, HardExp: time.Unix(claims.HardExp, 0), conn: conn}
-	if g.cfg.Synchronizer == nil {
-		return nil, nil, errS4RevocationsUnavailable
+	if g.cfg.Revocations == nil {
+		return nil, nil, errFileRevocationsUnavailable
 	}
-	release, err := g.cfg.Synchronizer.Admit(ctx, flow)
+	release, err := g.cfg.Revocations.Admit(ctx, flow)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -295,14 +294,14 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 }
 
 func (g *S4FileGate) RevokeAll() {
-	if g.cfg.Synchronizer != nil {
-		g.cfg.Synchronizer.FailClosed()
+	if g.cfg.Revocations != nil {
+		g.cfg.Revocations.FailClosed()
 	}
 }
 
 func (g *S4FileGate) Disconnect(match func(*S4FileConnection) bool) {
-	if g.cfg.Synchronizer != nil {
-		g.cfg.Synchronizer.Disconnect(match)
+	if g.cfg.Revocations != nil {
+		g.cfg.Revocations.Disconnect(match)
 	}
 }
 
@@ -374,17 +373,6 @@ func VerifyS4Permit(pub ed25519.PublicKey, token string) (v1.S4FilePermitClaims,
 		return out, errors.New("invalid S4 permit claims")
 	}
 	return out, nil
-}
-
-type S4RevocationEvent struct {
-	Domain, SourceKind, ResourceRef, SpaceID string
-	Reason                                   v1.Reason
-	ContentID                                string
-	Cursor                                   uint64 `json:"cursor,string"`
-	PermitID                                 string
-	SourceID                                 string
-	GrantID                                  string
-	VisitorDeviceRef                         string
 }
 
 func (g *S4FileGate) ServeDirect(ctx context.Context, listener net.Listener, certificate tls.Certificate) error {
@@ -486,7 +474,7 @@ func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig 
 		switch {
 		case errors.Is(err, errS4Content):
 			reject(2)
-		case errors.Is(err, errS4PermitRevoked), errors.Is(err, errS4RevocationsUnavailable), errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, errS4PermitRevoked), errors.Is(err, errFileRevocationsUnavailable), errors.Is(err, context.DeadlineExceeded):
 			reject(3)
 		default:
 			reject(1)

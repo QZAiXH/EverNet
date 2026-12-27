@@ -23,17 +23,17 @@ type testGate struct {
 	addr, pin, id, token string
 	key                  []byte
 	visitor, control     ed25519.PrivateKey
-	syncer               *S4RevocationSynchronizer
+	syncer               *RevocationSync
 }
 
-func startGate(t *testing.T, store S4BlockStore, id string, overlay bool, s *S4RevocationSynchronizer) *testGate {
+func startGate(t *testing.T, store S4BlockStore, id string, overlay bool, s *RevocationSync) *testGate {
 	t.Helper()
 	pub, control, _ := ed25519.GenerateKey(rand.Reader)
 	dev, visitor, _ := ed25519.GenerateKey(rand.Reader)
 	if s == nil {
-		s = readyS4TestSynchronizer(t, id)
+		s = readyFileGateSync(t, id)
 	}
-	g := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub, PermitIssuer: "issuer", SeederRef: "seed", BlockStore: store, Synchronizer: s})
+	g := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub, PermitIssuer: "issuer", SeederRef: "seed", BlockStore: store, Revocations: s})
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func expectClosed(t *testing.T, p *S4Peer) {
 func TestS4LiveRevocation(t *testing.T) {
 	seed := mustS4Seed(t, []byte("ciphertext"))
 	for _, overlay := range []bool{false, true} {
-		for _, event := range []S4RevocationEvent{{Reason: v1.Reason_REASON_DEVICE_REVOKED}, {Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant"}} {
+		for _, event := range []RevocationEvent{{Reason: v1.Reason_REASON_DEVICE_REVOKED}, {Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant"}} {
 			h := startGate(t, seed, seed.id, overlay, nil)
 			p, err := h.dial(t.Context(), false)
 			if err != nil {
@@ -151,7 +151,7 @@ func TestS4LiveRevocation(t *testing.T) {
 			event.Cursor = 2
 			event.Domain, event.SourceKind, event.SourceID, event.VisitorDeviceRef = "file", "private_file", "s", "visitor"
 			event.ContentID = seed.id
-			if err = h.syncer.ApplyBatch(S4RevocationBatch{Events: []S4RevocationEvent{event}, Head: 2, ScannedThrough: 2}); err != nil {
+			if err = h.syncer.ApplyBatch(RevocationBatch{Events: []RevocationEvent{event}, Head: 2, ScannedThrough: 2}); err != nil {
 				t.Fatal(err)
 			}
 			expectClosed(t, p)
@@ -291,7 +291,7 @@ func TestS4QueuedRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitS4Condition(t, "not queued", func() bool { return h.queued(0) == 1 })
-	if err = h.syncer.ApplyBatch(S4RevocationBatch{Head: 2, ScannedThrough: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: seed.id, VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
+	if err = h.syncer.ApplyBatch(RevocationBatch{Head: 2, ScannedThrough: 2, Events: []RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: seed.id, VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
 		t.Fatal(err)
 	}
 	expectClosed(t, p)

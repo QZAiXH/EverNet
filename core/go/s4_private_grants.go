@@ -315,7 +315,7 @@ func (index chatIndex) boundAccess() map[string]string {
 	access := map[string]string{"permit_id": index.Access.PermitID}
 	if ref.isChat() {
 		access["room_id"] = index.Room
-		access["recorded_seq"] = formatS4Cursor(index.Access.RecordedSeq)
+		access["recorded_seq"] = formatRevocationCursor(index.Access.RecordedSeq)
 	} else {
 		grant, space := index.Access.GrantID, index.Access.SpaceID
 		if grant == "" && index.Target.valid() {

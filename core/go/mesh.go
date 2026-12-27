@@ -64,7 +64,7 @@ type SystemMesh struct {
 	meshStack
 	client   *S2Client
 	tier     atomic.Pointer[EasyTier]
-	syncer   *RevocationSync
+	syncer   NetworkRevocations
 	ctx      context.Context
 	cancel   context.CancelFunc
 	tun      TunDriver
@@ -165,8 +165,8 @@ func (m *SystemMesh) Map(ctx context.Context, source *v1.Source, grant string) (
 	}
 	until := time.Unix(c.HardExp, 0)
 	lifetime, cancel := context.WithDeadline(m.ctx, until)
-	flow := &gateFlow{cancel: cancel}
-	if err = m.syncer.admit(request, c, flow); err != nil {
+	unsubscribe, err := m.syncer.SubscribePermit(request, c, cancel)
+	if err != nil {
 		cancel()
 		return MeshMapping{}, err
 	}
@@ -176,7 +176,7 @@ func (m *SystemMesh) Map(ctx context.Context, source *v1.Source, grant string) (
 	defer func() {
 		if !installed {
 			cancel()
-			m.syncer.remove(flow)
+			unsubscribe()
 		}
 	}()
 	ip, err := reserveMeshIP(request, m.store, c.SourceID)
@@ -222,7 +222,7 @@ func (m *SystemMesh) Map(ctx context.Context, source *v1.Source, grant string) (
 	m.services[ip] = service
 	installed = true
 	context.AfterFunc(lifetime, func() {
-		m.syncer.remove(flow)
+		unsubscribe()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.services[ip] == service {

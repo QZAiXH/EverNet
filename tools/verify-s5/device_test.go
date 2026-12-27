@@ -79,7 +79,7 @@ func (f *fixture) openDevice(t *testing.T, d *chatDevice) *chatDevice {
 
 	pool := &core.S4SeedPool{Endpoints: &v1.S4SeederEndpoints{}}
 	key := f.key.Public().(ed25519.PublicKey)
-	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: key, PermitIssuer: f.origin, SeederRef: d.ref, Synchronizer: d.syncer, BlockStore: pool})
+	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: key, PermitIssuer: f.origin, SeederRef: d.ref, Revocations: d.syncer, BlockStore: pool})
 	pool.Endpoints.DirectAddress, pool.Endpoints.DirectSpkiSha256, stopGate = startDirect(t, gate)
 	cfg := core.S4ChatConfig{CacheDir: d.cache, PermitKey: key, Sync: d.syncer, Seeds: pool}
 	d.files, err = d.chat.OpenS4Chat(ctx, d.session, cfg)

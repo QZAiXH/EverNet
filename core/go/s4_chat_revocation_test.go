@@ -77,7 +77,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat.Close()
-	cfg.Sync = NewS4RevocationSynchronizer(S4RevocationConfig{})
+	cfg.Sync = NewRevocationSync(RevocationSyncConfig{})
 	defer cfg.Sync.Close()
 	chat = open()
 	defer chat.Close()
@@ -91,7 +91,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		t.Fatal("lost unstarted attachment after restart")
 	}
 	for i, source := range []string{"one", "two"} {
-		if err := cfg.Sync.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
+		if err := cfg.Sync.RegisterContentSnapshot(ctx, RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
 			t.Fatal(err)
 		}
 		err := chat.SaveFileToPath(ctx, chatRef(source), filepath.Join(t.TempDir(), "out"))
@@ -176,12 +176,12 @@ func testChatMP3(t *testing.T, async bool) {
 	core := new(S3Core)
 	ctx := t.Context()
 	gen := startS3TestSession(t, core, client, identity)
-	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewS4RevocationSynchronizer(S4RevocationConfig{})}
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewRevocationSync(RevocationSyncConfig{})}
 	cfg.Publish = func(context.Context, *S4Blocks) error { return nil }
 	cfg.Sync.deviceRef = "s3-device"
 	core.BindRevocations(gen, cfg.Sync)
 	before, _, _ := core.Watch(gen)
-	if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding-a", SpaceID: "a", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}}); err != nil {
+	if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1, Events: []RevocationEvent{{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding-a", SpaceID: "a", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}}); err != nil {
 		t.Fatal(err)
 	}
 	if after, _, _ := core.Watch(gen); after.Revision <= before.Revision {
@@ -228,16 +228,16 @@ func testChatMP3(t *testing.T, async bool) {
 		default:
 			t.Fatal("stale preview still open")
 		}
-		if _, err := chat.OpenPreview(ctx, ref); !errors.Is(err, errS4RevocationsUnavailable) {
+		if _, err := chat.OpenPreview(ctx, ref); !errors.Is(err, errFileRevocationsUnavailable) {
 			t.Fatal("stale cached preview", err)
 		}
-		if _, err := chat.StartFileDownload(ctx, ref); !errors.Is(err, errS4RevocationsUnavailable) {
+		if _, err := chat.StartFileDownload(ctx, ref); !errors.Is(err, errFileRevocationsUnavailable) {
 			t.Fatal("stale download", err)
 		}
 		if revoked {
 			t.Fatal("temporary expiry revoked key")
 		}
-		if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
 			t.Fatal(err)
 		}
 		preview, err = chat.OpenPreview(ctx, ref)
@@ -245,7 +245,7 @@ func testChatMP3(t *testing.T, async bool) {
 			t.Fatal(err)
 		}
 		defer preview.Close()
-		if err := cfg.Sync.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{
+		if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2, Events: []RevocationEvent{
 			{Cursor: 2, Domain: "chat", SourceKind: "attachment", SourceID: "clip", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SOURCE_REVOKED},
 		}}); err != nil {
 			t.Fatal(err)
@@ -304,7 +304,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		}
 		return &HelperRPCError{Code: -32001}
 	})
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
+	syncer := NewRevocationSync(RevocationSyncConfig{})
 	defer syncer.Close()
 	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: syncer}
 	open := func() *S4Chat {
@@ -316,7 +316,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		t.Cleanup(chat.Close)
 		return chat
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
 		t.Fatal(err)
 	}
 	chat := open()
@@ -324,7 +324,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat.Close()
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 43, ScannedThrough: 43}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 43, ScannedThrough: 43}); err != nil {
 		t.Fatal(err)
 	}
 	fault = ""
@@ -361,7 +361,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 		}
 	}
 
-	if err := syncer.commit(ctx, S4RevocationBatch{Head: 40, ScannedThrough: 40}, time.Now().Add(time.Minute), true); err != nil {
+	if err := syncer.commit(ctx, RevocationBatch{Head: 40, ScannedThrough: 40}, time.Now().Add(time.Minute), true); err != nil {
 		t.Fatal(err)
 	}
 	// Model the helper's atomic reset while the encrypted metadata still says 42.
@@ -374,8 +374,8 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 	if err != nil || loaded.Access.RecordedSeq != 40 {
 		t.Errorf("loaded reset sequence %d: %v", loaded.Access.RecordedSeq, err)
 	}
-	leave := S4RevocationEvent{Domain: "chat", SourceKind: "room", SourceID: "binding", SpaceID: "space", VisitorDeviceRef: "s3-device", ResourceRef: index.Room, Cursor: 41, Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 41, ScannedThrough: 41, Events: []S4RevocationEvent{leave}}); err != nil {
+	leave := RevocationEvent{Domain: "chat", SourceKind: "room", SourceID: "binding", SpaceID: "space", VisitorDeviceRef: "s3-device", ResourceRef: index.Room, Cursor: 41, Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 41, ScannedThrough: 41, Events: []RevocationEvent{leave}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(chat.path(ref.metadataName())); !os.IsNotExist(err) {
@@ -385,7 +385,7 @@ func TestAttachmentBindingRecovery(t *testing.T) {
 
 func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 	ctx := t.Context()
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}})
+	syncer := NewRevocationSync(RevocationSyncConfig{Feed: &lowerHeadFeed{}})
 	defer syncer.Close()
 	_, key, obj := encryptedChatObject(t, []byte("timeline"))
 	index := chatIndex{Room: "!chat:test", Event: "$one", Attachment: chatAttachment{Source: "one", Content: obj.ContentID, Key: s2Base64(key)}}
@@ -405,8 +405,8 @@ func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 			}
 			if ctx.Value(delayedObservation{}) != nil {
 				// Deliver the departure after observing joined, before returning that observation.
-				leave := S4RevocationEvent{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "leave", SpaceID: "space", ResourceRef: index.Room, VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
-				return syncer.ApplyBatch(S4RevocationBatch{Head: 1, ScannedThrough: 1, Events: []S4RevocationEvent{leave}})
+				leave := RevocationEvent{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "leave", SpaceID: "space", ResourceRef: index.Room, VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+				return syncer.ApplyBatch(RevocationBatch{Head: 1, ScannedThrough: 1, Events: []RevocationEvent{leave}})
 			}
 			return nil
 		case "file.get_policy", "file.list_cache", "file.list_transfers":
@@ -441,7 +441,7 @@ func TestAttachmentDepartureDuringMembershipObservation(t *testing.T) {
 	}
 	// Advance past the invisible withdrawal at 39 while absent. On rejoin
 	// the snapshot includes it, even though the incremental page was empty.
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 40, ScannedThrough: 40}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 40, ScannedThrough: 40}); err != nil {
 		t.Fatal(err)
 	}
 	cards, err := chat.ListAttachmentCards(ctx, index.Room, S3PageRequest{})

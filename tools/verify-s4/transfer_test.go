@@ -83,12 +83,12 @@ type endpoint struct {
 	*participant
 	*v1.S4SeederEndpoints
 	gate   *core.S4FileGate
-	syncer *core.S4RevocationSynchronizer
+	syncer *core.RevocationSync
 	addr   string
 }
 
-func (f *fileCase) serve(t *testing.T, d *participant, b core.S4BlockStore, s *core.S4RevocationSynchronizer) *endpoint {
-	g := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, PermitAudience: "file:priv:s4", SeederRef: d.ref, Synchronizer: s, ContentIDs: map[string]struct{}{f.ContentID: {}}, BlockStore: b})
+func (f *fileCase) serve(t *testing.T, d *participant, b core.S4BlockStore, s *core.RevocationSync) *endpoint {
+	g := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin, PermitAudience: "file:priv:s4", SeederRef: d.ref, Revocations: s, ContentIDs: map[string]struct{}{f.ContentID: {}}, BlockStore: b})
 	addr, pin := serveDirect(t, g)
 	return &endpoint{d, &v1.S4SeederEndpoints{DirectAddress: addr, DirectSpkiSha256: pin}, g, s, addr}
 }
@@ -111,7 +111,7 @@ func startDirect(t *testing.T, g *core.S4FileGate) (addr, pin string, stop func(
 	return l.Addr().String(), pin, stop
 }
 
-func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) func() {
+func runFeed(t *testing.T, s *core.RevocationSync) func() {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
@@ -126,8 +126,8 @@ func runFeed(t *testing.T, s *core.S4RevocationSynchronizer) func() {
 	return stop
 }
 func (f *fileCase) listen(t *testing.T, d *participant, b core.S4BlockStore, index *uint64) *endpoint {
-	feed := core.NewS4RevocationFeed(d.S2Client, d.ref)
-	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed})
+	feed := core.NewRevocationFeed(d.S2Client, d.ref)
+	s := core.NewRevocationSync(core.RevocationSyncConfig{Feed: feed})
 	e := f.serve(t, d, b, s)
 	p := f.proof(t, d, index)
 	reg, err := d.RegisterSeeder(t.Context(), &v1.RegisterSeederRequest{ContentId: f.ContentID, Proof: p, Endpoints: e.S4SeederEndpoints})

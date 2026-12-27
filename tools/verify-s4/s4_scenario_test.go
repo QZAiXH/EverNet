@@ -92,16 +92,16 @@ func TestS4GateTransportAndRevocationScenario(t *testing.T) {
 		Aud: "file:priv:s4-0", Exp: now.Add(time.Minute).Unix(), HardExp: now.Add(time.Hour).Unix(), StateVersion: "0",
 	}
 	token := signScenarioPermit(t, controlKey, claims)
-	syncer := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{StaleAfter: 30 * time.Second})
-	if err := syncer.RegisterContentSnapshot(t.Context(), core.S4RevocationSnapshot{ContentID: object.ContentID}); err != nil {
+	syncer := core.NewRevocationSync(core.RevocationSyncConfig{StaleAfter: 30 * time.Second})
+	if err := syncer.RegisterContentSnapshot(t.Context(), core.RevocationSnapshot{ContentID: object.ContentID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncer.ApplyBatch(core.S4RevocationBatch{}); err != nil {
+	if err := syncer.ApplyBatch(core.RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	gate := core.NewS4FileGate(core.S4FileGateConfig{
 		PermitPublicKey: controlPub, PermitIssuer: claims.Issuer, PermitAudience: claims.Aud,
-		SeederRef: "seeder-s4-0", ContentIDs: map[string]struct{}{object.ContentID: {}}, Synchronizer: syncer,
+		SeederRef: "seeder-s4-0", ContentIDs: map[string]struct{}{object.ContentID: {}}, Revocations: syncer,
 	})
 	nonce := bytes.Repeat([]byte{7}, 32)
 	pop := ed25519.Sign(visitorKey, v1.S4FilePoPSigningText("seeder-s4-0", object.ContentID, claims.ResourceRef, [32]byte(nonce), token))
@@ -110,7 +110,7 @@ func TestS4GateTransportAndRevocationScenario(t *testing.T) {
 	if err != nil || flow == nil || len(replay) != 32 {
 		t.Fatalf("valid encrypted transport was not admitted: %v", err)
 	}
-	if err := syncer.ApplyBatch(core.S4RevocationBatch{Events: []core.S4RevocationEvent{{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: claims.SourceID, Reason: v1.Reason_REASON_DEVICE_REVOKED, ContentID: object.ContentID, VisitorDeviceRef: "device-ref-s4-0"}}, ScannedThrough: 1, Head: 1}); err != nil {
+	if err := syncer.ApplyBatch(core.RevocationBatch{Events: []core.RevocationEvent{{Cursor: 1, Domain: "file", SourceKind: "private_file", SourceID: claims.SourceID, Reason: v1.Reason_REASON_DEVICE_REVOKED, ContentID: object.ContentID, VisitorDeviceRef: "device-ref-s4-0"}}, ScannedThrough: 1, Head: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if !closer.isClosed() {
@@ -126,7 +126,7 @@ type s4StateRPC struct {
 	state map[string]core.S4FileState
 }
 
-func (r *s4StateRPC) PutS4RevocationState(_ context.Context, value core.S4FileState) error {
+func (r *s4StateRPC) PutRevocationState(_ context.Context, value core.S4FileState) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	stream := value["stream"].(string)
@@ -134,7 +134,7 @@ func (r *s4StateRPC) PutS4RevocationState(_ context.Context, value core.S4FileSt
 	return nil
 }
 
-func (r *s4StateRPC) GetS4RevocationState(_ context.Context, query core.S4FileState) (core.S4FileState, error) {
+func (r *s4StateRPC) GetRevocationState(_ context.Context, query core.S4FileState) (core.S4FileState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.state[query["stream"].(string)], nil
@@ -142,7 +142,7 @@ func (r *s4StateRPC) GetS4RevocationState(_ context.Context, query core.S4FileSt
 
 func TestS4HelperRevocationStateSurvivesStoreRestart(t *testing.T) {
 	rpc := &s4StateRPC{state: make(map[string]core.S4FileState)}
-	first := core.NewHelperS4RevocationStore(rpc)
+	first := core.NewHelperRevocationStore(rpc)
 	state := core.S4FileState{
 		"stream": "global", "cursor": "4", "snapshot_cursor": "4", "head_cursor": "4",
 		"snapshot": map[string]any{"active_revoked_device_refs": []string{"device-revoked"}},
@@ -150,7 +150,7 @@ func TestS4HelperRevocationStateSurvivesStoreRestart(t *testing.T) {
 	if err := first.Put(t.Context(), state); err != nil {
 		t.Fatal(err)
 	}
-	second := core.NewHelperS4RevocationStore(rpc)
+	second := core.NewHelperRevocationStore(rpc)
 	got, found, err := second.Load(t.Context(), core.S4FileState{"stream": "global"})
 	if err != nil || !found {
 		t.Fatalf("restart did not recover SQLCipher state: found=%t err=%v", found, err)
