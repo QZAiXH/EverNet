@@ -22,6 +22,27 @@ func TestRustSubprocessGuard(t *testing.T) {
 		name, source string
 		unsafe       bool
 	}{
+		{"local executable", `let exe = std::env::current_exe().unwrap();
+			Command::new(exe).arg("--exact").arg("child").status().unwrap();`, true},
+		{"borrowed executable and bound command", `let path: PathBuf = env::current_exe()?;
+			let mut child = std::process::Command::new(&path);
+			child.arg("--exact")
+				.status().unwrap();`, true},
+		{"local launcher", `let launcher = "dbus-run-session";
+			Command::new(launcher).status();`, true},
+		{"captured local executable", `let exe = current_exe().unwrap();
+			Command::new(&exe).output().unwrap();
+			Command::new("other").arg(exe).status();`, false},
+		{"sibling program", `let helper = current_exe().unwrap().with_file_name("helper");
+			Command::new(helper).status();`, false},
+		{"restored executable", `let exe = current_exe().expect("test binary");
+			{ let exe = "other"; Command::new(exe).output(); }
+			Command::new(exe.as_path()).status();`, true},
+		{"shadowed executable", `let exe = current_exe().unwrap();
+			{ let exe = "other"; Command::new(exe).status(); }`, false},
+		{"reassigned executable", `let mut exe = current_exe().unwrap();
+			exe = other_path();
+			Command::new(exe).status();`, false},
 		{"self", `std::process::Command::new(env::current_exe().unwrap()).status().unwrap();`, true},
 		{"bound self", `let mut child = Command::new(std::env::current_exe().unwrap());
 			child.arg("--exact").arg("child").status().unwrap();`, true},
@@ -69,45 +90,74 @@ func TestRustSubprocessGuard(t *testing.T) {
 
 // Keep line numbers intact when masking comments and strings.
 var (
-	rustLiteral     = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"`)
-	rustStatus      = regexp.MustCompile(`\bCommand\s*::\s*new\s*\([^;]*?\.\s*status\s*\(\s*\)`)
-	rustSelf        = regexp.MustCompile(`\bcurrent_exe\s*\(|"dbus-run-session"`)
-	rustStatement   = regexp.MustCompile(`[^;{}]+|[{}]`)
-	rustBinding     = regexp.MustCompile(`(?s)^\s*(?:let\s+(?:mut\s+)?)?(\w+)\s*(?::[^=]+)?=\s*([^=].*)`)
-	rustCommand     = regexp.MustCompile(`^(?:::)?(?:std\s*::\s*process\s*::\s*)?Command\s*::\s*new\s*\(`)
+	rustLiteral    = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"`)
+	rustStatus     = regexp.MustCompile(`\bCommand\s*::\s*new\s*\([^;]*?\.\s*status\s*\(\s*\)`)
+	rustSelf       = regexp.MustCompile(`\bcurrent_exe\s*\(|"dbus-run-session"`)
+	rustStatement  = regexp.MustCompile(`[^;{}]+|[{}]`)
+	rustBinding    = regexp.MustCompile(`(?s)^\s*(?:let\s+(?:mut\s+)?)?(\w+)\s*(?::[^=]+)?=\s*([^=].*)`)
+	rustCommand    = regexp.MustCompile(`^(?:::)?(?:std\s*::\s*process\s*::\s*)?Command\s*::\s*new\s*\(`)
+	rustExecutable = regexp.MustCompile(`^&?\s*(?:"dbus-run-session"|(?:std\s*::\s*)?(?:env\s*::\s*)?current_exe\s*\(\s*\)\s*` +
+		`(?:\?|\.\s*(?:unwrap|expect)\s*\([^()]*\)))\s*$`)
+	rustProgram     = regexp.MustCompile(`^\s*&?\s*(\w+)\s*(?:\.\s*(?:as_path|as_os_str|clone)\s*\(\s*\)\s*)?\)`)
 	rustLaunch      = regexp.MustCompile(`\.\s*(?:output|spawn|status)\s*\(`)
 	rustBoundStatus = regexp.MustCompile(`\b(\w+)\s*(?:\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\)\s*)*\.\s*status\s*\(\s*\)`)
 )
 
-// Follow simple local Command bindings until reassignment or block exit.
+type rustLocal int
+
+const (
+	executablePath rustLocal = iota + 1
+	selfCommand
+)
+
+func usesRustExecutable(command []byte, locals map[string]rustLocal) bool {
+	constructor := rustCommand.FindIndex(command)
+	if constructor == nil {
+		return false
+	}
+	program := rustProgram.FindSubmatch(command[constructor[1]:])
+	return program != nil && locals[string(program[1])] == executablePath
+}
+
+// Follow local paths and Commands until reassignment or block exit.
 // A launch returns a result, so its binding is no longer a Command.
 func boundRustStatuses(code []byte) []int {
 	var offsets []int
-	commands := make(map[string]bool)
-	var scopes []map[string]bool
+	locals := make(map[string]rustLocal)
+	var scopes []map[string]rustLocal
 	for _, span := range rustStatement.FindAllIndex(code, -1) {
 		stmt := code[span[0]:span[1]]
 		switch string(stmt) {
 		case "{":
-			scopes = append(scopes, commands)
-			commands = maps.Clone(commands)
+			scopes = append(scopes, locals)
+			locals = maps.Clone(locals)
 		case "}":
 			if len(scopes) > 0 {
-				commands = scopes[len(scopes)-1]
+				locals = scopes[len(scopes)-1]
 				scopes = scopes[:len(scopes)-1]
 			}
 		default:
+			for _, match := range rustStatus.FindAllIndex(stmt, -1) {
+				command := stmt[match[0]:match[1]]
+				if !rustSelf.Match(command) && usesRustExecutable(command, locals) {
+					offsets = append(offsets, span[0]+match[0])
+				}
+			}
 			for _, call := range rustBoundStatus.FindAllSubmatchIndex(stmt, -1) {
-				if commands[string(stmt[call[2]:call[3]])] {
+				if locals[string(stmt[call[2]:call[3]])] == selfCommand {
 					offsets = append(offsets, span[0]+call[0])
 				}
 			}
 			if binding := rustBinding.FindSubmatch(stmt); binding != nil {
 				name, value := string(binding[1]), binding[2]
-				if rustCommand.Match(value) && rustSelf.Match(value) && !rustLaunch.Match(value) {
-					commands[name] = true
-				} else {
-					delete(commands, name)
+				switch {
+				case rustExecutable.Match(value):
+					locals[name] = executablePath
+				case rustCommand.Match(value) && !rustLaunch.Match(value) &&
+					(rustSelf.Match(value) || usesRustExecutable(value, locals)):
+					locals[name] = selfCommand
+				default:
+					delete(locals, name)
 				}
 			}
 		}
