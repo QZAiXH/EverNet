@@ -796,3 +796,54 @@ func TestMakefileRejectsInvalidJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestMakefileVerifyS5(t *testing.T) {
+	dir := t.TempDir()
+	const fakeGo = "#!/bin/sh\nprintf '%s\\n' \"$GOWORK\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(fakeGo), 0700); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []string{
+		"VERIFY_S5_SERVER=/server checkout",
+		"VERIFY_S5_IMAGE=sha256:abc",
+		"VERIFY_S5_ENTRY=/entry",
+		"VERIFY_S5_HELPER=/helper",
+		"VERIFY_S5_PRODUCTION_HELPER=/production helper",
+		"VERIFY_S5_EASYTIER=/bundle",
+	}
+	run := func(missing, filter string) ([]byte, error) {
+		cmd := exec.Command("make", "--no-print-directory", "verify-s5", "VERIFY_S5_RUN="+filter)
+		cmd.Dir = "../.."
+		cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH")}
+		for _, input := range inputs {
+			if !strings.HasPrefix(input, missing+"=") {
+				cmd.Env = append(cmd.Env, input)
+			}
+		}
+		return cmd.CombinedOutput()
+	}
+	for _, input := range inputs {
+		name, _, _ := strings.Cut(input, "=")
+		out, err := run(name, "")
+		if err == nil || !strings.Contains(string(out), name+" is required") || strings.Contains(string(out), "test\n") {
+			t.Errorf("missing %s: %s (%v)", name, out, err)
+		}
+	}
+	for _, tc := range []struct{ filter, want string }{
+		{"", "^TestS5a$"},
+		{"restart_.*|freeze", "^TestS5a$/^(restart_.*|freeze)$"},
+		{"a'b|^logout_all$", "^TestS5a$/^(a'b|^logout_all$)$"},
+	} {
+		out, err := run("", tc.filter)
+		want := strings.Join([]string{
+			"off", "test", "-mod=readonly", "-count=1", "-timeout=25m", "./tools/verify-s5",
+			"-run", tc.want, "-args", "-verify-s5",
+			"-verify-s5-server", "/server checkout", "-verify-s5-image", "sha256:abc",
+			"-verify-s5-entry", "/entry", "-verify-s5-helper", "/helper",
+			"-verify-s5-production-helper", "/production helper", "-verify-s5-easytier", "/bundle",
+		}, "\n") + "\n"
+		if err != nil || string(out) != want {
+			t.Errorf("filter %q: got %q (%v), want %q", tc.filter, out, err, want)
+		}
+	}
+}
