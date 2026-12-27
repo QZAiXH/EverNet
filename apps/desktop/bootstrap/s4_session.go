@@ -108,7 +108,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := caller.(core.S4RevocationStateRPC); !ok {
+	if _, ok := caller.(core.RevocationStateRPC); !ok {
 		return nil, core.ErrHelperProtocol
 	}
 	session.mu.Lock()
@@ -122,7 +122,7 @@ func (b *BootstrapBridge) openFiles(ctx context.Context, session *s2Session, cal
 	cfg.NetworkMeteredProvider = b.host.metered
 	lifetime, stop := context.WithCancel(ctx)
 	gate := fileGate{stop: stop, ctx: lifetime}
-	if err := gate.start(session, config, &cfg, issuer, device.DeviceRef); err != nil {
+	if err := gate.start(session, config, &cfg, syncer, issuer, device.DeviceRef); err != nil {
 		gate.shutdown()
 		return nil, err
 	}

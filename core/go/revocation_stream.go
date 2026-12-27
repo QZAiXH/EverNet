@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"time"
-
-	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
 const (
@@ -16,31 +14,10 @@ const (
 
 var (
 	errInvalidRevocationBatch = errors.New("invalid unified revocation batch")
-	errRevocationsUnavailable = errors.New("S2 revocations not caught up")
-	errPermitRevoked          = errors.New("S2 Permit revoked")
+	// ErrRevocationsNotCaughtUp indicates that network admission lacks a current proof.
+	ErrRevocationsNotCaughtUp = errors.New("revocations not caught up")
+	errPermitRevoked          = errors.New("network permit revoked")
 )
-
-// RevocationSync owns the single signed subscription for a registration.
-type S4RevocationSynchronizer = RevocationSync
-
-type gateFlow struct {
-	claims v1.PermitClaims
-	cancel context.CancelFunc
-}
-
-func (f *gateFlow) Close() error { f.cancel(); return nil }
-
-func (s *RevocationSync) deniedLocked(c v1.PermitClaims) bool {
-	for key := range s.revoked {
-		e := key.event
-		if e.Domain == "network" && e.SourceID == c.SourceID && (e.ResourceRef == "" || e.ResourceRef == c.ResourceRef) &&
-			(e.PermitID == "" || e.PermitID == c.PermitID) && (e.GrantID == "" || e.GrantID == c.GrantID) &&
-			(e.VisitorDeviceRef == "" || e.VisitorDeviceRef == c.VisitorDeviceRef) {
-			return true
-		}
-	}
-	return false
-}
 
 func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*RevocationSync, error) {
 	return client.startRevocationSync(ctx, ctx, ref)
@@ -62,13 +39,13 @@ func (client *S2Client) startRevocationSync(ctx, lifetime context.Context, ref s
 		}
 		current.Close()
 	}
-	cfg := S4RevocationConfig{Feed: NewS4RevocationFeed(client, ref)}
-	if helper, ok := client.rpc.(S4RevocationStateRPC); ok {
-		store := NewHelperS4RevocationStore(helper)
+	cfg := RevocationSyncConfig{Feed: NewRevocationFeed(client, ref)}
+	if helper, ok := client.rpc.(RevocationStateRPC); ok {
+		store := NewHelperRevocationStore(helper)
 		store.prefix = "s5:" + s2Digest([]byte(client.plane.baseURL+"\x00"+device.Mxid+"\x00"+ref)) + ":"
 		cfg.Store = store
 	}
-	state := NewS4RevocationSynchronizer(cfg)
+	state := NewRevocationSync(cfg)
 	if err := state.Restore(ctx, nil); err != nil {
 		return nil, err
 	}
@@ -111,7 +88,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.running || s.closed || s.feed == nil {
 		s.mu.Unlock()
-		return errRevocationsUnavailable
+		return ErrRevocationsNotCaughtUp
 	}
 	s.running = true
 	s.mu.Unlock()
@@ -128,12 +105,12 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 		s.pullStop = stop
 		s.mu.Unlock()
 		until := s.now().Add(s.staleAfter)
-		var b S4RevocationBatch
+		var b RevocationBatch
 		var err error
 		if rebuild {
-			var cut S4RevocationSnapshot
+			var cut RevocationSnapshot
 			cut, err = s.feed.Snapshot(request, "")
-			b = S4RevocationBatch{Events: cut.Events, ScannedThrough: cut.SnapshotCursor, Head: cut.HeadCursor}
+			b = RevocationBatch{Events: cut.Events, ScannedThrough: cut.SnapshotCursor, Head: cut.HeadCursor}
 		} else {
 			b, err = s.feed.List(request, cursor)
 		}
@@ -143,7 +120,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		if err == nil {
 			err = s.commit(ctx, b, until, rebuild)
-			if errors.Is(err, errS4RevocationsUnavailable) {
+			if errors.Is(err, ErrRevocationSyncUnavailable) {
 				return err
 			}
 			if err == nil {
@@ -177,7 +154,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 				}
 				s.mu.Unlock()
 				started := time.Now()
-				err = s.feed.WatchSSE(stream, b.ScannedThrough, func(page S4RevocationBatch) error {
+				err = s.feed.WatchSSE(stream, b.ScannedThrough, func(page RevocationBatch) error {
 					// A buffered push cannot prove a newer observation than the signed pull.
 					return s.commit(ctx, page, until, false)
 				})
@@ -192,10 +169,10 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 			}
 		}
 		var failure *HTTPError
-		if errors.Is(err, errS2RegistrationChanged) || errors.Is(err, errS4RevocationsUnavailable) || errors.As(err, &failure) && s2DeviceInvalid(failure.Reason) {
+		if errors.Is(err, errS2RegistrationChanged) || errors.Is(err, ErrRevocationSyncUnavailable) || errors.As(err, &failure) && s2DeviceInvalid(failure.Reason) {
 			return err
 		}
-		if isS4CursorInvalid(err) || errors.Is(err, errInvalidRevocationBatch) || errors.Is(err, errS4InvalidBatch) {
+		if isRevocationCursorInvalid(err) || errors.Is(err, errInvalidRevocationBatch) || errors.Is(err, errInvalidSyncBatch) {
 			s.FailClosed()
 			if !rebuild {
 				rebuild = true
@@ -248,17 +225,10 @@ func (s *RevocationSync) Reconnect(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return errRevocationsUnavailable
+	return ErrRevocationsNotCaughtUp
 }
 
 func (s *RevocationSync) admissionPaused() bool { return s.paused != nil && s.paused() }
-
-// GrantRevoked checks source and grant tombstones before requesting a permit.
-func (s *RevocationSync) GrantRevoked(g *v1.Grant) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.deniedLocked(v1.PermitClaims{SourceID: g.SourceId, ResourceRef: g.ResourceRef, GrantID: g.GrantId, VisitorDeviceRef: g.VisitorDeviceRef})
-}
 
 func (s *RevocationSync) awaitProof(ctx context.Context) error {
 	for {
@@ -319,41 +289,4 @@ func (s *RevocationSync) waitVersionLocked(ctx context.Context, version uint64, 
 		}
 	}
 	return err
-}
-
-func (state *RevocationSync) admit(ctx context.Context, claims v1.PermitClaims, flow *gateFlow) error {
-	version, _ := parseS2Cursor(claims.StateVersion)
-	state.mu.Lock()
-	for {
-		revoked := state.deniedLocked(claims)
-		now := state.now()
-		if revoked {
-			state.mu.Unlock()
-			return errPermitRevoked
-		}
-		if state.admissionPaused() || state.closed || state.writing || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
-			state.mu.Unlock()
-			return errRevocationsUnavailable
-		}
-		if state.cursor >= version {
-			if state.cursor < state.head || state.cursor < state.wantedLocked() {
-				state.mu.Unlock()
-				return errRevocationsUnavailable
-			}
-			flow.claims = claims
-			state.active[flow] = struct{}{}
-			state.mu.Unlock()
-			return nil
-		}
-		if err := state.waitVersionLocked(ctx, version, time.Unix(claims.Exp, 0).Sub(now), errRevocationsUnavailable); err != nil {
-			state.mu.Unlock()
-			return err
-		}
-	}
-}
-
-func (state *RevocationSync) remove(flow *gateFlow) {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	delete(state.active, flow)
 }

@@ -1,6 +1,7 @@
-import { act, cleanup, fireEvent, screen } from '@testing-library/react'
+import { App } from './app'
+import { act, cleanup, render, fireEvent, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, vi } from 'vitest'
-import type { Account, BootstrapBridge, DeviceInfo, S2Bridge, S2Result, Snapshot } from '@evernet/shared-ts'
+import type { Account, BootstrapBridge, DeviceInfo, S2Bridge, S2Result, Snapshot, WorkspaceData } from '@evernet/shared-ts'
 import type { S3Bridge, S3Operation, S3Result, S3Room, S3RoomMember, S3SpaceDeparture, S3TimelineItem } from '@evernet/shared-ts'
 import type { S4Bridge, S4AttachmentCard, S4TransferSnapshot } from '@evernet/shared-ts'
 
@@ -293,4 +294,58 @@ export function transferFixture() {
     tasks: [task], policy: { contribute: false, rate_limit_bytes_per_second: null, cache_quota_bytes: 100,
       allow_on_battery: false, allow_metered_network: false } }
   return { task, snapshot }
+}
+
+export const sample: WorkspaceData = {
+  spaces: [{ id: 'space', name: '山友', channels: [{ id: 'lobby', name: '大厅',
+    messages: [{ id: 'm', author: '阿川', text: '今晚走山路', time: '20:20' }],
+    files: [{ id: 'f', name: '路线.gpx', size: '4 KB' }] }, { id: 'files', name: '分享' }],
+    members: [{ id: 'a', name: '阿川', online: true }, { id: 'b', name: '阿青', online: false }] }],
+  directMessages: [{ id: 'c', name: '好友', unread: true }],
+}
+
+export const offlineSnapshot = { ...ready, account, sessionGeneration: 42, service: 'error' } as const
+export const unavailable = { ok: false, session_generation: 42, revision: 1, reason: 'REASON_UNAVAILABLE' } as const
+export const queuedMessage = { room_id: s3Group.room_id, operation_id: 'before-page', state: 'failed',
+  action: { kind: 'text', text: '待重试' }, reason: 'REASON_UNAVAILABLE' } as const
+
+export const encryptedTarget = { event_id: currentMessage.event_id, sender_mxid: account.mxid, timestamp_ms: 2,
+  kind: 'undecryptable' } as const
+
+export const targetActions = [
+  ['编辑', { kind: 'edit', target_event_id: currentMessage.event_id, text: '原编辑' }],
+  ['回复', { kind: 'reply', target_event_id: currentMessage.event_id, text: '原回复' }],
+  ['撤回', { kind: 'redact', target_event_id: currentMessage.event_id }],
+] as const
+
+export async function loseTargetOperation(label: '编辑' | '回复' | '撤回') {
+  const fixture = s3Fixture()
+  const { host, bridge, result } = fixture
+  const poll = observeS3Polling()
+  host.timeline = [currentMessage]
+  bridge.sendChatOperation.mockRejectedValueOnce(new Error('lost IPC reply'))
+  bridge.restoreRoomHistory.mockImplementation(async ({ room_id }) => {
+    host.revision++
+    host.timeline = [currentMessage]
+    return result({ room_id, key_recovery: 'restored_from_backup', ciphertext_status: 'present_decrypted', next_cursor: null })
+  })
+  render(<App bridge={bridge} />)
+  await openS3Room()
+  await screen.findByText(currentMessage.text)
+  click(label)
+  if (label === '撤回') await act(async () => click('确认撤回'))
+  else {
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '未确认操作正文' } })
+    await act(async () => click('发送消息'))
+  }
+  const original = bridge.sendChatOperation.mock.calls[0][0]
+  expect(screen.getByRole('button', { name: '重试发送' })).toBeTruthy()
+  host.revision++
+  host.timeline = [encryptedTarget]
+  await poll(2000)
+  expect(screen.getByText('消息暂无法解密')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '发送队列' })).toBeNull()
+  expect(screen.queryByDisplayValue(/未确认操作正文|当前可读正文/)).toBeNull()
+  expect(screen.queryByText(/未确认操作正文|当前可读正文/)).toBeNull()
+  return { ...fixture, poll, original }
 }

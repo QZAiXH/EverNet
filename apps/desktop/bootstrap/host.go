@@ -56,8 +56,6 @@ type HostState struct {
 
 type desktopHost struct {
 	mu                 sync.Mutex
-	locked             atomic.Bool
-	paused             atomic.Bool
 	suspended, offline bool
 	cancelRecovery     context.CancelFunc
 	draining           atomic.Bool
@@ -139,7 +137,7 @@ func AttachHost(b *BootstrapBridge, p HostPlatform, stop, force func()) {
 		LockScreen: func() { SetSystemMeshPaused(b, true) },
 		UnlockScreen: func() {
 			SetSystemMeshPaused(b, false)
-			if h.locked.Load() {
+			if b.keyringLocked.Load() {
 				go b.RetryUnlock()
 			}
 		},
@@ -322,56 +320,4 @@ func (b *BootstrapBridge) checkpointTransfers() {
 			reportFileWorkerError(service.ctx, "pause_transfer", service.chat.SetFileTaskAction(service.ctx, task.ID, "pause"))
 		}
 	}
-}
-
-func (b *BootstrapBridge) setKeyring(state string) {
-	h := &b.host
-	h.mu.Lock()
-	if h.state.Keyring == state {
-		h.mu.Unlock()
-		return
-	}
-	if state == "awaiting_unlock" {
-		b.events.Helper("KEYRING_LOCKED")
-	} else {
-		b.events.Helper(state)
-	}
-	h.state.Keyring = state
-	h.locked.Store(state != "ready")
-	snapshot, platform := h.state, h.platform
-	h.mu.Unlock()
-	b.syncSystemMeshPaused()
-	if platform != nil {
-		platform.Notify(snapshot)
-	}
-}
-
-func (b *BootstrapBridge) finishUnlock() {
-	if !b.host.locked.Load() {
-		return
-	}
-	b.setKeyring("ready")
-	b.host.mu.Lock()
-	b.scheduleRecoveryLocked()
-	b.host.mu.Unlock()
-}
-
-func (b *BootstrapBridge) RetryUnlock() HostState {
-	b.operations.Lock()
-	defer b.operations.Unlock()
-	if b.host.locked.Load() && !b.host.draining.Load() {
-		b.setKeyring("probing_keyring")
-		if b.ensureUnlockHelper != nil {
-			b.ensureUnlockHelper()
-		}
-		if err := b.restoreSession(); err != nil {
-			b.setKeyring("awaiting_unlock")
-		} else {
-			b.finishUnlock()
-			b.mu.Lock()
-			b.startS3Locked()
-			b.mu.Unlock()
-		}
-	}
-	return b.GetHostState()
 }

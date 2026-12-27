@@ -165,14 +165,14 @@ func TestServiceGateDatagrams(t *testing.T) {
 func TestServiceGateCutoff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		event S4RevocationEvent
+		event RevocationEvent
 	}{
-		{"source", S4RevocationEvent{Reason: v1.Reason_REASON_SOURCE_REVOKED}},
-		{"grant", S4RevocationEvent{Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant", VisitorDeviceRef: "visitor", PermitID: "previous"}},
-		{"device", S4RevocationEvent{Reason: v1.Reason_REASON_DEVICE_REVOKED, VisitorDeviceRef: "visitor"}},
-		{"visitor", S4RevocationEvent{Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant", VisitorDeviceRef: "visitor"}},
-		{"stale", S4RevocationEvent{}},
-		{"expired", S4RevocationEvent{}},
+		{"source", RevocationEvent{Reason: v1.Reason_REASON_SOURCE_REVOKED}},
+		{"grant", RevocationEvent{Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant", VisitorDeviceRef: "visitor", PermitID: "previous"}},
+		{"device", RevocationEvent{Reason: v1.Reason_REASON_DEVICE_REVOKED, VisitorDeviceRef: "visitor"}},
+		{"visitor", RevocationEvent{Reason: v1.Reason_REASON_GRANT_REVOKED, GrantID: "grant", VisitorDeviceRef: "visitor"}},
+		{"stale", RevocationEvent{}},
+		{"expired", RevocationEvent{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hardExp := time.Now().Unix() + 60
@@ -193,7 +193,7 @@ func TestServiceGateCutoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			expectEcho(t, conn)
-			state := gate.state
+			state := gate.state.(*RevocationSync)
 			if tc.name == "visitor" {
 				state = client.subscription
 			}
@@ -208,7 +208,7 @@ func TestServiceGateCutoff(t *testing.T) {
 				e.Domain, e.SourceKind, e.SourceID, e.Cursor = "network", "direct_share", "source", 1
 				apply := func() {
 					t.Helper()
-					if err := state.ApplyBatch(S4RevocationBatch{ScannedThrough: e.Cursor, Head: e.Cursor, Events: []S4RevocationEvent{e}}); err != nil {
+					if err := state.ApplyBatch(RevocationBatch{ScannedThrough: e.Cursor, Head: e.Cursor, Events: []RevocationEvent{e}}); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -441,7 +441,7 @@ func TestServiceGateBackpressureCutoff(t *testing.T) {
 			t.Fatalf("provider UDP socket still bound: %v", err)
 		}
 		released.Close()
-		if err := state.ApplyBatch(S4RevocationBatch{}); err != nil {
+		if err := state.ApplyBatch(RevocationBatch{}); err != nil {
 			t.Fatal(err)
 		}
 	}

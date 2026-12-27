@@ -1,13 +1,27 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it } from 'vitest'
-import { primaryCopyIssues } from './primary-copy.test-helpers'
+import { expectFormError, plainCopy } from './desktop-contract.test-helpers'
 import { App } from './app'
 import { account, click, mockBridge, mockS2Bridge, ok, pendingS3, ready, writeText } from './desktop-chat-shell.test-helpers'
 
-function plainCopy() {
-  expect(primaryCopyIssues()).toEqual([])
-}
+it('表单错误守卫拒绝可聚焦播报、单字段误标和焦点跳转', () => {
+  render(<form><input /><span role="alert">请稍后再试</span><button>提交</button></form>)
+  const alert = screen.getByRole('alert')
+  const submit = screen.getByRole('button')
+  const field = screen.getByRole('textbox')
+  submit.focus()
+  const check = () => expectFormError(alert, submit)
+  check()
+  alert.tabIndex = -1
+  expect(check).toThrow(/tabindex/)
+  alert.removeAttribute('tabindex')
+  field.setAttribute('aria-invalid', 'true')
+  expect(check).toThrow(/aria-invalid/)
+  field.removeAttribute('aria-invalid')
+  field.focus()
+  expect(check).toThrow(/focus/)
+})
 
 it.each([false, true])('登录找回按用户选择退出其他设备 %s', async (optIn) => {
   const bridge = mockBridge({ homeserver: { ...ready.homeserver, accountRecoveryGuidance: '请联系值班管理员。' } })
@@ -119,13 +133,10 @@ it.each([
   ['操作频繁', new Error('REASON_RATE_LIMITED'), '重设次数过多，请稍后再试。', 'REASON_RATE_LIMITED'],
 ] as const)('%s 时在表单底部播报并保留提交焦点', async (reason, error, expected, protocolCode) => {
   const { token, submit } = await submitRejectedReset(reason, error)
-  expect(document.activeElement).toBe(submit)
-  expect(token.form?.querySelector('input[aria-invalid="true"]')).toBeNull()
   expect(token.hasAttribute('aria-describedby')).toBe(false)
   expect(screen.queryByText(rejectedToken)).toBeNull()
   const alert = screen.getByText(expected)
-  expect(alert.getAttribute('role')).toBe('alert')
-  expect(alert.hasAttribute('tabindex')).toBe(false)
+  expectFormError(alert, submit)
   const detail = screen.getByText(protocolCode).closest('details')
   expect(detail?.open).toBe(false)
   expect(alert.nextElementSibling).toBe(detail)

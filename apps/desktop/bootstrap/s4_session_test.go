@@ -514,11 +514,11 @@ func TestS4SessionTransfer(t *testing.T) {
 
 type fileTestHelper struct{ s3MatrixFixture }
 
-func (h fileTestHelper) GetS4RevocationState(ctx context.Context, in core.S4FileState) (core.S4FileState, error) {
+func (h fileTestHelper) GetRevocationState(ctx context.Context, in core.S4FileState) (core.S4FileState, error) {
 	var out core.S4FileState
 	err := h.Call(ctx, "file.get_revocation_state", in, &out)
 	return out, err
 }
-func (h fileTestHelper) PutS4RevocationState(ctx context.Context, in core.S4FileState) error {
+func (h fileTestHelper) PutRevocationState(ctx context.Context, in core.S4FileState) error {
 	return h.Call(ctx, "file.put_revocation_state", in, &core.S4FileState{})
 }

@@ -15,14 +15,6 @@ import (
 
 const identityTimeout = 60 * time.Second
 
-type logoutState uint8
-
-const (
-	logoutIdle logoutState = iota
-	logoutNeedsRestore
-	logoutCleanupPending
-)
-
 const (
 	matrixRequestFailed        = -32001
 	matrixNoSession            = -32002
@@ -133,7 +125,7 @@ func (b *BootstrapBridge) setCustomHomeserver(rawURL string) (Snapshot, error) {
 	defer b.operations.Unlock()
 	b.mu.Lock()
 	active := b.account != nil
-	confirmed := !b.restoring && b.logout == logoutIdle
+	confirmed := b.sessionStateLocked() == "ready"
 	b.mu.Unlock()
 	if active {
 		return b.GetSnapshot(), errors.New("请先退出当前账号")
@@ -247,9 +239,7 @@ func (b *BootstrapBridge) authenticate(intended *string, method, username, passw
 		b.mu.Unlock()
 		return Account{}, errors.New("当前无法登录 Matrix 服务")
 	}
-	if b.logout == logoutIdle {
-		b.logout = logoutNeedsRestore
-	}
+	b.requireRestoreLocked()
 	b.mu.Unlock()
 	params := map[string]string{"homeserverUrl": homeserver, "username": username, "password": password}
 	if method == "auth.register" {
@@ -265,10 +255,9 @@ func (b *BootstrapBridge) authenticate(intended *string, method, username, passw
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.setAccountLocked(&account) {
+	if !b.confirmAccountLocked(&account) {
 		return Account{}, errMatrixSessionEnded
 	}
-	b.logout = logoutIdle
 	b.startS3Locked()
 	return account.Account, nil
 }
@@ -281,25 +270,20 @@ func (b *BootstrapBridge) SignOut() error {
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
-	needsRestore := b.logout == logoutNeedsRestore && !b.host.locked.Load()
+	needsRestore := b.restoreBeforeLogoutLocked()
 	b.mu.Unlock()
 	var restoreErr error
 	if needsRestore {
 		restoreErr = b.restoreSession()
 	}
 	b.mu.Lock()
-	active := b.account != nil || b.logout != logoutIdle
-	cleanupPending := b.logout == logoutCleanupPending
-	session, withdrawal := b.s2, b.s2Withdrawal
-	generation := b.generation
-	b.mu.Unlock()
-	if restoreErr != nil && !cleanupPending {
+	required, restoreErr := b.logoutRequiredLocked(restoreErr)
+	if !required {
+		b.mu.Unlock()
 		return restoreErr
 	}
-	if !active {
-		return nil
-	}
-	b.mu.Lock()
+	session, withdrawal := b.s2, b.s2Withdrawal
+	generation := b.sessionGeneration
 	b.s3Suspended = true
 	b.endS3Locked()
 	b.mu.Unlock()
@@ -323,27 +307,7 @@ func (b *BootstrapBridge) SignOut() error {
 		err = core.ErrHelperProtocol
 	}
 	b.mu.Lock()
-	rpc, _ := errors.AsType[*core.HelperRPCError](err)
-	cleanupPending = rpc != nil && rpc.Code == matrixLogoutCleanupPending
-	ended := err == nil || cleanupPending
-	b.s2LogoutUnknown = !ended
-	b.s3Suspended = false
-	switch {
-	case err == nil:
-		b.logout = logoutIdle
-	case cleanupPending:
-		b.logout = logoutCleanupPending
-	case rpc != nil && (rpc.Code == matrixRequestFailed || rpc.Code == matrixAuthenticationFailed):
-	default:
-		b.logout = logoutNeedsRestore
-	}
-	if ended {
-		b.endedGeneration = max(b.endedGeneration, b.generation)
-		b.setAccountLocked(nil)
-	} else if b.account != nil && b.generation == generation {
-		b.s2Withdrawal = withdrawal
-	}
-	b.cancelS2Locked()
+	ended := b.finishLogoutLocked(err, generation, withdrawal)
 	b.mu.Unlock()
 	if ended {
 		b.finishUnlock()
@@ -364,43 +328,6 @@ func (b *BootstrapBridge) SignOut() error {
 		discard()
 	}
 	b.s2Sessions.Wait()
-	return err
-}
-
-func (b *BootstrapBridge) restoreSession() error {
-	b.mu.Lock()
-	b.restoring = true
-	b.mu.Unlock()
-	var account *matrixAccount
-	err := b.callMatrix("auth.restore_session", nil, &account)
-	if err == nil && account != nil && (account.MXID == "" || account.DeviceID == "") {
-		err = core.ErrHelperProtocol
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.restoring = false
-	rpc, _ := errors.AsType[*core.HelperRPCError](err)
-	switch {
-	case err == nil:
-		if b.setAccountLocked(account) {
-			b.logout = logoutIdle
-			b.startS3Locked()
-		}
-	case errors.Is(err, errKeyringLocked):
-		// The helper still owns the profile, pending login and any live session.
-	case rpc != nil && rpc.Code == matrixLogoutCleanupPending:
-		b.logout = logoutCleanupPending
-		b.endedGeneration = max(b.endedGeneration, b.generation)
-		b.setAccountLocked(nil)
-	case b.host.admissionPaused() && b.logout == logoutIdle && b.account != nil &&
-		b.account.VerificationState == "verified" &&
-		(rpc == nil || (rpc.Code != matrixNoSession && rpc.Code != matrixAuthenticationFailed)):
-		// An inconclusive unlock or reconnect probe leaves admission paused. Keep the
-		// session that owns the mesh until the helper confirms its state.
-	default:
-		b.logout = logoutNeedsRestore
-		b.endS3Locked()
-	}
 	return err
 }
 
@@ -441,7 +368,7 @@ func (b *BootstrapBridge) updateVerification(method, flowID string) (Verificatio
 		params = map[string]string{"flowId": flowID}
 	}
 	b.mu.Lock()
-	generation, revision := b.generation, b.sessionRevision
+	generation, revision := b.sessionGeneration, b.sessionRevision
 	account, startingFlow := b.account, b.verification
 	b.mu.Unlock()
 	var state VerificationState
@@ -450,7 +377,7 @@ func (b *BootstrapBridge) updateVerification(method, flowID string) (Verificatio
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if account == nil || b.account == nil || b.generation != generation || b.logout != logoutIdle {
+	if account == nil || !b.currentGenerationLocked(generation) {
 		return VerificationState{}, errMatrixSessionEnded
 	}
 	current := b.verification
@@ -504,7 +431,7 @@ func recoveryRevealCall[Result any](b *BootstrapBridge, method string, params an
 	var zero Result
 	b.mu.Lock()
 	revision := b.sessionRevision
-	verified := b.account != nil && b.account.VerificationState == "verified" && b.logout == logoutIdle
+	verified := b.verifiedLocked()
 	b.mu.Unlock()
 	if !verified {
 		return zero, errMatrixSessionEnded
@@ -515,7 +442,7 @@ func recoveryRevealCall[Result any](b *BootstrapBridge, method string, params an
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.sessionRevision != revision || b.account == nil || b.account.VerificationState != "verified" || b.logout != logoutIdle {
+	if b.sessionRevision != revision || !b.verifiedLocked() {
 		return zero, errMatrixSessionEnded
 	}
 	return result, nil
@@ -569,26 +496,14 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 	var account matrixAccount
 	err := b.callMatrix(method, params, &account)
 	if resetting {
-		rpc, _ := errors.AsType[*core.HelperRPCError](err)
-		if rpc == nil || rpc.Code != matrixAuthenticationFailed {
-			b.mu.Lock()
-			b.cancelS2Locked()
-			b.mu.Unlock()
-			b.s2Sessions.Wait()
-		}
-		if err != nil && (rpc == nil || rpc.Code != matrixAuthenticationFailed) {
-			b.mu.Lock()
-			b.logout = logoutNeedsRestore
-			b.requestProbeLocked()
-			b.mu.Unlock()
-		}
+		b.resolveIdentityReset(err)
 	}
 	if err != nil {
 		return Account{}, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.sessionRevision != revision && (b.account == nil || b.generation != account.Generation ||
+	if b.sessionRevision != revision && (b.account == nil || b.sessionGeneration != account.Generation ||
 		b.account.VerificationState != account.VerificationState) {
 		return Account{}, errMatrixSessionEnded
 	}
@@ -603,7 +518,7 @@ func (b *BootstrapBridge) updateAccount(method string, params any) (Account, err
 		b.mu.Unlock()
 		registration := s2CallLocked(b, false, &revision, b.registerS2Device)
 		b.mu.Lock()
-		if b.sessionRevision != revision || b.logout != logoutIdle {
+		if !b.currentRevisionLocked(revision) {
 			return Account{}, errMatrixSessionEnded
 		}
 		if !registration.OK {
@@ -626,7 +541,7 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
 	defer cancel()
-	if b.host.locked.Load() && method != "auth.restore_session" && method != "auth.logout" {
+	if !b.canCallMatrix(method) {
 		return errors.New("请先解锁电脑，再重试。")
 	}
 	err := matrix.Call(ctx, method, params, result)
@@ -635,47 +550,6 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 		return errKeyringLocked
 	}
 	return err
-}
-
-func (b *BootstrapBridge) setAccountLocked(account *matrixAccount) bool {
-	if account != nil && b.endedGeneration != 0 && account.Generation <= b.endedGeneration {
-		return false
-	}
-	previousURL := b.effectiveHomeserverLocked()
-	newSession := account != nil && (b.account == nil || b.generation != account.Generation ||
-		b.account.DeviceID != account.DeviceID || b.account.MXID != account.MXID ||
-		b.account.HomeserverURL != account.HomeserverURL)
-	trustChanged := account != nil && !newSession && b.account.VerificationState != account.VerificationState
-	if newSession || trustChanged || (account == nil && b.account != nil) {
-		b.cancelS2Locked()
-		b.s2Withdrawal = nil
-		b.pendingMatrixSignOuts = nil
-		b.pendingIdentityResetReason = ""
-		b.sessionRevision++
-	}
-	if account == nil || newSession {
-		b.promptDismissed = false
-		b.verification = nil
-		b.s2LogoutUnknown = false
-	}
-	if trustChanged && account.VerificationState != "verified" && b.verification != nil && b.verification.Stage == "done" {
-		b.verification = nil
-	}
-	if account == nil {
-		b.account = nil
-		b.generation = 0
-	} else {
-		b.account = &account.Account
-		b.generation = account.Generation
-		if newSession {
-			b.logout = logoutIdle
-		}
-	}
-	if previousURL != b.effectiveHomeserverLocked() {
-		b.clearHomeserverProbeLocked()
-	}
-	b.startS3Locked()
-	return true
 }
 
 func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.HelperNotification) {
@@ -695,30 +569,7 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 		if b.s3 != nil {
 			b.s3Core.ObserveHelperNotification(b.s3.generation, event)
 		}
-		affectsS3 := b.s3 != nil && b.generation != 0 && state.Generation >= b.generation
-		if state.LoggedOut {
-			if state.Generation > b.endedGeneration {
-				b.endedGeneration = state.Generation
-				if b.generation <= state.Generation {
-					if b.logout == logoutIdle {
-						b.logout = logoutNeedsRestore
-					}
-					if b.generation == state.Generation || affectsS3 {
-						b.setAccountLocked(nil)
-					}
-					if affectsS3 {
-						b.requestProbeLocked()
-					}
-				}
-			}
-		} else if b.s3 != nil && state.Generation > b.generation {
-			b.logout = logoutNeedsRestore
-			b.setAccountLocked(nil)
-			b.requestProbeLocked()
-		} else if b.account != nil && state.Generation == b.generation &&
-			state.DeviceID == b.account.DeviceID && state.MXID == b.account.MXID {
-			b.setAccountLocked(&state.matrixAccount)
-		}
+		b.observeSessionLocked(&state.matrixAccount, state.LoggedOut)
 		return
 	}
 	if b.account == nil {
@@ -732,7 +583,7 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 			VerificationState
 			Generation uint64 `json:"sessionGeneration"`
 		}
-		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.generation {
+		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.sessionGeneration {
 			b.setVerificationLocked(state.VerificationState)
 		}
 	case "event.backup_state_changed":
@@ -740,7 +591,7 @@ func (b *BootstrapBridge) handleNotification(source *core.Helper, event core.Hel
 			BackupState string `json:"backupState"`
 			Generation  uint64 `json:"sessionGeneration"`
 		}
-		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.generation {
+		if json.Unmarshal(event.Params, &state) == nil && state.Generation == b.sessionGeneration {
 			switch state.BackupState {
 			case "disabled", "enabling", "enabled", "incomplete", "error":
 				b.account.BackupState = state.BackupState

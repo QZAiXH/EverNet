@@ -59,7 +59,7 @@ func (c *S4Chat) startSeedLocked(id string, blocks *S4Blocks, partial bool) *see
 	pool := c.cfg.Seeds
 	lease := &seedLease{
 		ctx: ctx, upload: &c.upload,
-		seeding: S4Seeding{Client: c.session.client, Sync: c.cfg.Sync, Endpoints: pool.Endpoints},
+		seeding: S4Seeding{Client: c.session.client, Sync: c.seedSync, Endpoints: pool.Endpoints},
 		blocks:  blocks, partial: partial, cancel: cancel,
 		ready: make(chan struct{}), done: make(chan struct{}),
 	}

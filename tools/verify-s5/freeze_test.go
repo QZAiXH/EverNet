@@ -25,7 +25,7 @@ func (f *fixture) freeze(t *testing.T) {
 	expectClose(t, file.peer, deadline)
 	expectClose(t, tcp.conn, deadline)
 	expectPreviewClosed(t, preview, deadline)
-	cut, err := core.NewS4RevocationFeed(owner.client, owner.ref).Snapshot(ctx, "")
+	cut, err := core.NewRevocationFeed(owner.client, owner.ref).Snapshot(ctx, "")
 	require(t, "publisher freeze snapshot", err)
 	want := map[string]bool{tcp.source: true, file.grant.SourceID: true, attachment.meta.Source: true}
 	for _, e := range cut.Events {

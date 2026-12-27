@@ -123,27 +123,27 @@ type testRevocationFeed struct {
 	pushes   chan testRevocationReply
 }
 
-func (feed *testRevocationFeed) Snapshot(ctx context.Context, _ string) (S4RevocationSnapshot, error) {
+func (feed *testRevocationFeed) Snapshot(ctx context.Context, _ string) (RevocationSnapshot, error) {
 	b, err := feed.List(ctx, 0)
-	return S4RevocationSnapshot{SnapshotCursor: b.ScannedThrough, HeadCursor: b.Head, Events: b.Events}, err
+	return RevocationSnapshot{SnapshotCursor: b.ScannedThrough, HeadCursor: b.Head, Events: b.Events}, err
 }
-func (feed *testRevocationFeed) WatchWS(context.Context, uint64, func(S4RevocationBatch) error) error {
+func (feed *testRevocationFeed) WatchWS(context.Context, uint64, func(RevocationBatch) error) error {
 	return io.EOF
 }
-func (feed *testRevocationFeed) List(ctx context.Context, cursor uint64) (S4RevocationBatch, error) {
+func (feed *testRevocationFeed) List(ctx context.Context, cursor uint64) (RevocationBatch, error) {
 	feed.pulling <- cursor
 	select {
 	case reply := <-feed.pulls:
 		if reply.err != nil {
-			return S4RevocationBatch{}, reply.err
+			return RevocationBatch{}, reply.err
 		}
-		return convertS4RevocationBatch(reply.batch, cursor)
+		return convertRevocationBatch(reply.batch, cursor)
 	case <-ctx.Done():
-		return S4RevocationBatch{}, ctx.Err()
+		return RevocationBatch{}, ctx.Err()
 	}
 }
 
-func (feed *testRevocationFeed) WatchSSE(ctx context.Context, cursor uint64, apply func(S4RevocationBatch) error) error {
+func (feed *testRevocationFeed) WatchSSE(ctx context.Context, cursor uint64, apply func(RevocationBatch) error) error {
 	feed.watching <- cursor
 	for {
 		select {
@@ -151,7 +151,7 @@ func (feed *testRevocationFeed) WatchSSE(ctx context.Context, cursor uint64, app
 			if reply.err != nil {
 				return reply.err
 			}
-			batch, err := convertS4RevocationBatch(reply.batch, cursor)
+			batch, err := convertRevocationBatch(reply.batch, cursor)
 			if err != nil {
 				return err
 			}
@@ -165,8 +165,8 @@ func (feed *testRevocationFeed) WatchSSE(ctx context.Context, cursor uint64, app
 	}
 }
 
-func startRevocationSync(ctx context.Context, feed S4RevocationFeed, ref string, grace time.Duration) *RevocationSync {
-	s := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: feed, StaleAfter: grace})
+func startRevocationSync(ctx context.Context, feed RevocationFeed, ref string, grace time.Duration) *RevocationSync {
+	s := NewRevocationSync(RevocationSyncConfig{Feed: feed, StaleAfter: grace})
 	s.start(ctx, ref)
 	return s
 }
@@ -436,7 +436,7 @@ func TestTCPGateLateRevocationFrameDoesNotRenewProof(t *testing.T) {
 	conn := pipeGate(t, gate)
 	expectGateOK(t, conn, visitor, permit)
 
-	state := gate.state
+	state := gate.state.(*RevocationSync)
 	state.mu.Lock()
 	deadline, changed := state.proofUntil, state.changed
 	state.mu.Unlock()
@@ -488,7 +488,7 @@ func TestTCPGateInvalidBatchAtomicallyClosesAdmission(t *testing.T) {
 	expectCursor(t, feed.watching, 1)
 	conn := pipeGate(t, gate)
 	expectGateOK(t, conn, visitor, permit)
-	if err := gate.state.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, PermitID: "unrelated"}, {Cursor: 1, PermitID: "out-of-order"}}}); !errors.Is(err, errS4InvalidBatch) {
+	if err := gate.state.(*RevocationSync).ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2, Events: []RevocationEvent{{Cursor: 2, PermitID: "unrelated"}, {Cursor: 1, PermitID: "out-of-order"}}}); !errors.Is(err, errInvalidSyncBatch) {
 		t.Fatalf("invalid event order: %v", err)
 	}
 	if err := proveToGate(t.Context(), pipeGate(t, gate), visitor, permit, "provider", "service", nil); err == nil {
@@ -663,7 +663,7 @@ func TestS2VisitorProxyDirectLoopback(t *testing.T) {
 			expectEcho(t, conn)
 			feed.pushes <- testRevocationReply{batch: revocationBatch("1", "1", &v1.S5RevocationEvent{Domain: "network", SourceKind: "direct_share", SourceId: "source", Reason: v1.Reason_REASON_PERMIT_REVOKED, Seq: "1", PermitId: "permit"})}
 			expectDisconnected(t, conn, time.Second)
-			if err := client.subscription.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{{Cursor: 1, Domain: "network", SourceKind: "direct_share", SourceID: "source", GrantID: "grant", VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
+			if err := client.subscription.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1, Events: []RevocationEvent{{Cursor: 1, Domain: "network", SourceKind: "direct_share", SourceID: "source", GrantID: "grant", VisitorDeviceRef: "visitor", Reason: v1.Reason_REASON_GRANT_REVOKED}}}); err != nil {
 				t.Fatal(err)
 			}
 			select {

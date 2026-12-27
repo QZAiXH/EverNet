@@ -43,7 +43,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	f.samples = append(f.samples, raw, []byte(key.Age))
 	require(t, "revoke active file grant", owner.files.RevokeFileGrant(ctx, revoked.grant.GrantID))
 	revoked.cut(t, time.Now().Add(10*time.Second))
-	snapshot, err := core.NewS4RevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
+	snapshot, err := core.NewRevocationFeed(guest.client, guest.ref).Snapshot(ctx, "")
 	require(t, "pre-restart cut", err)
 	var revokedAt, withdrawnAt uint64
 	for _, event := range snapshot.Events {
@@ -82,7 +82,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 	next.waitKey(t, twin.S4SourceRef, "revoked")
 	next.waitKey(t, attachment.card.S4SourceRef, "live")
 	stream := "s5:" + digest([]byte(f.origin+"\x00"+guest.MXID+"\x00"+guest.ref)) + ":global"
-	row, err := next.helper.GetS4RevocationState(ctx, core.S4FileState{"stream": stream})
+	row, err := next.helper.GetRevocationState(ctx, core.S4FileState{"stream": stream})
 	require(t, "read restored checkpoint", err)
 	cursor, _ := row["cursor"].(string)
 	seq, err := strconv.ParseUint(cursor, 10, 64)
@@ -96,7 +96,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 		t.Fatal("device changed on restart")
 	}
 	ref := attachment.card.S4SourceRef
-	if _, err := next.files.StartFileDownload(ctx, ref); err == nil || err.Error() != "S4 revocations unavailable" {
+	if _, err := next.files.StartFileDownload(ctx, ref); !errors.Is(err, core.ErrRevocationSyncUnavailable) {
 		t.Fatalf("expected initial fail-closed before signed refresh, got %v", err)
 	}
 	f.outage.resume()

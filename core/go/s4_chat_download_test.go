@@ -52,7 +52,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			t.Fatal(message)
 		}
 	}
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Feed: &lowerHeadFeed{}, Store: s4SnapshotSink{saved: saved}})
+	syncer := NewRevocationSync(RevocationSyncConfig{Feed: &lowerHeadFeed{}, Store: s4SnapshotSink{saved: saved}})
 	defer syncer.Close()
 	// Drive one device coordinator manually for chat, transfer, loopback and mesh.
 	syncer.deviceRef = "s3-device"
@@ -66,7 +66,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		compact := issuer.issue(t, makeTestBusinessRPC("DEV-S3", 3).identity(), "permit", "source", "provider", "service", "0", until, until)
 		visit = visitorHandler(t, issuer, func() string { return compact }, endpoints)
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	seeds := &S4SeedPool{Endpoints: &v1.S4SeederEndpoints{OverlayAddress: "10.0.0.2:443"}}
@@ -324,7 +324,7 @@ func runChatDownload(t *testing.T, scenario string) {
 			for range 2 {
 				waitSaved(2*time.Second, "missing partial or full snapshot")
 			}
-			if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+			if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(2 * time.Second)
@@ -417,7 +417,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
 	// Exercise opt-in failures with the chat session and encrypted transfer live.
-	checkMeshFailureIsolation(t, client, chat.cfg.Sync)
+	checkMeshFailureIsolation(t, client, syncer)
 	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
 		t.Fatal(snap)
 	}
@@ -438,10 +438,10 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
 		t.Fatal(err)
 	}
-	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, errS4RevocationsUnavailable) {
+	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, ErrRevocationSyncUnavailable) {
 		t.Fatal("resumed before catch-up", err)
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a pause spanning the original hard deadline.
@@ -530,10 +530,10 @@ func runChatDownload(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	syncer.FailClosed()
-	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, errS4RevocationsUnavailable) {
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, ErrRevocationSyncUnavailable) {
 		t.Fatal("saved cached bytes before catch-up", err)
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SetFileTaskAction(ctx, id, "verify"); err != nil {
@@ -558,7 +558,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	}
 	ready := func() {
 		t.Helper()
-		if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+		if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(time.Second)
@@ -694,15 +694,15 @@ func runChatDownload(t *testing.T, scenario string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	event := S4RevocationEvent{Cursor: 3, Domain: "chat", SourceKind: "attachment", SourceID: other.SourceID, VisitorDeviceRef: "s3-device", PermitID: "different", Reason: v1.Reason_REASON_PERMIT_REVOKED}
-	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 3, Head: 3, Events: []S4RevocationEvent{event}}); err != nil {
+	event := RevocationEvent{Cursor: 3, Domain: "chat", SourceKind: "attachment", SourceID: other.SourceID, VisitorDeviceRef: "s3-device", PermitID: "different", Reason: v1.Reason_REASON_PERMIT_REVOKED}
+	if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 3, Head: 3, Events: []RevocationEvent{event}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SaveFileToPath(ctx, other, dst+"-unrelated"); err != nil {
 		t.Fatal(err)
 	}
 	event.Cursor, event.PermitID, event.SpaceID = 4, "p", "space"
-	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 4, Head: 4, Events: []S4RevocationEvent{event}}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 4, Head: 4, Events: []RevocationEvent{event}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SaveFileToPath(ctx, other, dst+"-departed"); !IsS4PermitRevoked(err) {
@@ -728,8 +728,8 @@ func runChatDownload(t *testing.T, scenario string) {
 	if cards, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil || len(cards.Items) != 1 || cards.Items[0].Access != "available" {
 		t.Fatal("rejoin did not restore timeline", cards, err)
 	}
-	leave := S4RevocationEvent{Cursor: 5, Domain: "chat", SourceKind: "room", ResourceRef: "!chat:test", SourceID: "binding", VisitorDeviceRef: "s3-device", SpaceID: "space", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{leave}}); err != nil {
+	leave := RevocationEvent{Cursor: 5, Domain: "chat", SourceKind: "room", ResourceRef: "!chat:test", SourceID: "binding", VisitorDeviceRef: "s3-device", SpaceID: "space", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 5, ScannedThrough: 5, Events: []RevocationEvent{leave}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := chat.StartFileDownload(ctx, other); !IsS4PermitRevoked(err) {
@@ -742,15 +742,15 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.DownloadForRead(ctx, other); err != nil {
 		t.Fatal("fresh permit", err)
 	}
-	if err := syncer.commit(ctx, S4RevocationBatch{Head: 5, ScannedThrough: 5, Events: []S4RevocationEvent{event, leave}}, time.Now().Add(time.Minute), true); err != nil {
+	if err := syncer.commit(ctx, RevocationBatch{Head: 5, ScannedThrough: 5, Events: []RevocationEvent{event, leave}}, time.Now().Add(time.Minute), true); err != nil {
 		t.Fatal(err)
 	}
 	if err := chat.SaveFileToPath(ctx, other, dst+"-rejoined"); err != nil {
 		t.Fatal("historical snapshot", err)
 	}
-	withdrawal := S4RevocationEvent{Cursor: 6, Domain: "file", SourceKind: "attachment", SourceID: other.SourceID, ResourceRef: other.ResourceRef, ContentID: a.Content, Reason: v1.Reason_REASON_SOURCE_REVOKED}
+	withdrawal := RevocationEvent{Cursor: 6, Domain: "file", SourceKind: "attachment", SourceID: other.SourceID, ResourceRef: other.ResourceRef, ContentID: a.Content, Reason: v1.Reason_REASON_SOURCE_REVOKED}
 	event.Cursor, event.PermitID = 7, "fresh"
-	if err := syncer.ApplyBatch(S4RevocationBatch{Head: 7, ScannedThrough: 7, Events: []S4RevocationEvent{withdrawal, event}}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{Head: 7, ScannedThrough: 7, Events: []RevocationEvent{withdrawal, event}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := chat.ListAttachmentCards(ctx, "!chat:test", S3PageRequest{}); err != nil {

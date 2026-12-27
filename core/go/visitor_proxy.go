@@ -62,7 +62,7 @@ type visitorPermit struct {
 
 func (permit *visitorPermit) current(ctx context.Context) (string, v1.PermitClaims, error) {
 	if permit.client.AdmissionPaused != nil && permit.client.AdmissionPaused() {
-		return "", v1.PermitClaims{}, errRevocationsUnavailable
+		return "", v1.PermitClaims{}, ErrRevocationsNotCaughtUp
 	}
 	permit.mu.Lock()
 	defer permit.mu.Unlock()
@@ -188,8 +188,8 @@ func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant st
 	}
 	hardExp := time.Unix(claims.HardExp, 0)
 	lifetime, cancel := context.WithDeadline(ctx, hardExp)
-	flow := &gateFlow{cancel: cancel}
-	if err := permit.syncer.admit(ctx, claims, flow); err != nil {
+	unsubscribe, err := permit.syncer.SubscribePermit(ctx, claims, cancel)
+	if err != nil {
 		cancel()
 		if releaseForward != nil {
 			err = errors.Join(err, releaseForward())
@@ -199,7 +199,7 @@ func (client *S2Client) openVisitorRoute(ctx context.Context, resource, grant st
 
 	release := func() error {
 		cancel()
-		permit.syncer.remove(flow)
+		unsubscribe()
 		if releaseForward != nil {
 			return releaseForward()
 		}
@@ -252,11 +252,11 @@ func proxyVisitorConn(ctx context.Context, local net.Conn, dial func(context.Con
 	if err != nil {
 		return
 	}
-	flow := &gateFlow{cancel: func() { local.Close() }}
-	if permit.syncer.admit(handshake, claims, flow) != nil {
+	unsubscribe, err := permit.syncer.SubscribePermit(handshake, claims, func() { local.Close() })
+	if err != nil {
 		return
 	}
-	defer permit.syncer.remove(flow)
+	defer unsubscribe()
 	remote, err := dial(handshake)
 	if err != nil {
 		return

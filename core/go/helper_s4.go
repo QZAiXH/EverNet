@@ -92,12 +92,12 @@ func (h *Helper) RevokeS4Key(ctx context.Context, value S4FileState) error {
 const revocationPartBytes = 128 << 10
 const maxUnifiedSnapshotBytes = 512 * revocationPartBytes
 
-func (h *Helper) PutS4RevocationState(ctx context.Context, value S4FileState) error {
+func (h *Helper) PutRevocationState(ctx context.Context, value S4FileState) error {
 	data, err := json.Marshal(value["snapshot"])
 	if err != nil || len(data) > maxUnifiedSnapshotBytes {
-		return errInvalidS4RevocationState
+		return errInvalidRevocationState
 	}
-	if len(data) > maxS4RevocationSnapshotBytes {
+	if len(data) > maxRevocationSnapshotBytes {
 		value = maps.Clone(value)
 		count := (len(data) + revocationPartBytes - 1) / revocationPartBytes
 		version := s2Digest(data)
@@ -113,7 +113,7 @@ func (h *Helper) PutS4RevocationState(ctx context.Context, value S4FileState) er
 	_, err = h.s4StateCall(ctx, "file.put_revocation_state", value)
 	return err
 }
-func (h *Helper) GetS4RevocationState(ctx context.Context, value S4FileState) (S4FileState, error) {
+func (h *Helper) GetRevocationState(ctx context.Context, value S4FileState) (S4FileState, error) {
 	state, err := h.s4StateCall(ctx, "file.get_revocation_state", value)
 	if err != nil {
 		return nil, err
@@ -125,7 +125,7 @@ func (h *Helper) GetS4RevocationState(ctx context.Context, value S4FileState) (S
 	count, _ := first["count"].(float64)
 	version, _ := first["version"].(string)
 	if count < 1 || count > 512 || float64(int(count)) != count {
-		return nil, errInvalidS4RevocationState
+		return nil, errInvalidRevocationState
 	}
 	var data []byte
 	for i := range int(count) {
@@ -135,21 +135,21 @@ func (h *Helper) GetS4RevocationState(ctx context.Context, value S4FileState) (S
 			if err != nil {
 				return nil, err
 			}
-			if !sameS4Cursors(state, row) {
-				return nil, errInvalidS4RevocationState
+			if !sameRevocationCursors(state, row) {
+				return nil, errInvalidRevocationState
 			}
 			part, _ = row["snapshot"].(map[string]any)
 		}
 		text, _ := part["data"].(string)
 		block, ok := decodeS2Bytes(text, -1)
 		if !ok || len(block) > revocationPartBytes || part["version"] != version || part["part"] != float64(i) || part["count"] != count {
-			return nil, errInvalidS4RevocationState
+			return nil, errInvalidRevocationState
 		}
 		data = append(data, block...)
 	}
 	var snapshot map[string]any
 	if s2Digest(data) != version || json.Unmarshal(data, &snapshot) != nil {
-		return nil, errInvalidS4RevocationState
+		return nil, errInvalidRevocationState
 	}
 	state["snapshot"] = snapshot
 	return state, nil

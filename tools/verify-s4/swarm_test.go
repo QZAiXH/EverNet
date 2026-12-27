@@ -51,7 +51,7 @@ func (x *fileCase) partial(t *testing.T, visitor *access, a *endpoint, release f
 	connect(t, src).Close()
 	blocks := x.cache(t)
 	h := x.registerHelper(t, "swarm"+randomHex(5))
-	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: core.NewS4RevocationFeed(b.S2Client, b.ref), Store: core.NewHelperS4RevocationStore(h)})
+	s := core.NewRevocationSync(core.RevocationSyncConfig{Feed: core.NewRevocationFeed(b.S2Client, b.ref), Store: core.NewHelperRevocationStore(h)})
 	stopFeed := runFeed(t, s)
 	relay := x.serve(t, b.participant, blocks, s)
 	opt := core.S4DownloadOptions{SharingEnabled: true, Seeding: &core.S4Seeding{Client: b.S2Client, Endpoints: relay.S4SeederEndpoints, Sync: s, Self: b.claims}}
@@ -203,7 +203,7 @@ func (f *fixture) revoke(t *testing.T) {
 			disconnected(t, pb, deadline)
 			reject(t, sa, enfUnavailable)
 			reject(t, sb, enfUnavailable)
-			batch, err := core.NewS4RevocationFeed(a.S2Client, a.ref).Snapshot(t.Context(), x.ContentID)
+			batch, err := core.NewRevocationFeed(a.S2Client, a.ref).Snapshot(t.Context(), x.ContentID)
 			require(t, "device events", err)
 			found := false
 			for _, ev := range batch.Events {

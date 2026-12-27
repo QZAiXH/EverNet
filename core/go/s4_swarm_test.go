@@ -28,7 +28,7 @@ const (
 )
 
 type s4SnapshotSink struct {
-	s4MapStore
+	memoryRevocationStore
 	saved chan struct{}
 }
 
@@ -42,7 +42,7 @@ func (s s4SnapshotSink) Put(ctx context.Context, state S4FileState) error {
 
 func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4DownloadOptions, *atomic.Int32, <-chan struct{}, func(string) error) {
 	saved := make(chan struct{}, 1)
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{Store: s4SnapshotSink{saved: saved}})
+	syncer := NewRevocationSync(RevocationSyncConfig{Store: s4SnapshotSink{saved: saved}})
 	ctx, cancel := context.WithCancel(t.Context())
 	// Model a single ordered feed. A save can wake catch-up while the
 	// revocation at cursor 2 is still being committed.
@@ -52,9 +52,9 @@ func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4Downl
 		feedMu.Lock()
 		defer feedMu.Unlock()
 		const revokedAt = 2
-		err := syncer.ApplyBatch(S4RevocationBatch{
+		err := syncer.ApplyBatch(RevocationBatch{
 			ScannedThrough: revokedAt, Head: revokedAt,
-			Events: []S4RevocationEvent{{
+			Events: []RevocationEvent{{
 				Cursor: revokedAt, Domain: "file", SourceKind: "private_file", SourceID: "s",
 				ContentID: b.id, VisitorDeviceRef: ref, Reason: v1.Reason_REASON_DEVICE_REVOKED,
 			}},
@@ -85,7 +85,7 @@ func sharingFixture(t *testing.T, b *S4Blocks, catchUp <-chan struct{}) (S4Downl
 					}
 				}
 				feedMu.Lock()
-				err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: head, Head: head})
+				err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: head, Head: head})
 				feedMu.Unlock()
 				if err != nil {
 					t.Error(err)
@@ -232,7 +232,7 @@ func TestS4Swarm(t *testing.T) {
 	defer close(next)
 	catchUp := make(chan struct{})
 	opt, phase, renewed, revokeDevice := sharingFixture(t, b, catchUp)
-	relay := startGate(t, b, b.id, true, opt.Seeding.Sync)
+	relay := startGate(t, b, b.id, true, opt.Seeding.Sync.(*RevocationSync))
 	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 	defer cancel()
 	done := make(chan error, 1)
@@ -609,7 +609,7 @@ func TestS4SlowSeed(t *testing.T) {
 	for _, scenario := range []string{"single", "revoke", "competing", "mixed"} {
 		synctest.Test(t, func(t *testing.T) {
 			seed := mustS4Seed(t, make([]byte, s4MerkleBlockSize))
-			syncer := s4ReadySynchronizer(t, seed.id)
+			syncer := readyRevocationSync(t, seed.id)
 			defer syncer.Close()
 			lease := &seedLease{ctx: t.Context(), blocks: seed, upload: new(transferRate)}
 			lease.upload.set(512)
@@ -632,7 +632,7 @@ func TestS4SlowSeed(t *testing.T) {
 			}
 			if scenario == "revoke" {
 				time.AfterFunc(5*time.Second, func() {
-					if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2, Events: []S4RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: seed.id, VisitorDeviceRef: "self", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
+					if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2, Events: []RevocationEvent{{Cursor: 2, Domain: "file", SourceKind: "private_file", SourceID: "s", ContentID: seed.id, VisitorDeviceRef: "self", Reason: v1.Reason_REASON_DEVICE_REVOKED}}}); err != nil {
 						t.Error(err)
 					}
 				})
@@ -660,7 +660,7 @@ func TestS4SlowSeed(t *testing.T) {
 						}
 						completed++
 					case <-heartbeat.C:
-						if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+						if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -691,12 +691,12 @@ func TestExpiredSeederNeedsNewCut(t *testing.T) {
 
 func testExpiredLease(t *testing.T, serverExpired, reset bool) {
 	b := mustS4Seed(t, []byte("seed"))
-	syncer := NewS4RevocationSynchronizer(S4RevocationConfig{})
+	syncer := NewRevocationSync(RevocationSyncConfig{})
 	defer syncer.Close()
-	if err := syncer.RegisterContentSnapshot(t.Context(), S4RevocationSnapshot{ContentID: b.id}); err != nil {
+	if err := syncer.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: b.id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -708,13 +708,13 @@ func testExpiredLease(t *testing.T, serverExpired, reset bool) {
 	}
 	if reset {
 		expiry = time.Now().Add(time.Hour)
-		if err := syncer.RegisterContentSnapshot(ctx, S4RevocationSnapshot{ContentID: b.id, SnapshotCursor: 42, HeadCursor: 42}); err != nil {
+		if err := syncer.RegisterContentSnapshot(ctx, RevocationSnapshot{ContentID: b.id, SnapshotCursor: 42, HeadCursor: 42}); err != nil {
 			t.Fatal(err)
 		}
-		if err := syncer.ApplyBatch(S4RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
+		if err := syncer.ApplyBatch(RevocationBatch{Head: 42, ScannedThrough: 42}); err != nil {
 			t.Fatal(err)
 		}
-		if err := syncer.commit(ctx, S4RevocationBatch{Head: 5, ScannedThrough: 5}, time.Now().Add(time.Minute), true); err != nil {
+		if err := syncer.commit(ctx, RevocationBatch{Head: 5, ScannedThrough: 5}, time.Now().Add(time.Minute), true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -755,7 +755,7 @@ func testExpiredLease(t *testing.T, serverExpired, reset bool) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if err := syncer.ApplyBatch(S4RevocationBatch{ScannedThrough: 6, Head: 6}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 6, Head: 6}); err != nil {
 		t.Fatal(err)
 	}
 	if ready, _, _ := syncer.seedingState(b.id, s.Self); !ready {

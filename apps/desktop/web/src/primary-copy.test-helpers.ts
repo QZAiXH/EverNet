@@ -6,7 +6,7 @@ declare global {
 // Keep the vocabulary and DOM rules inside it so jsdom uses exactly the same audit.
 export function monitorPrimaryCopy() {
   const issues = new Set<string>()
-  const technical = /\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation\s+Tombstone|systemd-resolved|fail-closed|cross-signing|RevokeDevice|UIAA|Matrix(?= 密码)|private-path|mesh_[a-z_]+|stale_session|upload_failed|export_failed)\b/gi
+  const technical = /\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation\s+Tombstone|systemd-resolved|fail-closed|cross-signing|RevokeDevice|UIAA|Matrix(?= 密码)|private-path|(?:reason|mesh)_[a-z0-9_]+|probing_keyring|awaiting_unlock|keyring_locked|stale_session|upload_failed|export_failed)\b/gi
   const codes = /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/g
 
   function inspect(text: string | null) {
@@ -29,6 +29,7 @@ export function monitorPrimaryCopy() {
       if (node.matches('script,style,template')) return
       inspect(node.getAttribute('aria-label'))
       inspect(node.getAttribute('placeholder'))
+      inspect(node.getAttribute('title'))
       if (node instanceof HTMLDetailsElement && summaryOnly(node)) {
         const summary = node.querySelector('summary')
         if (summary) scan(summary)
@@ -47,7 +48,7 @@ export function monitorPrimaryCopy() {
         scan(details)
         continue
       }
-      if (record.type === 'characterData') inspect(record.oldValue)
+      if (record.attributeName !== 'open') inspect(record.oldValue)
       if (record.type === 'childList') record.addedNodes.forEach(scan)
       else scan(record.target)
     }
@@ -56,7 +57,7 @@ export function monitorPrimaryCopy() {
   const observer = new MutationObserver(changes)
   observer.observe(document, {
     subtree: true, childList: true, characterData: true, characterDataOldValue: true,
-    attributeFilter: ['open', 'aria-label', 'placeholder'],
+    attributeOldValue: true, attributeFilter: ['open', 'aria-label', 'placeholder', 'title'],
   })
   window.finishCopyAudit = () => {
     changes(observer.takeRecords())

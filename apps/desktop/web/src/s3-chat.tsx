@@ -1,7 +1,9 @@
 import { CircleAlert, Send } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { S3ChatAction, S3MatrixEventId, S3Page, S3PrivateUnread, S3RecoveryResult, S3Room, S3RoomInvite, S3TimelineItem } from '@evernet/shared-ts'
+import type { S3ChatAction, S3MatrixEventId, S3Page, S3RecoveryResult, S3Room, S3RoomInvite, S3TimelineItem } from '@evernet/shared-ts'
+import type { PrivateReadReceipt } from './s3-session-state'
+import { timelineMessages } from './s3-session-state'
 import { AttachmentCard, AttachmentComposer, useAttachments } from './s4-attachments'
 import { Button, submitOnEnter } from './ui'
 import { useConfirmation, useMessagingAction } from './s3-controls'
@@ -24,7 +26,7 @@ const ciphertextCopy = {
 const actionLabel = { text: '消息', reply: '回复', edit: '编辑', redact: '撤回' }
 const pendingReason = { unverified: '尚未核验', key_changed: '主公钥已变更', no_trusted_device: '没有可信设备' }
 const staleSelection = (label: string) => new MessagingError('REASON_NOT_FOUND', `所选${label}已变更，请重新选择。`)
-export type PrivateReadReceipt = { scope: string; revision: number; value: S3PrivateUnread }
+export type { PrivateReadReceipt } from './s3-session-state'
 
 function originalOperation(bridge: MessagingSession['bridge'], scope: string, room_id: string, action: S3ChatAction): UnconfirmedOperation {
   const operation_id = operationId()
@@ -265,10 +267,7 @@ function JoinedChat({ room, scopeKey, session, mxid, blocked, rotating, offline,
   const queueReady = operations.current(queue.value)
   const currentQueue = useRef(queue.value)
   const visible = timeline.value?.items ?? []
-  const messages = new Map<S3MatrixEventId, S3TimelineItem>()
-  for (const item of visible) {
-    if (!messages.has(item.event_id) || item.kind === 'redacted') messages.set(item.event_id, item)
-  }
+  const messages = timelineMessages(visible)
   useLayoutEffect(() => {
     currentQueue.current = queue.value
   }, [queue.value])

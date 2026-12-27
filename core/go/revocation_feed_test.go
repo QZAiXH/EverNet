@@ -17,7 +17,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
+func TestProductionRevocationFeedRESTAndSSE(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4", 4)
 	var seenQuery string
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
@@ -42,7 +42,7 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 		http.NotFound(writer, request)
 	})
 	registerS3TestDevice(client, rpc.identity())
-	feed := NewS4RevocationFeed(client, "s3-device")
+	feed := NewRevocationFeed(client, "s3-device")
 	content := strings.Repeat("a", 64)
 	snapshot, err := feed.Snapshot(t.Context(), content)
 	if err != nil || snapshot.SnapshotCursor != 7 || snapshot.HeadCursor != 7 || snapshot.ContentID != content {
@@ -55,8 +55,8 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 	if seenQuery != "afterCursor=7&limit=100" {
 		t.Fatalf("query = %q, want canonical ordering", seenQuery)
 	}
-	var batches []S4RevocationBatch
-	err = feed.WatchSSE(t.Context(), 8, func(batch S4RevocationBatch) error {
+	var batches []RevocationBatch
+	err = feed.WatchSSE(t.Context(), 8, func(batch RevocationBatch) error {
 		batches = append(batches, batch)
 		return nil
 	})
@@ -65,7 +65,7 @@ func TestProductionS4RevocationFeedRESTAndSSE(t *testing.T) {
 	}
 }
 
-func TestProductionS4RevocationFeedSSEErrorAndContentType(t *testing.T) {
+func TestProductionRevocationFeedSSEErrorAndContentType(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-ERR", 5)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/v1/s5/revocations/sse" {
@@ -80,19 +80,19 @@ func TestProductionS4RevocationFeedSSEErrorAndContentType(t *testing.T) {
 		http.NotFound(writer, request)
 	})
 	registerS3TestDevice(client, rpc.identity())
-	feed := NewS4RevocationFeed(client, "s3-device")
-	err := feed.WatchSSE(t.Context(), 2, func(S4RevocationBatch) error { return nil })
+	feed := NewRevocationFeed(client, "s3-device")
+	err := feed.WatchSSE(t.Context(), 2, func(RevocationBatch) error { return nil })
 	var failure *HTTPError
 	if !errors.As(err, &failure) || failure.Reason != "REASON_REVOCATION_CURSOR_INVALID" {
 		t.Fatalf("SSE error = %v, want cursor invalid", err)
 	}
-	err = feed.WatchSSE(t.Context(), 3, func(S4RevocationBatch) error { return nil })
+	err = feed.WatchSSE(t.Context(), 3, func(RevocationBatch) error { return nil })
 	if !errors.As(err, &failure) || failure.Kind != HTTPInvalidResponse {
 		t.Fatalf("content type error = %v", err)
 	}
 }
 
-func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.T) {
+func TestProductionRevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-WS", 6)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v1/s5/revocations/ws" || request.URL.RawQuery != "afterCursor=4" {
@@ -111,9 +111,9 @@ func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	})
 	registerS3TestDevice(client, rpc.identity())
-	feed := NewS4RevocationFeed(client, "s3-device")
-	var got S4RevocationBatch
-	err := feed.WatchWS(t.Context(), 4, func(batch S4RevocationBatch) error { got = batch; return nil })
+	feed := NewRevocationFeed(client, "s3-device")
+	var got RevocationBatch
+	err := feed.WatchWS(t.Context(), 4, func(batch RevocationBatch) error { got = batch; return nil })
 	if !errors.Is(err, io.EOF) || got.ScannedThrough != 5 || len(got.Events) != 1 || got.Events[0].Cursor != 5 {
 		t.Fatalf("WS batch = %+v, err=%v", got, err)
 	}
@@ -121,7 +121,7 @@ func TestProductionS4RevocationFeedWebSocketReceivesOnlyServerFrames(t *testing.
 
 var _ = context.Background
 
-func TestProductionS4RevocationFeedRejectsLegacySnapshot(t *testing.T) {
+func TestProductionRevocationFeedRejectsLegacySnapshot(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-CONTENT-MISMATCH", 7)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/protojson")
@@ -130,30 +130,30 @@ func TestProductionS4RevocationFeedRejectsLegacySnapshot(t *testing.T) {
 		}})
 	})
 	registerS3TestDevice(client, rpc.identity())
-	_, err := NewS4RevocationFeed(client, "s3-device").Snapshot(t.Context(), "requested-content")
+	_, err := NewRevocationFeed(client, "s3-device").Snapshot(t.Context(), "requested-content")
 	if !errors.Is(err, errInvalidRevocationBatch) {
 		t.Fatalf("snapshot mismatch error = %v, want invalid batch", err)
 	}
 }
 
-func TestProductionS4RevocationFeedRecordsDeviceInvalidationForEveryMethod(t *testing.T) {
+func TestProductionRevocationFeedRecordsDeviceInvalidationForEveryMethod(t *testing.T) {
 	methods := []struct {
 		name string
-		call func(*ProductionS4RevocationFeed) error
+		call func(*ProductionRevocationFeed) error
 	}{
-		{name: "snapshot", call: func(feed *ProductionS4RevocationFeed) error {
+		{name: "snapshot", call: func(feed *ProductionRevocationFeed) error {
 			_, err := feed.Snapshot(t.Context(), "content")
 			return err
 		}},
-		{name: "list", call: func(feed *ProductionS4RevocationFeed) error {
+		{name: "list", call: func(feed *ProductionRevocationFeed) error {
 			_, err := feed.List(t.Context(), 0)
 			return err
 		}},
-		{name: "sse", call: func(feed *ProductionS4RevocationFeed) error {
-			return feed.WatchSSE(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+		{name: "sse", call: func(feed *ProductionRevocationFeed) error {
+			return feed.WatchSSE(t.Context(), 0, func(RevocationBatch) error { return nil })
 		}},
-		{name: "websocket", call: func(feed *ProductionS4RevocationFeed) error {
-			return feed.WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+		{name: "websocket", call: func(feed *ProductionRevocationFeed) error {
+			return feed.WatchWS(t.Context(), 0, func(RevocationBatch) error { return nil })
 		}},
 	}
 	for _, method := range methods {
@@ -165,7 +165,7 @@ func TestProductionS4RevocationFeedRecordsDeviceInvalidationForEveryMethod(t *te
 				testWriteProto(t, writer, &v1.ErrorResponse{Code: 403, Reason: v1.Reason_REASON_DEVICE_REVOKED.String(), Message: "revoked"})
 			})
 			registerS3TestDevice(client, rpc.identity())
-			err := method.call(NewS4RevocationFeed(client, "s3-device"))
+			err := method.call(NewRevocationFeed(client, "s3-device"))
 			var failure *HTTPError
 			if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_DEVICE_REVOKED.String() {
 				t.Fatalf("error = %v, want device revoked", err)
@@ -181,7 +181,7 @@ func TestProductionS4RevocationFeedRecordsDeviceInvalidationForEveryMethod(t *te
 	}
 }
 
-func TestProductionS4RevocationFeedWebSocketHandshakeError(t *testing.T) {
+func TestProductionRevocationFeedWebSocketHandshakeError(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-WS-HANDSHAKE", 9)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
@@ -189,15 +189,15 @@ func TestProductionS4RevocationFeedWebSocketHandshakeError(t *testing.T) {
 		testWriteProto(t, writer, &v1.ErrorResponse{Code: 403, Reason: v1.Reason_REASON_DEVICE_REVOKED.String(), Message: "revoked"})
 	})
 	registerS3TestDevice(client, rpc.identity())
-	feed := NewS4RevocationFeed(client, "s3-device")
-	err := feed.WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+	feed := NewRevocationFeed(client, "s3-device")
+	err := feed.WatchWS(t.Context(), 0, func(RevocationBatch) error { return nil })
 	var failure *HTTPError
 	if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_DEVICE_REVOKED.String() {
 		t.Fatalf("handshake error = %v, want device revoked", err)
 	}
 }
 
-func TestProductionS4RevocationFeedWebSocketErrorFrames(t *testing.T) {
+func TestProductionRevocationFeedWebSocketErrorFrames(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		reason v1.Reason
@@ -220,7 +220,7 @@ func TestProductionS4RevocationFeedWebSocketErrorFrames(t *testing.T) {
 				_ = conn.WriteMessage(websocket.TextMessage, data)
 			})
 			registerS3TestDevice(client, rpc.identity())
-			err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+			err := NewRevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(RevocationBatch) error { return nil })
 			var failure *HTTPError
 			if !errors.As(err, &failure) || failure.Reason != test.reason.String() {
 				t.Fatalf("WS error = %v, want %s", err, test.reason.String())
@@ -229,7 +229,7 @@ func TestProductionS4RevocationFeedWebSocketErrorFrames(t *testing.T) {
 	}
 }
 
-func TestProductionS4RevocationFeedWebSocketRejectsInvalidServerFrames(t *testing.T) {
+func TestProductionRevocationFeedWebSocketRejectsInvalidServerFrames(t *testing.T) {
 	frames := []struct {
 		name string
 		data []byte
@@ -255,7 +255,7 @@ func TestProductionS4RevocationFeedWebSocketRejectsInvalidServerFrames(t *testin
 				_ = conn.WriteMessage(websocket.TextMessage, test.data)
 			})
 			registerS3TestDevice(client, rpc.identity())
-			err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+			err := NewRevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(RevocationBatch) error { return nil })
 			if err == nil {
 				t.Fatal("invalid WS frame was accepted")
 			}
@@ -263,7 +263,7 @@ func TestProductionS4RevocationFeedWebSocketRejectsInvalidServerFrames(t *testin
 	}
 }
 
-func TestProductionS4RevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.T) {
+func TestProductionRevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.T) {
 	rpc := makeTestBusinessRPC("DEV-S4-WS-SERVER-ONLY", 12)
 	client := newTestS2Client(t, rpc, func(writer http.ResponseWriter, request *http.Request) {
 		upgrader := websocket.Upgrader{}
@@ -282,7 +282,7 @@ func TestProductionS4RevocationFeedWebSocketNeverAcceptsClientFrames(t *testing.
 		}
 	})
 	registerS3TestDevice(client, rpc.identity())
-	err := NewS4RevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(S4RevocationBatch) error { return nil })
+	err := NewRevocationFeed(client, "s3-device").WatchWS(t.Context(), 0, func(RevocationBatch) error { return nil })
 	if err == nil {
 		t.Fatal("WS unexpectedly stayed open")
 	}
@@ -302,7 +302,7 @@ func TestUnifiedSnapshotContract(t *testing.T) {
 			w.Write(v.Body)
 		})
 		registerS3TestDevice(client, rpc.identity())
-		cut, err := NewS4RevocationFeed(client, "s3-device").Snapshot(t.Context(), "")
+		cut, err := NewRevocationFeed(client, "s3-device").Snapshot(t.Context(), "")
 		if (err == nil) != v.Valid {
 			t.Fatalf("snapshot %d: %v", i, err)
 		}
@@ -327,7 +327,7 @@ func TestUnifiedOversizedPageResignsFromSameCursor(t *testing.T) {
 		}
 	})
 	registerS3TestDevice(client, rpc.identity())
-	page, err := NewS4RevocationFeed(client, "s3-device").List(t.Context(), 40)
+	page, err := NewRevocationFeed(client, "s3-device").List(t.Context(), 40)
 	if err != nil || page.ScannedThrough != 42 || page.Head != 45 || len(page.Events) != 0 {
 		t.Fatal(page, err)
 	}

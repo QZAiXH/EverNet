@@ -315,18 +315,18 @@ func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *
 	reg, err := d.client.EnsureRegistered(ctx)
 	require(t, "register device", err)
 	require(t, "bind device", d.client.EnsureFileEncryptionKeyBound(ctx))
-	var feed core.S4RevocationFeed = core.NewS4RevocationFeed(d.client, reg.GetDevice().DeviceRef)
+	var feed core.RevocationFeed = core.NewRevocationFeed(d.client, reg.GetDevice().DeviceRef)
 	if d.probes != nil {
-		d.probes.S4RevocationFeed = feed
+		d.probes.RevocationFeed = feed
 		feed = d.probes
 	}
-	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Feed: feed, Store: core.NewHelperS4RevocationStore(h)})
+	s := core.NewRevocationSync(core.RevocationSyncConfig{Feed: feed, Store: core.NewHelperRevocationStore(h)})
 	require(t, "restore chat feed", s.Restore(ctx, nil))
 	publish := func(ctx context.Context, seed *core.S4Blocks) error {
 		id := seed.ContentID()
 		d.seeds.Store(id, seed)
 		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: f.key.Public().(ed25519.PublicKey), PermitIssuer: f.origin,
-			SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: countedSeed{seed, &d.served, d.seedDelay}})
+			SeederRef: reg.GetDevice().DeviceRef, Revocations: s, BlockStore: countedSeed{seed, &d.served, d.seedDelay}})
 		ep := &v1.S4SeederEndpoints{}
 		if n := d.overlay; n != nil {
 			// Advertise a closed direct listener to force production overlay fallback.
@@ -354,7 +354,7 @@ func (f *fixture) openDevice(t *testing.T, d *chatDevice, tier *core.EasyTier) *
 	cfg := core.S4ChatConfig{CacheDir: d.cache, PermitKey: f.key.Public().(ed25519.PublicKey), Sync: s, Tier: tier, Publish: publish}
 	if p := d.probes; p != nil {
 		p.pool = &core.S4SeedPool{Endpoints: &v1.S4SeederEndpoints{}}
-		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: f.origin, SeederRef: reg.GetDevice().DeviceRef, Synchronizer: s, BlockStore: p.pool})
+		gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: f.origin, SeederRef: reg.GetDevice().DeviceRef, Revocations: s, BlockStore: p.pool})
 		addr, pin, stop := startDirect(t, gate)
 		d.stopGates = append(d.stopGates, stop)
 		p.pool.Endpoints.DirectAddress = addr

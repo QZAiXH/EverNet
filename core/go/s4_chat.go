@@ -62,7 +62,7 @@ type S4ChatConfig struct {
 	CacheDir  string
 	PermitKey ed25519.PublicKey
 	Tier      *EasyTier
-	Sync      *S4RevocationSynchronizer
+	Sync      AttachmentRevocations
 	// Publish registers locally sent seeds with the host's running file gate.
 	Publish func(context.Context, *S4Blocks) error
 }
@@ -77,6 +77,8 @@ type S4Chat struct {
 	pendingStops         map[string]string
 	pauseReason          string
 	cfg                  S4ChatConfig
+	detachAttachments    func()
+	seedSync             seedRevocations
 	session              *s3Session
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -115,10 +117,14 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 	if err := os.MkdirAll(cfg.CacheDir, 0700); err != nil {
 		return nil, err
 	}
+	if cfg.Sync == (*RevocationSync)(nil) {
+		cfg.Sync = nil
+	}
 	lifetime, cancel := context.WithCancel(context.WithValue(s.ctx, s3SessionKey{}, s))
 	c := &S4Chat{cfg: cfg, session: s, ctx: lifetime, cancel: cancel, previews: make(map[*S4Preview]S4SourceRef), revoked: make(map[S4SourceRef]bool)}
 	if cfg.Seeds != nil {
-		if cfg.Sync == nil || cfg.Sync.store == nil || ValidateS4SeederEndpoints(cfg.Seeds.Endpoints) != nil {
+		c.seedSync, _ = cfg.Sync.(seedRevocations)
+		if c.seedSync == nil || !c.seedSync.canSeed() || ValidateS4SeederEndpoints(cfg.Seeds.Endpoints) != nil {
 			cancel()
 			return nil, errInvalidS3Input
 		}
@@ -142,8 +148,8 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		return nil, err
 	}
 	if cfg.Sync != nil {
-		cfg.Sync.reset.RLock()
-		defer cfg.Sync.reset.RUnlock()
+		release := cfg.Sync.beginAttachmentRead()
+		defer release()
 	}
 	if err := c.restoreAttachments(ctx); err != nil {
 		cancel()
@@ -160,12 +166,7 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 		s.client.mu.Lock()
 		ref := s.client.registration.GetDevice().GetDeviceRef()
 		s.client.mu.Unlock()
-		cfg.Sync.mu.Lock()
-		if cfg.Sync.deviceRef == "" {
-			cfg.Sync.deviceRef = ref
-		}
-		cfg.Sync.chats[c] = struct{}{}
-		cfg.Sync.mu.Unlock()
+		c.detachAttachments = cfg.Sync.SubscribeAttachments(ref, c.applyRevocations, c.pauseReaders)
 	}
 	context.AfterFunc(lifetime, c.Close)
 	go c.watchRevocations()
@@ -174,10 +175,8 @@ func (core *S3Core) OpenS4Chat(ctx context.Context, generation uint64, cfg S4Cha
 }
 
 func (c *S4Chat) Close() {
-	if syncer := c.cfg.Sync; syncer != nil {
-		syncer.mu.Lock()
-		delete(syncer.chats, c)
-		syncer.mu.Unlock()
+	if c.detachAttachments != nil {
+		c.detachAttachments()
 	}
 	c.cancel()
 	c.mu.Lock()
@@ -388,28 +387,13 @@ type attachmentHistory struct {
 	withdrawn map[string]bool
 }
 
-func (h *attachmentHistory) reconcile(ctx context.Context, s *RevocationSync, room string, departure, cursor uint64) error {
+func (h *attachmentHistory) reconcile(ctx context.Context, s AttachmentRevocations, room string, departure, cursor uint64) error {
 	if h.departure == departure {
 		return nil
 	}
-	if s.feed == nil {
-		return errS4RevocationsUnavailable
-	}
-	cut, err := s.feed.Snapshot(ctx, "")
+	withdrawn, err := s.withdrawnAttachments(ctx, room, cursor)
 	if err != nil {
 		return err
-	}
-	if cut.SnapshotCursor != cut.HeadCursor || cut.SnapshotCursor < cursor {
-		return errS4RevocationsUnavailable
-	}
-	withdrawn := make(map[string]bool)
-	for _, e := range cut.Events {
-		if e.SourceKind == "room" && e.ResourceRef == room && e.appliesToReader(s.deviceRef) && e.Cursor > cursor {
-			return errS4PermitRevoked
-		}
-		if e.SourceKind == "attachment" && e.PermitID == "" && e.VisitorDeviceRef == "" && e.Reason == v1.Reason_REASON_SOURCE_REVOKED {
-			withdrawn[e.SourceID] = true
-		}
 	}
 	h.departure, h.withdrawn = departure, withdrawn
 	return nil
@@ -430,11 +414,13 @@ func (c *S4Chat) rememberOnPage(ctx context.Context, index chatIndex, history *a
 	defer func() { <-c.session.serial }()
 	// A joined reply may already be stale when it arrives. Bind it to the
 	// pre-query cursor so the checks under c.mu fence a concurrent departure.
+	var cursor, departure uint64
 	if c.cfg.Sync != nil {
-		c.cfg.Sync.reset.RLock()
-		defer c.cfg.Sync.reset.RUnlock()
+		release := c.cfg.Sync.beginAttachmentRead()
+		defer release()
+		cursor, departure = c.cfg.Sync.attachmentObservation(index.Room)
 	}
-	cursor, departure := c.cfg.Sync.attachmentObservation(index.Room)
+
 	index.Access.RecordedSeq = cursor
 	room, err := c.session.findRoom(ctx, index.Room)
 	if errors.Is(err, errS3NotFound) || err == nil && room.Membership != "joined" {
@@ -458,7 +444,7 @@ func (c *S4Chat) rememberOnPage(ctx context.Context, index chatIndex, history *a
 		c.mu.Lock()
 	}
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
+	if c.revoked[ref] || c.fileAccessRevoked(ref, a.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	var row s4FileKeyRow
@@ -494,7 +480,7 @@ func (c *S4Chat) rememberOnPage(ctx context.Context, index chatIndex, history *a
 			index.CipherDigest = old.CipherDigest
 		}
 	}
-	if c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) {
+	if c.fileAccessRevoked(ref, a.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	if err := c.putBoundKey(ctx, index, key); err != nil {
@@ -729,4 +715,15 @@ func (c *S4Chat) registerCiphertext(ctx context.Context, data []byte) (*v1.S4Fil
 		return nil, errS4Content
 	}
 	return content, nil
+}
+
+func (c *S4Chat) fileAccessRevoked(ref S4SourceRef, content string, access privateAccess) bool {
+	return c.cfg.Sync != nil && c.cfg.Sync.fileAccessRevoked(ref, content, access)
+}
+
+func (c *S4Chat) readerReady() (bool, <-chan struct{}) {
+	if c.cfg.Sync == nil {
+		return true, nil
+	}
+	return c.cfg.Sync.readerReady()
 }

@@ -54,7 +54,7 @@ func fileCall[I s3Scoped](b *BootstrapBridge, raw json.RawMessage, call func(con
 		b.mu.Lock()
 		session := b.s3
 		device := b.fileDeviceLocked()
-		if b.host.admissionPaused() || b.host.draining.Load() || session == nil || session.generation != generation || ctx.Err() != nil || device == "" {
+		if b.networkBlocked() || session == nil || session.generation != generation || ctx.Err() != nil || device == "" {
 			b.mu.Unlock()
 			return core.S3Result[any]{Reason: "stale_session"}
 		}

@@ -84,8 +84,7 @@ func (b *BootstrapBridge) stopS2() {
 }
 
 func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
-	if b.host.admissionPaused() || b.host.draining.Load() || b.matrix == nil || b.account == nil || b.account.VerificationState != "verified" ||
-		b.logout != logoutIdle || b.s2LogoutUnknown {
+	if b.networkBlocked() || b.matrix == nil || !b.networkIdentityLocked() {
 		return nil, s2Failure(v1.Reason_REASON_DEVICE_AUTH_REQUIRED)
 	}
 	if b.ctx.Err() != nil {
@@ -98,7 +97,7 @@ func (b *BootstrapBridge) s2SessionLocked() (*s2Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	client.AdmissionPaused = b.host.admissionPaused
+	client.AdmissionPaused = b.admissionPaused
 	ctx, cancel := context.WithCancel(b.ctx)
 	session := &s2Session{
 		events: &b.events, meshAdapter: b.s2Config.meshAdapter, ctx: ctx, cancel: cancel, config: b.s2Config, matrixID: b.account.DeviceID, client: client,
@@ -172,9 +171,7 @@ func s2CallLocked[Value any](b *BootstrapBridge, registered bool, revision *uint
 		if errors.As(err, &rpc) && rpc.Code == matrixNoSession {
 			b.mu.Lock()
 			if b.s2 == session {
-				b.endedGeneration = max(b.endedGeneration, b.generation)
-				b.logout = logoutNeedsRestore
-				b.setAccountLocked(nil)
+				b.endGenerationLocked(logoutNeedsRestore)
 				b.requestProbeLocked()
 			}
 			b.mu.Unlock()

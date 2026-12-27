@@ -119,7 +119,7 @@ func (b *BootstrapBridge) startS3Locked() {
 // Recovery can reuse the verified session while new admissions are paused.
 func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 	b.activeS3Locked()
-	if b.s3 != nil || b.s3Blocked || !b.s3Capable || b.s3Suspended || b.restoring || b.account == nil || b.generation == 0 ||
+	if b.s3 != nil || b.s3Blocked || !b.s3Capable || b.s3Suspended || b.restoring || b.account == nil || b.sessionGeneration == 0 ||
 		b.diagnostics.ServerConfigInvalid || !managedS3Homeserver(b.account.HomeserverURL, b.homeserver.DefaultURL) {
 		return
 	}
@@ -131,7 +131,7 @@ func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 		}
 	}
 	identity := core.S3SessionIdentity{
-		HelperGeneration: b.generation,
+		HelperGeneration: b.sessionGeneration,
 		MXID:             b.account.MXID, DeviceID: b.account.DeviceID,
 		HomeserverURL: b.account.HomeserverURL, ManagedHomeserverURL: b.homeserver.DefaultURL,
 	}
@@ -170,7 +170,7 @@ func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 		}
 		messaging.generation = generation
 		b.startDiagnosticsLocked(session.fileCacheDir, generation)
-		if _, ok := caller.(core.S4RevocationStateRPC); ok {
+		if _, ok := caller.(core.RevocationStateRPC); ok {
 			b.s2Sessions.Go(func() {
 				registration, err := session.client.EnsureRegistered(lifetime)
 				if err == nil && registration.GetDevice() == nil {
@@ -201,7 +201,7 @@ func (b *BootstrapBridge) startS3WithSessionLocked(session *s2Session) {
 					}
 					return
 				}
-				if info.IsDir() && !b.host.admissionPaused() {
+				if info.IsDir() && !b.admissionPaused() {
 					_, err = messaging.files.ensureService(lifetime)
 					reportFileWorkerError(lifetime, "restore_transfers", err)
 				}

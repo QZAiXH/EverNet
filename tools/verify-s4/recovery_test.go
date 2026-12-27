@@ -31,7 +31,7 @@ func (f *fixture) recovery(t *testing.T) {
 	input := seedInput{"restart" + randomHex(5), f.origin, x.owner.ref, f.matrix.base, randomHex(24), x.Ciphertext, f.key[32:]}
 	f.samples = append(f.samples, []byte(input.Password))
 	t.Setenv("EVERNET_KEYCHAIN_SERVICE", "com.evernet.verify.s4."+randomHex(12))
-	feed := core.NewS4RevocationFeed(x.owner.S2Client, x.owner.ref)
+	feed := core.NewRevocationFeed(x.owner.S2Client, x.owner.ref)
 	var before seedReady
 	var rows []core.S4FileState
 	var cursor uint64
@@ -84,7 +84,7 @@ func (f *fixture) recovery(t *testing.T) {
 		t.Fatal("session changed on restart")
 	}
 	require(t, "restored session scan", scanPlaintext(f.root, f.samples))
-	store := core.NewHelperS4RevocationStore(h)
+	store := core.NewHelperRevocationStore(h)
 	after := readRows(t, store, x.ContentID)
 	if !reflect.DeepEqual(rows, after) {
 		t.Fatal("revocation rows changed across restart")
@@ -95,7 +95,7 @@ func (f *fixture) recovery(t *testing.T) {
 		}
 	}
 	snap := after[0]["snapshot"].(map[string]any)
-	var events []core.S4RevocationEvent
+	var events []core.RevocationEvent
 	require(t, "read scoped events", transcode(snap["events"], &events))
 	found := false
 	for _, e := range events {
@@ -106,7 +106,7 @@ func (f *fixture) recovery(t *testing.T) {
 	if !found {
 		t.Fatal("revoked visitor missing from global row")
 	}
-	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Store: store, Feed: feed})
+	s := core.NewRevocationSync(core.RevocationSyncConfig{Store: store, Feed: feed})
 	require(t, "restore unified cursor and content cut", s.Restore(t.Context(), []string{x.ContentID}))
 	e := x.serve(t, x.owner, x.seed, s)
 	valid := e.source(good, x.ContentID)
@@ -126,7 +126,7 @@ func containsRef(value any, ref string) bool {
 	return false
 }
 
-func readRows(t *testing.T, store *core.HelperS4RevocationStore, id string) []core.S4FileState {
+func readRows(t *testing.T, store *core.HelperRevocationStore, id string) []core.S4FileState {
 	var rows []core.S4FileState
 	for _, stream := range []string{"global", "content:" + id} {
 		row, ok, err := store.Load(t.Context(), core.S4FileState{"stream": stream})
@@ -157,17 +157,17 @@ func TestS4SeedProcess(t *testing.T) {
 	require(t, "seed object", err)
 	blocks, err := core.NewS4Seed(input.Ciphertext)
 	require(t, "seed blocks", err)
-	store := core.NewHelperS4RevocationStore(h)
-	s := core.NewS4RevocationSynchronizer(core.S4RevocationConfig{Store: store})
+	store := core.NewHelperRevocationStore(h)
+	s := core.NewRevocationSync(core.RevocationSyncConfig{Store: store})
 	t.Cleanup(func() { require(t, "stop synchronizer", s.Close()) })
-	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: ed25519.PublicKey(input.PublicKey), PermitIssuer: input.Origin, PermitAudience: "file:priv:s4", SeederRef: input.Ref, Synchronizer: s, ContentIDs: map[string]struct{}{obj.ContentID: {}}, BlockStore: blocks})
+	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: ed25519.PublicKey(input.PublicKey), PermitIssuer: input.Origin, PermitAudience: "file:priv:s4", SeederRef: input.Ref, Revocations: s, ContentIDs: map[string]struct{}{obj.ContentID: {}}, BlockStore: blocks})
 	addr, pin := serveDirect(t, gate)
 	require(t, "publish gate", send.Encode(seedReady{session, addr, pin}))
-	var snap core.S4RevocationSnapshot
+	var snap core.RevocationSnapshot
 	require(t, "receive snapshot", recv.Decode(&snap))
 	require(t, "install snapshot", s.RegisterContentSnapshot(t.Context(), snap))
 	for range 2 {
-		var batch core.S4RevocationBatch
+		var batch core.RevocationBatch
 		require(t, "receive feed", recv.Decode(&batch))
 		require(t, "apply feed", s.ApplyBatch(batch))
 	}

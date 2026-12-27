@@ -187,9 +187,9 @@ func TestDialS4FileGateViaEasyTierAcrossRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	syncer := readyS4TestSynchronizer(t, id)
+	syncer := readyFileGateSync(t, id)
 	t.Cleanup(func() { syncer.Close() })
-	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub, PermitIssuer: "issuer", SeederRef: "seed", BlockStore: seed, Synchronizer: syncer})
+	gate := NewS4FileGate(S4FileGateConfig{PermitPublicKey: pub, PermitIssuer: "issuer", SeederRef: "seed", BlockStore: seed, Revocations: syncer})
 	done := make(chan error, 1)
 	go func() { done <- gate.ServeOverlay(t.Context(), listener, seeder) }()
 	t.Cleanup(func() {

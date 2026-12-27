@@ -18,7 +18,8 @@ import { ConnectionPopover, TransfersPopover, useTransfers } from './workspace-p
 import { PrivateFiles } from './s4-files'
 import { S2Services } from './workspace-services'
 import { S3RoomStage } from './s3-chat'
-import type { PrivateReadReceipt } from './s3-chat'
+import type { PrivateReadReceipt } from './s3-session-state'
+import { projectUnread, recordReceipt } from './s3-session-state'
 import { ContactDialog, GroupCreateDialog, SpaceInvitations } from './s3-invitations'
 import { MembersPanel, SpaceDepartures, useSpaceDepartures } from './s3-members'
 import { readMessagingPages, roomScope, useAccessList, useMessagingQuery, useMessagingSession } from './s3-session'
@@ -57,7 +58,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const [contact, setContact] = useState<{ mxid?: string; invitationScope?: string }>({})
   const [verifiedInvitations, setVerifiedInvitations] = useState(new Set<string>())
   const [groupSpaceId, setGroupSpaceId] = useState<string>()
-  const [readReceipts, setReadReceipts] = useState(new Map<string, PrivateReadReceipt>())
+  const [readReceipts, setReadReceipts] = useState<ReadonlyMap<string, PrivateReadReceipt>>(new Map())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const deviceList = useDeviceList(security, modal === 'settings' && settingsTab === 'security')
   const [signOutStatus, setSignOutStatus] = useState<SignOutStatus>('idle')
@@ -93,8 +94,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const spaceOwner = ownSpaceRole === 'owner'
   const rooms = roomIndex.value?.items.map((entry) => {
     const receipt = messaging && readReceipts.get(messaging.rooms.chatScope(entry))
-    return receipt && receipt.revision >= (roomIndex.value?.revisions.get(entry.room_id) ?? Infinity)
-      ? { ...entry, unread: receipt.value } : entry
+    return projectUnread(entry, roomIndex.value?.revisions.get(entry.room_id), receipt)
   }) ?? []
   const scopedRooms = rooms.filter((entry) => entry.membership !== 'left' &&
     (dm ? entry.kind !== 'space_room' : entry.kind === 'space_room' && entry.space_id === s2SpaceId))
@@ -131,8 +131,7 @@ export function Workspace({ account, connection, localCoreHealthy, invalidConfig
   const draftKey = JSON.stringify([selection.mode, space?.id, s2Space?.spaceId, conversation?.id])
   const title = (messaging ? room && roomName(room) : conversation?.name) || (dm ? '私聊' : s2Space?.name ?? space?.name ?? '聊天')
   const onPrivateRead = useCallback((receipt: PrivateReadReceipt) => {
-    setReadReceipts((current) => (current.get(receipt.scope)?.revision ?? -1) > receipt.revision ?
-      current : new Map(current).set(receipt.scope, receipt))
+    setReadReceipts((current) => recordReceipt(current, receipt))
   }, [])
 
   useEffect(() => {

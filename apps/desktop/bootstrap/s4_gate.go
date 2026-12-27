@@ -29,10 +29,10 @@ func reportFileWorkerError(ctx context.Context, operation string, err error) {
 	slog.Warn("文件服务异常", "operation", operation, "type", fmt.Sprintf("%T", err), "reason", s2Reason(err).String())
 }
 
-func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatConfig, issuer, device string) error {
+func (g *fileGate) start(session *s2Session, config S2Config, cfg *core.S4ChatConfig, revocations core.FileGateRevocations, issuer, device string) error {
 	endpoints := &v1.S4SeederEndpoints{}
 	pool := &core.S4SeedPool{Endpoints: endpoints}
-	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: issuer, SeederRef: device, Synchronizer: cfg.Sync, BlockStore: pool})
+	gate := core.NewS4FileGate(core.S4FileGateConfig{PermitPublicKey: cfg.PermitKey, PermitIssuer: issuer, SeederRef: device, Revocations: revocations, BlockStore: pool})
 	if config.DirectListenIP != "" {
 		listener, cert, ep, err := listenDirectGate(g.ctx, config.DirectListenIP, netip.AddrPort{})
 		if err != nil {

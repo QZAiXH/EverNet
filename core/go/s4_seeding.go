@@ -10,18 +10,30 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
+type seedRevocations interface {
+	canSeed() bool
+	RegisterContentSnapshot(context.Context, RevocationSnapshot) error
+	waitForRenewal(context.Context, string, time.Duration) bool
+	suspendContent(string)
+	seedingState(string, v1.S4FilePermitClaims) (bool, bool, <-chan struct{})
+}
+
+func (s *RevocationSync) canSeed() bool {
+	return s != nil && s.store != nil
+}
+
 // S4Seeding uses the same running synchronizer and block store as the local gate.
 // Self identifies the downloader's permit on the revocation stream.
 type S4Seeding struct {
 	Client    *S2Client
 	Endpoints *v1.S4SeederEndpoints
-	Sync      *S4RevocationSynchronizer
+	Sync      seedRevocations
 	Self      v1.S4FilePermitClaims
 	SeederID  string
 }
 
 func (s *S4Seeding) valid() bool {
-	return s != nil && s.Client != nil && s.Endpoints != nil && s.Sync != nil && s.Sync.store != nil && s.Self.VisitorDeviceRef != ""
+	return s != nil && s.Client != nil && s.Endpoints != nil && s.Sync != nil && s.Sync.canSeed() && s.Self.VisitorDeviceRef != ""
 }
 
 func (s *S4Seeding) challenge(ctx context.Context, b *S4Blocks, index *uint64) (*v1.S4SeederProof, error) {
@@ -130,7 +142,7 @@ func (s *S4Seeding) registerCut(ctx context.Context, b *S4Blocks, index *uint64)
 	if !expiry.After(time.Now()) {
 		return time.Time{}, context.DeadlineExceeded
 	}
-	snap, err := s4Snapshot(b.id, reg.Snapshot)
+	snap, err := contentRevocationSnapshot(b.id, reg.Snapshot)
 	if err != nil {
 		return time.Time{}, err
 	}

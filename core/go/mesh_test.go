@@ -267,8 +267,8 @@ func testMeshPackets(t *testing.T, cut string) {
 
 func revokeMeshSource(t *testing.T, client *S2Client, source string) {
 	t.Helper()
-	event := S4RevocationEvent{Reason: v1.Reason_REASON_SOURCE_REVOKED, Domain: "network", SourceKind: "direct_share", SourceID: source, Cursor: 1}
-	if err := client.subscription.ApplyBatch(S4RevocationBatch{ScannedThrough: 1, Head: 1, Events: []S4RevocationEvent{event}}); err != nil {
+	event := RevocationEvent{Reason: v1.Reason_REASON_SOURCE_REVOKED, Domain: "network", SourceKind: "direct_share", SourceID: source, Cursor: 1}
+	if err := client.subscription.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1, Events: []RevocationEvent{event}}); err != nil {
 		t.Fatal(err)
 	}
 }

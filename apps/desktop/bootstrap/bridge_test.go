@@ -1018,9 +1018,9 @@ func TestSignOutConfirmsSessionAfterLostAuthenticationReply(t *testing.T) {
 		}{{"saved", true}, {"no-session", false}} {
 			t.Run(auth.method+"/"+outcome.name, func(t *testing.T) {
 				bridge := &BootstrapBridge{
-					logout:      logoutNeedsRestore,
-					homeserver:  Homeserver{DefaultURL: "https://matrix.example"},
-					diagnostics: summarize(healthyDiagnosis(), true),
+					sessionAdmission: sessionAdmission{logout: logoutNeedsRestore},
+					homeserver:       Homeserver{DefaultURL: "https://matrix.example"},
+					diagnostics:      summarize(healthyDiagnosis(), true),
 				}
 				var sessionSaved, loseRestoreReply bool
 				bridge.matrix = matrixFixture(func(method string, _ any, result any) error {

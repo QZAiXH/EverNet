@@ -226,12 +226,12 @@ func TestS2ClientRegistrationSignedRequestsSSEAndFrozenAccount(t *testing.T) {
 	if permit, err := client.IssuePermit(t.Context(), "grant"); err != nil || permit != "fixture" {
 		t.Fatalf("automatic registration and signed Permit request: %q, %v", permit, err)
 	}
-	feed := NewS4RevocationFeed(client, "provider")
+	feed := NewRevocationFeed(client, "provider")
 	if batch, err := feed.List(t.Context(), 0); err != nil || batch.Head != 4 {
 		t.Fatalf("revocation pull: %v, %v", batch, err)
 	}
-	var pushed S4RevocationBatch
-	err := feed.WatchSSE(t.Context(), 4, func(batch S4RevocationBatch) error { pushed = batch; return nil })
+	var pushed RevocationBatch
+	err := feed.WatchSSE(t.Context(), 4, func(batch RevocationBatch) error { pushed = batch; return nil })
 	var failure *HTTPError
 	if !errors.As(err, &failure) || failure.Reason != v1.Reason_REASON_REVOCATION_CURSOR_INVALID.String() ||
 		pushed.ScannedThrough != 5 || len(pushed.Events) != 1 {
@@ -340,7 +340,7 @@ func TestS2RevocationRejectsMissingEventList(t *testing.T) {
 		`{"batch":{"events":null,"scannedThroughCursor":"1","headCursor":"1"}}`,
 	} {
 		stream := strings.NewReader("event: message\ndata: " + data + "\n\n")
-		err := readS4RevocationSSE(stream, 0, func(S4RevocationBatch) error {
+		err := readRevocationSSE(stream, 0, func(RevocationBatch) error {
 			t.Error("incomplete batch advanced the revocation cursor")
 			return nil
 		})
@@ -386,7 +386,7 @@ func TestRegistrationSharesOneRevocationSubscription(t *testing.T) {
 
 type restartRevocationRPC struct {
 	testBusinessRPC
-	strictS4RevocationRPC
+	strictRevocationRPC
 	revoked bool
 }
 

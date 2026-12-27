@@ -166,19 +166,17 @@ func (core *S3Core) ObserveHelperNotification(generation uint64, notification He
 
 // BindRevocations wakes membership reconciliation even before the file
 // service opens. A stale generation cannot signal a replacement session.
-func (core *S3Core) BindRevocations(generation uint64, s *RevocationSync) {
+func (core *S3Core) BindRevocations(generation uint64, s ChatRevocations) {
 	core.mu.Lock()
 	defer core.mu.Unlock()
 	session := core.session
 	if session == nil || session.generation != generation {
 		return
 	}
-	s.mu.Lock()
-	s.onRoom = func() {
+	s.BindRoomRevocations(func() {
 		session.requestRefresh()
 		core.signalSession(session)
-	}
-	s.mu.Unlock()
+	})
 }
 
 func (core *S3Core) Refresh(generation uint64) {

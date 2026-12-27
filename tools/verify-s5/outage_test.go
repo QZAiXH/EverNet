@@ -1,9 +1,12 @@
 package verifys5
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
+
+	core "github.com/QZAiXH/EverNet/core/go"
 )
 
 func (f *fixture) failClosed(t *testing.T) {
@@ -53,9 +56,7 @@ func (f *fixture) failClosed(t *testing.T) {
 	}
 	t.Logf("provider feed interrupted: file=%s TCP=%s mesh=%s chat=%s", a.Sub(start), b.Sub(start), c.Sub(start), d.Sub(start))
 	mesh.removed(t, flow)
-	// RevocationSync's local admission sentinel is private to core.
-	// Match it exactly so unrelated transport or storage failures fail here.
-	if _, err := mesh.Map(t.Context(), proxy.metadata, proxy.grant); err == nil || err.Error() != "S2 revocations not caught up" {
+	if _, err := mesh.Map(t.Context(), proxy.metadata, proxy.grant); !errors.Is(err, core.ErrRevocationsNotCaughtUp) {
 		t.Fatalf("expected stale mesh admission denial, got %v", err)
 	}
 	if tcp.proxy.Closed() {
