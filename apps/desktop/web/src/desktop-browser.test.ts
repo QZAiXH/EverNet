@@ -3458,7 +3458,7 @@ it('联机浮层内的开关离线后保留焦点并忽略操作', async () => {
     const checked = await toggle.getAttribute('aria-checked')
     await page.evaluate(() => window.browserFixture.setReadiness({ service: 'degraded' }))
     await expect.poll(() => toggle.getAttribute('aria-disabled')).toBe('true')
-    await expectBusyControl(page, toggle, checked)
+    await expectBusyControl(page, toggle, { kind: 'switch', checked })
     expect(await panel.evaluate((element) => element.contains(document.activeElement))).toBe(true)
     expect(await page.evaluate(() => window.browserFixture.lostFocus)).toBe(false)
 
@@ -3848,6 +3848,21 @@ it('键盘找回限流时保留密码框焦点，切换退出选项即清除表�
   }, { loggedOut: true })
 })
 
+it('忙碌态守卫拒绝仅用 aria-disabled 和事件拦截锁定的文本框', async () => {
+  await withDesktop({ width: 320, height: 640 }, async page => {
+    await page.evaluate(() => {
+      const input = document.createElement('input')
+      input.setAttribute('aria-label', '测试文本框')
+      input.setAttribute('aria-disabled', 'true')
+      input.addEventListener('beforeinput', event => event.preventDefault())
+      document.body.prepend(input)
+      input.focus()
+    })
+    const field = page.getByLabel('测试文本框')
+    await expect(expectBusyControl(page, field, { kind: 'text', value: '' })).rejects.toThrow(/readOnly/)
+  }, { loggedOut: true })
+})
+
 it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁定选项，失败后可取消勾选清错', async () => {
   await withDesktop({ width: 320, height: 640 }, async (page) => {
     await page.getByRole('button', { name: '忘记登录密码' }).press('Enter')
@@ -3859,13 +3874,13 @@ it('勾选退出其他设备后按 Enter 提交，等待期间保留焦点并锁
     await choice.press('Space')
     await page.keyboard.press('Enter')
     await expect.poll(() => page.evaluate(() => Boolean(window.browserFixture.rejectLoginReset))).toBe(true)
-    await expectBusyControl(page, choice, true)
+    await expectBusyControl(page, choice, { kind: 'checkbox', checked: true })
     await page.keyboard.press('Shift+Tab')
-    await expectBusyControl(page, dialog.getByLabel('新登录密码'), '')
+    await expectBusyControl(page, dialog.getByLabel('新登录密码'), { kind: 'text', value: '' })
     await page.keyboard.press('Shift+Tab')
-    await expectBusyControl(page, dialog.getByLabel('登录恢复口令'), '')
+    await expectBusyControl(page, dialog.getByLabel('登录恢复口令'), { kind: 'text', value: '' })
     await page.keyboard.press('Shift+Tab')
-    await expectBusyControl(page, dialog.getByLabel('完整账号'), '@test:recommended.example')
+    await expectBusyControl(page, dialog.getByLabel('完整账号'), { kind: 'text', value: '@test:recommended.example' })
     await choice.focus()
     await page.evaluate(() => window.browserFixture.rejectLoginReset!())
     const alert = dialog.getByRole('alert').filter({ hasText: '重设次数过多，请稍后再试。' })

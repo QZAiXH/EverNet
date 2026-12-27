@@ -44,21 +44,36 @@ export function watchForUnexpected(...roles: string[]) {
   }
 }
 
-export async function expectBusyControl(page: Page, control: Locator, expected: string | boolean | null) {
-  const state = () => control.evaluate(node => {
-    const input = node instanceof HTMLInputElement ? node : null
-    const checkbox = input?.type === 'checkbox'
-    return {
-      focused: document.activeElement === node,
-      disabled: node.matches(':disabled'),
-      locked: node.getAttribute('aria-disabled') === 'true' || (!checkbox && input?.readOnly === true),
-      value: checkbox ? input.checked : input ? input.value : node.getAttribute('aria-checked'),
+type BusyControl =
+  | { kind: 'text'; value: string }
+  | { kind: 'checkbox'; checked: boolean }
+  | { kind: 'switch'; checked: string | null }
+
+export async function expectBusyControl(page: Page, control: Locator, expected: BusyControl) {
+  const readState = () => control.evaluate(node => {
+    const common = { focused: document.activeElement === node, disabled: node.matches(':disabled') }
+    const ariaDisabled = node.getAttribute('aria-disabled')
+    if (node.getAttribute('role') === 'switch') {
+      return { ...common, kind: 'switch', checked: node.getAttribute('aria-checked'), ariaDisabled } as const
     }
+    if (!(node instanceof HTMLInputElement)) throw new Error('Expected an input or switch')
+    if (node.type === 'checkbox') {
+      return { ...common, kind: 'checkbox', checked: node.checked, ariaDisabled } as const
+    }
+    return { ...common, kind: 'text', value: node.value, readOnly: node.readOnly } as const
   })
-  const busy = { focused: true, disabled: false, locked: true, value: expected }
-  expect(await state()).toEqual(busy)
+  async function check() {
+    const state = await readState()
+    expect(state).toMatchObject({ ...expected, focused: true, disabled: false })
+    if (state.kind === 'text') {
+      expect(state.readOnly, 'busy text input requires readOnly').toBe(true)
+    } else {
+      expect(state.ariaDisabled, 'busy toggle requires aria-disabled').toBe('true')
+    }
+  }
+  await check()
   await page.keyboard.press('Space')
-  expect(await state()).toEqual(busy)
+  await check()
   await control.click({ force: true })
-  expect(await state()).toEqual(busy)
+  await check()
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
-import { monitorPrimaryCopy } from './primary-copy.test-helpers'
+import { monitorPrimaryCopy, primaryCopyIssues } from './primary-copy.test-helpers'
 import { plainCopy, watchForUnexpected } from './desktop-contract.test-helpers'
 import { App } from './app'
 import { account, click, mockBridge, pendingS3, writeText } from './desktop-chat-shell.test-helpers'
@@ -25,6 +25,13 @@ it('文案检查拦截瞬态提示的内部错误码，允许联机配置值', (
   hint.setAttribute('aria-label', '请稍后重试')
   hint.remove()
   expect(window.finishCopyAudit()).toEqual(['REASON_RATE_LIMITED'])
+})
+
+it('文案守卫只允许在折叠详情中显示钥匙串内部状态', () => {
+  const { container } = render(<details><summary>查看详情</summary><code>probing_keyring</code></details>)
+  plainCopy()
+  container.append('probing_keyring / awaiting_unlock')
+  expect(primaryCopyIssues()).toEqual(['probing_keyring', 'awaiting_unlock'])
 })
 
 function fixture(login = false) {

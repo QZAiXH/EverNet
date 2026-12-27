@@ -6,7 +6,7 @@ declare global {
 // Keep the vocabulary and DOM rules inside it so jsdom uses exactly the same audit.
 export function monitorPrimaryCopy() {
   const issues = new Set<string>()
-  const technical = /\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation\s+Tombstone|systemd-resolved|fail-closed|cross-signing|RevokeDevice|UIAA|Matrix(?= 密码)|private-path|(?:reason|mesh)_[a-z0-9_]+|stale_session|upload_failed|export_failed)\b/gi
+  const technical = /\b(?:TUN|Permit|PoP|AccountKeyPin|StatusNotifierWatcher|Revocation\s+Tombstone|systemd-resolved|fail-closed|cross-signing|RevokeDevice|UIAA|Matrix(?= 密码)|private-path|(?:reason|mesh)_[a-z0-9_]+|probing_keyring|awaiting_unlock|keyring_locked|stale_session|upload_failed|export_failed)\b/gi
   const codes = /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/g
 
   function inspect(text: string | null) {
