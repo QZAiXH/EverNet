@@ -34,19 +34,53 @@ func (s *RevocationSync) BindRoomRevocations(wake func()) {
 	s.mu.Unlock()
 }
 
-func (s *RevocationSync) subscribeChat(chat *S4Chat, ref string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.deviceRef == "" {
-		s.deviceRef = ref
-	}
-	s.chats[chat] = struct{}{}
+// AttachmentRevocations limits chat to attachment observations and subscriptions.
+type AttachmentRevocations interface {
+	ChatRevocations
+	SubscribeAttachments(device string, apply func(AttachmentUpdate) error, pause func()) (detach func())
+	beginAttachmentRead() (release func())
+	attachmentObservation(room string) (cursor, departure uint64)
+	withdrawnAttachments(context.Context, string, uint64) (map[string]bool, error)
+	fileAccessRevoked(S4SourceRef, string, privateAccess) bool
+	readerReady() (bool, <-chan struct{})
+	chatChanges() <-chan struct{}
 }
 
-func (s *RevocationSync) unsubscribeChat(chat *S4Chat) {
+// AttachmentUpdate carries the device scope and key cleanup responsibility
+// captured for a single committed or rebuilding batch.
+type AttachmentUpdate struct {
+	RevocationBatch
+	Snapshot              bool
+	DeviceRef             string
+	CoordinatorClearsKeys bool
+}
+
+type attachmentListener struct {
+	apply func(AttachmentUpdate) error
+	pause func()
+}
+
+// SubscribeAttachments registers synchronous callbacks. Detaching is idempotent
+// and leaves callbacks already captured by an in-flight batch to finish.
+func (s *RevocationSync) SubscribeAttachments(device string, apply func(AttachmentUpdate) error, pause func()) func() {
+	listener := &attachmentListener{apply: apply, pause: pause}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.chats, chat)
+	if s.deviceRef == "" {
+		s.deviceRef = device
+	}
+	s.chats[listener] = struct{}{}
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.chats, listener)
+		s.mu.Unlock()
+	}
+}
+
+// Pin publication and restoration to one side of an authoritative reset.
+func (s *RevocationSync) beginAttachmentRead() func() {
+	s.reset.RLock()
+	return s.reset.RUnlock
 }
 
 func (s *RevocationSync) drainAllLocked() func() {
@@ -59,7 +93,7 @@ func (s *RevocationSync) drainAllLocked() func() {
 	return func() {
 		closeRevokedFlows(closers)
 		for chat := range chats {
-			chat.pauseReaders()
+			chat.pause()
 		}
 	}
 }
@@ -97,6 +131,10 @@ func (s *RevocationSync) dispatchLocked(b RevocationBatch, snapshot bool, ref st
 
 	chats := maps.Clone(s.chats)
 	wake := s.onRoom
+	update := AttachmentUpdate{
+		RevocationBatch: b, Snapshot: snapshot, DeviceRef: ref,
+		CoordinatorClearsKeys: s.keyRPC != nil,
+	}
 	return func() error {
 		closeRevokedFlows(closers)
 		if wake != nil {
@@ -108,7 +146,7 @@ func (s *RevocationSync) dispatchLocked(b RevocationBatch, snapshot bool, ref st
 			}
 		}
 		for chat := range chats {
-			if err := chat.applyRevocations(b, snapshot); err != nil {
+			if err := chat.apply(update); err != nil {
 				return err
 			}
 		}

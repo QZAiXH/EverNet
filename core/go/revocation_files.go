@@ -65,14 +65,14 @@ func (s *RevocationSync) ensureContentLocked(id string) *contentRevocationState 
 
 func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (func(), error) {
 	if flow == nil {
-		return nil, errFileRevocationsUnavailable
+		return nil, ErrRevocationSyncUnavailable
 	}
 	s.mu.Lock()
 	for {
 		c := s.contents[flow.ContentID]
 		if c == nil {
 			s.mu.Unlock()
-			return nil, errFileRevocationsUnavailable
+			return nil, ErrRevocationSyncUnavailable
 		}
 		if s.isRevokedLocked(flow, c) {
 			s.mu.Unlock()
@@ -84,10 +84,10 @@ func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (fun
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, errFileRevocationsUnavailable
+			return nil, ErrRevocationSyncUnavailable
 		}
 		if s.cursor < flow.StateVersion {
-			if err := s.waitVersionLocked(ctx, flow.StateVersion, flow.HardExp.Sub(now), errFileRevocationsUnavailable); err != nil {
+			if err := s.waitVersionLocked(ctx, flow.StateVersion, flow.HardExp.Sub(now), ErrRevocationSyncUnavailable); err != nil {
 				s.mu.Unlock()
 				return nil, err
 			}
@@ -95,13 +95,13 @@ func (s *RevocationSync) Admit(ctx context.Context, flow *S4FileConnection) (fun
 		}
 		if s.cursor < s.head || s.cursor < s.wantedLocked() {
 			s.mu.Unlock()
-			return nil, errFileRevocationsUnavailable
+			return nil, ErrRevocationSyncUnavailable
 		}
 		s.flows[flow] = struct{}{}
 		if !s.armHardExpiryLocked(flow) {
 			delete(s.flows, flow)
 			s.mu.Unlock()
-			return nil, errFileRevocationsUnavailable
+			return nil, ErrRevocationSyncUnavailable
 		}
 		s.mu.Unlock()
 		var once sync.Once
@@ -273,7 +273,7 @@ func (s *RevocationSync) fileAccessRevoked(ref S4SourceRef, content string, acce
 	if state == nil {
 		state = &contentRevocationState{}
 	}
-	return s.isRevokedLocked(s.reader(ref, content, access), state)
+	return s.isRevokedLocked(attachmentReader(s.deviceRef, ref, content, access), state)
 }
 
 func (s *RevocationSync) chatChanges() <-chan struct{} {
@@ -285,10 +285,10 @@ func (s *RevocationSync) chatChanges() <-chan struct{} {
 	return s.changed
 }
 
-func (s *RevocationSync) reader(ref S4SourceRef, content string, access privateAccess) *S4FileConnection {
+func attachmentReader(deviceRef string, ref S4SourceRef, content string, access privateAccess) *S4FileConnection {
 	device := access.Visitor
 	if device == "" {
-		device = s.deviceRef
+		device = deviceRef
 	}
 	return &S4FileConnection{roomID: access.RoomID, recordedSeq: access.RecordedSeq, PermitID: access.PermitID, SpaceID: access.SpaceID, ResourceRef: ref.ResourceRef, SourceID: ref.SourceID, ContentID: content, GrantID: access.GrantID, VisitorDeviceRef: device}
 }
@@ -315,4 +315,27 @@ func (s *RevocationSync) readerReady() (bool, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return !s.closed && s.now().Before(s.proofUntil) && s.cursor >= s.head && s.cursor >= s.wantedLocked(), s.changed
+}
+
+func (s *RevocationSync) withdrawnAttachments(ctx context.Context, room string, cursor uint64) (map[string]bool, error) {
+	if s.feed == nil {
+		return nil, ErrRevocationSyncUnavailable
+	}
+	cut, err := s.feed.Snapshot(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	if cut.SnapshotCursor != cut.HeadCursor || cut.SnapshotCursor < cursor {
+		return nil, ErrRevocationSyncUnavailable
+	}
+	withdrawn := make(map[string]bool)
+	for _, e := range cut.Events {
+		if e.SourceKind == "room" && e.ResourceRef == room && e.appliesToReader(s.deviceRef) && e.Cursor > cursor {
+			return nil, errS4PermitRevoked
+		}
+		if e.SourceKind == "attachment" && e.PermitID == "" && e.VisitorDeviceRef == "" && e.Reason == v1.Reason_REASON_SOURCE_REVOKED {
+			withdrawn[e.SourceID] = true
+		}
+	}
+	return withdrawn, nil
 }

@@ -28,7 +28,7 @@ const (
 )
 
 type s4SnapshotSink struct {
-	s4MapStore
+	memoryRevocationStore
 	saved chan struct{}
 }
 
@@ -232,7 +232,7 @@ func TestS4Swarm(t *testing.T) {
 	defer close(next)
 	catchUp := make(chan struct{})
 	opt, phase, renewed, revokeDevice := sharingFixture(t, b, catchUp)
-	relay := startGate(t, b, b.id, true, opt.Seeding.Sync)
+	relay := startGate(t, b, b.id, true, opt.Seeding.Sync.(*RevocationSync))
 	ctx, cancel := context.WithTimeout(t.Context(), testSwarmTimeout)
 	defer cancel()
 	done := make(chan error, 1)

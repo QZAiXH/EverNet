@@ -205,6 +205,13 @@ type S4Permit struct {
 	HardExp   time.Time
 }
 
+var errS4PermitRevoked = errors.New("file permit revoked")
+
+// IsS4PermitRevoked reports whether err indicates a revoked file permit.
+func IsS4PermitRevoked(err error) bool {
+	return errors.Is(err, errS4PermitRevoked)
+}
+
 type S4FileGateConfig struct {
 	PermitPublicKey ed25519.PublicKey
 	PermitIssuer    string
@@ -283,7 +290,7 @@ func (g *S4FileGate) AdmitFile(ctx context.Context, conn io.Closer, token string
 	}
 	flow := &S4FileConnection{ResourceRef: claims.ResourceRef, PermitID: claims.PermitID, SourceID: claims.SourceID, GrantID: claims.GrantID, VisitorDeviceRef: claims.VisitorDeviceRef, ContentID: claims.ContentID, StateVersion: stateVersion, HardExp: time.Unix(claims.HardExp, 0), conn: conn}
 	if g.cfg.Revocations == nil {
-		return nil, nil, errFileRevocationsUnavailable
+		return nil, nil, ErrRevocationSyncUnavailable
 	}
 	release, err := g.cfg.Revocations.Admit(ctx, flow)
 	if err != nil {
@@ -474,7 +481,7 @@ func (g *S4FileGate) handleNetwork(ctx context.Context, raw net.Conn, tlsConfig 
 		switch {
 		case errors.Is(err, errS4Content):
 			reject(2)
-		case errors.Is(err, errS4PermitRevoked), errors.Is(err, errFileRevocationsUnavailable), errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, errS4PermitRevoked), errors.Is(err, ErrRevocationSyncUnavailable), errors.Is(err, context.DeadlineExceeded):
 			reject(3)
 		default:
 			reject(1)

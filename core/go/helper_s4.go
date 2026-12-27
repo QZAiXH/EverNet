@@ -135,7 +135,7 @@ func (h *Helper) GetRevocationState(ctx context.Context, value S4FileState) (S4F
 			if err != nil {
 				return nil, err
 			}
-			if !sameS4Cursors(state, row) {
+			if !sameRevocationCursors(state, row) {
 				return nil, errInvalidRevocationState
 			}
 			part, _ = row["snapshot"].(map[string]any)

@@ -213,14 +213,7 @@ type expiryConn struct {
 
 func readyFileGateSync(t *testing.T, content string) *RevocationSync {
 	t.Helper()
-	syncer := NewRevocationSync(RevocationSyncConfig{})
-	if err := syncer.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: content}); err != nil {
-		t.Fatal(err)
-	}
-	if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
-		t.Fatal(err)
-	}
-	return syncer
+	return readyContentSync(t, content, RevocationSyncConfig{})
 }
 
 func (c *expiryConn) Close() error {

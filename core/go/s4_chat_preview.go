@@ -89,10 +89,10 @@ func (p *S4Preview) Revoked() <-chan struct{} { return p.revoked }
 func (p *S4Preview) ReadAt(dst []byte, offset int64) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if ready, _ := p.chat.cfg.Sync.readerReady(); !ready {
-		return 0, errFileRevocationsUnavailable
+	if ready, _ := p.chat.readerReady(); !ready {
+		return 0, ErrRevocationSyncUnavailable
 	}
-	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.cfg.Sync.fileAccessRevoked(p.ref, p.content, p.access) {
+	if p.reader == nil || p.chat.ctx.Err() != nil || p.chat.fileAccessRevoked(p.ref, p.content, p.access) {
 		return 0, errS4PermitRevoked
 	}
 	return p.reader.ReadAt(dst, offset)
@@ -126,8 +126,8 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	if c.sourceRevoked(ref, content) {
 		return nil, errS4PermitRevoked
 	}
-	if ready, _ := c.cfg.Sync.readerReady(); !ready {
-		return nil, errFileRevocationsUnavailable
+	if ready, _ := c.readerReady(); !ready {
+		return nil, ErrRevocationSyncUnavailable
 	}
 	index, key, err := c.load(ctx, ref)
 	if err != nil {
@@ -173,11 +173,11 @@ func (c *S4Chat) open(ctx context.Context, ref S4SourceRef, preview bool) (*S4Pr
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, a.Content, index.Access) || ctx.Err() != nil || c.ctx.Err() != nil {
+	if c.revoked[ref] || c.fileAccessRevoked(ref, a.Content, index.Access) || ctx.Err() != nil || c.ctx.Err() != nil {
 		return nil, errS4PermitRevoked
 	}
-	if ready, _ := c.cfg.Sync.readerReady(); !ready {
-		return nil, errFileRevocationsUnavailable
+	if ready, _ := c.readerReady(); !ready {
+		return nil, ErrRevocationSyncUnavailable
 	}
 	p := &S4Preview{access: index.Access, ref: ref, content: a.Content, PlaintextSize: a.Size, MIMEType: a.MIME, chat: c, reader: reader, revoked: make(chan struct{})}
 	if row, ok := c.pool.entries[a.Content]; ok && !c.pool.uncertain[a.Content] {

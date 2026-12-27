@@ -31,8 +31,13 @@ func (c *revocationTestCloser) isClosed() bool {
 
 func readyRevocationSync(t *testing.T, id string) *RevocationSync {
 	t.Helper()
-	s := NewRevocationSync(RevocationSyncConfig{StaleAfter: time.Minute})
-	if err := s.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: id, SnapshotCursor: 0, HeadCursor: 0}); err != nil {
+	return readyContentSync(t, id, RevocationSyncConfig{StaleAfter: time.Minute})
+}
+
+func readyContentSync(t *testing.T, id string, cfg RevocationSyncConfig) *RevocationSync {
+	t.Helper()
+	s := NewRevocationSync(cfg)
+	if err := s.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: id}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
@@ -101,7 +106,7 @@ func TestRevocationSyncFailClosedClosesFlowsOutsideAdmissionLock(t *testing.T) {
 }
 
 func TestRevocationSyncRestoreLoadsGlobalAndContentRevocationState(t *testing.T) {
-	store := s4MapStore{
+	store := memoryRevocationStore{
 		"global": {
 			"stream": "global", "cursor": "7", "head_cursor": "9",
 			"snapshot": S4FileState{
@@ -229,7 +234,7 @@ func TestRevocationSyncRejectsAllRevocationDimensions(t *testing.T) {
 			if !errors.Is(err, errS4PermitRevoked) && test.name != "content gate" {
 				t.Fatalf("admission error = %v, want revoked", err)
 			}
-			if test.name == "content gate" && !errors.Is(err, errFileRevocationsUnavailable) {
+			if test.name == "content gate" && !errors.Is(err, ErrRevocationSyncUnavailable) {
 				t.Fatalf("content admission error = %v, want unavailable", err)
 			}
 		})
@@ -263,26 +268,26 @@ func TestRevocationSyncConcurrentReleaseAndDisconnectIsSafe(t *testing.T) {
 	}
 }
 
-type s4MapStore map[string]S4FileState
+type memoryRevocationStore map[string]S4FileState
 
-func (s s4MapStore) Put(context.Context, S4FileState) error { return nil }
-func (s s4MapStore) Load(_ context.Context, state S4FileState) (S4FileState, bool, error) {
+func (s memoryRevocationStore) Put(context.Context, S4FileState) error { return nil }
+func (s memoryRevocationStore) Load(_ context.Context, state S4FileState) (S4FileState, bool, error) {
 	stream, _ := state["stream"].(string)
 	value, ok := s[stream]
 	return value, ok, nil
 }
 
-type s4RebuildFeed struct {
+type rebuildFeed struct {
 	snapshotCalls []string
 	listCalls     int
 	cancel        context.CancelFunc
 }
 
-func (f *s4RebuildFeed) Snapshot(_ context.Context, id string) (RevocationSnapshot, error) {
+func (f *rebuildFeed) Snapshot(_ context.Context, id string) (RevocationSnapshot, error) {
 	f.snapshotCalls = append(f.snapshotCalls, id)
 	return RevocationSnapshot{ContentID: id, SnapshotCursor: 1, HeadCursor: 1}, nil
 }
-func (f *s4RebuildFeed) List(ctx context.Context, _ uint64) (RevocationBatch, error) {
+func (f *rebuildFeed) List(ctx context.Context, _ uint64) (RevocationBatch, error) {
 	f.listCalls++
 	switch f.listCalls {
 	case 1:
@@ -296,18 +301,18 @@ func (f *s4RebuildFeed) List(ctx context.Context, _ uint64) (RevocationBatch, er
 		return RevocationBatch{}, ctx.Err()
 	}
 }
-func (f *s4RebuildFeed) WatchSSE(context.Context, uint64, func(RevocationBatch) error) error {
+func (f *rebuildFeed) WatchSSE(context.Context, uint64, func(RevocationBatch) error) error {
 	if f.listCalls == 1 {
 		return errInvalidSyncBatch
 	}
 	return context.Canceled
 }
-func (f *s4RebuildFeed) WatchWS(context.Context, uint64, func(RevocationBatch) error) error {
+func (f *rebuildFeed) WatchWS(context.Context, uint64, func(RevocationBatch) error) error {
 	return errors.New("WS fallback failed")
 }
 
 func TestRevocationSyncCursorInvalidRebuildsOneAtomicSnapshot(t *testing.T) {
-	feed := &s4RebuildFeed{}
+	feed := &rebuildFeed{}
 	s := NewRevocationSync(RevocationSyncConfig{Feed: feed, StaleAfter: time.Minute})
 	for _, id := range []string{"content-b", "content-a"} {
 		if err := s.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: id}); err != nil {
@@ -327,7 +332,7 @@ func TestRevocationSyncCursorInvalidRebuildsOneAtomicSnapshot(t *testing.T) {
 }
 
 type lowerHeadFeed struct {
-	s4RebuildFeed
+	rebuildFeed
 	after []uint64
 }
 
@@ -386,18 +391,18 @@ func TestInvalidCursorResetsPersistedHeadAndRestarts(t *testing.T) {
 }
 
 type batchWrites struct {
-	s4MapStore
+	memoryRevocationStore
 	count int
 }
 
 func (w *batchWrites) Put(_ context.Context, state S4FileState) error {
 	w.count++
-	w.s4MapStore[state["stream"].(string)] = state
+	w.memoryRevocationStore[state["stream"].(string)] = state
 	return nil
 }
 
-func TestS4PersistEmptyBatchProgress(t *testing.T) {
-	w := &batchWrites{s4MapStore: make(s4MapStore)}
+func TestRevocationSyncPersistsEmptyBatchProgress(t *testing.T) {
+	w := &batchWrites{memoryRevocationStore: make(memoryRevocationStore)}
 	s := NewRevocationSync(RevocationSyncConfig{Store: w})
 	defer s.Close()
 	if err := s.RegisterContentSnapshot(t.Context(), RevocationSnapshot{ContentID: "file"}); err != nil {
@@ -415,7 +420,7 @@ func TestS4PersistEmptyBatchProgress(t *testing.T) {
 			t.Fatalf("batch %+v: wrote %d", step, w.count)
 		}
 		for _, name := range []string{"global"} {
-			if w.s4MapStore[name]["cursor"] != formatRevocationCursor(step.cursor) || w.s4MapStore[name]["head_cursor"] != formatRevocationCursor(step.head) {
+			if w.memoryRevocationStore[name]["cursor"] != formatRevocationCursor(step.cursor) || w.memoryRevocationStore[name]["head_cursor"] != formatRevocationCursor(step.head) {
 				t.Fatalf("stale %s after %+v", name, step)
 			}
 		}
@@ -518,7 +523,7 @@ func TestUnifiedRejectsIncompleteScopeAndClosesBothGates(t *testing.T) {
 }
 
 type stalledRevocationStore struct {
-	s4MapStore
+	memoryRevocationStore
 	entered chan struct{}
 	release chan struct{}
 }
@@ -548,10 +553,13 @@ func TestUnifiedDrainsBeforeBlockedPersistence(t *testing.T) {
 	<-w.entered
 	closed := closer.isClosed()
 	close(w.release)
-	if <-done == nil || !closed {
+	if !closed {
 		t.Fatal("flow survived until store failure")
 	}
-	if _, err := s.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Hour)}); !errors.Is(err, errFileRevocationsUnavailable) {
+	if err := <-done; !errors.Is(err, ErrRevocationSyncUnavailable) {
+		t.Fatalf("persistence failure did not invalidate the unified stream: %v", err)
+	}
+	if _, err := s.Admit(t.Context(), &S4FileConnection{ContentID: id, HardExp: time.Now().Add(time.Hour)}); !errors.Is(err, ErrRevocationSyncUnavailable) {
 		t.Fatal(err)
 	}
 }
@@ -571,7 +579,7 @@ func TestResetInvalidatesFutureContentAndRebasesRoomFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	closer := new(revocationTestCloser)
-	flow := s.reader(chatRef("one"), "reader", privateAccess{RoomID: "!room:test", RecordedSeq: 42})
+	flow := attachmentReader("D", chatRef("one"), "reader", privateAccess{RoomID: "!room:test", RecordedSeq: 42})
 	flow.HardExp = time.Now().Add(time.Minute)
 	flow.conn = closer
 	release, err := s.Admit(ctx, flow)
@@ -708,5 +716,35 @@ func TestRoomRevocationsRebindAndFilterByDevice(t *testing.T) {
 	apply(4, "local")
 	if first != 1 || second != 1 {
 		t.Fatalf("room notifications after rebind and detach = %d, %d", first, second)
+	}
+}
+
+func TestAttachmentSubscriptionDetachesBeforeReplacementBatch(t *testing.T) {
+	s := NewRevocationSync(RevocationSyncConfig{})
+	defer s.Close()
+	var updates, pauses int
+	var source AttachmentRevocations = s
+	detach := source.SubscribeAttachments("local", func(update AttachmentUpdate) error {
+		if update.DeviceRef != "local" || update.Head != 1 || update.Snapshot {
+			t.Errorf("unexpected attachment update: %+v", update)
+		}
+		updates++
+		return nil
+	}, func() { pauses++ })
+	if err := s.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.FailClosed()
+	if updates != 1 || pauses != 1 {
+		t.Fatalf("active subscriber got %d updates and %d pauses", updates, pauses)
+	}
+	detach()
+	detach()
+	if err := s.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2}); err != nil {
+		t.Fatal(err)
+	}
+	s.FailClosed()
+	if updates != 1 || pauses != 1 {
+		t.Fatalf("detached subscriber got %d updates and %d pauses", updates, pauses)
 	}
 }

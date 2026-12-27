@@ -95,7 +95,7 @@ func (feed *ProductionRevocationFeed) read(ctx context.Context, device *v1.Regis
 	return nil
 }
 
-func s4Snapshot(contentID string, responseSnapshot *v1.S4ContentRevocationSnapshot) (RevocationSnapshot, error) {
+func contentRevocationSnapshot(contentID string, responseSnapshot *v1.S4ContentRevocationSnapshot) (RevocationSnapshot, error) {
 	if responseSnapshot == nil {
 		return RevocationSnapshot{}, errInvalidRevocationBatch
 	}
@@ -186,7 +186,7 @@ func (feed *ProductionRevocationFeed) WatchWS(ctx context.Context, afterCursor u
 	})
 	if err != nil {
 		if response != nil {
-			return decodeS4WebSocketHandshakeError(response, err)
+			return decodeRevocationWebSocketHandshakeError(response, err)
 		}
 		return err
 	}
@@ -216,7 +216,7 @@ func (feed *ProductionRevocationFeed) WatchWS(ctx context.Context, afterCursor u
 			return err
 		}
 		if apply == nil {
-			return errors.New("nil S4 revocation batch callback")
+			return errors.New("nil revocation batch callback")
 		}
 		if err := apply(parsedBatch); err != nil {
 			return err
@@ -270,7 +270,7 @@ func convertRevocationBatch(batch *v1.S5RevocationBatch, after uint64) (Revocati
 
 func readRevocationSSE(body io.Reader, after uint64, apply func(RevocationBatch) error) error {
 	if apply == nil {
-		return errors.New("nil S4 revocation batch callback")
+		return errors.New("nil revocation batch callback")
 	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxHTTPBodyBytes+1)
@@ -293,7 +293,7 @@ func readRevocationSSE(body io.Reader, after uint64, apply func(RevocationBatch)
 			return &HTTPError{Kind: HTTPStatus, StatusCode: int(failure.GetCode()), Code: int(failure.GetCode()), Reason: failure.GetReason(), Message: failure.GetMessage()}
 		}
 		if currentKind != "" && currentKind != "message" {
-			return errors.New("unexpected S4 revocation event")
+			return errors.New("unexpected revocation event")
 		}
 		var message v1.S5WatchRevocationsResponse
 		if err := message.UnmarshalJSON([]byte(strings.TrimSuffix(payload, "\n"))); err != nil {
@@ -338,7 +338,7 @@ func readRevocationSSE(body io.Reader, after uint64, apply func(RevocationBatch)
 	return io.EOF
 }
 
-func decodeS4WebSocketHandshakeError(response *http.Response, fallback error) error {
+func decodeRevocationWebSocketHandshakeError(response *http.Response, fallback error) error {
 	if response.Body == nil {
 		return fallback
 	}

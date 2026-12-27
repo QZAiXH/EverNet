@@ -137,7 +137,7 @@ func (c *S4Chat) acceptGrant(ctx context.Context, g *v1.S4FileGrant, device stri
 		if err := c.file(ctx, "get_key", ref, &row); err != nil {
 			return S4FileGrant{}, err
 		}
-		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
+		if row.Revoked || view.Status == "revoked" || c.sourceRevoked(ref, g.ContentId) || c.fileAccessRevoked(ref, g.ContentId, access) {
 			// A listing can contain a revoked predecessor alongside the current grant.
 			if err := c.revokeGrant(ctx, ref, g.ContentId, g.GrantId); err != nil {
 				return S4FileGrant{}, err
@@ -170,7 +170,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 	ref := S4SourceRef{g.ResourceRef, g.SourceId}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, access) {
+	if c.revoked[ref] || c.fileAccessRevoked(ref, g.ContentId, access) {
 		return errS4PermitRevoked
 	}
 	old, oldKey, err := c.load(ctx, ref)
@@ -189,7 +189,7 @@ func (c *S4Chat) receivePrivateKey(ctx context.Context, entry *v1.S4FileListing,
 			return nil
 		}
 		// Only natural expiry permits a new, independently unwrapped grant.
-		if !old.expired() || c.cfg.Sync.fileAccessRevoked(ref, g.ContentId, old.Access) {
+		if !old.expired() || c.fileAccessRevoked(ref, g.ContentId, old.Access) {
 			return errS4PermitRevoked
 		}
 	} else if !errors.Is(err, errS4PermitRevoked) && !errors.Is(err, os.ErrNotExist) {
@@ -236,7 +236,7 @@ func privateIndex(m *v1.S4PrivateFileManifest, source string) chatIndex {
 
 func (c *S4Chat) publishBoundIndexLocked(ctx context.Context, index chatIndex, key []byte) error {
 	ref := index.ref()
-	if c.revoked[ref] || c.cfg.Sync.fileAccessRevoked(ref, index.Attachment.Content, index.Access) {
+	if c.revoked[ref] || c.fileAccessRevoked(ref, index.Attachment.Content, index.Access) {
 		return errS4PermitRevoked
 	}
 	var row s4FileKeyRow

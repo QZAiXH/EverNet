@@ -37,7 +37,7 @@ func (s *RevocationSync) GrantRevoked(g *v1.Grant) bool {
 // cancels its lifetime. The caller unsubscribes when the flow ends normally.
 func (state *RevocationSync) SubscribePermit(ctx context.Context, claims v1.PermitClaims, cancel context.CancelFunc) (func(), error) {
 	if cancel == nil {
-		return nil, errRevocationsUnavailable
+		return nil, ErrRevocationsNotCaughtUp
 	}
 	version, _ := parseS2Cursor(claims.StateVersion)
 	state.mu.Lock()
@@ -50,12 +50,12 @@ func (state *RevocationSync) SubscribePermit(ctx context.Context, claims v1.Perm
 		}
 		if state.admissionPaused() || state.closed || state.writing || ctx.Err() != nil || now.Unix() >= claims.Exp || !now.Before(state.proofUntil) {
 			state.mu.Unlock()
-			return nil, errRevocationsUnavailable
+			return nil, ErrRevocationsNotCaughtUp
 		}
 		if state.cursor >= version {
 			if state.cursor < state.head || state.cursor < state.wantedLocked() {
 				state.mu.Unlock()
-				return nil, errRevocationsUnavailable
+				return nil, ErrRevocationsNotCaughtUp
 			}
 			flow := &gateFlow{claims: claims, cancel: cancel}
 			state.active[flow] = struct{}{}
@@ -66,7 +66,7 @@ func (state *RevocationSync) SubscribePermit(ctx context.Context, claims v1.Perm
 				state.mu.Unlock()
 			}, nil
 		}
-		if err := state.waitVersionLocked(ctx, version, time.Unix(claims.Exp, 0).Sub(now), errRevocationsUnavailable); err != nil {
+		if err := state.waitVersionLocked(ctx, version, time.Unix(claims.Exp, 0).Sub(now), ErrRevocationsNotCaughtUp); err != nil {
 			state.mu.Unlock()
 			return nil, err
 		}

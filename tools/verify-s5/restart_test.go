@@ -96,7 +96,7 @@ func (f *fixture) restart(t *testing.T, crash bool) {
 		t.Fatal("device changed on restart")
 	}
 	ref := attachment.card.S4SourceRef
-	if _, err := next.files.StartFileDownload(ctx, ref); err == nil || err.Error() != "S4 revocations unavailable" {
+	if _, err := next.files.StartFileDownload(ctx, ref); !errors.Is(err, core.ErrRevocationSyncUnavailable) {
 		t.Fatalf("expected initial fail-closed before signed refresh, got %v", err)
 	}
 	f.outage.resume()

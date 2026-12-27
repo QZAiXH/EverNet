@@ -417,7 +417,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		t.Fatal(chat.GetS4TransferSnapshot())
 	}
 	// Exercise opt-in failures with the chat session and encrypted transfer live.
-	checkMeshFailureIsolation(t, client, chat.cfg.Sync)
+	checkMeshFailureIsolation(t, client, syncer)
 	if snap := chat.GetS4TransferSnapshot(); len(snap.Tasks) != 1 || snap.Tasks[0].Status != "active" {
 		t.Fatal(snap)
 	}
@@ -438,7 +438,7 @@ func runChatDownload(t *testing.T, scenario string) {
 	if err := chat.SetFileTaskAction(ctx, id, "pause"); err != nil {
 		t.Fatal(err)
 	}
-	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, errFileRevocationsUnavailable) {
+	if err := chat.SetFileTaskAction(ctx, id, "resume"); !errors.Is(err, ErrRevocationSyncUnavailable) {
 		t.Fatal("resumed before catch-up", err)
 	}
 	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {
@@ -530,7 +530,7 @@ func runChatDownload(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	syncer.FailClosed()
-	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, errFileRevocationsUnavailable) {
+	if err := chat.SaveFileToPath(ctx, ref, dst+"-stale"); !errors.Is(err, ErrRevocationSyncUnavailable) {
 		t.Fatal("saved cached bytes before catch-up", err)
 	}
 	if err := syncer.ApplyBatch(RevocationBatch{}); err != nil {

@@ -14,7 +14,7 @@ import (
 
 const maxRevocationSnapshotBytes = 192 * 1024
 
-var errInvalidRevocationState = errors.New("invalid S4 revocation state")
+var errInvalidRevocationState = errors.New("invalid revocation state")
 
 // RevocationStateRPC is the narrow Helper boundary used by the SQLCipher
 // adapter. Keeping the boundary small also permits strict Rust-parity fakes.
@@ -56,7 +56,7 @@ func (s *HelperRevocationStore) Put(ctx context.Context, value S4FileState) erro
 	canonical["stream"] = stream
 
 	s.mu.Lock()
-	previous := cloneS4State(s.cache[stream])
+	previous := cloneRevocationState(s.cache[stream])
 	if previous != nil && !reset {
 		cmp, err := compareRevocationState(previous, canonical)
 		if err != nil {
@@ -71,7 +71,7 @@ func (s *HelperRevocationStore) Put(ctx context.Context, value S4FileState) erro
 			s.mu.Unlock()
 			return nil
 		}
-		if sameS4Cursors(previous, canonical) && !sameS4Snapshot(previous, canonical) {
+		if sameRevocationCursors(previous, canonical) && !sameRevocationSnapshot(previous, canonical) {
 			s.mu.Unlock()
 			return fmt.Errorf("%w: snapshot changed at an existing cursor", errInvalidRevocationState)
 		}
@@ -98,7 +98,7 @@ func (s *HelperRevocationStore) Put(ctx context.Context, value S4FileState) erro
 			}
 		}
 	}
-	s.cache[stream] = cloneS4State(canonical)
+	s.cache[stream] = cloneRevocationState(canonical)
 	s.mu.Unlock()
 	return nil
 }
@@ -113,7 +113,7 @@ func (s *HelperRevocationStore) Get(ctx context.Context, query S4FileState) (S4F
 // stream layers.
 func (s *HelperRevocationStore) Load(ctx context.Context, query S4FileState) (S4FileState, bool, error) {
 	stream, ok := query["stream"].(string)
-	if !ok || !validS4Stream(stream) {
+	if !ok || !validRevocationStream(stream) {
 		return nil, false, errInvalidRevocationState
 	}
 	if s.helper == nil {
@@ -138,7 +138,7 @@ func (s *HelperRevocationStore) Load(ctx context.Context, query S4FileState) (S4
 		return nil, false, err
 	}
 	s.mu.Lock()
-	s.cache[stream] = cloneS4State(canonical)
+	s.cache[stream] = cloneRevocationState(canonical)
 	s.mu.Unlock()
 	return canonical, true, nil
 }
@@ -153,18 +153,18 @@ type revocationSnapshotWire struct {
 
 func canonicalRevocationState(value S4FileState) (S4FileState, error) {
 	stream, ok := value["stream"].(string)
-	if !ok || !validS4Stream(stream) {
+	if !ok || !validRevocationStream(stream) {
 		return nil, errInvalidRevocationState
 	}
-	cursor, err := canonicalS4Cursor(value, "cursor")
+	cursor, err := canonicalRevocationCursor(value, "cursor")
 	if err != nil {
 		return nil, err
 	}
-	snapshotCursor, err := canonicalS4Cursor(value, "snapshot_cursor")
+	snapshotCursor, err := canonicalRevocationCursor(value, "snapshot_cursor")
 	if err != nil {
 		return nil, err
 	}
-	headCursor, err := canonicalS4Cursor(value, "head_cursor")
+	headCursor, err := canonicalRevocationCursor(value, "head_cursor")
 	if err != nil {
 		return nil, err
 	}
@@ -174,14 +174,14 @@ func canonicalRevocationState(value S4FileState) (S4FileState, error) {
 	if snapshotCursorValue > cursorValue || cursorValue > headCursorValue {
 		return nil, errInvalidRevocationState
 	}
-	snapshot, err := canonicalS4Snapshot(value["snapshot"])
+	snapshot, err := canonicalRevocationSnapshot(value["snapshot"])
 	if err != nil {
 		return nil, err
 	}
 	if len(snapshot.Events) > 0 && (RevocationBatch{Events: snapshot.Events, ScannedThrough: cursorValue, Head: headCursorValue}).validate(0, false) != nil {
 		return nil, errInvalidRevocationState
 	}
-	encoded, err := marshalS4Snapshot(snapshot)
+	encoded, err := marshalRevocationSnapshot(snapshot)
 	if err != nil || len(encoded) > maxUnifiedSnapshotBytes {
 		return nil, errInvalidRevocationState
 	}
@@ -191,7 +191,7 @@ func canonicalRevocationState(value S4FileState) (S4FileState, error) {
 	}, nil
 }
 
-func canonicalS4Snapshot(value any) (revocationSnapshotWire, error) {
+func canonicalRevocationSnapshot(value any) (revocationSnapshotWire, error) {
 	if snapshot, ok := value.(revocationSnapshotWire); ok {
 		return snapshot, nil
 	}
@@ -211,19 +211,19 @@ func canonicalS4Snapshot(value any) (revocationSnapshotWire, error) {
 			return revocationSnapshotWire{}, errInvalidRevocationState
 		}
 	}
-	permitIDs, err := canonicalS4StringSlice(input["active_revoked_permit_ids"])
+	permitIDs, err := canonicalRevocationStringSlice(input["active_revoked_permit_ids"])
 	if err != nil {
 		return revocationSnapshotWire{}, err
 	}
-	sourceIDs, err := canonicalS4StringSlice(input["active_revoked_source_ids"])
+	sourceIDs, err := canonicalRevocationStringSlice(input["active_revoked_source_ids"])
 	if err != nil {
 		return revocationSnapshotWire{}, err
 	}
-	grantIDs, err := canonicalS4StringSlice(input["active_revoked_grant_ids"])
+	grantIDs, err := canonicalRevocationStringSlice(input["active_revoked_grant_ids"])
 	if err != nil {
 		return revocationSnapshotWire{}, err
 	}
-	deviceRefs, err := canonicalS4StringSlice(input["active_revoked_device_refs"])
+	deviceRefs, err := canonicalRevocationStringSlice(input["active_revoked_device_refs"])
 	if err != nil {
 		return revocationSnapshotWire{}, err
 	}
@@ -233,15 +233,15 @@ func canonicalS4Snapshot(value any) (revocationSnapshotWire, error) {
 	}, nil
 }
 
-func marshalS4Snapshot(value any) ([]byte, error) {
-	snapshot, err := canonicalS4Snapshot(value)
+func marshalRevocationSnapshot(value any) ([]byte, error) {
+	snapshot, err := canonicalRevocationSnapshot(value)
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(snapshot)
 }
 
-func canonicalS4StringSlice(value any) ([]string, error) {
+func canonicalRevocationStringSlice(value any) ([]string, error) {
 	var values []string
 	switch input := value.(type) {
 	case nil:
@@ -259,12 +259,12 @@ func canonicalS4StringSlice(value any) ([]string, error) {
 	default:
 		return nil, errInvalidRevocationState
 	}
-	values = uniqueS4Strings(values)
+	values = uniqueRevocationStrings(values)
 	sort.Strings(values)
 	return values, nil
 }
 
-func uniqueS4Strings(values []string) []string {
+func uniqueRevocationStrings(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	out := make([]string, 0, len(values))
 	for _, value := range values {
@@ -277,7 +277,7 @@ func uniqueS4Strings(values []string) []string {
 	return out
 }
 
-func canonicalS4Cursor(value S4FileState, key string) (string, error) {
+func canonicalRevocationCursor(value S4FileState, key string) (string, error) {
 	text, ok := value[key].(string)
 	if !ok || text == "" {
 		return "", errInvalidRevocationState
@@ -289,7 +289,7 @@ func canonicalS4Cursor(value S4FileState, key string) (string, error) {
 	return strconv.FormatUint(parsed, 10), nil
 }
 
-func validS4Stream(stream string) bool {
+func validRevocationStream(stream string) bool {
 	if len(stream) < 1 || len(stream) > 128 {
 		return false
 	}
@@ -301,7 +301,7 @@ func validS4Stream(stream string) bool {
 	return true
 }
 
-func cloneS4State(value S4FileState) S4FileState {
+func cloneRevocationState(value S4FileState) S4FileState {
 	if value == nil {
 		return nil
 	}
@@ -316,13 +316,13 @@ func cloneS4State(value S4FileState) S4FileState {
 	return out
 }
 
-func sameS4Cursors(left, right S4FileState) bool {
+func sameRevocationCursors(left, right S4FileState) bool {
 	return left["cursor"] == right["cursor"] && left["snapshot_cursor"] == right["snapshot_cursor"] && left["head_cursor"] == right["head_cursor"]
 }
 
-func sameS4Snapshot(left, right S4FileState) bool {
-	l, _ := marshalS4Snapshot(left["snapshot"])
-	r, _ := marshalS4Snapshot(right["snapshot"])
+func sameRevocationSnapshot(left, right S4FileState) bool {
+	l, _ := marshalRevocationSnapshot(left["snapshot"])
+	r, _ := marshalRevocationSnapshot(right["snapshot"])
 	return string(l) == string(r)
 }
 
@@ -330,11 +330,11 @@ func compareRevocationState(left, right S4FileState) (int, error) {
 	rolledBack := false
 	advanced := false
 	for _, key := range []string{"cursor", "snapshot_cursor", "head_cursor"} {
-		l, err := canonicalS4Cursor(left, key)
+		l, err := canonicalRevocationCursor(left, key)
 		if err != nil {
 			return 0, err
 		}
-		r, err := canonicalS4Cursor(right, key)
+		r, err := canonicalRevocationCursor(right, key)
 		if err != nil {
 			return 0, err
 		}
@@ -352,7 +352,7 @@ func compareRevocationState(left, right S4FileState) (int, error) {
 	if advanced {
 		return -1, nil
 	}
-	if sameS4Snapshot(left, right) {
+	if sameRevocationSnapshot(left, right) {
 		return 0, nil
 	}
 	return -1, nil

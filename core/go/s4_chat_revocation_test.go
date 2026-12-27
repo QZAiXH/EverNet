@@ -77,8 +77,9 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat.Close()
-	cfg.Sync = NewRevocationSync(RevocationSyncConfig{})
-	defer cfg.Sync.Close()
+	syncer := NewRevocationSync(RevocationSyncConfig{})
+	cfg.Sync = syncer
+	defer syncer.Close()
 	chat = open()
 	defer chat.Close()
 	if err := chat.ApplyChatRedaction(ctx, "!chat:test", "$three"); err != nil {
@@ -91,7 +92,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 		t.Fatal("lost unstarted attachment after restart")
 	}
 	for i, source := range []string{"one", "two"} {
-		if err := cfg.Sync.RegisterContentSnapshot(ctx, RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
+		if err := syncer.RegisterContentSnapshot(ctx, RevocationSnapshot{ContentID: contents[i], ActiveRevokedSourceIDs: []string{source}}); err != nil {
 			t.Fatal(err)
 		}
 		err := chat.SaveFileToPath(ctx, chatRef(source), filepath.Join(t.TempDir(), "out"))
@@ -99,7 +100,7 @@ func TestS4ChatRestartAndRevocation(t *testing.T) {
 			t.Fatal("save did not check content revocation", err)
 		}
 	}
-	if IsS4PermitRevoked(nil) || IsS4PermitRevoked(errors.New("S4 permit revoked")) {
+	if IsS4PermitRevoked(nil) || IsS4PermitRevoked(errors.New("file permit revoked")) {
 		t.Fatal("unrelated result classified as revocation")
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -176,18 +177,19 @@ func testChatMP3(t *testing.T, async bool) {
 	core := new(S3Core)
 	ctx := t.Context()
 	gen := startS3TestSession(t, core, client, identity)
-	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: NewRevocationSync(RevocationSyncConfig{})}
+	syncer := NewRevocationSync(RevocationSyncConfig{})
+	cfg := S4ChatConfig{CacheDir: t.TempDir(), Sync: syncer}
 	cfg.Publish = func(context.Context, *S4Blocks) error { return nil }
-	cfg.Sync.deviceRef = "s3-device"
+	syncer.deviceRef = "s3-device"
 	core.BindRevocations(gen, cfg.Sync)
 	before, _, _ := core.Watch(gen)
-	if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1, Events: []RevocationEvent{{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding-a", SpaceID: "a", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}}); err != nil {
+	if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1, Events: []RevocationEvent{{Cursor: 1, Domain: "chat", SourceKind: "room", SourceID: "room-binding-a", SpaceID: "a", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SPACE_MEMBERSHIP_REVOKED}}}); err != nil {
 		t.Fatal(err)
 	}
 	if after, _, _ := core.Watch(gen); after.Revision <= before.Revision {
 		t.Fatal("room revocation missed before attachment service opened")
 	}
-	defer cfg.Sync.Close()
+	defer syncer.Close()
 	chat, err := core.OpenS4Chat(ctx, gen, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -222,22 +224,22 @@ func testChatMP3(t *testing.T, async bool) {
 			t.Fatal("queued attachment redaction lost after restart", err)
 		}
 	} else {
-		cfg.Sync.Enforce(time.Now().Add(time.Minute))
+		syncer.Enforce(time.Now().Add(time.Minute))
 		select {
 		case <-preview.Revoked():
 		default:
 			t.Fatal("stale preview still open")
 		}
-		if _, err := chat.OpenPreview(ctx, ref); !errors.Is(err, errFileRevocationsUnavailable) {
+		if _, err := chat.OpenPreview(ctx, ref); !errors.Is(err, ErrRevocationSyncUnavailable) {
 			t.Fatal("stale cached preview", err)
 		}
-		if _, err := chat.StartFileDownload(ctx, ref); !errors.Is(err, errFileRevocationsUnavailable) {
+		if _, err := chat.StartFileDownload(ctx, ref); !errors.Is(err, ErrRevocationSyncUnavailable) {
 			t.Fatal("stale download", err)
 		}
 		if revoked {
 			t.Fatal("temporary expiry revoked key")
 		}
-		if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
+		if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 1, Head: 1}); err != nil {
 			t.Fatal(err)
 		}
 		preview, err = chat.OpenPreview(ctx, ref)
@@ -245,7 +247,7 @@ func testChatMP3(t *testing.T, async bool) {
 			t.Fatal(err)
 		}
 		defer preview.Close()
-		if err := cfg.Sync.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2, Events: []RevocationEvent{
+		if err := syncer.ApplyBatch(RevocationBatch{ScannedThrough: 2, Head: 2, Events: []RevocationEvent{
 			{Cursor: 2, Domain: "chat", SourceKind: "attachment", SourceID: "clip", VisitorDeviceRef: "s3-device", Reason: v1.Reason_REASON_SOURCE_REVOKED},
 		}}); err != nil {
 			t.Fatal(err)

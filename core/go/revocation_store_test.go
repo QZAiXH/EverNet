@@ -25,10 +25,10 @@ func (f *strictRevocationRPC) PutRevocationState(_ context.Context, value S4File
 	f.putCalls++
 	reset := value["authoritative_reset"] == true
 	if reset {
-		value = cloneTestS4State(value)
+		value = cloneTestRevocationState(value)
 		delete(value, "authoritative_reset")
 	}
-	stream, cursor, snapshotCursor, headCursor, snapshotJSON, err := validateStrictRustS4State(value)
+	stream, cursor, snapshotCursor, headCursor, snapshotJSON, err := validateStrictRustRevocationState(value)
 	if err != nil {
 		return err
 	}
@@ -56,34 +56,34 @@ func (f *strictRevocationRPC) PutRevocationState(_ context.Context, value S4File
 			return nil
 		}
 	}
-	f.puts = append(f.puts, cloneTestS4State(value))
-	f.stored[stream] = cloneTestS4State(value)
+	f.puts = append(f.puts, cloneTestRevocationState(value))
+	f.stored[stream] = cloneTestRevocationState(value)
 	f.rawSnapshots[stream] = append([]byte(nil), snapshotJSON...)
 	return nil
 }
 
 func (f *strictRevocationRPC) GetRevocationState(_ context.Context, value S4FileState) (S4FileState, error) {
 	stream, ok := value["stream"].(string)
-	if len(value) != 1 || !ok || !strictS4Token(stream) {
+	if len(value) != 1 || !ok || !strictRevocationToken(stream) {
 		return nil, errors.New("rust stream query rejected")
 	}
 	if f.getNull {
 		return nil, nil
 	}
 	if state := f.stored[stream]; state != nil {
-		result := cloneTestS4State(state)
+		result := cloneTestRevocationState(state)
 		delete(result, "stream")
 		return result, nil
 	}
 	return nil, nil
 }
 
-func validateStrictRustS4State(value S4FileState) (string, uint64, uint64, uint64, []byte, error) {
+func validateStrictRustRevocationState(value S4FileState) (string, uint64, uint64, uint64, []byte, error) {
 	if len(value) != 5 {
 		return "", 0, 0, 0, nil, errors.New("rust state has unknown fields")
 	}
 	stream, ok := value["stream"].(string)
-	if !ok || !strictS4Token(stream) {
+	if !ok || !strictRevocationToken(stream) {
 		return "", 0, 0, 0, nil, errors.New("rust stream rejected")
 	}
 	parse := func(key string) (uint64, error) {
@@ -120,7 +120,7 @@ func validateStrictRustS4State(value S4FileState) (string, uint64, uint64, uint6
 	return stream, cursor, snapshotCursor, headCursor, snapshotJSON, nil
 }
 
-func strictS4Token(value string) bool {
+func strictRevocationToken(value string) bool {
 	if value == "" || len(value) > 128 {
 		return false
 	}
@@ -132,7 +132,7 @@ func strictS4Token(value string) bool {
 	return true
 }
 
-func cloneTestS4State(value S4FileState) S4FileState {
+func cloneTestRevocationState(value S4FileState) S4FileState {
 	data, _ := json.Marshal(value)
 	var out S4FileState
 	_ = json.Unmarshal(data, &out)
@@ -179,7 +179,7 @@ func TestStrictRevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
 	if err := rpc.PutRevocationState(t.Context(), state); err != nil {
 		t.Fatal(err)
 	}
-	conflict := cloneTestS4State(state)
+	conflict := cloneTestRevocationState(state)
 	conflict["snapshot"] = S4FileState{"active_revoked_device_refs": []string{"other"}}
 	if err := rpc.PutRevocationState(t.Context(), conflict); err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func TestStrictRevocationRPCMatchesRustConflictAndColdStart(t *testing.T) {
 	if len(rpc.puts) != 1 || rpc.stored["global"]["snapshot"].(map[string]any)["active_revoked_device_refs"].([]any)[0] != "device" {
 		t.Fatalf("same-cursor conflict changed stored row: %#v", rpc.stored["global"])
 	}
-	rollback := cloneTestS4State(state)
+	rollback := cloneTestRevocationState(state)
 	rollback["cursor"], rollback["snapshot_cursor"], rollback["head_cursor"] = "8", "8", "9"
 	if err := rpc.PutRevocationState(t.Context(), rollback); err != nil {
 		t.Fatal(err)

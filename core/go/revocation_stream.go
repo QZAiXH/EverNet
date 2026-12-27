@@ -14,8 +14,9 @@ const (
 
 var (
 	errInvalidRevocationBatch = errors.New("invalid unified revocation batch")
-	errRevocationsUnavailable = errors.New("S2 revocations not caught up")
-	errPermitRevoked          = errors.New("S2 Permit revoked")
+	// ErrRevocationsNotCaughtUp indicates that network admission lacks a current proof.
+	ErrRevocationsNotCaughtUp = errors.New("revocations not caught up")
+	errPermitRevoked          = errors.New("network permit revoked")
 )
 
 func (client *S2Client) StartRevocationSync(ctx context.Context, ref string) (*RevocationSync, error) {
@@ -87,7 +88,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.running || s.closed || s.feed == nil {
 		s.mu.Unlock()
-		return errRevocationsUnavailable
+		return ErrRevocationsNotCaughtUp
 	}
 	s.running = true
 	s.mu.Unlock()
@@ -119,7 +120,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		if err == nil {
 			err = s.commit(ctx, b, until, rebuild)
-			if errors.Is(err, errFileRevocationsUnavailable) {
+			if errors.Is(err, ErrRevocationSyncUnavailable) {
 				return err
 			}
 			if err == nil {
@@ -168,7 +169,7 @@ func (s *RevocationSync) Run(ctx context.Context) error {
 			}
 		}
 		var failure *HTTPError
-		if errors.Is(err, errS2RegistrationChanged) || errors.Is(err, errFileRevocationsUnavailable) || errors.As(err, &failure) && s2DeviceInvalid(failure.Reason) {
+		if errors.Is(err, errS2RegistrationChanged) || errors.Is(err, ErrRevocationSyncUnavailable) || errors.As(err, &failure) && s2DeviceInvalid(failure.Reason) {
 			return err
 		}
 		if isRevocationCursorInvalid(err) || errors.Is(err, errInvalidRevocationBatch) || errors.Is(err, errInvalidSyncBatch) {
@@ -224,7 +225,7 @@ func (s *RevocationSync) Reconnect(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return errRevocationsUnavailable
+	return ErrRevocationsNotCaughtUp
 }
 
 func (s *RevocationSync) admissionPaused() bool { return s.paused != nil && s.paused() }

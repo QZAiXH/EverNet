@@ -9,15 +9,10 @@ import (
 )
 
 var (
-	errFileRevocationsUnavailable = errors.New("S4 revocations unavailable")
-	errS4PermitRevoked            = errors.New("S4 permit revoked")
-	errInvalidSyncBatch           = errors.New("invalid S4 revocation batch")
+	// ErrRevocationSyncUnavailable marks failed synchronization or unavailable proof.
+	ErrRevocationSyncUnavailable = errors.New("revocation sync unavailable")
+	errInvalidSyncBatch          = errors.New("invalid revocation batch")
 )
-
-// IsS4PermitRevoked reports whether err indicates a revoked file permit.
-func IsS4PermitRevoked(err error) bool {
-	return errors.Is(err, errS4PermitRevoked)
-}
 
 type RevocationFeed interface {
 	Snapshot(context.Context, string) (RevocationSnapshot, error)
@@ -44,7 +39,7 @@ type RevocationSync struct {
 	// Keep attachment publication and restoration on one side of a snapshot reset.
 	reset      sync.RWMutex
 	deviceRef  string
-	chats      map[*S4Chat]struct{}
+	chats      map[*attachmentListener]struct{}
 	onRoom     func()
 	active     map[*gateFlow]struct{}
 	running    bool
@@ -108,7 +103,7 @@ func NewRevocationSync(c RevocationSyncConfig) *RevocationSync {
 		update:     make(chan struct{}, 1),
 		changed:    make(chan struct{}),
 		waiters:    make(map[uint64]int),
-		chats:      make(map[*S4Chat]struct{}),
+		chats:      make(map[*attachmentListener]struct{}),
 		active:     make(map[*gateFlow]struct{}),
 		revoked:    make(map[revocationKey]struct{}),
 		contents:   make(map[string]*contentRevocationState),
@@ -235,7 +230,7 @@ func (s *RevocationSync) commit(ctx context.Context, b RevocationBatch, until ti
 			s.proofUntil = time.Time{}
 			s.mu.Unlock()
 			s.FailClosed()
-			return errors.Join(err, errFileRevocationsUnavailable)
+			return errors.Join(err, ErrRevocationSyncUnavailable)
 		}
 	}
 	s.cursor, s.head, s.revoked = b.ScannedThrough, b.Head, next
