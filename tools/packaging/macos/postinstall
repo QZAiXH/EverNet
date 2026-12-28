@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+[ "$(/usr/bin/id -u)" = 0 ] || exit 1
+# launchctl targets the running system only.
+[ "${3:-}" = / ] || exit 1
+
+helper=/Library/PrivilegedHelperTools/evernet-tun-helper
+daemons=/Library/LaunchDaemons
+[ ! -L /Library/PrivilegedHelperTools ] && [ ! -L "$daemons" ] || exit 1
+[ -f "$helper" ] && [ ! -L "$helper" ] || exit 1
+/usr/sbin/chown root:wheel "$helper"
+/bin/chmod 0755 "$helper"
+
+for label in internal.evernet.mesh-cleanup internal.evernet.mesh-cleanup-request; do
+    plist="$daemons/$label.plist"
+    [ -f "$plist" ] && [ ! -L "$plist" ] || exit 1
+    /usr/sbin/chown root:wheel "$plist"
+    /bin/chmod 0644 "$plist"
+    if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+        /bin/launchctl bootout "system/$label"
+    fi
+    /bin/launchctl bootstrap system "$plist"
+done

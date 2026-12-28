@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+[ "$(/usr/bin/id -u)" = 0 ] || exit 1
+[ ! -L /Library/PrivilegedHelperTools ] && [ ! -L /Library/LaunchDaemons ] || exit 1
+[ ! -L /Applications ] || exit 1
+
+for label in internal.evernet.mesh-cleanup-request internal.evernet.mesh-cleanup; do
+    if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+        /bin/launchctl bootout "system/$label"
+    fi
+    /bin/rm -f "/Library/LaunchDaemons/$label.plist"
+done
+/bin/rm -f /Library/PrivilegedHelperTools/evernet-tun-helper
+/bin/rm -rf /Applications/EverNet.app
+/bin/rm -f /Library/PrivilegedHelperTools/evernet-uninstall
