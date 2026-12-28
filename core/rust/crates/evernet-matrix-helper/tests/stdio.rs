@@ -758,3 +758,30 @@ fn windows_profiles_share_the_desktop_root_and_lock_only_the_active_profile() {
         Some(&Value::Null)
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_invalid_data_roots_report_storage_failure_with_dpapi_available() {
+    let local = tempfile::tempdir().unwrap();
+    for empty_override in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        command
+            .env_remove("EVERNET_DATA_DIR")
+            .env_remove("LOCALAPPDATA");
+        if empty_override {
+            command
+                .env("LOCALAPPDATA", local.path())
+                .env("EVERNET_DATA_DIR", "");
+        }
+        let mut helper = Helper::start_command(command);
+        assert_eq!(
+            helper.rpc("system.capabilities", 1)["result"]["secretStore"],
+            "windows-dpapi"
+        );
+        assert_eq!(
+            helper.rpc("auth.restore_session", 2)["error"]["code"],
+            -32003
+        );
+    }
+    assert!(!local.path().join("EverNet").exists());
+}

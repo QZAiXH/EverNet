@@ -111,6 +111,9 @@ impl MatrixService {
         #[cfg(windows)]
         use crate::secrets::WindowsDpapiStore as NativeStore;
 
+        #[cfg(windows)]
+        let secrets = Ok(Box::new(NativeStore::from_env()) as Box<dyn SecretStore>);
+        #[cfg(not(windows))]
         let secrets = NativeStore::from_env()
             .map(|store| Box::new(store) as Box<dyn SecretStore>)
             .map_err(|_| UNSUPPORTED_STORAGE);

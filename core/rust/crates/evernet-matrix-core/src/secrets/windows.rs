@@ -43,45 +43,50 @@ use super::{SecretError, SecretStore};
 use crate::profile::Profile;
 
 pub(crate) struct WindowsDpapiStore {
-    directory: PathBuf,
+    directory: Option<PathBuf>,
 }
 
 impl WindowsDpapiStore {
-    pub(crate) fn from_env() -> Result<Self, SecretError> {
-        let root = Profile::data_root().map_err(|_| SecretError::WindowsStorage)?;
-        Ok(Self::new(&root))
+    pub(crate) fn from_env() -> Self {
+        // A missing profile root is a storage error at use time. DPAPI is
+        // still the available backend when the user fixes the configuration.
+        Self::new(Profile::data_root().ok().as_deref())
     }
 
-    pub(super) fn new(root: &Path) -> Self {
+    pub(super) fn new(root: Option<&Path>) -> Self {
         Self {
-            directory: root.join("secrets"),
+            directory: root.map(|path| path.join("secrets")),
         }
     }
 
-    fn entry(&self, account: &str) -> PathBuf {
+    fn directory(&self) -> Result<&Path, SecretError> {
+        self.directory.as_deref().ok_or(SecretError::WindowsStorage)
+    }
+
+    fn entry(directory: &Path, account: &str) -> PathBuf {
         // Profile supplies the full profile:<id>:<slot> account. Keep even arbitrary
         // probe names out of the Windows path namespace.
         let digest = Sha256::digest(account.as_bytes());
         let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.directory.join(name).with_extension("dpapi")
+        directory.join(name).with_extension("dpapi")
     }
 
     // Keep a non-delete-sharing handle open through each operation. Reads and
     // availability probes never create a directory or change its permissions.
-    fn open_directory(&self, create: bool) -> Result<File, SecretError> {
+    fn open_directory(path: &Path, create: bool) -> Result<File, SecretError> {
         let mut user = TokenUserBuffer {
             user: TOKEN_USER::default(),
             sid: [0; SECURITY_MAX_SID_SIZE as usize],
         };
         let sid = user.current_sid()?;
         if create {
-            create_private_directory(&self.directory, sid)?;
+            create_private_directory(path, sid)?;
         }
         let directory = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&self.directory)
+            .open(path)
             .map_err(storage_error)?;
         let metadata = directory.metadata().map_err(storage_error)?;
         if !metadata.is_dir()
@@ -94,12 +99,9 @@ impl WindowsDpapiStore {
     }
 }
 
-fn storage_error(err: io::Error) -> SecretError {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        SecretError::KeyringLocked
-    } else {
-        SecretError::WindowsStorage
-    }
+fn storage_error(_: io::Error) -> SecretError {
+    // Filesystem access denial does not indicate a locked credential store.
+    SecretError::WindowsStorage
 }
 
 impl SecretStore for WindowsDpapiStore {
@@ -108,14 +110,15 @@ impl SecretStore for WindowsDpapiStore {
     }
 
     fn get_secret(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecretError> {
-        if !self.directory.try_exists().map_err(storage_error)? {
+        let directory = self.directory()?;
+        if !directory.try_exists().map_err(storage_error)? {
             return Ok(None);
         }
-        let _directory = self.open_directory(false)?;
+        let _directory = Self::open_directory(directory, false)?;
         let mut input = match OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.entry(account))
+            .open(Self::entry(directory, account))
         {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -127,23 +130,25 @@ impl SecretStore for WindowsDpapiStore {
     }
 
     fn set_secret(&self, account: &str, value: &Zeroizing<Vec<u8>>) -> Result<(), SecretError> {
+        let directory = self.directory()?;
         let encrypted = dpapi(account, value, Operation::Protect)?;
-        let _directory = self.open_directory(true)?;
-        let mut pending = NamedTempFile::new_in(&self.directory).map_err(storage_error)?;
+        let _directory = Self::open_directory(directory, true)?;
+        let mut pending = NamedTempFile::new_in(directory).map_err(storage_error)?;
         pending.write_all(&encrypted).map_err(storage_error)?;
         pending.as_file().sync_all().map_err(storage_error)?;
         pending
-            .persist(self.entry(account))
+            .persist(Self::entry(directory, account))
             .map_err(|e| storage_error(e.error))?;
         Ok(())
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), SecretError> {
-        if !self.directory.try_exists().map_err(storage_error)? {
+        let directory = self.directory()?;
+        if !directory.try_exists().map_err(storage_error)? {
             return Ok(());
         }
-        let _directory = self.open_directory(false)?;
-        match fs::remove_file(self.entry(account)) {
+        let _directory = Self::open_directory(directory, false)?;
+        match fs::remove_file(Self::entry(directory, account)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(storage_error(e)),

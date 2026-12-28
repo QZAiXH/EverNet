@@ -228,11 +228,37 @@ mod windows_tests {
     }
 
     #[test]
+    fn dpapi_entry_access_denied_is_a_storage_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store = WindowsDpapiStore::new(Some(root.path()));
+        let account = "profile:alice:db-key";
+        let key = Zeroizing::new(vec![42; 32]);
+        store.set_secret(account, &key).unwrap();
+        assert!(store.get_secret(account).unwrap().unwrap() == key);
+        let entry = fs::read_dir(root.path().join("secrets"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        assert_eq!(
+            fs::File::open(entry).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(matches!(
+            store.get_secret(account),
+            Err(SecretError::WindowsStorage)
+        ));
+    }
+
+    #[test]
     fn dpapi_refuses_a_preexisting_directory_with_inherited_permissions() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("secrets");
         fs::create_dir(&dir).unwrap();
-        let store = WindowsDpapiStore::new(root.path());
+        let store = WindowsDpapiStore::new(Some(root.path()));
         assert!(
             store
                 .set_secret("profile:alice:db-key", &Zeroizing::new(vec![42; 32]))
@@ -244,7 +270,7 @@ mod windows_tests {
     #[test]
     fn dpapi_roundtrips_large_sessions_and_rejects_account_and_profile_swaps() {
         let root = tempfile::tempdir().unwrap();
-        let store = WindowsDpapiStore::new(root.path());
+        let store = WindowsDpapiStore::new(Some(root.path()));
         assert_eq!(store.capability_name(), "windows-dpapi");
         assert!(
             store
@@ -268,7 +294,7 @@ mod windows_tests {
         store.set_secret(db, &key).unwrap();
         store.set_secret(session, &key).unwrap();
         profile.save_session(&store, &saved).unwrap();
-        let reopened = WindowsDpapiStore::new(root.path());
+        let reopened = WindowsDpapiStore::new(Some(root.path()));
         assert!(reopened.get_secret(db).unwrap().unwrap() == key);
         let restored = profile.load_session(&reopened).unwrap().unwrap();
         assert!(restored.access_token == saved.access_token);
