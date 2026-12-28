@@ -8,6 +8,20 @@ import build
 
 
 class BundleTest(unittest.TestCase):
+    def test_windows_build_omits_packet_driver(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root)
+            (source / "easytier").mkdir()
+            (source / "easytier/Cargo.toml").write_text(
+                '[features]\ndefault = ["cli", "faketcp", "management"]\n', encoding="utf-8"
+            )
+            self.assertEqual(
+                ["--no-default-features", "--features", "cli,management"],
+                build.feature_args(source, "x86_64-pc-windows-msvc"),
+            )
+            for host in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+                self.assertEqual([], build.feature_args(source, host))
+
     def test_native_executables(self):
         for host, system, suffix in (
             ("x86_64-pc-windows-msvc", "windows", ".exe"),

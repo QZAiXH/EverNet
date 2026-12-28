@@ -51,4 +51,6 @@ cargo +1.96.0 build --release --locked --target aarch64-apple-darwin \
   --package easytier --bin easytier-core --bin easytier-cli
 ```
 
+Windows 重建时需追加 `--no-default-features --features <列表>`，列表取自 `easytier/Cargo.toml` 的 `features.default`，移除 `faketcp` 后用逗号连接。这样普通 TCP 中继可在未安装 Packet.dll 的系统上运行。
+
 未修改的发行可从固定 Git 提交重新运行 `build.py`，得到带 Git 版本信息的新发行清单。直接从解压的 `EasyTier/` 构建时，版本字符串可能省略 Git 后缀。工具链、系统 SDK 或构建路径变化可能改变二进制哈希。EverNet 的固定发行校验要求使用与二进制匹配的清单。

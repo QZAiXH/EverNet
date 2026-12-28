@@ -71,6 +71,16 @@ def prepare_source(source, local_repo):
         run("git", "apply", patch, cwd=source)
 
 
+def feature_args(source, host):
+    if platform_for(host)[0] != "windows":
+        return []
+    # FakeTCP links pnet_datalink against Packet.dll even for ordinary TCP.
+    with (source / "easytier" / "Cargo.toml").open("rb") as manifest:
+        features = tomllib.load(manifest)["features"]["default"]
+    features.remove("faketcp")
+    return ["--no-default-features", "--features", ",".join(features)]
+
+
 def binary_manifest(output, artifacts, host):
     goos, goarch = platform_for(host)
     suffix = ".exe" if goos == "windows" else ""
@@ -254,7 +264,7 @@ def main():
     messages = work / "cargo-artifacts.jsonl"
     command = ["cargo", TOOLCHAIN, "build", "--release", "--locked", "--target", host,
                "--package", "easytier", "--bin", BINARIES[0], "--bin", BINARIES[1],
-               "--message-format=json-render-diagnostics"]
+               "--message-format=json-render-diagnostics", *feature_args(source, host)]
     if args.offline:
         command.append("--offline")
     with messages.open("w", encoding="utf-8") as stdout, (work / "build.log").open("w") as stderr:
