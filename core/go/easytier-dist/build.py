@@ -19,7 +19,7 @@ VERSION = "v2.7.1"
 REVISION = "0d9c52b169dc2112687ddefcf571cd01d383193c"
 PATCH_SHA256 = "57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb"
 PATCH = HERE / "overlay-only.patch"
-MANAGEMENT_PATCH_SHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
+MANAGEMENT_PATCH_SHA256 = "45ab56eca2f924a57fa74fb829c03d2ec48bbe19c027bcc4ab8915da0ef190bf"
 MANAGEMENT_PATCH = HERE / "private-management.patch"
 UPSTREAM_NOTICES = HERE / "upstream-notices"
 TOOLCHAIN = "+1.96.0"
@@ -31,7 +31,7 @@ def run(*args, cwd=None, **kwargs):
 
 
 def text(*args, cwd=None):
-    return run(*args, cwd=cwd, capture_output=True, text=True).stdout.strip()
+    return run(*args, cwd=cwd, capture_output=True, encoding="utf-8").stdout.strip()
 
 
 def sha256(path):
@@ -40,6 +40,8 @@ def sha256(path):
 
 
 def platform_for(host):
+    if host == "x86_64-pc-windows-msvc":
+        return "windows", "amd64"
     cpu = host.split("-", 1)[0]
     goarch = {"aarch64": "arm64", "x86_64": "amd64"}.get(cpu)
     goos = next((name for name in ("darwin", "linux") if name in host), None)
@@ -58,6 +60,7 @@ def prepare_source(source, local_repo):
     else:
         run("git", "init", "--quiet", source)
         run("git", "fetch", "--depth", "1", UPSTREAM, REVISION, cwd=source)
+    run("git", "config", "core.autocrlf", "false", cwd=source)
     run("git", "checkout", "--quiet", "--detach", REVISION, cwd=source)
     if text("git", "rev-parse", "HEAD", cwd=source) != REVISION:
         raise SystemExit("源码提交与固定版本不符")
@@ -70,7 +73,9 @@ def prepare_source(source, local_repo):
 
 def binary_manifest(output, artifacts, host):
     goos, goarch = platform_for(host)
-    for binary in BINARIES:
+    suffix = ".exe" if goos == "windows" else ""
+    core, cli = (name + suffix for name in BINARIES)
+    for binary in (core, cli):
         shutil.copy2(artifacts / binary, output)
     manifest = {
         "version": VERSION,
@@ -79,8 +84,8 @@ def binary_manifest(output, artifacts, host):
         "management_patch_sha256": MANAGEMENT_PATCH_SHA256,
         "goos": goos,
         "goarch": goarch,
-        "core_sha256": sha256(output / "easytier-core"),
-        "cli_sha256": sha256(output / "easytier-cli"),
+        "core_sha256": sha256(output / core),
+        "cli_sha256": sha256(output / cli),
     }
     (output / "evernet-easytier.json").write_text(
         json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8"

@@ -17,7 +17,7 @@ func TestS4BundlePreflight(t *testing.T) {
  "version" : "v2.7.1",
  "revision":"0d9c52b169dc2112687ddefcf571cd01d383193c",
  "patch_sha256":"57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb",
- "management_patch_sha256":"2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f",
+ "management_patch_sha256":"45ab56eca2f924a57fa74fb829c03d2ec48bbe19c027bcc4ab8915da0ef190bf",
  "goos":"%s","goarch":"%s","core_sha256":"%x","cli_sha256":"%x"
  }`, runtime.GOOS, runtime.GOARCH, sha256.Sum256(core), sha256.Sum256(cli))
 	write := func(name string, data []byte, mode os.FileMode) {

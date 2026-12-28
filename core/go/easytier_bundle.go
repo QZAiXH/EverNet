@@ -17,7 +17,7 @@ const (
 	easyTierVersion               = "v2.7.1"
 	easyTierRevision              = "0d9c52b169dc2112687ddefcf571cd01d383193c"
 	easyTierPatchSHA256           = "57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb"
-	easyTierManagementPatchSHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
+	easyTierManagementPatchSHA256 = "45ab56eca2f924a57fa74fb829c03d2ec48bbe19c027bcc4ab8915da0ef190bf"
 )
 
 type easyTierManifest struct {
@@ -83,16 +83,9 @@ func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
 			return "", "", errors.New("EasyTier requires the core and CLI from the same EverNet bundle")
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(dir, easyTierBundleManifest))
+	manifest, err := readEasyTierManifest(dir)
 	if err != nil {
-		return "", "", fmt.Errorf("read EverNet EasyTier bundle manifest: %w", err)
-	}
-	var manifest easyTierManifest
-	if json.Unmarshal(data, &manifest) != nil || manifest.Version != easyTierVersion ||
-		manifest.Revision != easyTierRevision || manifest.PatchSHA256 != easyTierPatchSHA256 ||
-		manifest.ManagementPatchSHA256 != easyTierManagementPatchSHA256 ||
-		manifest.GOOS != runtime.GOOS || manifest.GOARCH != runtime.GOARCH {
-		return "", "", errors.New("EverNet EasyTier bundle does not match the pinned release or platform")
+		return "", "", err
 	}
 	if err := verifyEasyTierBinary(coreBinary, manifest.CoreSHA256); err != nil {
 		return "", "", err
@@ -124,4 +117,19 @@ func verifyEasyTierBinary(path, checksum string) error {
 		return fmt.Errorf("EverNet EasyTier checksum mismatch for %s", filepath.Base(path))
 	}
 	return nil
+}
+
+func readEasyTierManifest(dir string) (*easyTierManifest, error) {
+	data, err := os.ReadFile(filepath.Join(dir, easyTierBundleManifest))
+	if err != nil {
+		return nil, fmt.Errorf("read EverNet EasyTier bundle manifest: %w", err)
+	}
+	var manifest easyTierManifest
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != easyTierVersion ||
+		manifest.Revision != easyTierRevision || manifest.PatchSHA256 != easyTierPatchSHA256 ||
+		manifest.ManagementPatchSHA256 != easyTierManagementPatchSHA256 ||
+		manifest.GOOS != runtime.GOOS || manifest.GOARCH != runtime.GOARCH {
+		return nil, errors.New("EverNet EasyTier bundle does not match the pinned release or platform")
+	}
+	return &manifest, nil
 }

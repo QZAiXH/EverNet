@@ -42,11 +42,11 @@ type EasyTierStatus struct {
 }
 
 type EasyTier struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	config EasyTierConfig
-	dir    string
-	unlock func()
+	ctx     context.Context
+	cancel  context.CancelFunc
+	config  EasyTierConfig
+	dir     string
+	cleanup func() error
 
 	mu       sync.Mutex
 	child    *easyTierChild
@@ -55,18 +55,22 @@ type EasyTier struct {
 }
 
 type easyTierChild struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	cmd  *exec.Cmd
+	stop func() error
+	done chan struct{}
+	err  error
 }
 
 const easyTierManagementSocket = "management.sock"
 
-func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
+func (tier *EasyTier) managementEndpoint() (string, string) {
 	if runtime.GOOS == "windows" {
-		return nil, errors.New("EasyTier private management requires Unix sockets")
+		return "--rpc-portal-pipe", filepath.Base(tier.dir)
 	}
+	return "--rpc-portal-unix", easyTierManagementSocket
+}
+
+func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
 	if !validS2Ref(config.NetworkName) || config.NetworkSecret == "" ||
 		!utf8.ValidString(config.NetworkSecret) || strings.ContainsRune(config.NetworkSecret, 0) {
 		return nil, errors.New("EasyTier requires a named private network and its secret")
@@ -84,14 +88,11 @@ func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 			return nil, errors.New("invalid EasyTier Gate listener")
 		}
 	}
-	if config.CorePath, config.CLIPath, err = verifiedEasyTierPair(config.CorePath, config.CLIPath); err != nil {
-		return nil, err
-	}
 	return startEasyTier(ctx, config)
 }
 
 func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
-	dir, unlock, err := newTierDirectory()
+	dir, cleanup, err := newTierDirectory()
 	if err != nil {
 		return nil, err
 	}
@@ -100,14 +101,12 @@ func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error
 			for _, retained := range config.Gates[:index] {
 				retained.release()
 			}
-			os.RemoveAll(dir)
-			unlock()
-			return nil, errors.New("closed EasyTier Gate listener")
+			return nil, errors.Join(errors.New("closed EasyTier Gate listener"), cleanup())
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	supervisor := &EasyTier{
-		ctx: ctx, cancel: cancel, config: config, dir: dir, unlock: unlock, forwards: make(map[string]netip.AddrPort),
+		ctx: ctx, cancel: cancel, config: config, dir: dir, cleanup: cleanup, forwards: make(map[string]netip.AddrPort),
 	}
 	if err := supervisor.startLocked(); err != nil {
 		supervisor.Close()
@@ -205,25 +204,31 @@ func easyTierEnv() []string {
 }
 
 func (tier *EasyTier) startLocked() error {
+	core, cli, err := verifiedEasyTierPair(tier.config.CorePath, tier.config.CLIPath)
+	if err != nil {
+		return err
+	}
+	tier.config.CorePath, tier.config.CLIPath = core, cli
 	configPath, err := tier.writeConfigLocked()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(tier.ctx)
-	cmd := exec.CommandContext(ctx, tier.config.CorePath, "--config-file", configPath, "--disable-env-parsing",
-		"--rpc-portal-unix", easyTierManagementSocket)
-	cmd.Dir = tier.dir
-	cmd.Env = easyTierEnv()
-	stopMonitor, err := startTierChild(cmd)
-	if err != nil {
-		cancel()
+	if err := tier.ctx.Err(); err != nil {
 		return errors.Join(err, os.Remove(configPath))
 	}
-	child := &easyTierChild{cmd: cmd, cancel: cancel, done: make(chan struct{})}
+	flag, endpoint := tier.managementEndpoint()
+	cmd := exec.Command(tier.config.CorePath, "--config-file", configPath, "--disable-env-parsing",
+		flag, endpoint)
+	cmd.Dir = tier.dir
+	cmd.Env = easyTierEnv()
+	wait, stop, err := startTierChild(cmd)
+	if err != nil {
+		return errors.Join(err, os.Remove(configPath))
+	}
+	child := &easyTierChild{cmd: cmd, stop: stop, done: make(chan struct{})}
 	tier.child = child
 	go func() {
-		child.err = cmd.Wait()
-		stopMonitor()
+		child.err = wait()
 		_ = os.Remove(configPath)
 		_ = os.Remove(filepath.Join(tier.dir, easyTierManagementSocket))
 		close(child.done)
@@ -231,10 +236,24 @@ func (tier *EasyTier) startLocked() error {
 	return nil
 }
 
-func (tier *EasyTier) stopLocked() {
-	if tier.child != nil {
-		tier.child.cancel()
-		<-tier.child.done
+func (tier *EasyTier) stopLocked() error {
+	child := tier.child
+	if child == nil {
+		return nil
+	}
+	select {
+	case <-child.done:
+		return nil
+	default:
+	}
+	if err := child.stop(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	select {
+	case <-child.done:
+		return nil
+	case <-time.After(5 * time.Second):
+		return errors.New("EasyTier process did not exit after termination")
 	}
 }
 
@@ -274,7 +293,9 @@ func (tier *EasyTier) SetRelay(address string) error {
 		return nil
 	}
 	previous := tier.config.Relay
-	tier.stopLocked()
+	if err := tier.stopLocked(); err != nil {
+		return err
+	}
 	tier.config.Relay = relay
 	if err := tier.startLocked(); err != nil {
 		tier.config.Relay = previous
@@ -290,13 +311,14 @@ func (tier *EasyTier) Close() error {
 	if tier.closed {
 		return nil
 	}
+	if err := tier.stopLocked(); err != nil {
+		return err
+	}
 	tier.closed = true
-	tier.stopLocked()
 	for _, gate := range tier.config.Gates {
 		gate.release()
 	}
-	defer tier.unlock()
-	return os.RemoveAll(tier.dir)
+	return tier.cleanup()
 }
 
 func (tier *EasyTier) Status(ctx context.Context) EasyTierStatus {
@@ -346,10 +368,18 @@ func (tier *EasyTier) cliLocked(ctx context.Context, args ...string) ([]byte, er
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	manifest, err := readEasyTierManifest(filepath.Dir(tier.config.CLIPath))
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyEasyTierBinary(tier.config.CLIPath, manifest.CLISHA256); err != nil {
+		return nil, err
+	}
+	flag, endpoint := tier.managementEndpoint()
 	cmd := exec.CommandContext(ctx, tier.config.CLIPath,
-		append([]string{"--rpc-portal-unix", easyTierManagementSocket, "-o", "json"}, args...)...)
+		append([]string{flag, endpoint, "-o", "json"}, args...)...)
 	cmd.Dir, cmd.Env = tier.dir, easyTierEnv()
-	return cmd.Output()
+	return tierCLIOutput(ctx, cmd)
 }
 
 func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPort) (string, func() error, error) {
@@ -401,7 +431,9 @@ func (tier *EasyTier) removeForwardLocked(bind string, destination netip.AddrPor
 }
 
 func (tier *EasyTier) restartForwardsLocked() error {
-	tier.stopLocked()
+	if err := tier.stopLocked(); err != nil {
+		return err
+	}
 	if tier.ctx.Err() != nil {
 		return nil
 	}
