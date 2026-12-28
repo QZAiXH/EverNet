@@ -89,7 +89,7 @@ func TestDesktopWorkflow(t *testing.T) {
 		t.Fatal("expected two native runners")
 	}
 	want := map[string]string{"linux": "ubuntu-latest/amd64/deb", "macos": "macos-latest/arm64/pkg"}
-	for tool, version := range map[string]string{"go": "1.27.4", "node": "26.1.0", "python": "3.12.8"} {
+	for tool, version := range map[string]string{"go": "1.27.4", "node": "26.1.0", "python": "3.13.17"} {
 		setup := action(t, build, "actions/setup-"+tool)
 		if setup.With[tool+"-version"] != version {
 			t.Errorf("expected %s %s", tool, version)

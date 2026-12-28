@@ -8,7 +8,7 @@
 
 ### 从源码构建（可选）
 
-在对应架构的 EverNet 仓库根目录运行。按工作流准备 Git、Go 1.27.4、Node.js 26.1.0 和 npm、Python 3.12.8、rustup、protoc 29.3（将解压后的 bin 加入 PATH）。确保能获取 Go、npm、Cargo 依赖和 EasyTier 源码。安装两套 Rust 工具链，默认使用 1.100.1，定制 EasyTier 需要 1.96.0 的许可文件。
+在对应架构的 EverNet 仓库根目录运行。按工作流准备 Git、Go 1.27.4、Node.js 26.1.0 和 npm、Python 3.13.17、rustup、protoc 29.3（将解压后的 bin 加入 PATH）。确保能获取 Go、npm、Cargo 依赖和 EasyTier 源码。安装两套 Rust 工具链，默认使用 1.100.1，定制 EasyTier 需要 1.96.0 的许可文件。
 
 ```bash
 rustup toolchain install 1.100.1 --profile minimal

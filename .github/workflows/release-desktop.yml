@@ -93,7 +93,7 @@ jobs:
           node-version: '26.1.0'
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.12.8'
+          python-version: '3.13.17'
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
