@@ -76,13 +76,18 @@ func (s *liveStack) storedBundle(t *testing.T, mxid, report string) []byte {
 	defer cancel()
 	id, err := s.compose(ctx, "ps", "-q", "control-plane")
 	require(t, "control container", err)
+	container := strings.TrimSpace(string(id))
 	const dir = "/var/lib/evernet/diagnostics"
-	mount, err := exec.CommandContext(ctx, "docker", "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/var/lib/evernet/diagnostics"}}{{.Type}} {{.Name}}{{end}}{{end}}`, strings.TrimSpace(string(id))).Output()
+	mount, err := exec.CommandContext(ctx, "docker", "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/var/lib/evernet/diagnostics"}}{{.Type}} {{.Name}}{{end}}{{end}}`, container).Output()
 	require(t, "inspect diagnostic mount", err)
 	if strings.TrimSpace(string(mount)) != "volume "+s.project+"_diagnostic-data" {
 		t.Fatal("diagnostic directory lacks independent project volume")
 	}
-	data, err := s.compose(ctx, "exec", "-T", "control-plane", "cat", dir+"/"+digest([]byte(mxid))+"/"+report+".zip")
+	source := container + ":" + dir + "/" + digest([]byte(mxid)) + "/" + report + ".zip"
+	dest := filepath.Join(t.TempDir(), "stored.zip")
+	_, err = exec.CommandContext(ctx, "docker", "cp", source, dest).Output()
+	require(t, "copy uploaded report", err)
+	data, err := os.ReadFile(dest)
 	require(t, "read uploaded report by ID", err)
 	return data
 }
