@@ -1,0 +1,206 @@
+name: Release desktop
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (vX.Y.Z or X.Y.Z, defaults to selected tag or 0.0.run-number)
+        type: string
+      publish:
+        description: Publish to GitHub Releases
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark as a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - id: resolve
+        env:
+          REQUESTED: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag=${GITHUB_REF#refs/tags/}
+            [[ -z "$REQUESTED" || "v${REQUESTED#v}" == "$tag" ]]
+          else
+            tag="v${REQUESTED#v}"
+            if [[ -z "$REQUESTED" ]]; then tag="v0.0.$GITHUB_RUN_NUMBER"; fi
+          fi
+          # CFBundleVersion is numeric. Preserve the full tag for release identity.
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]; then
+            echo "Expected vX.Y.Z with an optional prerelease suffix" >&2
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          if [[ "$tag" == *-* ]]; then PRERELEASE=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE:-false}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [version]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux
+            arch: amd64
+            extension: deb
+            protoc: linux-x86_64
+            digest: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
+          - runner: macos-latest
+            platform: macos
+            arch: arm64
+            extension: pkg
+            protoc: osx-aarch_64
+            digest: 2b8a3403cd097f95f3ba656e14b76c732b6b26d7f183330b11e36ef2bc028765
+          # Phase 2 only. Add the native packager and checksum inputs before enabling.
+          # - runner: windows-latest
+          #   platform: windows
+          #   arch: amd64
+          #   extension: exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.1.0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.8'
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
+      - name: Install Matrix and EasyTier toolchains
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustup toolchain install 1.96.0 --profile minimal --component rust-docs
+          test -s "$(rustc +1.96.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+          curl -fsSL --retry 3 -o protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-${{ matrix.protoc }}.zip
+          echo "${{ matrix.digest }}  protoc.zip" | shasum -a 256 -c -
+          unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: Package desktop
+        run: |
+          test "$(protoc --version)" = "libprotoc 29.3"
+          python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist
+      - name: Inspect the product archive
+        id: inspect
+        if: matrix.platform == 'macos'
+        run: |
+          expanded="$RUNNER_TEMP/expanded"
+          pkgutil --expand-full "dist/EverNet-$VERSION-macos-arm64.pkg" "$expanded"
+          components=("$expanded"/*.pkg)
+          test "${#components[@]}" = 1
+          payload="${components[0]}/Payload"
+          contents="$payload/Applications/EverNet.app/Contents"
+          plutil -extract NSMicrophoneUsageDescription raw "$contents/Info.plist" | grep -q .
+          for binary in EverNet evernet-matrix-helper easytier/easytier-core easytier/easytier-cli; do
+            test -x "$contents/MacOS/$binary"
+            lipo "$contents/MacOS/$binary" -verify_arch arm64
+          done
+          test -s "$contents/MacOS/web/dist/index.html"
+          tools="$payload/Library/PrivilegedHelperTools"
+          test "$(stat -f '%Lp' "$tools/evernet-tun-helper")" = 755
+          lipo "$tools/evernet-tun-helper" -verify_arch arm64
+          test -x "$tools/evernet-uninstall"
+          test -x "${components[0]}/Scripts/postinstall"
+          for suffix in '' -request; do
+            plutil -lint "$payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup$suffix.plist"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
+          if-no-files-found: error
+          overwrite: true
+
+  bundle:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        id: download
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
+      - id: checksums
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          shasum -a 256 "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [version, bundle]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: desktop-release-${{ needs.version.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        id: download
+        with:
+          name: desktop
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          shasum -a 256 --check --strict SHA256SUMS
+          # Resolve annotated tags to commits too. Never attach a rebuild to another revision.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            revision=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
+            if [[ "$revision" != "$GITHUB_SHA" ]]; then
+              echo "Release tag does not match the build commit" >&2
+              exit 1
+            fi
+          fi
+          if ! gh release view "$TAG" --json id > /dev/null; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes ""
+          fi
+          gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --target "$GITHUB_SHA"

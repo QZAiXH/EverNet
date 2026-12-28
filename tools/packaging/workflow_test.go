@@ -1,0 +1,287 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type workflowStep struct {
+	ID, Uses, Run, If string
+	With, Env         map[string]string
+}
+
+type workflowJob struct {
+	If          string
+	Needs       []string
+	Runner      string `yaml:"runs-on"`
+	Permissions map[string]string
+	Steps       []workflowStep
+	Strategy    struct {
+		Matrix struct {
+			Include []struct{ Runner, Platform, Arch, Extension string }
+		}
+	}
+}
+
+func desktopWorkflow(t *testing.T) map[string]workflowJob {
+	t.Helper()
+	data, err := os.ReadFile("../../.github/workflows/release-desktop.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w struct {
+		On struct {
+			Push     struct{ Tags []string }
+			Dispatch struct {
+				Inputs map[string]struct{ Type, Default string }
+			} `yaml:"workflow_dispatch"`
+		}
+		Permissions map[string]string
+		Jobs        map[string]workflowJob
+	}
+	if err := yaml.Unmarshal(data, &w); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(w.On.Push.Tags, ",") != "v*" || w.On.Dispatch.Inputs["version"].Type != "string" ||
+		w.On.Dispatch.Inputs["prerelease"].Type != "boolean" || w.On.Dispatch.Inputs["publish"].Default != "false" {
+		t.Fatal("expected version tags and opt-in manual publishing")
+	}
+	if len(w.Permissions) != 1 || w.Permissions["contents"] != "read" {
+		t.Fatal("expected read-only default")
+	}
+	for name, job := range w.Jobs {
+		for _, step := range job.Steps {
+			if step.Run == "" {
+				continue
+			}
+			if output, err := exec.Command("bash", "-n", "-c", step.Run).CombinedOutput(); err != nil {
+				t.Fatalf("%s shell syntax: %q", name, output)
+			}
+		}
+		if name == "release" {
+			if len(job.Permissions) != 1 || job.Permissions["contents"] != "write" {
+				t.Fatal("release needs only contents write")
+			}
+		} else if job.Permissions != nil {
+			t.Fatalf("unexpected override in %s", name)
+		}
+	}
+	if regexp.MustCompile(`(?i)github_pat_|gh[pousr]_|BEGIN .*PRIVATE KEY|secrets\.|EverNet-server|(?:password|token|secret)\s*[:=]\s*[^\s$]`).Match(data) {
+		t.Fatal("unexpected credential or server reference")
+	}
+	if !regexp.MustCompile(`(?m)^\s*#\s*- runner: windows-latest`).Match(data) {
+		t.Fatal("missing disabled Windows slot")
+	}
+	return w.Jobs
+}
+
+func TestDesktopWorkflow(t *testing.T) {
+	build := desktopWorkflow(t)["build"]
+	rows := build.Strategy.Matrix.Include
+	if build.Runner != "${{ matrix.runner }}" || len(rows) != 2 {
+		t.Fatal("expected two native runners")
+	}
+	want := map[string]string{"linux": "ubuntu-latest/amd64/deb", "macos": "macos-latest/arm64/pkg"}
+	for _, row := range rows {
+		if row.Runner+"/"+row.Arch+"/"+row.Extension != want[row.Platform] {
+			t.Fatalf("unexpected platform %+v", row)
+		}
+		delete(want, row.Platform)
+		if _, err := os.Stat(row.Platform + ".py"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var commands string
+	for _, step := range build.Steps {
+		commands += step.Run
+		for k, v := range step.With {
+			commands += "\n" + k + "=" + v
+		}
+	}
+	for _, pin := range []string{
+		"go-version=1.27.4", "node-version=26.1.0", "python-version=3.12.8", "protoc-29.3-",
+		"rustup default 1.100.1", "rustup toolchain install 1.96.0 --profile minimal --component rust-docs",
+		`python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist`} {
+		if !strings.Contains(commands, pin) {
+			t.Errorf("missing %s", pin)
+		}
+	}
+}
+
+func runStep(t *testing.T, dir, script string, env ...string) error {
+	t.Helper()
+	cmd := exec.Command("bash", "-eo", "pipefail", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Logf("workflow step: %q", output)
+	}
+	return err
+}
+
+func TestDesktopWorkflowVersion(t *testing.T) {
+	script := desktopWorkflow(t)["version"].Steps[0].Run
+	for _, tc := range []struct{ ref, version, want string }{
+		{"refs/tags/v1.2.3", "", "1.2.3"},
+		{"refs/heads/main", "v2.3.4", "2.3.4"},
+		{"refs/heads/main", "", "0.0.42"},
+		{"refs/tags/v1.2.3-rc.1", "", "1.2.3"},
+		{"refs/heads/main", "1.2.3\nbad=1", ""},
+		{"refs/tags/v../bad", "", ""},
+		{"refs/tags/v1.0.0", "2.0.0", ""},
+	} {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "output")
+		err := runStep(t, dir, script, "GITHUB_OUTPUT="+out, "GITHUB_REF="+tc.ref, "REQUESTED="+tc.version, "GITHUB_RUN_NUMBER=42")
+		data, _ := os.ReadFile(out)
+		if tc.want == "" {
+			if err == nil || len(data) > 0 {
+				t.Errorf("accepted %+v", tc)
+			}
+		} else if err != nil || !strings.Contains(string(data), "version="+tc.want+"\n") {
+			t.Errorf("%+v got %q", tc, data)
+		}
+	}
+}
+
+func step(t *testing.T, job workflowJob, id string) workflowStep {
+	t.Helper()
+	for _, s := range job.Steps {
+		if s.ID == id {
+			return s
+		}
+	}
+	t.Fatalf("missing step %s", id)
+	return workflowStep{}
+}
+
+func TestDesktopWorkflowArtifacts(t *testing.T) {
+	jobs := desktopWorkflow(t)
+	inspect := step(t, jobs["build"], "inspect")
+	if inspect.If != "matrix.platform == 'macos'" {
+		t.Fatal("expected macOS payload inspection")
+	}
+	for _, name := range []string{
+		`pkgutil --expand-full "dist/EverNet-$VERSION-macos-arm64.pkg"`, "Payload", "EverNet.app",
+		"evernet-matrix-helper", "evernet-tun-helper", "LaunchDaemons", "-request", "postinstall",
+		`lipo "$contents/MacOS/$binary" -verify_arch arm64`,
+	} {
+		if !strings.Contains(inspect.Run, name) {
+			t.Errorf("missing package check for %s", name)
+		}
+	}
+	for _, name := range []string{"build", "bundle"} {
+		steps := jobs[name].Steps
+		upload := steps[len(steps)-1]
+		if !strings.HasPrefix(upload.Uses, "actions/upload-artifact@") || upload.With["overwrite"] != "true" || upload.With["if-no-files-found"] != "error" {
+			t.Fatalf("expected retryable artifact upload for %s", name)
+		}
+	}
+	buildSteps := jobs["build"].Steps
+	installer := buildSteps[len(buildSteps)-1].With
+	if installer["name"] != "installer-${{ matrix.platform }}-${{ matrix.arch }}" ||
+		installer["path"] != "dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}" {
+		t.Fatal("artifact path must match the native packager output")
+	}
+	bundle := jobs["bundle"]
+	combined := bundle.Steps[len(bundle.Steps)-1].With
+	if combined["name"] != "desktop" || combined["path"] != "dist/" || strings.Join(bundle.Needs, ",") != "version,build" {
+		t.Fatal("expected a combined desktop artifact after both installers")
+	}
+	download := step(t, bundle, "download")
+	if !strings.HasPrefix(download.Uses, "actions/download-artifact@") || download.With["pattern"] != "installer-*" || download.With["merge-multiple"] != "true" || download.With["path"] != "dist" {
+		t.Fatal("missing installer fan-in")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const deb = "EverNet-1.2.3-linux-amd64.deb"
+	const pkg = "EverNet-1.2.3-macos-arm64.pkg"
+	for _, name := range []string{deb, pkg} {
+		write(t, filepath.Join(dir, "dist", name), "abc")
+	}
+	if err := runStep(t, dir, step(t, bundle, "checksums").Run, "VERSION=1.2.3"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "dist", "SHA256SUMS"))
+	const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  "
+	if err != nil || string(data) != hash+deb+"\n"+hash+pkg+"\n" {
+		t.Fatalf("manifest %q %v", data, err)
+	}
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDesktopWorkflowRelease(t *testing.T) {
+	jobs := desktopWorkflow(t)
+	release := jobs["release"]
+	if release.If != "github.event_name == 'push' || inputs.publish" || strings.Join(release.Needs, ",") != "version,bundle" {
+		t.Fatal("release must follow artifact upload on tag push or explicit publish")
+	}
+	download := step(t, release, "download")
+	if download.With["name"] != "desktop" || !strings.HasPrefix(download.Uses, "actions/download-artifact@") {
+		t.Fatal("missing release bundle")
+	}
+	publish := step(t, release, "publish")
+	if publish.Env["GH_TOKEN"] != "${{ github.token }}" || publish.Env["GH_REPO"] != "${{ github.repository }}" {
+		t.Fatal("expected repository-scoped publishing")
+	}
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "gh"), `#!/bin/bash
+set -eu
+echo "$*" >> log
+case "$1 $2" in
+    "api repos/owner/EverNet/git/matching-refs/tags/v1.2.3") echo refs/tags/v1.2.3 ;;
+    "api repos/owner/EverNet/commits/refs/tags/v1.2.3") echo "$REVISION" ;;
+    "release view") test -f draft ;;
+    "release create") test ! -f draft && touch draft ;;
+    "release upload")
+        [[ "$*" == 'release upload v1.2.3 EverNet-1.2.3-linux-amd64.deb EverNet-1.2.3-macos-arm64.pkg SHA256SUMS --clobber' ]]
+        if [[ ! -f interrupted ]]; then touch interrupted; exit 1; fi ;;
+    "release edit") touch published ;;
+    *) exit 2 ;;
+esac
+`)
+	write(t, filepath.Join(dir, "EverNet-1.2.3-linux-amd64.deb"), "linux")
+	write(t, filepath.Join(dir, "EverNet-1.2.3-macos-arm64.pkg"), "mac")
+	if err := runStep(t, dir, "shasum -a 256 EverNet-* > SHA256SUMS"); err != nil {
+		t.Fatal(err)
+	}
+	run := func(revision string) error {
+		return runStep(t, dir, publish.Run, "PATH="+dir+":"+os.Getenv("PATH"), "GH_REPO=owner/EverNet", "GITHUB_SHA=123", "REVISION="+revision, "TAG=v1.2.3", "PRERELEASE=true", "VERSION=1.2.3")
+	}
+	if run("456") == nil {
+		t.Fatal("accepted a conflicting tag")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "draft")); !os.IsNotExist(err) {
+		t.Fatal("modified conflicting release")
+	}
+	if run("123") == nil {
+		t.Fatal("ignored upload failure")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "published")); !os.IsNotExist(err) {
+		t.Fatal("published incomplete draft")
+	}
+	if err := run("123"); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := os.ReadFile(filepath.Join(dir, "log"))
+	calls := string(log)
+	if strings.Count(calls, "release create") != 1 || !strings.Contains(calls, "--draft --target 123") ||
+		strings.Count(calls, "release upload") != 2 || !strings.Contains(calls, "release edit v1.2.3 --draft=false --prerelease=true") {
+		t.Fatalf("retry: %q", calls)
+	}
+}
