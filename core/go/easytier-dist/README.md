@@ -25,7 +25,7 @@ python3 build.py /tmp/evernet-easytier-v2.7.1 \
   --source /path/to/EasyTier --offline
 ```
 
-脚本从同一 Rust workspace 使用默认 feature、`--release` 和 `--locked` 构建 `easytier-core` 与 `easytier-cli`。原生目标来自 `rustc`，两个可执行文件与 `evernet-easytier.json` 位于同一层。清单记录固定源码、两个补丁、平台和两支二进制的 SHA-256。构建目录包括 Cargo 编译日志、实际产物记录和工具链版本。
+脚本从同一 Rust workspace 使用 `--release` 和 `--locked` 构建 `easytier-core` 与 `easytier-cli`。Linux 和 macOS 使用上游默认 feature，Windows 从默认列表中移除 `faketcp`。原生目标来自 `rustc`，两个可执行文件与 `evernet-easytier.json` 位于同一层。清单记录固定源码、两个补丁、平台和两支二进制的 SHA-256。构建目录包括 Cargo 编译日志、实际产物记录和工具链版本。
 
 ## 安装
 

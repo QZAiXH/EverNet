@@ -3,24 +3,44 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build
 
 
 class BundleTest(unittest.TestCase):
     def test_windows_build_omits_packet_driver(self):
-        with tempfile.TemporaryDirectory() as root:
-            source = Path(root)
-            (source / "easytier").mkdir()
-            (source / "easytier/Cargo.toml").write_text(
-                '[features]\ndefault = ["cli", "faketcp", "management"]\n', encoding="utf-8"
-            )
-            self.assertEqual(
-                ["--no-default-features", "--features", "cli,management"],
-                build.feature_args(source, "x86_64-pc-windows-msvc"),
-            )
-            for host in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
-                self.assertEqual([], build.feature_args(source, host))
+        for host in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as root:
+                work = Path(root)
+                notice = work / "share/doc/rust/COPYRIGHT-library.html"
+                notice.parent.mkdir(parents=True)
+                notice.touch()
+                manifest = work / "source/easytier/Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(
+                    '[features]\ndefault = ["cli", "faketcp", "management"]\n', encoding="utf-8"
+                )
+                # Stop at the Cargo invocation, before packaging would require real binaries.
+                with (
+                    patch("sys.argv", ["build.py", str(work / "bundle")]),
+                    patch.object(build, "text", side_effect=[f"host: {host}", root, "protoc"]),
+                    patch.object(tempfile, "mkdtemp", return_value=root),
+                    patch.object(build, "prepare_source"),
+                    patch.object(build, "run", side_effect=StopIteration) as run,
+                    self.assertRaises(StopIteration),
+                ):
+                    build.main()
+                run.assert_called_once()
+                command = run.call_args.args
+                self.assertEqual(command[:3], ("cargo", build.TOOLCHAIN, "build"))
+                self.assertEqual(command[command.index("--target") + 1], host)
+                if host == "x86_64-pc-windows-msvc":
+                    self.assertIn("--no-default-features", command)
+                    self.assertEqual(command[command.index("--features") + 1], "cli,management")
+                else:
+                    self.assertNotIn("--no-default-features", command)
+                    self.assertNotIn("--features", command)
 
     def test_native_executables(self):
         for host, system, suffix in (
