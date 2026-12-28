@@ -141,11 +141,17 @@ class MacPackage(unittest.TestCase):
         helper.write_text("""#!/bin/sh
 set -eu
 test "$#" = 1 && test "$1" = cleanup || exit 31
-test -z "$(ls -A "$state")" || exit 32
 test -f payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist || exit 33
 test -f payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup-request.plist || exit 34
 echo cleanup >> calls
-exit "${cleanup_status:-0}"
+if [ -n "${cleanup_status:-}" ]; then exit "$cleanup_status"; fi
+# Like the Darwin helper, leave a live lease untouched and still return success.
+marker=payload/private/etc/.evernet-resolver-lease
+resolver=payload/private/etc/resolver/evernet.internal
+if [ ! -f live ] && [ -f "$marker" ]; then
+    if [ "$marker" -ef "$resolver" ]; then rm "$resolver"; fi
+    rm "$marker"
+fi
 """)
         stubs = """
 mock_stat() {
@@ -180,7 +186,7 @@ mock_chown() {
 """
         def sandbox(script):
             source = script.read_text()
-            for path in ("/Library", "/Applications"):
+            for path in ("/Library", "/Applications", "/private/etc"):
                 source = source.replace(path, "payload" + path)
             source = source.replace("/bin/launchctl", "mock_launchctl")
             source = source.replace("/usr/bin/stat", "mock_stat")
@@ -210,12 +216,42 @@ mock_chown() {
         subprocess.run(install + ["pkg", "/", "/"], check=True, **options)
         options["env"]["cleanup_status"] = "42"
         self.assertEqual(subprocess.run(remove, **options).returncode, 42)
+        self.assertEqual({p.name for p in (self.base / "services").iterdir()}, {LABEL, LABEL + "-request"})
         self.assertTrue((self.root / HELPER.lstrip("/")).exists())
         self.assertTrue(self.contents.exists())
         self.assertEqual(len(list(self.root.glob("Library/LaunchDaemons/*"))), 2)
         del options["env"]["cleanup_status"]
         subprocess.run(remove, check=True, **options)
         self.assertEqual((self.base / "calls").read_text().splitlines(), ["cleanup", "cleanup"])
+        self.assertFalse(self.contents.exists())
+
+    def test_live_resolver_lease_preserves_jobs_until_retry(self):
+        install, remove, options = self.lifecycle()
+        subprocess.run(install + ["pkg", "/", "/"], check=True, **options)
+        marker = self.root / "private/etc/.evernet-resolver-lease"
+        resolver = marker.parent / "resolver/evernet.internal"
+        resolver.parent.mkdir(parents=True)
+        marker.touch()
+        resolver.hardlink_to(marker)
+        live = self.base / "live"
+        live.touch()
+
+        result = subprocess.run(remove, capture_output=True, **options)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"System Mesh", result.stderr)
+        self.assertEqual((self.base / "calls").read_text().splitlines(), ["cleanup"])
+        self.assertTrue(marker.samefile(resolver))
+        self.assertEqual({p.name for p in (self.base / "services").iterdir()}, {LABEL, LABEL + "-request"})
+        self.assertEqual(len(list(self.root.glob("Library/LaunchDaemons/*"))), 2)
+        self.assertTrue((self.root / HELPER.lstrip("/")).is_file())
+        self.assertTrue(self.contents.exists())
+
+        live.unlink()
+        subprocess.run(remove, check=True, **options)
+        self.assertFalse(marker.exists())
+        self.assertFalse(resolver.exists())
+        self.assertEqual(list((self.base / "services").iterdir()), [])
+        self.assertFalse((self.root / HELPER.lstrip("/")).exists())
         self.assertFalse(self.contents.exists())
 
     def test_uninstall_rejects_untrusted_helper(self):
