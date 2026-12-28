@@ -1499,7 +1499,14 @@ async fn locked_registration(sign_out: bool) {
             if path.is_dir() {
                 check_files(&path);
             } else if path.is_file() {
-                let bytes = std::fs::read(path).unwrap();
+                // Windows rejects even an EOF read on the active, empty lock file.
+                #[cfg(windows)]
+                if path.ends_with(".profile.lock") {
+                    assert_eq!(path.metadata().unwrap().len(), 0);
+                    continue;
+                }
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("audit {:?}: {error}", path.file_name()));
                 for marker in [PASSWORD, TOKEN, "access-fixture-A"] {
                     assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
                 }

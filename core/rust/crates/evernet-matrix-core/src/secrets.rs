@@ -300,6 +300,8 @@ mod windows_tests {
         assert!(restored.access_token == saved.access_token);
         assert!(restored.refresh_token == saved.refresh_token);
         assert!(reopened.get_secret(other).unwrap().is_none());
+        // Release the mandatory Windows profile lock before scanning every file.
+        drop(profile);
         audit(
             root.path(),
             &[
