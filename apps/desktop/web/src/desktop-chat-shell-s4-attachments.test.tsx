@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"http://mygo.localhost/"}
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import type { S4Bridge } from '@evernet/shared-ts'
@@ -54,7 +55,7 @@ it('paged attachment closes its source on revocation and discards stale access',
   await openS3Room()
   fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
   const dialog = await screen.findByRole('dialog', { name: '山脊.png' })
-  expect(within(dialog).getByRole('img').getAttribute('src')).toBe(preview.url)
+  expect(within(dialog).getByRole('img').getAttribute('src')).toBe('http://mygo.localhost/__evernet_preview/valid')
   bridge.listAttachmentCards.mockResolvedValueOnce({ ok: true, value: { items: [{ ...picture, access: 'revoked' }], next_cursor: null } })
   await poll(2000)
   await poll(2000)
@@ -259,7 +260,7 @@ it.each(['close', 'unmount', 'local revoke'] as const)('memory audio releases th
   const player = await screen.findByLabelText('风声.mp3', { selector: 'audio' })
   expect(player.getAttribute('src')).toBe('blob:voice')
   expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'audio/mpeg', size: 3 }))
-  expect(fetchAudio).toHaveBeenCalledWith(preview.url, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  expect(fetchAudio).toHaveBeenCalledWith('http://mygo.localhost/__evernet_preview/valid', expect.objectContaining({ signal: expect.any(AbortSignal) }))
   if (reason === 'unmount') view.unmount()
   else if (reason === 'close') fireEvent.click(screen.getByRole('button', { name: '关闭风声.mp3' }))
   else {

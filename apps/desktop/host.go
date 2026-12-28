@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"log"
 	"os"
 	"runtime"
@@ -13,6 +14,20 @@ import (
 )
 
 var hostState = mygo.NewEvent[bootstrap.HostState]("host:state")
+
+// MountainMark from web/src/ui.tsx, rendered as a black template.
+//
+//go:embed tray.png
+var trayIcon []byte
+
+func desktopTrayOptions(platform string, menu *mygo.Menu) mygo.TrayOptions {
+	options := mygo.TrayOptions{ID: "evernet", Title: "EverNet", ToolTip: "EverNet", Menu: menu}
+	if platform == "windows" {
+		options.Icon = trayIcon
+		options.IconIsTemplate = true
+	}
+	return options
+}
 
 type nativeHost struct {
 	window           *mygo.Window
@@ -90,7 +105,7 @@ func (p *nativeHost) Listen(events bootstrap.HostEvents) {
 		}))
 	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{{Label: "打开 EverNet", Click: open}, {Label: "退出 EverNet", Click: quit}})
-	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "evernet", Title: "EverNet", ToolTip: "EverNet", Menu: menu})
+	tray, err := mygo.NewTray(desktopTrayOptions(runtime.GOOS, menu))
 	if err != nil {
 		events.TrayChanged(false)
 		return

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"image/png"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,25 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestWindowsTrayHasVisibleTemplate(t *testing.T) {
+	options := desktopTrayOptions("windows", nil)
+	icon, err := png.Decode(bytes.NewReader(options.Icon))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !options.IconIsTemplate {
+		t.Fatal("tray must adapt to a dark taskbar")
+	}
+	for y := 0; y < icon.Bounds().Dy(); y++ {
+		for x := 0; x < icon.Bounds().Dx(); x++ {
+			if _, _, _, alpha := icon.At(x, y).RGBA(); alpha == 0xffff {
+				return
+			}
+		}
+	}
+	t.Fatal("tray icon has no opaque pixels")
+}
 
 func TestFrontendWithoutBuiltAssets(t *testing.T) {
 	assets, closeAssets := openAssets(filepath.Join(t.TempDir(), "web", "dist"))
