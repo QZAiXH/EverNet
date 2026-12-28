@@ -5,11 +5,30 @@ set -eu
 [ ! -L /Applications ] || exit 1
 
 for label in internal.evernet.mesh-cleanup-request internal.evernet.mesh-cleanup; do
-    if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+    if error=$(/bin/launchctl print "system/$label" 2>&1 >/dev/null); then
         /bin/launchctl bootout "system/$label"
+    else
+        status=$?
+        # launchctl returns 113 for an absent service.
+        if [ "$status" -ne 113 ]; then
+            printf '%s\n' "$error" >&2
+            exit "$status"
+        fi
     fi
-    /bin/rm -f "/Library/LaunchDaemons/$label.plist"
 done
-/bin/rm -f /Library/PrivilegedHelperTools/evernet-tun-helper
+
+# The helper locks and checks the resolver lease before removing stale DNS.
+tools=/Library/PrivilegedHelperTools
+helper="$tools/evernet-tun-helper"
+[ ! -L "$helper" ] || exit 1
+if [ -e "$helper" ]; then
+    # Check the full octal mode, including file type and set-ID bits.
+    [ "$(/usr/bin/stat -f '%u:%g:%p' "$tools")" = 0:0:40755 ] || exit 1
+    [ "$(/usr/bin/stat -f '%u:%g:%p' "$helper")" = 0:0:100755 ] || exit 1
+    "$helper" cleanup
+fi
+/bin/rm -f /Library/LaunchDaemons/internal.evernet.mesh-cleanup-request.plist \
+    /Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist
+/bin/rm -f "$helper"
 /bin/rm -rf /Applications/EverNet.app
 /bin/rm -f /Library/PrivilegedHelperTools/evernet-uninstall

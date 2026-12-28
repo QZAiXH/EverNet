@@ -126,7 +126,7 @@ class MacPackage(unittest.TestCase):
                     "SockPathName": "/private/var/run/evernet-mesh-cleanup.sock",
                 })
 
-    def test_install_upgrade_and_uninstall(self):
+    def lifecycle(self):
         self.build()
         post = self.scripts / "postinstall"
         uninstall = self.root / "Library/PrivilegedHelperTools/evernet-uninstall"
@@ -137,10 +137,33 @@ class MacPackage(unittest.TestCase):
         # Run copies with system operations confined to this disposable payload.
         state = self.base / "services"
         state.mkdir()
+        helper = self.root / HELPER.lstrip("/")
+        helper.write_text("""#!/bin/sh
+set -eu
+test "$#" = 1 && test "$1" = cleanup || exit 31
+test -z "$(ls -A "$state")" || exit 32
+test -f payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup.plist || exit 33
+test -f payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup-request.plist || exit 34
+echo cleanup >> calls
+exit "${cleanup_status:-0}"
+""")
         stubs = """
+mock_stat() {
+    test "$1" = -f && test "$2" = '%u:%g:%p' || return 1
+    case "$3" in
+        payload/Library/PrivilegedHelperTools) echo "${directory_mode:-0:0:40755}" ;;
+        payload/Library/PrivilegedHelperTools/evernet-tun-helper) echo "${helper_mode:-0:0:100755}" ;;
+        *) return 1 ;;
+    esac
+}
 mock_launchctl() {
     case "$1" in
-        print) test -d "$state/${2#system/}" ;;
+        print)
+            if [ -n "${probe_error:-}" ]; then
+                echo "probe failed" >&2
+                return "$probe_error"
+            fi
+            test -d "$state/${2#system/}" || return 113 ;;
         bootout) rmdir "$state/${2#system/}" ;;
         bootstrap)
             test "$2" = system && test -f "$3" || return 1
@@ -160,6 +183,7 @@ mock_chown() {
             for path in ("/Library", "/Applications"):
                 source = source.replace(path, "payload" + path)
             source = source.replace("/bin/launchctl", "mock_launchctl")
+            source = source.replace("/usr/bin/stat", "mock_stat")
             source = source.replace("/usr/sbin/chown", "mock_chown")
             source = source.replace("/usr/bin/id -u", "echo 0")
             return ["/bin/sh", "-c", stubs + source, script.name]
@@ -167,6 +191,53 @@ mock_chown() {
         install = sandbox(post)
         remove = sandbox(uninstall)
         options = dict(cwd=self.base, env={"state": str(state)})
+        return install, remove, options
+
+    def test_probe_errors_stop_install_and_removal(self):
+        install, remove, options = self.lifecycle()
+        for command in (install + ["pkg", "/", "/"], remove):
+            with self.subTest(script=command[3]):
+                options["env"]["probe_error"] = "5"
+                result = subprocess.run(command, capture_output=True, **options)
+                self.assertEqual(result.returncode, 5)
+                self.assertIn(b"probe failed", result.stderr)
+                self.assertEqual(list((self.base / "services").iterdir()), [])
+                self.assertEqual(len(list(self.root.glob("Library/LaunchDaemons/*"))), 2)
+                self.assertTrue((self.root / HELPER.lstrip("/")).exists())
+
+    def test_cleanup_failure_preserves_payload_for_retry(self):
+        install, remove, options = self.lifecycle()
+        subprocess.run(install + ["pkg", "/", "/"], check=True, **options)
+        options["env"]["cleanup_status"] = "42"
+        self.assertEqual(subprocess.run(remove, **options).returncode, 42)
+        self.assertTrue((self.root / HELPER.lstrip("/")).exists())
+        self.assertTrue(self.contents.exists())
+        self.assertEqual(len(list(self.root.glob("Library/LaunchDaemons/*"))), 2)
+        del options["env"]["cleanup_status"]
+        subprocess.run(remove, check=True, **options)
+        self.assertEqual((self.base / "calls").read_text().splitlines(), ["cleanup", "cleanup"])
+        self.assertFalse(self.contents.exists())
+
+    def test_uninstall_rejects_untrusted_helper(self):
+        _, remove, options = self.lifecycle()
+        helper = self.root / HELPER.lstrip("/")
+        saved = helper.rename(helper.with_name("saved"))
+        helper.symlink_to(saved)
+        self.assertNotEqual(subprocess.run(remove, **options).returncode, 0)
+        helper.unlink()
+        saved.rename(helper)
+        options["env"]["directory_mode"] = "0:0:40777"
+        self.assertNotEqual(subprocess.run(remove, **options).returncode, 0)
+        del options["env"]["directory_mode"]
+        for mode in ("501:0:100755", "0:0:100775", "0:0:104755"):
+            options["env"]["helper_mode"] = mode
+            self.assertNotEqual(subprocess.run(remove, **options).returncode, 0)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_install_upgrade_and_uninstall(self):
+        install, remove, options = self.lifecycle()
+        state = self.base / "services"
+        uninstall = self.root / "Library/PrivilegedHelperTools/evernet-uninstall"
         self.assertNotEqual(subprocess.run(install + ["pkg", "/", "/Volumes/other"],
                                            **options).returncode, 0)
         self.assertEqual(list(state.iterdir()), [])
@@ -191,5 +262,6 @@ mock_chown() {
             subprocess.run(remove, check=True, **options)
             self.assertEqual(list(state.iterdir()), [])
             self.assertTrue(neighbor.exists())
+            self.assertEqual((self.base / "calls").read_text().splitlines(), ["cleanup"])
             for target in [*targets, uninstall, self.contents.parent]:
                 self.assertFalse(target.exists())
