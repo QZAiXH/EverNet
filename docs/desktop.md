@@ -44,7 +44,7 @@ pkg=EverNet-1.0.0-linux-amd64.deb
 grep -F "  $pkg" SHA256SUMS | sha256sum -c -
 ```
 
-运行 `sudo apt install "./$pkg"`。安装器提供 `/usr/bin/evernet`、桌面菜单、`/usr/libexec/evernet-tun-helper` 和 Polkit 策略。用普通用户登录桌面，从菜单或终端执行 `evernet`。卸载前关闭系统组网并退出程序，执行 `sudo apt remove evernet`。
+运行 `sudo apt install "./$pkg"`。安装器提供 `/usr/bin/evernet`、桌面菜单、`/usr/libexec/evernet-tun-helper` 和 Polkit 策略。卸载前关闭系统组网并退出程序，执行 `sudo apt remove evernet`。
 
 **macOS Apple Silicon**
 
@@ -53,7 +53,7 @@ pkg=EverNet-1.0.0-macos-arm64.pkg
 grep -F "  $pkg" SHA256SUMS | shasum -a 256 -c -
 ```
 
-阶段 1 安装包未签名、公证。核对来源和校验值后，在 Finder 右键点按 `.pkg`，选择“打开”。若 Gatekeeper 仍拦截，在尝试打开后进入“系统设置 → 隐私与安全性”，对该安装包选择“仍要打开”并认证。安装到启动盘，从“应用程序”打开 EverNet，首次启动若受阻按同样步骤确认应用。
+阶段 1 安装包未签名、公证。核对来源和校验值后，在 Finder 右键点按 `.pkg`，选择“打开”。若 Gatekeeper 仍拦截，在尝试打开后进入“系统设置 → 隐私与安全性”，对该安装包选择“仍要打开”并认证。安装到启动盘。
 
 安装器部署 `/Library/PrivilegedHelperTools/evernet-tun-helper`，注册 `internal.evernet.mesh-cleanup` 和 `internal.evernet.mesh-cleanup-request` 两个 LaunchDaemon。卸载时关闭系统组网，退出程序，执行 `sudo /Library/PrivilegedHelperTools/evernet-uninstall`。若提示 resolver lease 仍在使用，等活动助手退出后重试，保留清理任务和租约文件。
 
@@ -65,7 +65,7 @@ grep -F "  $pkg" SHA256SUMS | shasum -a 256 -c -
 - macOS 打开“钥匙串访问”，将证书导入“系统”钥匙串，双击证书，展开“信任”，将 SSL 设为“始终信任”，关闭并认证。
 - Windows 测试 VM 在管理员终端执行 `certutil -addstore Root evernet-ca.crt`，在 `certlm.msc` 的“受信任的根证书颁发机构”核对证书。
 
-重启应用。将下面域名换成管理员提供的两个主机名，在 Linux 或 macOS 检查引导地址和 Matrix 响应。Windows 可用 `curl.exe`。证书错误时核对系统时钟、DNS、证书 SAN、有效期及根证书所在的系统存储。
+将下面域名换成管理员提供的两个主机名，在 Linux 或 macOS 检查引导地址和 Matrix 响应。Windows 可用 `curl.exe`。证书错误时核对系统时钟、DNS、证书 SAN、有效期及根证书所在的系统存储。
 
 ```bash
 curl -fsS https://control.example.com/v1/bootstrap
@@ -102,6 +102,13 @@ curl -fsS https://matrix.example.com/_matrix/client/versions
 | `s2_direct_listen_ip` | `EVERNET_S2_DIRECT_LISTEN_IP` | 本机网卡上可绑定且对端可达的具体 IP，端口动态分配，无服务端对应变量 |
 
 `EVERNET_MATRIX_DOMAIN` 经服务端 `EVERNET_DEFAULT_HOMESERVER_URL` 默认值和 `/v1/bootstrap` 下发。控制面缺省为 `http://127.0.0.1:8080`。明文 HTTP 只限本机回环测试，跨机一律 HTTPS。
+
+### 首次启动
+
+完成所需的 CA 信任设置并保存用户配置后，按平台启动应用。
+
+- Linux 用普通用户登录桌面，从菜单打开 EverNet 或在终端执行 `evernet`。
+- macOS 从“应用程序”打开 EverNet。若 Gatekeeper 拦截，按第 2 节的步骤确认应用。
 
 三个配置层可以同时使用。例如安装文件只写 `{"easytier_network_name":"evernet"}`，用户文件补齐其余字段，Linux 终端运行 `EVERNET_EASYTIER_RELAY=tcp://relay.example.com:11010 evernet` 临时改中继。修改配置后彻底退出并重启。缺文件或省略字段会继承，已存在的每份文件都必须是有效 UTF-8 JSON 对象，未知字段、空白值或错误类型会报错。启动异常先查报错路径，再查启动进程继承的环境变量。
 
