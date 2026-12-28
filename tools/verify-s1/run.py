@@ -98,6 +98,9 @@ rc_login:
         if image:
             self.env["EVERNET_CONTROL_PLANE_IMAGE"] = image
         self.env.update(
+            COMPOSE_PROFILES="bundled-db", EVERNET_DATABASE_URL="", EVERNET_DB_CA_DIR="",
+            SYNAPSE_DB_HOST="", SYNAPSE_DB_PORT="", SYNAPSE_DB_NAME="", SYNAPSE_DB_USER="",
+            SYNAPSE_DB_SSLMODE="", SYNAPSE_DB_SSLROOTCERT="",
             EVERNET_HTTP_PORT="0", SYNAPSE_HTTP_PORT="0",
             SYNAPSE_REGISTRATION_MODE="open", EVERNET_DEFAULT_HOMESERVER_URL="",
             EVERNET_SERVER_DISPLAY_NAME="EverNet S1 verification",

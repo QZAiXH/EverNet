@@ -295,7 +295,9 @@ func TestDesktopWorkflowRelease(t *testing.T) {
 set -eu
 echo "$*" >> log
 case "$1 $2" in
-    "api repos/owner/EverNet/git/matching-refs/tags/v1.2.3") echo refs/tags/v1.2.3 ;;
+    "api repos/owner/EverNet/git/matching-refs/tags/v1.2.3")
+        echo refs/tags/v1.2.30
+        if [[ -n "$REVISION" ]]; then echo refs/tags/v1.2.3; fi ;;
     "api repos/owner/EverNet/commits/refs/tags/v1.2.3") echo "$REVISION" ;;
     "api repos/owner/EverNet/releases?per_page=100")
         [[ "$3" == --paginate && "$4" == --jq && "$5" == '.[].tag_name' ]]
@@ -336,7 +338,7 @@ esac
 			t.Fatal("created a draft on failed release lookup")
 		}
 	}
-	if run("123", 0) == nil {
+	if run("", 0) == nil {
 		t.Fatal("ignored upload failure")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "published")); !os.IsNotExist(err) {
@@ -353,5 +355,25 @@ esac
 	if strings.Count(calls, "release create") != 1 || !strings.Contains(calls, "--draft --target 123") ||
 		strings.Count(calls, "release upload") != 2 || !strings.Contains(calls, "release edit v1.2.3 --draft=false --prerelease=true") {
 		t.Fatalf("retry: %q", calls)
+	}
+	for _, pattern := range []string{"refs/tags/v1.2.3", "v1.2.3"} {
+		t.Run("grep_error_"+pattern, func(t *testing.T) {
+			t.Setenv("FAIL_PATTERN", pattern)
+			write(t, filepath.Join(dir, "grep"), `#!/bin/bash
+for arg in "$@"; do
+    if [[ "$arg" == "$FAIL_PATTERN" ]]; then exit 2; fi
+done
+exec /usr/bin/grep "$@"
+`)
+			write(t, filepath.Join(dir, "log"), "")
+			err := run("123", 0)
+			log, readErr := os.ReadFile(filepath.Join(dir, "log"))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if err == nil || strings.Contains(string(log), "release ") {
+				t.Fatalf("expected lookup error before release mutation, got %v, calls %q", err, log)
+			}
+		})
 	}
 }

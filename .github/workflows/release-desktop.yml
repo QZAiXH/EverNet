@@ -200,11 +200,19 @@ jobs:
               echo "Release tag does not match the build commit" >&2
               exit 1
             fi
+          elif [[ $? -ne 1 ]]; then
+            echo "Cannot check the Git tag list" >&2
+            exit 1
           fi
           # The write token can see drafts. Finish every page before deciding to create.
           tags=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name')
-          if ! grep -Fxq "$TAG" <<< "$tags"; then
+          if grep -Fxq "$TAG" <<< "$tags"; then
+            echo "Reusing release for $TAG"
+          elif [[ $? -eq 1 ]]; then
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes ""
+          else
+            echo "Cannot check the release tag list" >&2
+            exit 1
           fi
           gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" SHA256SUMS --clobber
           gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --target "$GITHUB_SHA"
