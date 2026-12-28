@@ -100,6 +100,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
       - name: Install Matrix and EasyTier toolchains
+        id: toolchains
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup default 1.100.1
@@ -110,6 +111,7 @@ jobs:
           unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
       - name: Package desktop
+        id: package
         run: |
           test "$(protoc --version)" = "libprotoc 29.3"
           python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist
@@ -199,7 +201,9 @@ jobs:
               exit 1
             fi
           fi
-          if ! gh release view "$TAG" --json id > /dev/null; then
+          # The write token can see drafts. Finish every page before deciding to create.
+          tags=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name')
+          if ! grep -Fxq "$TAG" <<< "$tags"; then
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes ""
           fi
           gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" SHA256SUMS --clobber

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -88,6 +89,26 @@ func TestDesktopWorkflow(t *testing.T) {
 		t.Fatal("expected two native runners")
 	}
 	want := map[string]string{"linux": "ubuntu-latest/amd64/deb", "macos": "macos-latest/arm64/pkg"}
+	for tool, version := range map[string]string{"go": "1.27.4", "node": "26.1.0", "python": "3.12.8"} {
+		setup := action(t, build, "actions/setup-"+tool)
+		if setup.With[tool+"-version"] != version {
+			t.Errorf("expected %s %s", tool, version)
+		}
+	}
+	tools := activeScript(step(t, build, "toolchains").Run)
+	for _, command := range []string{
+		"rustup default 1.100.1",
+		"rustup toolchain install 1.96.0 --profile minimal --component rust-docs",
+		"v29.3/protoc-29.3-${{ matrix.protoc }}.zip",
+	} {
+		if !strings.Contains(tools, command) {
+			t.Errorf("missing toolchain command %s", command)
+		}
+	}
+	packaging := step(t, build, "package")
+	if packaging.If != "" {
+		t.Fatal("both native runners must package")
+	}
 	for _, row := range rows {
 		if row.Runner+"/"+row.Arch+"/"+row.Extension != want[row.Platform] {
 			t.Fatalf("unexpected platform %+v", row)
@@ -96,22 +117,40 @@ func TestDesktopWorkflow(t *testing.T) {
 		if _, err := os.Stat(row.Platform + ".py"); err != nil {
 			t.Fatal(err)
 		}
+		t.Run(row.Platform, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, filepath.Join(dir, "protoc"), `#!/bin/bash
+[[ "$*" == --version ]] || exit 1
+echo 'libprotoc 29.3'
+`)
+			write(t, filepath.Join(dir, "python3"), `#!/bin/bash
+printf '%s\n' "$@" >> args
+`)
+			script := strings.ReplaceAll(packaging.Run, "${{ matrix.platform }}", row.Platform)
+			if err := runStep(t, dir, script, "PATH="+dir, "VERSION=2.4.6"); err != nil {
+				t.Fatal(err)
+			}
+			args, err := os.ReadFile(filepath.Join(dir, "args"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantArgs := "tools/packaging/" + row.Platform + ".py\n--version\n2.4.6\n--output-dir\ndist\n"
+			if string(args) != wantArgs {
+				t.Errorf("packager arguments %q, want %q", args, wantArgs)
+			}
+		})
 	}
-	var commands string
-	for _, step := range build.Steps {
-		commands += step.Run
-		for k, v := range step.With {
-			commands += "\n" + k + "=" + v
+}
+
+func action(t *testing.T, job workflowJob, name string) workflowStep {
+	t.Helper()
+	for _, s := range job.Steps {
+		if strings.HasPrefix(s.Uses, name+"@") {
+			return s
 		}
 	}
-	for _, pin := range []string{
-		"go-version=1.27.4", "node-version=26.1.0", "python-version=3.12.8", "protoc-29.3-",
-		"rustup default 1.100.1", "rustup toolchain install 1.96.0 --profile minimal --component rust-docs",
-		`python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist`} {
-		if !strings.Contains(commands, pin) {
-			t.Errorf("missing %s", pin)
-		}
-	}
+	t.Fatalf("missing action %s", name)
+	return workflowStep{}
 }
 
 func runStep(t *testing.T, dir, script string, env ...string) error {
@@ -127,7 +166,7 @@ func runStep(t *testing.T, dir, script string, env ...string) error {
 }
 
 func TestDesktopWorkflowVersion(t *testing.T) {
-	script := desktopWorkflow(t)["version"].Steps[0].Run
+	script := step(t, desktopWorkflow(t)["version"], "resolve").Run
 	for _, tc := range []struct{ ref, version, want string }{
 		{"refs/tags/v1.2.3", "", "1.2.3"},
 		{"refs/heads/main", "v2.3.4", "2.3.4"},
@@ -140,7 +179,10 @@ func TestDesktopWorkflowVersion(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "output")
 		err := runStep(t, dir, script, "GITHUB_OUTPUT="+out, "GITHUB_REF="+tc.ref, "REQUESTED="+tc.version, "GITHUB_RUN_NUMBER=42")
-		data, _ := os.ReadFile(out)
+		data, readErr := os.ReadFile(out)
+		if readErr != nil && !(tc.want == "" && os.IsNotExist(readErr)) {
+			t.Fatal(readErr)
+		}
 		if tc.want == "" {
 			if err == nil || len(data) > 0 {
 				t.Errorf("accepted %+v", tc)
@@ -162,36 +204,45 @@ func step(t *testing.T, job workflowJob, id string) workflowStep {
 	return workflowStep{}
 }
 
+func activeScript(script string) string {
+	var active []string
+	for line := range strings.Lines(script) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			active = append(active, line)
+		}
+	}
+	return strings.Join(active, "")
+}
+
 func TestDesktopWorkflowArtifacts(t *testing.T) {
 	jobs := desktopWorkflow(t)
 	inspect := step(t, jobs["build"], "inspect")
 	if inspect.If != "matrix.platform == 'macos'" {
 		t.Fatal("expected macOS payload inspection")
 	}
+	inspection := activeScript(inspect.Run)
 	for _, name := range []string{
 		`pkgutil --expand-full "dist/EverNet-$VERSION-macos-arm64.pkg"`, "Payload", "EverNet.app",
 		"evernet-matrix-helper", "evernet-tun-helper", "LaunchDaemons", "-request", "postinstall",
 		`lipo "$contents/MacOS/$binary" -verify_arch arm64`,
 	} {
-		if !strings.Contains(inspect.Run, name) {
+		if !strings.Contains(inspection, name) {
 			t.Errorf("missing package check for %s", name)
 		}
 	}
 	for _, name := range []string{"build", "bundle"} {
-		steps := jobs[name].Steps
-		upload := steps[len(steps)-1]
-		if !strings.HasPrefix(upload.Uses, "actions/upload-artifact@") || upload.With["overwrite"] != "true" || upload.With["if-no-files-found"] != "error" {
+		upload := action(t, jobs[name], "actions/upload-artifact")
+		if upload.With["overwrite"] != "true" || upload.With["if-no-files-found"] != "error" {
 			t.Fatalf("expected retryable artifact upload for %s", name)
 		}
 	}
-	buildSteps := jobs["build"].Steps
-	installer := buildSteps[len(buildSteps)-1].With
+	installer := action(t, jobs["build"], "actions/upload-artifact").With
 	if installer["name"] != "installer-${{ matrix.platform }}-${{ matrix.arch }}" ||
 		installer["path"] != "dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}" {
 		t.Fatal("artifact path must match the native packager output")
 	}
 	bundle := jobs["bundle"]
-	combined := bundle.Steps[len(bundle.Steps)-1].With
+	combined := action(t, bundle, "actions/upload-artifact").With
 	if combined["name"] != "desktop" || combined["path"] != "dist/" || strings.Join(bundle.Needs, ",") != "version,build" {
 		t.Fatal("expected a combined desktop artifact after both installers")
 	}
@@ -246,7 +297,11 @@ echo "$*" >> log
 case "$1 $2" in
     "api repos/owner/EverNet/git/matching-refs/tags/v1.2.3") echo refs/tags/v1.2.3 ;;
     "api repos/owner/EverNet/commits/refs/tags/v1.2.3") echo "$REVISION" ;;
-    "release view") test -f draft ;;
+    "api repos/owner/EverNet/releases?per_page=100")
+        [[ "$3" == --paginate && "$4" == --jq && "$5" == '.[].tag_name' ]]
+        echo v1.2.30
+        if [[ "$LOOKUP_STATUS" != 0 ]]; then exit "$LOOKUP_STATUS"; fi
+        if [[ -f draft ]]; then echo v1.2.3; fi ;;
     "release create") test ! -f draft && touch draft ;;
     "release upload")
         [[ "$*" == 'release upload v1.2.3 EverNet-1.2.3-linux-amd64.deb EverNet-1.2.3-macos-arm64.pkg SHA256SUMS --clobber' ]]
@@ -260,25 +315,40 @@ esac
 	if err := runStep(t, dir, "shasum -a 256 EverNet-* > SHA256SUMS"); err != nil {
 		t.Fatal(err)
 	}
-	run := func(revision string) error {
-		return runStep(t, dir, publish.Run, "PATH="+dir+":"+os.Getenv("PATH"), "GH_REPO=owner/EverNet", "GITHUB_SHA=123", "REVISION="+revision, "TAG=v1.2.3", "PRERELEASE=true", "VERSION=1.2.3")
+	run := func(revision string, lookupStatus int) error {
+		return runStep(t, dir, publish.Run,
+			"PATH="+dir+":"+os.Getenv("PATH"), "GH_REPO=owner/EverNet",
+			"GITHUB_SHA=123", "REVISION="+revision, "LOOKUP_STATUS="+strconv.Itoa(lookupStatus),
+			"TAG=v1.2.3", "PRERELEASE=true", "VERSION=1.2.3")
 	}
-	if run("456") == nil {
+	if run("456", 0) == nil {
 		t.Fatal("accepted a conflicting tag")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "draft")); !os.IsNotExist(err) {
 		t.Fatal("modified conflicting release")
 	}
-	if run("123") == nil {
+	for _, status := range []int{1, 4} {
+		err := run("123", status)
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != status {
+			t.Fatalf("expected release lookup failure %d to propagate, got %v", status, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "draft")); !os.IsNotExist(err) {
+			t.Fatal("created a draft on failed release lookup")
+		}
+	}
+	if run("123", 0) == nil {
 		t.Fatal("ignored upload failure")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "published")); !os.IsNotExist(err) {
 		t.Fatal("published incomplete draft")
 	}
-	if err := run("123"); err != nil {
+	if err := run("123", 0); err != nil {
 		t.Fatal(err)
 	}
-	log, _ := os.ReadFile(filepath.Join(dir, "log"))
+	log, err := os.ReadFile(filepath.Join(dir, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	calls := string(log)
 	if strings.Count(calls, "release create") != 1 || !strings.Contains(calls, "--draft --target 123") ||
 		strings.Count(calls, "release upload") != 2 || !strings.Contains(calls, "release edit v1.2.3 --draft=false --prerelease=true") {
