@@ -2,7 +2,7 @@
 // @vitest-environment-options {"url":"http://mygo.localhost/"}
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
-import type { S4Bridge } from '@evernet/shared-ts'
+import type { S4Bridge, S4PreviewSession } from '@evernet/shared-ts'
 import { App } from './app'
 import {
   account, attachmentFixture, click, currentMessage, observeS3Polling, openS3Room, openS3Space, pendingS3,
@@ -46,8 +46,15 @@ it.each([30 << 20, (30 << 20) + 1])('preview limits at %i bytes preserve save an
 
 const preview = { session_generation: 42, token: 'valid', url: 'mygo://localhost/__evernet_preview/valid',
   mime_type: 'image/png', expires_at: 2000000000 } as const
+const mappedPreviewURL = 'http://mygo.localhost/__evernet_preview/valid'
 
 it('paged attachment closes its source on revocation and discards stale access', async () => {
+  // WebView2 122 includes the authority in pathname for non-special schemes.
+  vi.stubGlobal('URL', class extends URL {
+    override get pathname() {
+      return this.protocol === 'mygo:' ? this.href.slice(this.protocol.length) : super.pathname
+    }
+  })
   const poll = observeS3Polling()
   const bridge = attachmentFixture()
   bridge.openFilePreview.mockResolvedValue({ ok: true, value: preview })
@@ -55,7 +62,7 @@ it('paged attachment closes its source on revocation and discards stale access',
   await openS3Room()
   fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
   const dialog = await screen.findByRole('dialog', { name: '山脊.png' })
-  expect(within(dialog).getByRole('img').getAttribute('src')).toBe('http://mygo.localhost/__evernet_preview/valid')
+  expect(within(dialog).getByRole('img').getAttribute('src')).toBe(mappedPreviewURL)
   bridge.listAttachmentCards.mockResolvedValueOnce({ ok: true, value: { items: [{ ...picture, access: 'revoked' }], next_cursor: null } })
   await poll(2000)
   await poll(2000)
@@ -76,15 +83,20 @@ it('paged attachment releases a preview returned after leaving the room', async 
   expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: 'valid' })
 })
 
-it('paged attachment rejects a URL for another token', async () => {
+it.each([
+  { token: 'different', url: preview.url },
+  { token: preview.token, url: 'mygo://other/__evernet_preview/valid' },
+  { token: preview.token, url: mappedPreviewURL },
+] as const)('paged attachment rejects untrusted preview $url for token $token', async ({ token, url }) => {
   const bridge = attachmentFixture()
-  bridge.openFilePreview.mockResolvedValue({ ok: true, value: { ...preview, token: 'different' } })
+  // Simulate an invalid IPC response outside the declared URL contract.
+  bridge.openFilePreview.mockResolvedValue({ ok: true, value: { ...preview, token, url: url as S4PreviewSession['url'] } })
   render(<App bridge={bridge} />)
   await openS3Room()
   fireEvent.click(await screen.findByRole('button', { name: '查看原图' }))
   await screen.findByText('预览失败，请重试。')
   expect(screen.queryByRole('img', { name: picture.filename })).toBeNull()
-  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token: 'different' })
+  expect(bridge.closeFilePreview).toHaveBeenCalledExactlyOnceWith({ session_generation: 42, token })
 })
 
 it('paged attachment uses native tokens and source-bound save and revoke', async () => {
@@ -260,7 +272,7 @@ it.each(['close', 'unmount', 'local revoke'] as const)('memory audio releases th
   const player = await screen.findByLabelText('风声.mp3', { selector: 'audio' })
   expect(player.getAttribute('src')).toBe('blob:voice')
   expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'audio/mpeg', size: 3 }))
-  expect(fetchAudio).toHaveBeenCalledWith('http://mygo.localhost/__evernet_preview/valid', expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  expect(fetchAudio).toHaveBeenCalledWith(mappedPreviewURL, expect.objectContaining({ signal: expect.any(AbortSignal) }))
   if (reason === 'unmount') view.unmount()
   else if (reason === 'close') fireEvent.click(screen.getByRole('button', { name: '关闭风声.mp3' }))
   else {

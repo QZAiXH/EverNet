@@ -194,9 +194,9 @@ export function Preview({ card, session, close, onError }: {
       token = preview.token
       if (preview.session_generation !== session.generation || !/^[A-Za-z0-9_-]+$/.test(token) ||
         preview.url !== s4PreviewBaseURL + token) throw new Error()
-      // WebView2 serves mygo://localhost through mygo's mapped HTTP origin.
+      // WebView2 122 includes //localhost in the custom scheme's pathname.
       const resourceURL = location.origin === 'http://mygo.localhost'
-        ? location.origin + new URL(preview.url).pathname
+        ? preview.url.replace('mygo://localhost', location.origin)
         : preview.url
       if (media_kind === 'image') {
         if (!preview.mime_type.startsWith('image/')) throw new Error()
