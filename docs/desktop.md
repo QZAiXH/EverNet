@@ -21,7 +21,7 @@ Linux amd64 使用带 dpkg-deb 的 Ubuntu 桌面，在仓库根运行以下命�
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
+sudo apt-get install -y build-essential mold pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
 python3 tools/packaging/linux.py --version 1.0.0 --output-dir dist
 ```
 

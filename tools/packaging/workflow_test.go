@@ -95,6 +95,10 @@ func TestDesktopWorkflow(t *testing.T) {
 			t.Errorf("expected %s %s", tool, version)
 		}
 	}
+	linux := step(t, build, "linux-deps")
+	if linux.If != "matrix.platform == 'linux'" || !regexp.MustCompile(`(?m)apt-get install .*\bmold\b`).MatchString(activeScript(linux.Run)) {
+		t.Fatal("Linux must install the mold linker required by EasyTier")
+	}
 	tools := activeScript(step(t, build, "toolchains").Run)
 	for _, command := range []string{
 		"rustup default 1.100.1",
