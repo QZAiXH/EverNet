@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -89,6 +90,11 @@ def binary_manifest(output, artifacts, host):
 def source_filter(member):
     if ".git" in PurePosixPath(member.name).parts:
         return None
+    # Fresh checkouts vary in timestamps, ownership and umask. Preserve executable bits.
+    member.mtime = member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    if member.isfile() or member.isdir():
+        member.mode = 0o755 if member.isdir() or member.mode & 0o111 else 0o644
     return member
 
 
@@ -146,8 +152,11 @@ def write_source_and_notices(output, source, messages, sysroot, toolchain_info):
 
     roots = {source: "EasyTier"}
     dependency_list = []
-    with tarfile.open(output / f"easytier-{VERSION}-corresponding-source.tar.gz",
-                      "w:gz", compresslevel=3) as archive:
+    with (
+        (output / f"easytier-{VERSION}-corresponding-source.tar.gz").open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
         archive.add(source, "EasyTier", filter=source_filter)
         for package_id, (manifest, kinds) in sorted(compiled.items()):
             package_dir = manifest.parent
@@ -207,7 +216,7 @@ def write_source_and_notices(output, source, messages, sysroot, toolchain_info):
         inventory.write_text(json.dumps(dependency_list, indent=2) + "\n", encoding="utf-8")
         for path in (PATCH, MANAGEMENT_PATCH, HERE / "build.py", HERE / "README.md", HERE / "GPL-3.0.txt",
                      UPSTREAM_NOTICES, inventory, toolchain_info):
-            archive.add(path, path.name)
+            archive.add(path, path.name, filter=source_filter)
 
 
 def main():

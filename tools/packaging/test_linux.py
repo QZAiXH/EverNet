@@ -1,8 +1,11 @@
+import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -49,25 +52,31 @@ class LinuxPackage(unittest.TestCase):
             path.write_text("fixture")
         return bundle
 
-    def build(self, *options, matrix="production"):
-        command = [sys.executable, "-B", HERE / "linux.py", "--version", "0.1.0",
+    def build(self, *options, version="0.1.0", matrix="production"):
+        command = [sys.executable, "-B", HERE / "linux.py", "--version", version,
                    "--output-dir", self.work, "--easytier-dir", self.work / "bundle", *options]
         env = {**os.environ, "FIXTURE_MATRIX": matrix, "PATH": f"{self.work}:{os.environ['PATH']}",
                "CARGO_TARGET_DIR": str(self.work / "target")}
         result = subprocess.run(command, capture_output=True, text=True, env=env)
         if result.returncode:
             raise RuntimeError(result.stderr)
-        return self.work / "EverNet-0.1.0-linux-amd64.deb"
+        return self.work / f"EverNet-{version}-linux-amd64.deb"
 
     def test_installation(self):
         if "EVERNET_TEST_DEB" in os.environ:
             deb = Path(os.environ["EVERNET_TEST_DEB"]).resolve()
+            expected = os.getenv("EVERNET_TEST_DEB_CONFIG")
+            self.check_installation(deb, Path(expected) if expected else None)
         else:
             self.fixture()
-            deb = self.build()
+            self.check_installation(self.build(), None)
+
+    def check_installation(self, deb, config):
         subprocess.run(["sha256sum", "-c", deb.name + ".sha256"], cwd=deb.parent, check=True)
         info = subprocess.check_output(["dpkg-deb", "-I", deb], text=True)
-        for field in ("Package: evernet", "Architecture: amd64", "Version: 0.1.0",
+        version = subprocess.check_output(["dpkg-deb", "-f", deb, "Version"], text=True).strip()
+        self.assertEqual(deb.name, f"EverNet-{version}-linux-amd64.deb")
+        for field in ("Package: evernet", "Architecture: amd64",
                       "libgtk-3", "libwebkit2gtk-4.1-0", "pkexec", "iproute2"):
             self.assertIn(field, info)
         listing = subprocess.check_output(["dpkg-deb", "--contents", deb], text=True)
@@ -84,7 +93,12 @@ class LinuxPackage(unittest.TestCase):
                      "easytier/licenses/GPL-3.0.txt", "easytier/" + SOURCE):
             self.assertTrue((app / path).is_file(), path)
         self.assertFalse((app / "evernet-tun-helper").exists())
-        self.assertFalse((app / "config.json").exists())
+        installed = app / "config.json"
+        if config is None:
+            self.assertFalse(installed.exists())
+        else:
+            self.assertTrue(installed.read_bytes() == config.read_bytes(), "installed config differs")
+            self.assertEqual(installed.stat().st_mode & 0o7777, 0o644)
         self.assertIn('exec /opt/evernet/EverNet "$@"', (root / "usr/bin/evernet").read_text())
         desktop = root / "usr/share/applications/evernet.desktop"
         self.assertIn("Exec=/usr/bin/evernet", desktop.read_text())
@@ -104,12 +118,7 @@ class LinuxPackage(unittest.TestCase):
         config = self.work / "defaults.json"
         config.write_text('{"control_plane_url":"https://example.org"}')
         config.chmod(0o600)
-        deb = self.build("--config", config)
-        root = self.work / "root"
-        subprocess.run(["dpkg-deb", "-x", deb, root], check=True)
-        installed = root / "opt/evernet/config.json"
-        self.assertEqual(installed.read_bytes(), config.read_bytes())
-        self.assertEqual(installed.stat().st_mode & 0o7777, 0o644)
+        self.check_installation(self.build("--config", config, version="0.2.1"), config)
 
     def test_refuses_fixture_vault(self):
         self.fixture()
@@ -123,3 +132,38 @@ class LinuxPackage(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "corresponding-source"):
             self.build()
         self.assertFalse(list(self.work.glob("*.deb")))
+
+
+class CorrespondingSource(unittest.TestCase):
+    def test_reproducible_across_checkouts(self):
+        builder = runpy.run_path(str(HERE.parents[1] / "core/go/easytier-dist/build.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            archives = []
+            for timestamp in (1000, 2000):
+                checkout = Path(tmp) / str(timestamp)
+                source = checkout / "src"
+                source.mkdir(parents=True)
+                (source / "LICENSE").write_text("fixture")
+                manifest = source / "Cargo.toml"
+                manifest.write_text('[package]\nname = "example"\nlicense = "MIT"')
+                notices = checkout / "share/doc/rust/COPYRIGHT-library.html"
+                notices.parent.mkdir(parents=True)
+                notices.write_text("copyright")
+                messages = checkout / "artifacts.jsonl"
+                messages.write_text(json.dumps({
+                    "reason": "compiler-artifact", "manifest_path": str(manifest),
+                    "package_id": source.as_uri(), "target": {"kind": ["lib"]},
+                }))
+                log = checkout / "toolchain.log"
+                log.write_text("toolchain")
+                for path in checkout.rglob("*"):
+                    os.utime(path, (timestamp, timestamp))
+                builder["write_source_and_notices"](checkout, source, messages, checkout, log)
+                archives.append(checkout / SOURCE)
+            self.assertEqual(archives[0].read_bytes(), archives[1].read_bytes())
+            self.assertEqual(archives[0].read_bytes()[4:8], bytes(4))
+            with tarfile.open(archives[0]) as archive:
+                self.assertIn("EasyTier/Cargo.toml", archive.getnames())
+                self.assertIn("THIRD-PARTY.json", archive.getnames())
+                for member in archive:
+                    self.assertEqual((member.mtime, member.uid, member.gid), (0, 0, 0))
