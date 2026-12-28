@@ -259,7 +259,7 @@ func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
 	if result.IPCProtocolVersion != ipcVersion || result.MatrixEngine != "matrix-sdk-0.20.0" ||
 		!slices.Equal(result.Methods, helperMethods) || result.SQLCipherVersion == "" ||
 		(len(result.BusinessMethods) != 0 && !slices.Equal(result.BusinessMethods, helperBusinessMethods)) ||
-		!slices.Contains([]string{"macos-keychain", "linux-secret-service", "unsupported", "linux-fixture-vault"}, result.SecretStore) ||
+		!slices.Contains([]string{"macos-keychain", "windows-dpapi", "linux-secret-service", "unsupported", "linux-fixture-vault"}, result.SecretStore) ||
 		(len(result.FileMethods) != 0 && !slices.Equal(result.FileMethods, s4HelperMethods)) {
 		return HelperCapabilities{}, ErrHelperProtocol
 	}

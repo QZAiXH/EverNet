@@ -10,6 +10,7 @@ import (
 func TestHelperCapabilitiesSecretStore(t *testing.T) {
 	for store, want := range map[string]bool{
 		"macos-keychain":       true,
+		"windows-dpapi":        true,
 		"linux-secret-service": true,
 		"unsupported":          true,
 		"linux-fixture-vault":  true,

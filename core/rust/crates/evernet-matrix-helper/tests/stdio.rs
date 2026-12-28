@@ -710,3 +710,51 @@ fn fixture_rejects_invalid_scope_before_processing_input() {
 #[cfg(all(target_os = "linux", not(feature = "verify-linux-vault")))]
 #[path = "support/secret_service.rs"]
 mod secret_service;
+
+#[cfg(windows)]
+#[test]
+fn windows_profiles_share_the_desktop_root_and_lock_only_the_active_profile() {
+    let local = tempfile::tempdir().unwrap();
+    let default = local.path().join("EverNet");
+    let start = |profile: &str, root: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        command
+            .env("LOCALAPPDATA", local.path())
+            .env_remove("EVERNET_DATA_DIR")
+            .env("EVERNET_PROFILE_ID", profile);
+        if let Some(root) = root {
+            command.env("EVERNET_DATA_DIR", root);
+        }
+        Helper::start_command(command)
+    };
+    let mut helper = start("alice", None);
+    assert_eq!(
+        helper.rpc("system.capabilities", 1)["result"]["secretStore"],
+        "windows-dpapi"
+    );
+    assert!(!default.exists());
+    assert_eq!(
+        helper.rpc("auth.restore_session", 2).get("result"),
+        Some(&Value::Null)
+    );
+    assert!(default.join("profiles/alice/.profile.lock").is_file());
+    let _lock = evernet_matrix_core::profile::Profile::open(&default, "alice").unwrap();
+    assert_eq!(
+        helper.rpc("auth.restore_session", 3)["error"]["code"],
+        -32003
+    );
+    let other = local.path().join("override");
+    assert_eq!(
+        start("alice", Some(&other))
+            .rpc("auth.restore_session", 4)
+            .get("result"),
+        Some(&Value::Null)
+    );
+    assert!(other.join("profiles/alice/.profile.lock").is_file());
+    assert_eq!(
+        start("bob", None)
+            .rpc("auth.restore_session", 5)
+            .get("result"),
+        Some(&Value::Null)
+    );
+}

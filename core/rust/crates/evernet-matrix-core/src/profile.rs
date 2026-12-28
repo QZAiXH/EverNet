@@ -59,9 +59,19 @@ pub struct Profile {
 
 impl Profile {
     pub fn from_env(id: &str) -> Result<Self, ProfileError> {
+        Self::open(&Self::data_root()?, id)
+    }
+
+    pub(crate) fn data_root() -> Result<PathBuf, ProfileError> {
         let root = match std::env::var_os("EVERNET_DATA_DIR") {
             Some(root) if !root.is_empty() => PathBuf::from(root),
             Some(_) => return Err(ProfileError::MissingDataDirectory),
+            #[cfg(windows)]
+            None => std::env::var_os("LOCALAPPDATA")
+                .filter(|local| !local.is_empty())
+                .map(|local| PathBuf::from(local).join("EverNet"))
+                .ok_or(ProfileError::MissingDataDirectory)?,
+            #[cfg(not(windows))]
             None => std::env::home_dir()
                 .map(|home| {
                     if cfg!(target_os = "macos") {
@@ -72,7 +82,7 @@ impl Profile {
                 })
                 .ok_or(ProfileError::MissingDataDirectory)?,
         };
-        Self::open(&root, id)
+        Ok(root)
     }
 
     pub fn open(root: &Path, id: &str) -> Result<Self, ProfileError> {

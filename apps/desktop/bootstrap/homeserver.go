@@ -28,6 +28,13 @@ func customHomeserverPath() string {
 func desktopDataDir() string {
 	root, present := os.LookupEnv("EVERNET_DATA_DIR")
 	if !present {
+		if runtime.GOOS == "windows" {
+			local := os.Getenv("LOCALAPPDATA")
+			if local == "" {
+				return ""
+			}
+			return filepath.Join(local, "EverNet")
+		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return ""
