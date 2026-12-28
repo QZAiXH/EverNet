@@ -38,7 +38,7 @@ func TestControlPlaneURL(t *testing.T) {
 					t.Fatalf("lookup key = %q", key)
 				}
 				return test.input, test.present
-			})
+			}, "")
 			if endpoint != test.expected || valid != test.valid {
 				t.Fatalf("controlPlaneURL = %q, %t", endpoint, valid)
 			}

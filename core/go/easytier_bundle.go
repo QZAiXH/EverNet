@@ -62,6 +62,10 @@ func verifiedEasyTierPair(corePath, cliPath string) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
+		app, err = filepath.EvalSymlinks(app)
+		if err != nil {
+			return "", "", err
+		}
 		dir = filepath.Join(filepath.Dir(app), "easytier")
 	}
 	dir, err := filepath.Abs(dir)

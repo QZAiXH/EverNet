@@ -70,7 +70,12 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), desktopS2Config())
+	config, err := bootstrap.LoadDesktopConfig(installDir)
+	if err != nil {
+		return err
+	}
+	config.CorePath = devEasyTierCore()
+	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), config)
 	stop := sync.OnceFunc(shutdown)
 	defer stop()
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
@@ -105,7 +110,7 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	return mygo.App.Run()
 }
 
-func desktopS2Config() bootstrap.S2Config {
+func devEasyTierCore() string {
 	bundle := ""
 	if os.Getenv("EVERNET_DESKTOP_DEV") == "1" {
 		if dir := os.Getenv("EVERNET_EASYTIER_BUNDLE"); dir != "" {
@@ -116,11 +121,7 @@ func desktopS2Config() bootstrap.S2Config {
 			bundle = filepath.Join(dir, name)
 		}
 	}
-	return bootstrap.S2Config{
-		CorePath: bundle, NetworkName: os.Getenv("EVERNET_EASYTIER_NETWORK_NAME"),
-		NetworkSecret: os.Getenv("EVERNET_EASYTIER_NETWORK_SECRET"), Relay: os.Getenv("EVERNET_EASYTIER_RELAY"),
-		DirectListenIP: os.Getenv("EVERNET_S2_DIRECT_LISTEN_IP"),
-	}
+	return bundle
 }
 
 func findHelper(installDir string) string {

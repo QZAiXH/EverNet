@@ -125,7 +125,7 @@ func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*Boot
 }
 
 func start(ctx context.Context, helperPath string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
-	endpoint, valid := controlPlaneURL(os.LookupEnv)
+	endpoint, valid := controlPlaneURL(os.LookupEnv, config.origin)
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := newBootstrapBridge(ctx, valid)
 	if valid {
@@ -213,10 +213,13 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 	return bridge
 }
 
-func controlPlaneURL(lookup func(string) (string, bool)) (string, bool) {
+func controlPlaneURL(lookup func(string) (string, bool), fallback string) (string, bool) {
 	endpoint, overridden := lookup("EVERNET_CONTROL_PLANE_URL")
 	if !overridden {
-		endpoint = defaultControlPlaneURL
+		endpoint = fallback
+		if endpoint == "" {
+			endpoint = defaultControlPlaneURL
+		}
 	}
 	if core.ValidateBootstrapURL(endpoint) != nil {
 		return "", false

@@ -18,6 +18,14 @@ func customHomeserverPath() string {
 	if profile == "" || len(profile) > 128 || strings.Trim(profile, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
 		return ""
 	}
+	root := desktopDataDir()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "homeserver-"+profile+".url")
+}
+
+func desktopDataDir() string {
 	root, present := os.LookupEnv("EVERNET_DATA_DIR")
 	if !present {
 		home, err := os.UserHomeDir()
@@ -29,10 +37,7 @@ func customHomeserverPath() string {
 			root = filepath.Join(home, "Library", "Application Support", "EverNet")
 		}
 	}
-	if root == "" {
-		return ""
-	}
-	return filepath.Join(root, "homeserver-"+profile+".url")
+	return root
 }
 
 func persistCustomHomeserver(path, rawURL string) error {
