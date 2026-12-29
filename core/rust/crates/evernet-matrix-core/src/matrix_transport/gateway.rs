@@ -25,6 +25,7 @@ const MAX_CONCURRENT_REQUESTS: usize = 32;
 const HEADER_LIMIT: usize = 32 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+const NAMED_PIPE: bool = cfg!(windows);
 
 pub(crate) struct Gateway {
     worker: Option<JoinHandle<()>>,
@@ -248,7 +249,7 @@ impl Upstream {
         };
         let Ok((request, room_list)) = request else {
             parse.finish(Some(Failure::Rejected));
-            return reply(
+            return reply::<NAMED_PIPE>(
                 stream,
                 StatusCode::FORBIDDEN,
                 br#"{"errcode":"M_FORBIDDEN","error":"request rejected"}"#,
@@ -264,7 +265,7 @@ impl Upstream {
                 if !room_list || !upstream_unavailable(&error) {
                     return Err(());
                 }
-                return reply(
+                return reply::<NAMED_PIPE>(
                     stream,
                     StatusCode::SERVICE_UNAVAILABLE,
                     br#"{"errcode":"M_UNAVAILABLE","error":"upstream unavailable"}"#,
@@ -284,8 +285,15 @@ impl Upstream {
         }
         forward.finish(None);
         if room_list {
+            // Send status early for the room-list deadline. A pipe reader needs
+            // an explicit end of body before it can close its side.
+            let framing = if NAMED_PIPE {
+                "Transfer-Encoding: chunked\r\n"
+            } else {
+                ""
+            };
             let header = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{framing}\r\n"
             );
             Span::reply(status, stream.write_all(header.as_bytes())).await?;
         }
@@ -311,12 +319,23 @@ impl Upstream {
         body.finish(None);
         if room_list {
             Span::reply(status, async {
-                stream.write_all(&bytes).await?;
-                stream.shutdown().await
+                if NAMED_PIPE {
+                    if !bytes.is_empty() {
+                        stream
+                            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+                            .await?;
+                        stream.write_all(&bytes).await?;
+                        stream.write_all(b"\r\n").await?;
+                    }
+                    stream.write_all(b"0\r\n\r\n").await?;
+                } else {
+                    stream.write_all(&bytes).await?;
+                }
+                finish_response(stream, NAMED_PIPE).await
             })
             .await
         } else {
-            reply(stream, status, &bytes).await
+            reply::<NAMED_PIPE>(stream, status, &bytes).await
         }
     }
 
@@ -541,8 +560,28 @@ fn upstream_unavailable(error: &reqwest::Error) -> bool {
     false
 }
 
-async fn reply(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn finish_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    named_pipe: bool,
+) -> std::io::Result<()> {
+    if named_pipe {
+        // Tokio pipe flush/shutdown are no-ops. With Connection: close and
+        // explicit framing, reqwest closes after reading the response. Keep
+        // the server alive until EOF, but bound the time a stalled client
+        // can hold a request slot after the final write.
+        let mut extra = [0];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut extra))
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)??;
+        if read != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    stream.shutdown().await
+}
+
+async fn reply<const PIPE: bool>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     status: StatusCode,
     body: &[u8],
 ) -> Result<(), ()> {
@@ -553,7 +592,7 @@ async fn reply(
     Span::reply(status, async {
         stream.write_all(header.as_bytes()).await?;
         stream.write_all(body).await?;
-        stream.shutdown().await
+        finish_response(stream, PIPE).await
     })
     .await
 }
@@ -769,6 +808,116 @@ mod tests {
         },
         owned_event_id, owned_room_id, owned_user_id,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn pipe_reply_waits_for_reader_to_consume_the_frame_and_close() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut response = std::pin::pin!(reply::<true>(&mut writer, StatusCode::OK, b"{}"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response)
+                .await
+                .is_err(),
+            "released the pipe while the response was unread"
+        );
+        let expected = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut frame = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(1), reader.read_exact(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.as_slice(), expected);
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(1), response)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipe_reply_bounds_wait_for_unresponsive_reader() {
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let response = reply::<true>(&mut writer, StatusCode::OK, b"{}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(6), response).await,
+            Ok(Err(()))
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_clients_receive_complete_versions_and_registration_responses() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        const CLIENTS: usize = 16;
+        const ROUNDS: usize = 4;
+        const VERSIONS: &str = r#"{"versions":["v1.16"]}"#;
+        const CHALLENGE: &str = r#"{"flows":[{"stages":["m.login.dummy"]}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (_gateway, origin, http) = Gateway::start(base).unwrap();
+        let server = async {
+            for _ in 0..CLIENTS * ROUNDS * 2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let (status, body) = match line.as_str() {
+                    "GET /_matrix/client/versions HTTP/1.1\r\n" => (StatusCode::OK, VERSIONS),
+                    "POST /_matrix/client/v3/register HTTP/1.1\r\n" => {
+                        (StatusCode::UNAUTHORIZED, CHALLENGE)
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    let mut payload = [0; 2];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload, b"{}");
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let clients = futures_util::future::join_all((0..CLIENTS).map(|_| async {
+            for round in 0..ROUNDS {
+                let mut get = http.get(origin.join("/_matrix/client/versions").unwrap());
+                if round % 2 == 1 {
+                    get = get.header(LIST_HEADER, "1");
+                }
+                let versions = get.send().await.unwrap();
+                assert_eq!(versions.status(), StatusCode::OK);
+                assert_eq!(
+                    versions.bytes().await.unwrap().as_ref(),
+                    VERSIONS.as_bytes()
+                );
+                let registration = http
+                    .post(origin.join("/_matrix/client/v3/register").unwrap())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(registration.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    registration.bytes().await.unwrap().as_ref(),
+                    CHALLENGE.as_bytes()
+                );
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(server, clients);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn listener_errors_preserve_other_connections_and_drain_requests() {
