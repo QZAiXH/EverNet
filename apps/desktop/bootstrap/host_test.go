@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -173,6 +174,15 @@ func TestHostQuitConfirmation(t *testing.T) {
 	}
 }
 
+// StartHelper launches the executable without test flags and captures both
+// output streams. Stall before the test runner can start a nested suite.
+func init() {
+	if os.Getenv("EVERNET_TEST_STALLED_HELPER") == "1" && os.Getenv("EVERNET_HELPER_PARENT_PID") != "" {
+		time.Sleep(time.Minute)
+		os.Exit(1)
+	}
+}
+
 func TestHostStalledShutdown(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("EVERNET_DATA_DIR", root)
@@ -183,15 +193,19 @@ func TestHostStalledShutdown(t *testing.T) {
 	defer close(release)
 	childCtx, force := context.WithCancel(t.Context())
 	defer force()
-	helperPath := filepath.Join(root, "stuck-helper")
-	if err := os.WriteFile(helperPath, []byte("#!/bin/sh\nexec sleep 60\n"), 0700); err != nil {
+	helperPath, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("EVERNET_TEST_STALLED_HELPER", "1")
 	child, err := core.StartHelper(childCtx, helperPath, core.HelperOptions{ShutdownTimeout: hostHelperTimeout})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer child.Close()
+	if child.Reaped() {
+		t.Fatal("stalled helper exited before shutdown")
+	}
 	AttachHost(b, p, func() {
 		b.stopS2()
 		<-release
@@ -548,12 +562,26 @@ func quitDuringRegistration(t *testing.T, published bool) {
 }
 
 func TestHostUnreadablePreference(t *testing.T) {
-	t.Setenv("EVERNET_DATA_DIR", t.TempDir())
+	root := t.TempDir()
+	if runtime.GOOS == "windows" {
+		// An invalid path component forces Stat to fail without symlink privileges.
+		root = filepath.Join(root, "invalid<directory")
+	}
+	t.Setenv("EVERNET_DATA_DIR", root)
 	path := customHomeserverPath() + ".quit-on-close"
-	if err := os.Symlink(path, path); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(path, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected a non-missing preference error, got %v", err)
 	}
 	b := newBootstrapBridge(t.Context(), false)
+	// Remove can also fail on the invalid Windows path even if load kept it.
+	if b.host.preference != "" {
+		t.Fatal("unreadable preference path remained enabled")
+	}
 	if b.GetHostState().QuitOnClose || b.SetQuitOnClose(false) {
 		t.Fatal("unreadable preference treated as an absent marker")
 	}

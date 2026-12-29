@@ -1,12 +1,15 @@
 package core_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +17,26 @@ import (
 	core "github.com/QZAiXH/EverNet/core/go"
 )
 
+func checkRustProbes(t *testing.T, rust core.RustDiagnostic, status core.DiagnosticStatus, kind string) {
+	t.Helper()
+	for name, probe := range map[string]core.RustProbe{"ping": rust.Ping, "capabilities": rust.Capabilities} {
+		ms := probe.ElapsedMillis
+		if rust.Status != status || probe.Status != status || probe.ErrorKind != kind ||
+			ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
+			t.Fatalf("%s: expected %s (%q), got %+v", name, status, kind, rust)
+		}
+	}
+}
+
 func checkBootstrapDiagnostics(t *testing.T, binary string) {
 	helper := startRustHelper(t, binary, core.HelperOptions{})
+
+	t.Run("expired helper deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		report := core.Diagnose(ctx, helper, "", time.Second)
+		checkRustProbes(t, report.Rust, core.StatusError, "timeout")
+	})
 
 	// Drop each accepted connection before a response. The listener retains its port.
 	unreachable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -66,8 +87,12 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 			if report.Status != tt.want || report.ControlPlane.Status != tt.httpLayer || report.ControlPlane.Health.ErrorKind != tt.healthError {
 				t.Fatalf("report = %+v", report)
 			}
-			if report.GoHost.Status != core.StatusHealthy || report.GoHost.GoVersion == "" || report.Rust.Status != core.StatusHealthy ||
-				report.Rust.MatrixEngine != "matrix-sdk-0.20.0" || report.Rust.Ping.ElapsedMillis <= 0 || report.Rust.Capabilities.ElapsedMillis <= 0 {
+			rust := report.Rust
+			checkRustProbes(t, rust, core.StatusHealthy, "")
+			if report.GoHost.Status != core.StatusHealthy || report.GoHost.GoVersion == "" ||
+				rust.Version != "0.1.0" || rust.IPCProtocolVersion != "0.2.0" ||
+				rust.MatrixEngine != "matrix-sdk-0.20.0" || rust.SecretStore == "" || rust.SQLCipherVersion == "" ||
+				!slices.Contains(rust.Methods, "recovery.claim_one_time_key") {
 				t.Fatalf("native probes = %+v, %+v", report.GoHost, report.Rust)
 			}
 			if tt.status != 0 && (report.ControlPlane.BootstrapProbe.Status != core.StatusHealthy || report.ControlPlane.Transport != "http") {
@@ -194,10 +219,13 @@ func checkBootstrapDiagnostics(t *testing.T, binary string) {
 		}
 		waitForExit(t, helper, core.ErrHelperExited)
 		report := core.Diagnose(t.Context(), helper, server.URL, time.Second)
-		if report.Status != core.StatusError || report.Rust.Status != core.StatusError || report.ControlPlane.Status != core.StatusHealthy {
+		checkRustProbes(t, report.Rust, core.StatusError, "not_running")
+		if report.Status != core.StatusError || report.ControlPlane.Status != core.StatusHealthy {
 			t.Fatalf("report = %+v", report)
 		}
-		if missing := core.Diagnose(t.Context(), nil, "", time.Second); missing.Status != core.StatusError || missing.Rust.Ping.ErrorKind != "not_running" {
+		missing := core.Diagnose(t.Context(), nil, "", time.Second)
+		checkRustProbes(t, missing.Rust, core.StatusError, "not_running")
+		if missing.Status != core.StatusError {
 			t.Fatalf("missing helper = %+v", missing)
 		}
 	})

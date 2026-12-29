@@ -35,6 +35,8 @@ type HostDiagnostic struct {
 	Arch      string           `json:"arch"`
 }
 
+// RustProbe reports nonnegative elapsed time. Calls within one clock tick
+// can take zero milliseconds, so Status and ErrorKind describe the outcome.
 type RustProbe struct {
 	Status        DiagnosticStatus `json:"status"`
 	ElapsedMillis float64          `json:"elapsedMillis"`
