@@ -22,7 +22,7 @@ def install(path, content, mode=0o644):
 
 def stage(root, args):
     app = root / "opt/evernet"
-    build_runtime(app, args.config, args.easytier_dir)
+    build_runtime(app, args.config, args.easytier_dir, args.easytier_sha256)
     helper = root / "usr/libexec/evernet-tun-helper"
     helper.parent.mkdir(parents=True)
     (app / helper.name).rename(helper)
@@ -73,6 +73,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--easytier-dir", type=Path)
+    parser.add_argument("--easytier-sha256", help="Independent SHA-256 of the staged EasyTier bundle")
     args = parser.parse_args()
     if sys.platform != "linux" or platform.machine() != "x86_64":
         parser.error("requires a native Linux amd64 builder")

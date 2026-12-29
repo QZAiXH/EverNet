@@ -22,7 +22,7 @@ def stage(root, args):
     contents = root / APP / "Contents"
     contents.mkdir(parents=True)
     runtime = contents / "MacOS"
-    build_runtime(runtime, args.config, args.easytier_dir)
+    build_runtime(runtime, args.config, args.easytier_dir, args.easytier_sha256)
 
     info = plistlib.loads((ROOT / "apps/desktop/Info.plist").read_bytes())
     info.update(
@@ -104,6 +104,7 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--easytier-dir", type=Path)
+    parser.add_argument("--easytier-sha256", help="Independent SHA-256 of the staged EasyTier bundle")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("expected a numeric version such as 0.1.0")

@@ -6,6 +6,12 @@
 
 从 EverNet 自己的 Release 下载对应平台的包和同版 `SHA256SUMS`。以下用 `1.0.0` 示范，替换为实际三段数字版本。`Release desktop` [工作流](../.github/workflows/release-desktop.yml) 在 `vX.Y.Z` 标签或手动触发时分别原生构建 Linux amd64、macOS arm64 和 Windows amd64 安装包。手动可填 `version`，默认只产出构件，勾选 `publish` 发布，`prerelease` 标记预发行。从 Actions 的 `desktop` 构件也能取得三个包及 `SHA256SUMS`。
 
+### 发布构建与缓存
+
+每个平台分别从固定输入并行编译 EasyTier 和生产版 Matrix 助手。打包作业按同次运行的生产作业摘要核验两个构件，重新生成前端、Go 宿主与安装包。三端包及校验单全部通过后才进入发布步骤。
+
+两类 Rust 作业分别缓存 Cargo 编译目录，按系统、架构、运行器镜像、工具链、工作流和对应源码区分。命中仍执行锁定编译。缓存未命中或恢复不完整时清空该作业的编译目录后重建。标签之间不能直接共享缓存。发布前可在默认分支对候选提交手动运行一次，保持 `publish` 关闭，供相同输入的标签复用。测量时在相同分支和提交上记录首次未命中与后续命中的运行 ID、各作业耗时和总耗时，检查两个 Rust 作业的缓存日志及打包门禁。
+
 ### 从源码构建（可选）
 
 在对应架构的 EverNet 仓库根目录运行。按工作流准备 Git、Go 1.27.4、Node.js 26.1.0 和 npm、Python 3.13.17、rustup、protoc 29.3（将解压后的 bin 加入 PATH）。确保能获取 Go、npm、Cargo 依赖和 EasyTier 源码。安装两套 Rust 工具链，默认使用 1.100.1，定制 EasyTier 需要 1.96.0 的许可文件。

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -120,11 +122,32 @@ class LinuxPackage(unittest.TestCase):
         config.chmod(0o600)
         self.check_installation(self.build("--config", config, version="0.2.1"), config)
 
+    def test_parallel_matrix_input(self):
+        self.fixture()
+        (self.work / "cargo").write_text("#!/bin/sh\nexit 1\n")
+        helper = self.work / "native-helper"
+        helper.write_bytes(b"abc")
+        pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        with patch.dict(os.environ, EVERNET_PACKAGE_MATRIX=str(helper), EVERNET_PACKAGE_MATRIX_SHA256=pin):
+            self.check_installation(self.build(), None)
+            helper.write_bytes(b"tampered")
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                self.build(version="0.1.1")
+            helper.write_bytes(b"verify-s1")
+            os.environ["EVERNET_PACKAGE_MATRIX_SHA256"] = hashlib.sha256(helper.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(RuntimeError, "verification"):
+                self.build(version="0.1.2")
+
     def test_refuses_fixture_vault(self):
         self.fixture()
         with self.assertRaisesRegex(RuntimeError, "verification"):
             self.build(matrix="EVERNET_VERIFY_VAULT_KEY")
         self.assertFalse(list(self.work.glob("*.deb")))
+
+    def test_refuses_wrong_easytier_producer_digest(self):
+        self.fixture()
+        with self.assertRaisesRegex(RuntimeError, "EasyTier directory SHA-256"):
+            self.build("--easytier-sha256", "0" * 64)
 
     def test_requires_corresponding_source(self):
         bundle = self.fixture()

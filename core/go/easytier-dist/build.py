@@ -239,6 +239,7 @@ def main():
     parser.add_argument("output", type=Path, help="尚不存在的发行输出目录")
     parser.add_argument("--source", type=Path, help="可复用的上游 Git 对象库")
     parser.add_argument("--offline", action="store_true", help="只使用已有 Cargo 缓存")
+    parser.add_argument("--target-dir", type=Path, help="复用受信任的独立 Cargo 编译目录")
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists():
@@ -255,19 +256,23 @@ def main():
         raise SystemExit(f"Rust 工具链缺少随包运行库版权文件 {sysroot}")
 
     work = Path(tempfile.mkdtemp(prefix="evernet-easytier-release.")).resolve()
-    print(f"构建目录 {work}\n构建日志 {work / 'build.log'}", flush=True)
+    print(f"构建目录 {work}", flush=True)
+    if not args.target_dir:
+        print(f"构建日志 {work / 'build.log'}", flush=True)
     source = work / "source"
     prepare_source(source, args.source.resolve() if args.source else None)
     toolchain_info = work / "toolchain.log"
     toolchain_info.write_text(toolchain + "\n" + text("protoc", "--version") + "\n", encoding="utf-8")
-    target_dir = work / "target"
+    target_dir = args.target_dir.resolve() if args.target_dir else work / "target"
     messages = work / "cargo-artifacts.jsonl"
     command = ["cargo", TOOLCHAIN, "build", "--release", "--locked", "--target", host,
                "--package", "easytier", "--bin", BINARIES[0], "--bin", BINARIES[1],
                "--message-format=json-render-diagnostics", *feature_args(source, host)]
     if args.offline:
         command.append("--offline")
-    with messages.open("w", encoding="utf-8") as stdout, (work / "build.log").open("w") as stderr:
+    # Hosted builds need live Cargo progress and errors during long native compiles.
+    with messages.open("w", encoding="utf-8") as stdout, (work / "build.log").open("w") as log:
+        stderr = None if args.target_dir else log
         run(*command, cwd=source, env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
             stdout=stdout, stderr=stderr)
 

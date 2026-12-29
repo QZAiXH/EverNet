@@ -15,7 +15,7 @@ from urllib.request import urlopen
 from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
-from common import ROOT, MATRIX, TUN, build_web, run, stage_easytier, validate_helper
+from common import ROOT, MATRIX, TUN, build_web, run, stage_easytier, stage_matrix, validate_helper, verify_bundle
 
 HERE = Path(__file__).resolve().parent / "windows"
 ZIP_SHA256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
@@ -67,18 +67,6 @@ def validate_runtime(app):
             raise ValueError(f"unexpected link in runtime: {path}")
 
 
-def verify_bundle(bundle, expected):
-    """Bind the staged pair, source and all notices to an independent build record."""
-    digest = hashlib.sha256()
-    files = sorted(path.relative_to(bundle).as_posix() for path in bundle.rglob("*") if path.is_file())
-    for name in files:
-        digest.update(name.encode("utf-8") + b"\0")
-        with (bundle / name).open("rb") as source:
-            digest.update(hashlib.file_digest(source, "sha256").digest())
-    if digest.hexdigest() != expected.lower():
-        raise ValueError("EasyTier directory SHA-256 mismatch")
-
-
 def build_runtime(app, args):
     app.mkdir()
     stage_wintun(app, args.wintun_zip)
@@ -93,10 +81,7 @@ def build_runtime(app, args):
     run(*flags, "-ldflags=-H=windowsgui", "-o", app / "EverNet.exe", "./apps/desktop")
     run(*flags, "-o", app / (TUN + ".exe"), "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
 
-    workspace = ROOT / "core/rust"
-    run("cargo", "build", "--release", "--locked", "--no-default-features", "-p", MATRIX, cwd=workspace)
-    target = workspace / os.getenv("CARGO_TARGET_DIR", "target")
-    shutil.copyfile(target / "release" / (MATRIX + ".exe"), app / (MATRIX + ".exe"))
+    stage_matrix(app / (MATRIX + ".exe"))
     validate_runtime(app)
 
 

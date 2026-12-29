@@ -55,9 +55,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE:-false}" >> "$GITHUB_OUTPUT"
 
-  build:
+  easytier:
     needs: [version]
-    strategy:
+    timeout-minutes: 120
+    strategy: &native
       matrix:
         include:
           - runner: ubuntu-latest
@@ -77,21 +78,17 @@ jobs:
             arch: amd64
             extension: exe
             protoc: win64
+            suffix: .exe
             digest: 57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383
     runs-on: ${{ matrix.runner }}
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      GOTOOLCHAIN: local
+    outputs: &pins
+      linux: ${{ steps.pin.outputs.linux }}
+      macos: ${{ steps.pin.outputs.macos }}
+      windows: ${{ steps.pin.outputs.windows }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.4'
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '26.1.0'
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13.17'
@@ -100,16 +97,26 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential mold pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
-      - name: Install Matrix and EasyTier toolchains
+          sudo apt-get install -y build-essential mold pkg-config libssl-dev
+      - id: image
+        run: |
+          df -h .
+          echo "version=${ImageOS:?}-${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v5
+        with:
+          path: .cargo-target
+          key: easytier-1.96.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('core/go/easytier-dist/**', '.github/workflows/release-desktop.yml') }}
+      - id: cold
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf -- .cargo-target
+      - name: Install EasyTier toolchain
         id: toolchains
         run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
           rustup toolchain install 1.96.0 --profile minimal --component rust-docs
           curl -fsSL --retry 3 -o protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-${{ matrix.protoc }}.zip
-      - name: Package Windows desktop
-        id: windows-package
+      - name: Build Windows EasyTier
+        id: windows-tools
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
@@ -121,13 +128,13 @@ jobs:
           $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
           $env:CMAKE_GENERATOR = 'Ninja'
           $env:PYTHONUTF8 = '1'
-          $env:Path = "$tools\bin;${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
+          $env:Path = "$tools\bin;$env:Path"
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe, ISCC.exe
+          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe
           Get-Item "$env:LIBCLANG_PATH\libclang.dll", "$env:PROTOC_INCLUDE\google\protobuf\descriptor.proto"
           if ((protoc --version) -ne 'libprotoc 29.3') { throw 'Unexpected protoc version' }
-          python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist
+          python -u core/go/easytier-dist/build.py easytier --target-dir .cargo-target
       - name: Extract protoc
         if: matrix.platform != 'windows'
         run: |
@@ -135,12 +142,146 @@ jobs:
           echo "${{ matrix.digest }}  protoc.zip" | shasum -a 256 -c -
           unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: Build Unix EasyTier
+        if: matrix.platform != 'windows'
+        run: |
+          test "$(protoc --version)" = "libprotoc 29.3"
+          python -u core/go/easytier-dist/build.py easytier --target-dir .cargo-target
+      - name: Check build disk usage
+        if: always()
+        run: df -h .
+      - id: pin
+        run: |
+          digest=$(python -c 'from pathlib import Path; from tools.packaging.common import bundle_digest; print(bundle_digest(Path("easytier")))')
+          echo "${{ matrix.platform }}=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easytier-${{ matrix.platform }}
+          path: easytier/
+          include-hidden-files: true
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+
+  helper:
+    needs: [version]
+    timeout-minutes: 120
+    strategy: *native
+    runs-on: ${{ matrix.runner }}
+    outputs: *pins
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - id: image
+        run: |
+          df -h .
+          echo "version=${ImageOS:?}-${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v5
+        with:
+          path: .cargo-target
+          key: helper-1.100.1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('core/rust/**', '.github/workflows/release-desktop.yml') }}
+      - id: cold
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf -- .cargo-target
+      - name: Install Linux Matrix dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+      - name: Install Matrix toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - id: windows-compile
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper --manifest-path core/rust/Cargo.toml --target-dir .cargo-target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item .cargo-target\release\evernet-matrix-helper.exe matrix-helper.exe
+      - id: compile
+        if: matrix.platform != 'windows'
+        run: |
+          cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper --manifest-path core/rust/Cargo.toml --target-dir .cargo-target
+          cp .cargo-target/release/evernet-matrix-helper matrix-helper
+      - name: Check build disk usage
+        if: always()
+        run: df -h .
+      - id: pin
+        run: |
+          digest=$(python -c 'import hashlib; print(hashlib.file_digest(open("matrix-helper${{ matrix.suffix }}", "rb"), "sha256").hexdigest())')
+          echo "${{ matrix.platform }}=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-${{ matrix.platform }}
+          path: matrix-helper${{ matrix.suffix }}
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+
+  build:
+    needs: [version, easytier, helper]
+    timeout-minutes: 60
+    strategy: *native
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GOTOOLCHAIN: local
+      EVERNET_PACKAGE_MATRIX: matrix-helper${{ matrix.suffix }}
+      EVERNET_PACKAGE_MATRIX_SHA256: ${{ needs.helper.outputs[matrix.platform] }}
+      EASYTIER_SHA256: ${{ needs.easytier.outputs[matrix.platform] }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.1.0'
+          cache: npm
+          cache-dependency-path: apps/desktop/web/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - uses: actions/download-artifact@v5
+        id: easytier
+        with:
+          name: easytier-${{ matrix.platform }}
+          path: easytier
+      - uses: actions/download-artifact@v5
+        id: helper
+        with:
+          name: helper-${{ matrix.platform }}
+      - name: Install Linux desktop dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
+      - name: Package Windows desktop
+        id: windows-package
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $env:Path = "${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
+          Get-Command ISCC.exe
+          python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$env:EASYTIER_SHA256"
       - name: Package desktop
         id: package
         if: matrix.platform != 'windows'
         run: |
-          test "$(protoc --version)" = "libprotoc 29.3"
-          python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist
+          python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$EASYTIER_SHA256"
       - name: Inspect the product archive
         id: inspect
         if: matrix.platform == 'macos'
@@ -167,6 +308,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: installer-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
@@ -197,6 +339,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: desktop
+          compression-level: 0
           path: dist/
           if-no-files-found: error
           overwrite: true

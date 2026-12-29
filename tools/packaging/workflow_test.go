@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,14 +19,16 @@ type workflowStep struct {
 }
 
 type workflowJob struct {
-	If          string
-	Needs       []string
-	Runner      string `yaml:"runs-on"`
-	Permissions map[string]string
-	Steps       []workflowStep
-	Strategy    struct {
+	Timeout      int `yaml:"timeout-minutes"`
+	Env, Outputs map[string]string
+	If           string
+	Needs        []string
+	Runner       string `yaml:"runs-on"`
+	Permissions  map[string]string
+	Steps        []workflowStep
+	Strategy     struct {
 		Matrix struct {
-			Include []struct{ Runner, Platform, Arch, Extension, Protoc, Digest string }
+			Include []struct{ Runner, Platform, Arch, Extension, Protoc, Digest, Suffix string }
 		}
 	}
 }
@@ -80,7 +83,8 @@ func desktopWorkflow(t *testing.T) map[string]workflowJob {
 }
 
 func TestDesktopWorkflow(t *testing.T) {
-	build := desktopWorkflow(t)["build"]
+	jobs := desktopWorkflow(t)
+	build := jobs["build"]
 	rows := build.Strategy.Matrix.Include
 	if build.Runner != "${{ matrix.runner }}" || len(rows) != 3 {
 		t.Fatal("expected three native runners")
@@ -92,19 +96,54 @@ func TestDesktopWorkflow(t *testing.T) {
 			t.Errorf("expected %s %s", tool, version)
 		}
 	}
-	linux := step(t, build, "linux-deps")
+	if strings.Join(build.Needs, ",") != "version,easytier,helper" {
+		t.Fatal("installer jobs must wait for both independent Rust producers")
+	}
+	for _, producer := range []string{"easytier", "helper"} {
+		job := jobs[producer]
+		if strings.Join(job.Needs, ",") != "version" || job.Timeout < 60 || job.Runner != build.Runner ||
+			!reflect.DeepEqual(job.Strategy, build.Strategy) {
+			t.Fatalf("expected a bounded independent native matrix for %s", producer)
+		}
+		upload := action(t, job, "actions/upload-artifact")
+		download := step(t, build, producer)
+		if upload.With["name"] != producer+"-${{ matrix.platform }}" || upload.With["name"] != download.With["name"] ||
+			upload.With["if-no-files-found"] != "error" || upload.With["overwrite"] != "true" {
+			t.Fatalf("missing same-run %s transfer", producer)
+		}
+		for _, row := range rows {
+			if job.Outputs[row.Platform] != "${{ steps.pin.outputs."+row.Platform+" }}" {
+				t.Fatalf("missing independent %s digest for %s", producer, row.Platform)
+			}
+		}
+	}
+	linux := step(t, jobs["easytier"], "linux-deps")
 	if linux.If != "matrix.platform == 'linux'" || !regexp.MustCompile(`(?m)apt-get install .*\bmold\b`).MatchString(activeScript(linux.Run)) {
 		t.Fatal("Linux must install the mold linker required by EasyTier")
 	}
-	tools := activeScript(step(t, build, "toolchains").Run)
+	tools := activeScript(step(t, jobs["easytier"], "toolchains").Run)
 	for _, command := range []string{
-		"rustup default 1.100.1",
 		"rustup toolchain install 1.96.0 --profile minimal --component rust-docs",
 		"v29.3/protoc-29.3-${{ matrix.protoc }}.zip",
 	} {
 		if !strings.Contains(tools, command) {
 			t.Errorf("missing toolchain command %s", command)
 		}
+	}
+	windowsHelper := step(t, jobs["helper"], "windows-compile")
+	if action(t, jobs["helper"], "actions/upload-artifact").With["path"] != "matrix-helper${{ matrix.suffix }}" ||
+		build.Env["EVERNET_PACKAGE_MATRIX"] != "matrix-helper${{ matrix.suffix }}" {
+		t.Fatal("helper artifact must retain native suffix")
+	}
+	if windowsHelper.Shell != "pwsh" || !strings.Contains(windowsHelper.Run, "evernet-matrix-helper.exe") ||
+		!strings.Contains(windowsHelper.Run, "Launch-VsDevShell.ps1") || strings.Contains(windowsHelper.Run, "GITHUB_ENV") {
+		t.Fatal("compile the Windows .exe in the native developer shell")
+	}
+	helper := activeScript(step(t, jobs["helper"], "compile").Run)
+	if !strings.Contains(helper, "cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper") ||
+		build.Env["EVERNET_PACKAGE_MATRIX_SHA256"] != "${{ needs.helper.outputs[matrix.platform] }}" ||
+		build.Env["EASYTIER_SHA256"] != "${{ needs.easytier.outputs[matrix.platform] }}" {
+		t.Fatal("expected pinned production helper and independent producer checksums")
 	}
 	packaging := step(t, build, "package")
 	if packaging.If != "matrix.platform != 'windows'" {
@@ -114,14 +153,15 @@ func TestDesktopWorkflow(t *testing.T) {
 	if windows.Shell != "pwsh" || windows.If != "matrix.platform == 'windows'" {
 		t.Fatal("expected native Windows packaging")
 	}
-	script := activeScript(windows.Run)
-	for _, prerequisite := range []string{"Launch-VsDevShell.ps1", "LIBCLANG_PATH", "ISCC.exe", "PROTOC_INCLUDE", "libprotoc 29.3", "Get-FileHash", "${{ matrix.digest }}"} {
+	script := activeScript(step(t, jobs["easytier"], "windows-tools").Run)
+	for _, prerequisite := range []string{"Launch-VsDevShell.ps1", "LIBCLANG_PATH", "PROTOC_INCLUDE", "libprotoc 29.3", "Get-FileHash", "${{ matrix.digest }}"} {
 		if !strings.Contains(script, prerequisite) {
 			t.Errorf("missing Windows prerequisite %s", prerequisite)
 		}
 	}
-	if !strings.Contains(script, `python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist`+"\n") ||
-		strings.Contains(script, "--easytier-dir") || strings.Contains(script, "--config") {
+	if !strings.Contains(windows.Run, "ISCC.exe") ||
+		!strings.Contains(windows.Run, `python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$env:EASYTIER_SHA256"`) ||
+		strings.Contains(windows.Run, "--config") {
 		t.Fatal("expected Windows production source build with no preset")
 	}
 	for _, row := range rows {
@@ -133,31 +173,66 @@ func TestDesktopWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 		if row.Platform == "windows" {
-			if row.Protoc != "win64" || row.Digest != "57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383" {
+			if row.Suffix != ".exe" || row.Protoc != "win64" || row.Digest != "57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383" {
 				t.Fatal("expected pinned protoc 29.3 win64")
 			}
 			continue
 		}
 		t.Run(row.Platform, func(t *testing.T) {
 			dir := t.TempDir()
-			write(t, filepath.Join(dir, "protoc"), `#!/bin/bash
-[[ "$*" == --version ]] || exit 1
-echo 'libprotoc 29.3'
-`)
 			write(t, filepath.Join(dir, "python3"), `#!/bin/bash
 printf '%s\n' "$@" >> args
 `)
 			script := strings.ReplaceAll(packaging.Run, "${{ matrix.platform }}", row.Platform)
-			if err := runStep(t, dir, script, "PATH="+dir, "VERSION=2.4.6"); err != nil {
+			if err := runStep(t, dir, script, "PATH="+dir, "VERSION=2.4.6", "EASYTIER_SHA256=pin"); err != nil {
 				t.Fatal(err)
 			}
 			args, err := os.ReadFile(filepath.Join(dir, "args"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantArgs := "tools/packaging/" + row.Platform + ".py\n--version\n2.4.6\n--output-dir\ndist\n"
+			wantArgs := "tools/packaging/" + row.Platform + ".py\n--version\n2.4.6\n--output-dir\ndist\n--easytier-dir\neasytier\n--easytier-sha256\npin\n"
 			if string(args) != wantArgs {
 				t.Errorf("packager arguments %q, want %q", args, wantArgs)
+			}
+		})
+	}
+}
+
+func TestDesktopWorkflowCache(t *testing.T) {
+	jobs := desktopWorkflow(t)
+	if action(t, jobs["easytier"], "actions/upload-artifact").With["include-hidden-files"] != "true" {
+		t.Fatal("EasyTier licenses include hidden directories")
+	}
+	for job, input := range map[string]string{"easytier": "core/go/easytier-dist/**", "helper": "core/rust/**"} {
+		t.Run(job, func(t *testing.T) {
+			cache := action(t, jobs[job], "actions/cache")
+			for _, value := range []string{job, "${{ runner.os }}", "${{ runner.arch }}", "steps.image.outputs.version", input, "release-desktop.yml"} {
+				if !strings.Contains(cache.With["key"], value) {
+					t.Errorf("missing cache scope %s", value)
+				}
+			}
+			if cache.With["path"] != ".cargo-target" || cache.With["restore-keys"] != "" {
+				t.Fatal("expected isolated exact Rust target cache")
+			}
+			reset := step(t, jobs[job], "cold")
+			if reset.If != "steps.cache.outputs.cache-hit != 'true'" {
+				t.Fatal("partial cache restores must be discarded")
+			}
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".cargo-target"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(dir, ".cargo-target", "stale"), "invalid")
+			write(t, filepath.Join(dir, "keep"), "input")
+			if err := runStep(t, dir, reset.Run); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".cargo-target", "stale")); !os.IsNotExist(err) {
+				t.Fatal("retained partial Cargo target")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "keep")); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -23,7 +23,7 @@ class BundleTest(unittest.TestCase):
                 )
                 # Stop at the Cargo invocation, before packaging would require real binaries.
                 with (
-                    patch("sys.argv", ["build.py", str(work / "bundle")]),
+                    patch("sys.argv", ["build.py", str(work / "bundle"), "--target-dir", str(work / "cache")]),
                     patch.object(build, "text", side_effect=[f"host: {host}", root, "protoc"]),
                     patch.object(tempfile, "mkdtemp", return_value=root),
                     patch.object(build, "prepare_source"),
@@ -32,6 +32,7 @@ class BundleTest(unittest.TestCase):
                 ):
                     build.main()
                 run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"], str((work / "cache").resolve()))
                 command = run.call_args.args
                 self.assertEqual(command[:3], ("cargo", build.TOOLCHAIN, "build"))
                 self.assertEqual(command[command.index("--target") + 1], host)

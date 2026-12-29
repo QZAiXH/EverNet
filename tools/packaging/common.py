@@ -1,5 +1,6 @@
 """Build the native runtime shared by the desktop installers."""
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -36,6 +37,22 @@ def build_web(destination):
         shutil.copytree(web / "dist", destination / "web/dist")
 
 
+def bundle_digest(bundle):
+    """Bind the staged pair, source and all notices to an independent build record."""
+    digest = hashlib.sha256()
+    files = sorted(path.relative_to(bundle).as_posix() for path in bundle.rglob("*") if path.is_file())
+    for name in files:
+        digest.update(name.encode("utf-8") + b"\0")
+        with (bundle / name).open("rb") as source:
+            digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+
+def verify_bundle(bundle, expected):
+    if bundle_digest(bundle) != expected.lower():
+        raise ValueError("EasyTier directory SHA-256 mismatch")
+
+
 def stage_easytier(destination, bundle, suffix=""):
     if bundle is None:
         rust(sys.executable, ROOT / "core/go/easytier-dist/build.py", destination)
@@ -62,23 +79,46 @@ def validate_helper(path):
         raise ValueError("Matrix helper contains verification features")
 
 
-def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | None):
+def stage_matrix(destination):
+    source = os.environ.get("EVERNET_PACKAGE_MATRIX")
+    expected = os.environ.get("EVERNET_PACKAGE_MATRIX_SHA256")
+    if source is not None or expected is not None:
+        if not source or not expected:
+            raise ValueError("Matrix helper requires a path and independent SHA-256")
+        if not Path(source).stat().st_size:
+            raise ValueError("Empty Matrix helper")
+        shutil.copyfile(source, destination)
+        with destination.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected.lower():
+                raise ValueError("Matrix helper SHA-256 mismatch")
+    elif sys.platform == "win32":
+        workspace = ROOT / "core/rust"
+        run("cargo", "build", "--release", "--locked", "--no-default-features", "-p", MATRIX, cwd=workspace)
+        target = workspace / os.getenv("CARGO_TARGET_DIR", "target")
+        shutil.copyfile(target / "release" / (MATRIX + ".exe"), destination)
+    else:
+        # Copy before the cache slot is released, including on a Cargo cache hit.
+        rust("sh", "-ec", """
+            cargo build --release --locked --no-default-features -p evernet-matrix-helper
+            cp "${CARGO_TARGET_DIR:-target}/release/evernet-matrix-helper" "$1"
+        """, "build-matrix", destination)
+    validate_helper(destination)
+
+
+def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | None,
+                  easytier_sha256: str | None = None):
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     destination.chmod(0o755)
     stage_easytier(destination / "easytier", easytier_dir)
+    if easytier_sha256 is not None:
+        verify_bundle(destination / "easytier", easytier_sha256)
     build_web(destination)
     flags = ("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o")
     run(*flags, destination / "EverNet", "./apps/desktop", CGO_ENABLED="1")
     run(*flags, destination / TUN, "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
 
-    # Copy before the cache slot is released, including on a Cargo cache hit.
-    rust("sh", "-ec", """
-        cargo build --release --locked --no-default-features -p evernet-matrix-helper
-        cp "${CARGO_TARGET_DIR:-target}/release/evernet-matrix-helper" "$1"
-    """, "build-matrix", destination / MATRIX, cwd=ROOT / "core/rust")
-
-    validate_helper(destination / MATRIX)
+    stage_matrix(destination / MATRIX)
 
     if config is not None:
         shutil.copyfile(config, destination / "config.json")
