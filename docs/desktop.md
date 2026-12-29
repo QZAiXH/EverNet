@@ -69,14 +69,19 @@ grep -F "  $pkg" SHA256SUMS | shasum -a 256 -c -
 
 **Windows amd64**
 
-在下载目录打开 PowerShell。本地构建时将 `SHA256SUMS` 换成 `"$pkg.sha256"`。
+在下载目录打开 PowerShell，整段执行以下代码。本地构建时将 `SHA256SUMS` 换成 `"$pkg.sha256"`。
 
 ```powershell
-$pkg = 'EverNet-1.0.0-windows-amd64.exe'
-$expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $pkg -ErrorAction Stop).Hash
-$rows = @(Get-Content SHA256SUMS -ErrorAction Stop | Where-Object { $_.EndsWith("  $pkg") })
-if ($rows.Count -ne 1 -or $rows[0] -ne "$expected  $pkg") { throw 'SHA-256 mismatch' }
-'OK'
+& {
+    $pkg = 'EverNet-1.0.0-windows-amd64.exe'
+    $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $pkg -ErrorAction Stop).Hash
+    $rows = @(Get-Content SHA256SUMS -ErrorAction Stop | Where-Object { $_.EndsWith("  $pkg") })
+    if ($rows.Count -eq 1 -and $rows[0] -eq "$expected  $pkg") {
+        'OK'
+    } else {
+        throw 'SHA-256 mismatch'
+    }
+}
 ```
 
 确认来源并看到 OK 后，双击未签名的安装包。若 SmartScreen 提示“Windows 已保护你的电脑”，选择“更多信息 → 仍要运行”。受组织策略限制时联系管理员。通过 UAC 授权安装到 `C:\Program Files\EverNet\`。若提示缺少 WebView2，请由管理员为所有用户安装 Microsoft Edge WebView2 Evergreen Runtime 后重试。
@@ -147,11 +152,45 @@ curl -fsS https://matrix.example.com/_matrix/client/versions
 
 ## 5. 验证无 TUN 联机和系统组网
 
-1. 两人分别注册、验证身份并登记设备，加入同一空间。关闭两端系统组网。在 A 的空测试目录放一个无敏感信息的 `index.html`，执行 `python3 -m http.server 18080 --bind 127.0.0.1`，Windows 将 `python3` 换成 `python`。先在 A 打开 `http://127.0.0.1:18080/`。
+1. 两人分别注册、验证身份并登记设备，加入同一空间。关闭两端系统组网。在 A 上把以下代码保存为 `stream.py`，执行 `python3 stream.py`（Windows 用 `python stream.py`）。先在 A 打开 `http://127.0.0.1:18080/`，应显示 `ready`。
+
+   ```python
+   from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+   import time
+
+   class Probe(BaseHTTPRequestHandler):
+       def do_GET(self):
+           self.send_response(200)
+           self.send_header("Content-Type", "text/plain")
+           self.end_headers()
+           if self.path != "/stream":
+               self.wfile.write(b"ready\n")
+               return
+           try:
+               for sequence in range(600):
+                   self.wfile.write(f"{sequence}\n".encode())
+                   self.wfile.flush()
+                   time.sleep(1)
+           except (BrokenPipeError, ConnectionResetError):
+               pass
+
+   ThreadingHTTPServer(("127.0.0.1", 18080), Probe).serve_forever()
+   ```
+
 2. 在 A 的空间“联机服务”中开放本机 TCP 服务，目标填 `127.0.0.1:18080`，确认共享给该空间。B 对此服务来源申请访问，A 核对申请设备并批准，设置截止时间。
 3. **无 TUN 联机**。B 选择“连接服务 → 复制地址”，用浏览器通过 HTTP 访问复制的本机回环地址和分配端口，应看到同一页面。若联机离线，检查网络名、密钥、中继 DNS、11010/tcp 和 11010/udp，确认直连 IP 属于当前网卡。若连接被拒，检查 A 的服务和 B 的设备授权是否有效。
 4. **系统组网**。B 开启系统组网并完成系统授权，使用获准服务的虚拟 IP 或界面提供的本地域名，按原端口 18080 访问。Linux 检查桌面 Polkit 代理、`/dev/net/tun`、`pkexec` 和助手属主 root:root、权限 0755。仅域名失败时检查 `resolvectl status` 和 systemd-resolved。macOS 检查助手属主 root:wheel、权限 0755，用 `sudo launchctl print system/internal.evernet.mesh-cleanup-request` 核对按需任务。
-5. 在唯一服务来源上撤销授权，B 再次打开两个入口都应失败。检查聊天仍然可用。关闭系统组网和测试服务，用 Ctrl+C 结束 A 的 HTTP 进程。
+5. **验证撤权断流**。确认授权剩余时间超过两分钟。B 替换下列示例中的回环端口和虚拟 IP，分别在两个终端执行前两行，每行保持一个最长十分钟的下载。另开两个终端分别执行后两行，验证新请求均返回 `ready`。Windows 用 `curl.exe`。
+
+   ```bash
+   curl --noproxy "*" -fNsS http://127.0.0.1:49152/stream
+   curl --noproxy "*" -fNsS http://100.118.65.210:18080/stream
+   curl --noproxy "*" -fsS --max-time 2 http://127.0.0.1:49152/
+   curl --noproxy "*" -fsS --max-time 2 http://100.118.65.210:18080/
+   ```
+
+6. 两条新开的流都连续递增至少 5 秒后，A 和 B 对时。A 确认撤销该设备的唯一服务来源授权时，B 同步启动秒表。保持 A 的服务、B 的系统组网和两个下载终端运行。B 记录每条流退出的秒数，同时在另两个终端分别重复后两行，每次结束立即重试，持续到第 30 秒后再各测一次。记录各入口最后一次成功和首次持续拒绝的完成时间。
+7. 两条旧流均须在 30 秒内退出，两个入口的新请求均须在 30 秒内开始持续失败，之后复测仍无法取得 `ready`。仅数字停滞、手动取消、下载自然结束或单次超时均不能证明断流。确认 A 本机仍能取得 `ready`，聊天仍可用，再关闭系统组网并用 Ctrl+C 结束 A 的测试服务。
 
 ## 6. Windows 系统组网排障
 
@@ -175,5 +214,5 @@ Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.eve
 
 - [ ] Windows / Linux、Windows / macOS、Linux / macOS 各一组，按第 5 节交换 A、B 复测。记录双方版本、设备、时间及中继或直连路径。
 - [ ] 关闭系统组网，双向收发加密消息、附件，核对私有加密文件批准后的下载摘要并验证撤权。检查无 TUN 联机的回环地址。
-- [ ] 开启系统组网，按原端口分别测试虚拟 IP 和本地域名。撤销唯一服务来源授权，检查 30 秒内旧连接断开、两个入口均拒绝新连接，聊天仍可用。
+- [ ] 开启系统组网，按原端口分别测试虚拟 IP 和本地域名。按第 5 节第 5–7 步确认两条流活跃后撤权，记录各入口旧流退出和新请求持续失败的秒数，均须在 30 秒内，聊天仍可用。
 - [ ] Windows 重新获准并开启后，在测试机结束 EverNet.exe，按第 6 节复查清理，重启再查一次。最后卸载并记录结果。
