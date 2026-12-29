@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::{JoinHandle, JoinSet},
 };
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::{Base64, UrlSafe, prepare_url, strict_json, valid_base};
@@ -29,6 +30,7 @@ const NAMED_PIPE: bool = cfg!(windows);
 
 pub(crate) struct Gateway {
     worker: Option<JoinHandle<()>>,
+    stop_accepting: CancellationToken,
     account: Arc<OnceLock<matrix_sdk::WeakClient>>,
     #[cfg(unix)]
     _directory: tempfile::TempDir,
@@ -50,6 +52,15 @@ struct Upstream {
 }
 
 impl Gateway {
+    // The SDK can finish reading the challenge before the pipe server observes
+    // EOF. Let accepted requests finish before Drop aborts the worker.
+    pub(crate) async fn finish_probe(mut self) {
+        self.stop_accepting.cancel();
+        if let Some(worker) = self.worker.as_mut() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        }
+    }
+
     pub(crate) fn bind_account(&self, client: &matrix_sdk::Client) {
         let _ = self.account.set(client.downgrade());
     }
@@ -88,6 +99,7 @@ impl Gateway {
             secret,
             account: account.clone(),
         });
+        let stop_accepting = CancellationToken::new();
         let builder = Client::builder()
             .default_headers(headers)
             .no_proxy()
@@ -108,13 +120,22 @@ impl Gateway {
                 .inspect_err(|error| span.io_error(error))
             {
                 Ok(listener) => {
+                    let stop = stop_accepting.clone();
                     let worker = tokio::spawn(async move {
                         let mut tasks = JoinSet::new();
-                        while let Ok((stream, _)) =
-                            Span::gateway(Stage::Accept).io(listener.accept().await)
-                        {
+                        loop {
+                            let span = Span::gateway(Stage::Accept);
+                            let accepted = tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => break,
+                                result = listener.accept() => result,
+                            };
+                            let Ok((stream, _)) = span.io(accepted) else {
+                                return;
+                            };
                             upstream.dispatch(&mut tasks, stream);
                         }
+                        while tasks.join_next().await.is_some() {}
                     });
                     (Some(worker), builder.unix_socket(path))
                 }
@@ -126,6 +147,7 @@ impl Gateway {
             (
                 Self {
                     worker,
+                    stop_accepting,
                     account,
                     _directory: directory,
                 },
@@ -161,6 +183,7 @@ impl Gateway {
                 );
             }
             let worker = tokio::spawn(run_listeners(
+                stop_accepting.clone(),
                 listeners,
                 move || listen(false),
                 move |tasks, pipe| upstream.dispatch(tasks, pipe),
@@ -168,6 +191,7 @@ impl Gateway {
             (
                 Self {
                     worker: Some(worker),
+                    stop_accepting,
                     account,
                 },
                 builder,
@@ -183,6 +207,7 @@ impl Gateway {
 
 #[cfg(any(windows, test))]
 async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
+    stop: CancellationToken,
     initial: Vec<F>,
     listen: impl Fn() -> std::io::Result<F>,
     mut dispatch: impl FnMut(&mut JoinSet<()>, T),
@@ -211,13 +236,18 @@ async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
     let mut listeners: FuturesUnordered<_> =
         initial.into_iter().map(|pipe| accept(Ok(pipe))).collect();
     let mut tasks = JoinSet::new();
-    while let Some(result) = listeners.next().await {
+    while let Some(result) = tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        result = listeners.next() => result,
+    } {
         if let Some(pipe) = result {
             listeners.push(accept(listen()));
             dispatch(&mut tasks, pipe);
         }
     }
-    // All instances exhausted their retries. Finish already accepted requests.
+    // Stop accepting on probe completion or exhausted listener retries.
+    drop(listeners);
     while tasks.join_next().await.is_some() {}
 }
 
@@ -920,6 +950,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn probe_shutdown_waits_for_the_last_pipe_reply() {
+        let stop = CancellationToken::new();
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        let (completed, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let accept = |pipe| async move {
+            match pipe {
+                Some(pipe) => Ok(pipe),
+                None => std::future::pending().await,
+            }
+        };
+        let listeners = run_listeners(
+            stop.clone(),
+            vec![accept(Some(writer))],
+            || Ok(accept(None)),
+            |tasks, mut pipe| {
+                let completed = completed.clone();
+                tasks.spawn(async move {
+                    let result = reply::<true>(&mut pipe, StatusCode::UNAUTHORIZED, b"{}").await;
+                    completed.send(result).unwrap();
+                });
+            },
+        );
+        let client = async {
+            let mut frame = Vec::new();
+            while !frame.ends_with(b"\r\n\r\n{}") {
+                assert_ne!(reader.read_buf(&mut frame).await.unwrap(), 0);
+            }
+            stop.cancel();
+            tokio::task::yield_now().await;
+            drop(reader);
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(listeners, client);
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies.try_recv(), Ok(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn listener_errors_preserve_other_connections_and_drain_requests() {
         use std::{cell::Cell, future::ready, io::ErrorKind};
 
@@ -937,7 +1007,7 @@ mod tests {
             ready(Ok(2)),
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        run_listeners(initial, listen, |tasks, id| {
+        run_listeners(CancellationToken::new(), initial, listen, |tasks, id| {
             let tx = tx.clone();
             tasks.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;

@@ -32,7 +32,7 @@ async fn probe_inner(homeserver: &str) -> RpcResult {
     if !crate::matrix_transport::valid_base(&url) {
         return Err(INVALID_PARAMS);
     }
-    let (_gateway, url, http) =
+    let (gateway, url, http) =
         crate::matrix_transport::Gateway::start(url).map_err(|_| MATRIX_ERROR)?;
     let client = Span::start(Event::Probe, Stage::ClientBuild)
         .rpc(async {
@@ -53,9 +53,12 @@ async fn probe_inner(homeserver: &str) -> RpcResult {
     Span::start(Event::Probe, Stage::VersionsRequest)
         .rpc(async { client.server_versions().await.map_err(|_| MATRIX_ERROR) })
         .await?;
-    Span::start(Event::Probe, Stage::RegisterRequest)
+    let result = Span::start(Event::Probe, Stage::RegisterRequest)
         .rpc(probe_registration(&client))
-        .await
+        .await;
+    drop(client);
+    gateway.finish_probe().await;
+    result
 }
 
 async fn probe_registration(client: &Client) -> RpcResult {

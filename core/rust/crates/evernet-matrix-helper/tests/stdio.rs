@@ -541,14 +541,42 @@ fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
             );
         }
     }
-    for stage in ["forward", "reply"] {
-        let statuses: Vec<_> = events
+    let statuses = |stage: &str| {
+        events
             .iter()
-            .filter(|entry| entry["stage"] == stage && entry["outcome"] == "ok")
-            .map(|entry| entry["http_status"].as_u64().unwrap())
-            .collect();
-        assert!(statuses.starts_with(&[200]) && statuses.ends_with(&[401]));
-    }
+            .filter(|entry| {
+                entry["event"] == "gateway"
+                    && entry["stage"] == stage
+                    && entry["outcome"] != "start"
+            })
+            .map(|entry| {
+                let status = entry["http_status"].as_u64().unwrap();
+                assert_eq!(
+                    entry["outcome"], "ok",
+                    "{stage} HTTP {status} failed with {}",
+                    entry["err_kind"]
+                );
+                status
+            })
+            .collect::<Vec<_>>()
+    };
+    let forwarded = statuses("forward");
+    let (challenge, versions) = forwarded.split_last().unwrap();
+    assert_eq!(*challenge, 401);
+    assert!(!versions.is_empty() && versions.iter().all(|code| *code == 200));
+    assert_eq!(statuses("reply"), forwarded);
+    let completed = events
+        .iter()
+        .position(|entry| {
+            entry["event"] == "probe" && entry["stage"] == "operation" && entry["outcome"] == "ok"
+        })
+        .unwrap();
+    assert!(
+        events[..completed].iter().any(|entry| {
+            entry["stage"] == "reply" && entry["outcome"] == "ok" && entry["http_status"] == 401
+        }),
+        "probe completed before the registration reply drained"
+    );
 }
 
 #[test]
