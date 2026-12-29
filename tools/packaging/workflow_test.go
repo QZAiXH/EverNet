@@ -13,8 +13,8 @@ import (
 )
 
 type workflowStep struct {
-	ID, Uses, Run, If string
-	With, Env         map[string]string
+	ID, Uses, Run, If, Shell string
+	With, Env                map[string]string
 }
 
 type workflowJob struct {
@@ -25,7 +25,7 @@ type workflowJob struct {
 	Steps       []workflowStep
 	Strategy    struct {
 		Matrix struct {
-			Include []struct{ Runner, Platform, Arch, Extension string }
+			Include []struct{ Runner, Platform, Arch, Extension, Protoc, Digest string }
 		}
 	}
 }
@@ -58,7 +58,7 @@ func desktopWorkflow(t *testing.T) map[string]workflowJob {
 	}
 	for name, job := range w.Jobs {
 		for _, step := range job.Steps {
-			if step.Run == "" {
+			if step.Run == "" || step.Shell == "pwsh" {
 				continue
 			}
 			if output, err := exec.Command("bash", "-n", "-c", step.Run).CombinedOutput(); err != nil {
@@ -76,19 +76,16 @@ func desktopWorkflow(t *testing.T) map[string]workflowJob {
 	if regexp.MustCompile(`(?i)github_pat_|gh[pousr]_|BEGIN .*PRIVATE KEY|secrets\.|EverNet-server|(?:password|token|secret)\s*[:=]\s*[^\s$]`).Match(data) {
 		t.Fatal("unexpected credential or server reference")
 	}
-	if !regexp.MustCompile(`(?m)^\s*#\s*- runner: windows-latest`).Match(data) {
-		t.Fatal("missing disabled Windows slot")
-	}
 	return w.Jobs
 }
 
 func TestDesktopWorkflow(t *testing.T) {
 	build := desktopWorkflow(t)["build"]
 	rows := build.Strategy.Matrix.Include
-	if build.Runner != "${{ matrix.runner }}" || len(rows) != 2 {
-		t.Fatal("expected two native runners")
+	if build.Runner != "${{ matrix.runner }}" || len(rows) != 3 {
+		t.Fatal("expected three native runners")
 	}
-	want := map[string]string{"linux": "ubuntu-latest/amd64/deb", "macos": "macos-latest/arm64/pkg"}
+	want := map[string]string{"linux": "ubuntu-latest/amd64/deb", "macos": "macos-latest/arm64/pkg", "windows": "windows-latest/amd64/exe"}
 	for tool, version := range map[string]string{"go": "1.27.4", "node": "26.1.0", "python": "3.13.17"} {
 		setup := action(t, build, "actions/setup-"+tool)
 		if setup.With[tool+"-version"] != version {
@@ -110,8 +107,22 @@ func TestDesktopWorkflow(t *testing.T) {
 		}
 	}
 	packaging := step(t, build, "package")
-	if packaging.If != "" {
-		t.Fatal("both native runners must package")
+	if packaging.If != "matrix.platform != 'windows'" {
+		t.Fatal("expected Unix packaging on Linux and macOS")
+	}
+	windows := step(t, build, "windows-package")
+	if windows.Shell != "pwsh" || windows.If != "matrix.platform == 'windows'" {
+		t.Fatal("expected native Windows packaging")
+	}
+	script := activeScript(windows.Run)
+	for _, prerequisite := range []string{"Launch-VsDevShell.ps1", "LIBCLANG_PATH", "ISCC.exe", "PROTOC_INCLUDE", "libprotoc 29.3", "Get-FileHash", "${{ matrix.digest }}"} {
+		if !strings.Contains(script, prerequisite) {
+			t.Errorf("missing Windows prerequisite %s", prerequisite)
+		}
+	}
+	if !strings.Contains(script, `python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist`+"\n") ||
+		strings.Contains(script, "--easytier-dir") || strings.Contains(script, "--config") {
+		t.Fatal("expected Windows production source build with no preset")
 	}
 	for _, row := range rows {
 		if row.Runner+"/"+row.Arch+"/"+row.Extension != want[row.Platform] {
@@ -120,6 +131,12 @@ func TestDesktopWorkflow(t *testing.T) {
 		delete(want, row.Platform)
 		if _, err := os.Stat(row.Platform + ".py"); err != nil {
 			t.Fatal(err)
+		}
+		if row.Platform == "windows" {
+			if row.Protoc != "win64" || row.Digest != "57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383" {
+				t.Fatal("expected pinned protoc 29.3 win64")
+			}
+			continue
 		}
 		t.Run(row.Platform, func(t *testing.T) {
 			dir := t.TempDir()
@@ -241,14 +258,15 @@ func TestDesktopWorkflowArtifacts(t *testing.T) {
 		}
 	}
 	installer := action(t, jobs["build"], "actions/upload-artifact").With
+	const file = "dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}"
 	if installer["name"] != "installer-${{ matrix.platform }}-${{ matrix.arch }}" ||
-		installer["path"] != "dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}" {
+		strings.TrimSpace(installer["path"]) != file+"\n"+file+".sha256" {
 		t.Fatal("artifact path must match the native packager output")
 	}
 	bundle := jobs["bundle"]
 	combined := action(t, bundle, "actions/upload-artifact").With
 	if combined["name"] != "desktop" || combined["path"] != "dist/" || strings.Join(bundle.Needs, ",") != "version,build" {
-		t.Fatal("expected a combined desktop artifact after both installers")
+		t.Fatal("expected a combined desktop artifact after all three installers")
 	}
 	download := step(t, bundle, "download")
 	if !strings.HasPrefix(download.Uses, "actions/download-artifact@") || download.With["pattern"] != "installer-*" || download.With["merge-multiple"] != "true" || download.With["path"] != "dist" {
@@ -260,16 +278,22 @@ func TestDesktopWorkflowArtifacts(t *testing.T) {
 	}
 	const deb = "EverNet-1.2.3-linux-amd64.deb"
 	const pkg = "EverNet-1.2.3-macos-arm64.pkg"
-	for _, name := range []string{deb, pkg} {
+	const exe = "EverNet-1.2.3-windows-amd64.exe"
+	const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  "
+	for _, name := range []string{deb, pkg, exe} {
+		write(t, filepath.Join(dir, "dist", name+".sha256"), hash+name+"\n")
 		write(t, filepath.Join(dir, "dist", name), "abc")
 	}
 	if err := runStep(t, dir, step(t, bundle, "checksums").Run, "VERSION=1.2.3"); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "dist", "SHA256SUMS"))
-	const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  "
-	if err != nil || string(data) != hash+deb+"\n"+hash+pkg+"\n" {
+	if err != nil || string(data) != hash+deb+"\n"+hash+pkg+"\n"+hash+exe+"\n" {
 		t.Fatalf("manifest %q %v", data, err)
+	}
+	write(t, filepath.Join(dir, "dist", exe), "tampered")
+	if runStep(t, dir, step(t, bundle, "checksums").Run, "VERSION=1.2.3") == nil {
+		t.Fatal("accepted an installer that disagrees with its native checksum")
 	}
 }
 
@@ -310,7 +334,7 @@ case "$1 $2" in
         if [[ -f draft ]]; then echo v1.2.3; fi ;;
     "release create") test ! -f draft && touch draft ;;
     "release upload")
-        [[ "$*" == 'release upload v1.2.3 EverNet-1.2.3-linux-amd64.deb EverNet-1.2.3-macos-arm64.pkg SHA256SUMS --clobber' ]]
+        [[ "$*" == 'release upload v1.2.3 EverNet-1.2.3-linux-amd64.deb EverNet-1.2.3-macos-arm64.pkg EverNet-1.2.3-windows-amd64.exe EverNet-1.2.3-windows-amd64.exe.sha256 SHA256SUMS --clobber' ]]
         if [[ ! -f interrupted ]]; then touch interrupted; exit 1; fi ;;
     "release edit") touch published ;;
     *) exit 2 ;;
@@ -318,7 +342,8 @@ esac
 `)
 	write(t, filepath.Join(dir, "EverNet-1.2.3-linux-amd64.deb"), "linux")
 	write(t, filepath.Join(dir, "EverNet-1.2.3-macos-arm64.pkg"), "mac")
-	if err := runStep(t, dir, "shasum -a 256 EverNet-* > SHA256SUMS"); err != nil {
+	write(t, filepath.Join(dir, "EverNet-1.2.3-windows-amd64.exe"), "windows")
+	if err := runStep(t, dir, "shasum -a 256 EverNet-* > SHA256SUMS\nshasum -a 256 *.exe > EverNet-1.2.3-windows-amd64.exe.sha256"); err != nil {
 		t.Fatal(err)
 	}
 	run := func(revision string, lookupStatus int) error {

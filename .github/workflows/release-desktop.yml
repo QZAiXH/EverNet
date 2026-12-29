@@ -72,11 +72,12 @@ jobs:
             extension: pkg
             protoc: osx-aarch_64
             digest: 2b8a3403cd097f95f3ba656e14b76c732b6b26d7f183330b11e36ef2bc028765
-          # Phase 2 only. Add the native packager and checksum inputs before enabling.
-          # - runner: windows-latest
-          #   platform: windows
-          #   arch: amd64
-          #   extension: exe
+          - runner: windows-latest
+            platform: windows
+            arch: amd64
+            extension: exe
+            protoc: win64
+            digest: 57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -106,13 +107,37 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           rustup default 1.100.1
           rustup toolchain install 1.96.0 --profile minimal --component rust-docs
-          test -s "$(rustc +1.96.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
           curl -fsSL --retry 3 -o protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-${{ matrix.protoc }}.zip
+      - name: Package Windows desktop
+        id: windows-package
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if ((Get-FileHash protoc.zip -Algorithm SHA256).Hash -ne '${{ matrix.digest }}') { throw 'Invalid protoc archive' }
+          $tools = "$env:RUNNER_TEMP\protoc"
+          Expand-Archive protoc.zip $tools
+          $env:PROTOC = "$tools\bin\protoc.exe"
+          $env:PROTOC_INCLUDE = "$tools\include"
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:PYTHONUTF8 = '1'
+          $env:Path = "$tools\bin;${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe, ISCC.exe
+          Get-Item "$env:LIBCLANG_PATH\libclang.dll", "$env:PROTOC_INCLUDE\google\protobuf\descriptor.proto"
+          if ((protoc --version) -ne 'libprotoc 29.3') { throw 'Unexpected protoc version' }
+          python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist
+      - name: Extract protoc
+        if: matrix.platform != 'windows'
+        run: |
+          test -s "$(rustc +1.96.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
           echo "${{ matrix.digest }}  protoc.zip" | shasum -a 256 -c -
           unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
       - name: Package desktop
         id: package
+        if: matrix.platform != 'windows'
         run: |
           test "$(protoc --version)" = "libprotoc 29.3"
           python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist
@@ -143,7 +168,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
+          path: |
+            dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
+            dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}.sha256
           if-no-files-found: error
           overwrite: true
 
@@ -162,7 +189,11 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd dist
-          shasum -a 256 "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" > SHA256SUMS
+          : > SHA256SUMS
+          for file in "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" "EverNet-$VERSION-windows-amd64.exe"; do
+            shasum -a 256 "$file" | cmp - "$file.sha256"
+            cat "$file.sha256" >> SHA256SUMS
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: desktop
@@ -193,6 +224,8 @@ jobs:
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           shasum -a 256 --check --strict SHA256SUMS
+          windows="EverNet-$VERSION-windows-amd64.exe"
+          shasum -a 256 "$windows" | cmp - "$windows.sha256"
           # Resolve annotated tags to commits too. Never attach a rebuild to another revision.
           refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
           if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
@@ -215,5 +248,5 @@ jobs:
             echo "Cannot check the release tag list" >&2
             exit 1
           fi
-          gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" SHA256SUMS --clobber
+          gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" "$windows" "$windows.sha256" SHA256SUMS --clobber
           gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --target "$GITHUB_SHA"
