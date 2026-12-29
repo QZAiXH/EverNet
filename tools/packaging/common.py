@@ -30,26 +30,36 @@ def build_web(destination):
             shutil.copytree(ROOT / name, Path(tmp) / name,
                             ignore=shutil.ignore_patterns("node_modules", "dist", "coverage", "junit.xml"))
         web = Path(tmp) / "apps/desktop/web"
-        run("npm", "ci", "--prefer-offline", "--no-audit", "--no-fund", cwd=web)
-        run("npm", "run", "build", cwd=web)
+        npm = "npm.cmd" if sys.platform == "win32" else "npm"
+        run(npm, "ci", "--prefer-offline", "--no-audit", "--no-fund", cwd=web)
+        run(npm, "run", "build", cwd=web)
         shutil.copytree(web / "dist", destination / "web/dist")
 
 
-def stage_easytier(destination, bundle):
+def stage_easytier(destination, bundle, suffix=""):
     if bundle is None:
         rust(sys.executable, ROOT / "core/go/easytier-dist/build.py", destination)
     else:
         destination.mkdir()
-        for name in ("easytier-core", "easytier-cli", "evernet-easytier.json", "README.md",
+        for name in ("easytier-core" + suffix, "easytier-cli" + suffix, "evernet-easytier.json", "README.md",
                      "THIRD-PARTY.json", "toolchain.log", "easytier-v2.7.1-corresponding-source.tar.gz"):
             shutil.copyfile(bundle / name, destination / name)
         shutil.copytree(bundle / "licenses", destination / "licenses", symlinks=True)
     for name in ("LGPL-3.0.txt", "GPL-3.0.txt", "Rust-COPYRIGHT-library.html", "upstream-notices/index.json"):
-        if not (destination / "licenses" / name).is_file():
+        path = destination / "licenses" / name
+        if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"missing EasyTier notice: {name}")
-    for name in ("easytier-core", "easytier-cli"):
+    for name in ("easytier-core" + suffix, "easytier-cli" + suffix):
         (destination / name).chmod(0o755)
     run("go", "run", "./tools/packaging/validate.go", destination)
+
+
+def validate_helper(path):
+    helper = path.read_bytes()
+    markers = (b"EVERNET_VERIFY_VAULT_KEY", b"EVERNET_VERIFY_KEYCHAIN_PASSWORD",
+               b"verify-s1", b"verify-linux-vault")
+    if any(marker in helper for marker in markers):
+        raise ValueError("Matrix helper contains verification features")
 
 
 def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | None):
@@ -68,11 +78,7 @@ def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | N
         cp "${CARGO_TARGET_DIR:-target}/release/evernet-matrix-helper" "$1"
     """, "build-matrix", destination / MATRIX, cwd=ROOT / "core/rust")
 
-    helper = (destination / MATRIX).read_bytes()
-    markers = (b"EVERNET_VERIFY_VAULT_KEY", b"EVERNET_VERIFY_KEYCHAIN_PASSWORD",
-               b"verify-s1", b"verify-linux-vault")
-    if any(marker in helper for marker in markers):
-        raise ValueError("Matrix helper contains verification features")
+    validate_helper(destination / MATRIX)
 
     if config is not None:
         shutil.copyfile(config, destination / "config.json")
