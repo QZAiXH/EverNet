@@ -208,6 +208,10 @@ func newTierDirectory() (string, func() error, error) {
 }
 
 func RecoverEasyTier() error {
+	return recoverEasyTier(os.Lstat)
+}
+
+func recoverEasyTier(lstat func(string) (os.FileInfo, error)) error {
 	root := os.TempDir()
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -235,8 +239,14 @@ func RecoverEasyTier() error {
 		if err != nil || !owner.Equals(user.User.Sid) {
 			continue
 		}
-		marker, err := os.Lstat(filepath.Join(dir, tierMarker))
-		if err != nil || !marker.Mode().IsRegular() {
+		marker, err := lstat(filepath.Join(dir, tierMarker))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				failures = errors.Join(failures, err)
+			}
+			continue
+		}
+		if !marker.Mode().IsRegular() {
 			continue
 		}
 		cleanup, err := lockTierDirectory(dir, windows.OPEN_EXISTING)

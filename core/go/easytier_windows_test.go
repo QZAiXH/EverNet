@@ -158,6 +158,56 @@ func TestEasyTierWindowsLifecycle(t *testing.T) {
 	}
 }
 
+func TestEasyTierWindowsRecoveryReportsMarkerErrors(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMP", root)
+	t.Setenv("TEMP", root)
+	denied := filepath.Join(root, tierPrefix+"denied")
+	missing := filepath.Join(root, tierPrefix+"missing")
+	nonregular := filepath.Join(root, tierPrefix+"nonregular")
+	stale := filepath.Join(root, tierPrefix+"stale")
+	for _, dir := range []string{denied, missing, nonregular, stale} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{denied, stale} {
+		if err := os.WriteFile(filepath.Join(dir, tierMarker), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(nonregular, tierMarker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(denied, "network-stale.toml")
+	if err := os.WriteFile(config, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := recoverEasyTier(func(path string) (os.FileInfo, error) {
+		if path == filepath.Join(denied, tierMarker) {
+			return nil, &os.PathError{Op: "lstat", Path: path, Err: windows.ERROR_ACCESS_DENIED}
+		}
+		return os.Lstat(path)
+	})
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("expected marker access error, got %v", err)
+	}
+	if _, err := os.Stat(config); err != nil {
+		t.Fatal("configuration removed without verifying ownership", err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("recovery stopped before cleaning the next stale directory", err)
+	}
+	if err := RecoverEasyTier(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{missing, nonregular} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatal("removed directory without a regular marker", err)
+		}
+	}
+}
+
 func TestEasyTierWindowsRecoveryRetriesLockedConfig(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMP", root)
