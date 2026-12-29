@@ -114,6 +114,33 @@ curl -fsS https://control.example.com/v1/bootstrap
 curl -fsS https://matrix.example.com/_matrix/client/versions
 ```
 
+### Windows 吊销检查失败
+
+在 PowerShell 执行 `curl.exe -q --version`，确认输出包含 `Schannel`。把以下示例域名换成实际主机名。先按默认策略检查两个入口，每次请求后应显示 HTTP 200 和 `exit=0`。
+
+```powershell
+curl.exe -q -fsS -o NUL -w "%{http_code}\n" https://control.example.com/v1/bootstrap
+"exit=$LASTEXITCODE"
+curl.exe -q -fsS -o NUL -w "%{http_code}\n" https://matrix.example.com/_matrix/client/versions
+"exit=$LASTEXITCODE"
+```
+
+若出现 `CRYPT_E_NO_REVOCATION_CHECK`（`0x80092012`，curl 可能返回 35），Windows 未能确认吊销状态。请在出现错误的账户下排查。
+
+1. 从浏览器分别导出两个站点当前的服务器公钥证书。以控制面为例，执行 `certutil -dump .\control.cer` 和 `certutil -verify -urlfetch -sslpolicy control.example.com .\control.cer`。对 Matrix 换用对应的证书文件和主机名。检查证书链是否完整、是否终止于已独立核对指纹的根证书，并核对 SAN、有效期和系统时钟。
+2. 查看服务器证书及中间 CA 证书中的 CRL 分发点和授权信息访问（AIA）中的 OCSP 地址。按实际 URL 检查 DNS、端口、代理与防火墙，确认能获取有效期内的吊销列表或有效的 OCSP 响应。若地址缺失、离线或响应过期，请 CA 管理员修复发布服务，必要时重新签发证书。若证书已吊销、链不可信或主机名不匹配，停止连接并联系管理员。
+
+**仅限隔离的私有 CA 测试环境**。已通过独立渠道核对根证书 SHA-256 指纹，且确认唯一问题是吊销信息缺失或端点离线时，可用以下两次匿名 GET 做对照诊断。替换为私有测试域名，勿携带口令、令牌或 Cookie。
+
+```powershell
+curl.exe -q -fsS --ssl-revoke-best-effort -o NUL -w "%{http_code}\n" https://control.example.test/v1/bootstrap
+"exit=$LASTEXITCODE"
+curl.exe -q -fsS --ssl-revoke-best-effort -o NUL -w "%{http_code}\n" https://matrix.example.test/_matrix/client/versions
+"exit=$LASTEXITCODE"
+```
+
+该选项保留证书链和主机名校验，但允许吊销信息不可用。即使返回 200，吊销状态仍待确认。禁止用 `-k` 或 `--insecure` 跳过校验。保持应用、系统和生产环境的默认验证策略，修复后重新执行本节的默认检查，两端均通过再验收。
+
 ## 4. 写入 config.json
 
 每个字段按 **环境变量 > 用户文件 > 安装目录文件 > 内置默认值** 取值。首次安装推荐只写用户文件。创建父目录并限制为当前用户访问，Linux 和 macOS 配置文件权限设为 0600。Windows 用普通用户在资源管理器打开 `%LOCALAPPDATA%`，创建 `EverNet` 目录，检查安全权限后，将下方示例以 UTF-8 无 BOM 保存为 `config.json`，确认文件名没有 `.txt` 后缀。网络密钥在配置中为明文。
