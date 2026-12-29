@@ -1,6 +1,6 @@
 # PVE 测试机准备清单
 
-在 Proxmox VE 中使用完整虚拟机。阶段 1 先准备两台 Linux 桌面 VM，或一台 Linux VM 配一台 Apple Silicon 真机。Windows VM 供阶段 2 开发使用。下列资源是测试起点，源码构建时给 Rust 编译和缓存预留额外内存与磁盘。
+在 Proxmox VE 中使用完整虚拟机。准备 Windows 和 Linux 桌面 VM，配合 Apple Silicon 真机进行三端联调。下列资源是测试起点，源码构建时给 Rust 编译和缓存预留额外内存与磁盘。
 
 ## 共用网络与快照
 
@@ -23,9 +23,9 @@ resolvectl status
 busctl --user status org.freedesktop.secrets
 ```
 
-## Windows 开发测试 VM（阶段 2）
+## Windows amd64 桌面
 
 - [ ] 准备 Windows 11 x64 与 VirtIO 驱动 ISO，选 q35、OVMF、EFI 磁盘、预注册安全启动密钥和 TPM 2.0。使用 VirtIO SCSI 时在安装器加载对应版本的 vioscsi 驱动，安装 NetKVM 和 QEMU Guest Agent，完成系统更新。
-- [ ] 准备标准用户和独立管理员账户，通过桌面会话测试 UAC。安装 Git、Visual Studio C++ 桌面开发工具及 Windows SDK、Rust MSVC、Go、Node.js/npm、Python、protoc 和 WebView2 Runtime，具体版本按阶段 2 规格确认。
+- [ ] 准备标准用户和独立管理员账户，通过桌面会话测试 UAC。为所有用户安装 WebView2 Evergreen Runtime。源码构建机另按[桌面指南](desktop.md)准备工具链。
 - [ ] 在 PowerShell 执行 `Resolve-DnsName control.example.com`、`Test-NetConnection control.example.com -Port 443`、`Test-NetConnection control.example.com -Port 11010`，替换为实际主机。后两项只验证 TCP。用 `curl.exe` 检查两个 HTTPS 入口，保存开发基线快照。
-- [ ] 阶段 2 `windows-s6-desktop-and-mesh` 再接入 Windows 桌面、DPAPI、WinTUN、系统服务、NRPT 和安装器测试。阶段 1 发布物仅有 Linux 与 macOS 安装包。
+- [ ] 按[桌面指南](desktop.md)校验并安装 exe，普通用户测试登录和 DPAPI 会话恢复，核对系统组网开关前后的 WinTUN、路由与 NRPT，完成三端联调及卸载检查。

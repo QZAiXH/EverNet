@@ -4,7 +4,7 @@
 
 ## 1. 获取安装包
 
-从 EverNet 自己的 Release 下载对应平台的包和同版 `SHA256SUMS`。以下用 `1.0.0` 示范，替换为实际三段数字版本。`Release desktop` [工作流](../.github/workflows/release-desktop.yml) 在 `vX.Y.Z` 标签或手动触发时分别原生构建两个平台。手动可填 `version`，默认只产出构件，勾选 `publish` 发布，`prerelease` 标记预发行。Windows 槽位留给阶段 2。
+从 EverNet 自己的 Release 下载对应平台的包和同版 `SHA256SUMS`。以下用 `1.0.0` 示范，替换为实际三段数字版本。`Release desktop` [工作流](../.github/workflows/release-desktop.yml) 在 `vX.Y.Z` 标签或手动触发时分别原生构建 Linux amd64、macOS arm64 和 Windows amd64 安装包。手动可填 `version`，默认只产出构件，勾选 `publish` 发布，`prerelease` 标记预发行。从 Actions 的 `desktop` 构件也能取得三个包及 `SHA256SUMS`。
 
 ### 从源码构建（可选）
 
@@ -31,7 +31,17 @@ macOS arm64 安装 Xcode 命令行工具，确认 `pkgbuild` 和 `productbuild` 
 python3 tools/packaging/macos.py --version 1.0.0 --output-dir dist
 ```
 
-两种脚本均编译前端、桌面宿主、Matrix 助手、EasyTier 和系统组网助手。可追加 `--config /absolute/path/defaults.json` 预置公开默认值。安装目录可被其他用户读取，网络密钥应私下发放。产物在 `dist/`，本地产物使用随包的 `.deb.sha256` 或 `.pkg.sha256` 单文件校验单。
+Windows amd64 使用 x64 Visual Studio 开发者 PowerShell，安装 C++ 桌面工具、Windows SDK、Rust MSVC、LLVM（含 libclang）、CMake、Ninja、原生 Perl 和 Inno Setup 6。将 protoc 的 win64 压缩包完整解压，例如到 `C:\tools\protoc`。按实际安装位置调整以下路径。脚本从固定提交构建带双补丁的 EasyTier，下载并校验 Wintun 0.14.1，编译生产版 Matrix 助手。
+
+```powershell
+$env:PROTOC = 'C:\tools\protoc\bin\protoc.exe'
+$env:PROTOC_INCLUDE = 'C:\tools\protoc\include'
+$env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+$env:CMAKE_GENERATOR = 'Ninja'
+python tools/packaging/windows.py --version 1.0.0 --output-dir dist
+```
+
+三种脚本均编译前端、桌面宿主、Matrix 助手、EasyTier 和系统组网助手。可追加 `--config /absolute/path/defaults.json` 预置公开默认值。安装目录可被其他用户读取，网络密钥应私下发放。产物在 `dist/`，本地产物使用随包的 `.deb.sha256`、`.pkg.sha256` 或 `.exe.sha256` 单文件校验单。
 
 ## 2. 校验、安装与卸载
 
@@ -57,13 +67,34 @@ grep -F "  $pkg" SHA256SUMS | shasum -a 256 -c -
 
 安装器部署 `/Library/PrivilegedHelperTools/evernet-tun-helper`，注册 `internal.evernet.mesh-cleanup` 和 `internal.evernet.mesh-cleanup-request` 两个 LaunchDaemon。卸载时关闭系统组网，退出程序，执行 `sudo /Library/PrivilegedHelperTools/evernet-uninstall`。若提示 resolver lease 仍在使用，等活动助手退出后重试，保留清理任务和租约文件。
 
+**Windows amd64**
+
+在下载目录打开 PowerShell。本地构建时将 `SHA256SUMS` 换成 `"$pkg.sha256"`。
+
+```powershell
+$pkg = 'EverNet-1.0.0-windows-amd64.exe'
+$expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $pkg -ErrorAction Stop).Hash
+$rows = @(Get-Content SHA256SUMS -ErrorAction Stop | Where-Object { $_.EndsWith("  $pkg") })
+if ($rows.Count -ne 1 -or $rows[0] -ne "$expected  $pkg") { throw 'SHA-256 mismatch' }
+'OK'
+```
+
+确认来源并看到 OK 后，双击未签名的安装包。若 SmartScreen 提示“Windows 已保护你的电脑”，选择“更多信息 → 仍要运行”。受组织策略限制时联系管理员。通过 UAC 授权安装到 `C:\Program Files\EverNet\`。若提示缺少 WebView2，请由管理员为所有用户安装 Microsoft Edge WebView2 Evergreen Runtime 后重试。
+
+卸载前关闭系统组网并退出应用。在“设置 → 应用 → 已安装的应用”卸载 EverNet，保留用户数据。开始菜单的 “Uninstall EverNet” 可另选删除当前用户默认目录中的数据和密钥，删除后无法恢复。卸载后按第 6 节核对服务与网络残留。
+
 ## 3. 信任局域网 CA
 
 公网使用受信任证书时直接进入配置。内网先通过独立渠道核对 `evernet-ca.crt` 的 SHA-256 指纹，再在每台测试机安装根证书。
 
 - Ubuntu / Debian 将 PEM 文件用 `sudo install -m 0644 evernet-ca.crt /usr/local/share/ca-certificates/evernet-ca.crt` 安装，再执行 `sudo update-ca-certificates`。
 - macOS 打开“钥匙串访问”，将证书导入“系统”钥匙串，双击证书，展开“信任”，将 SSL 设为“始终信任”，关闭并认证。
-- Windows 测试 VM 在管理员终端执行 `certutil -addstore Root evernet-ca.crt`，在 `certlm.msc` 的“受信任的根证书颁发机构”核对证书。
+- Windows 在 PowerShell 用 `certutil -dump .\evernet-ca.crt` 查看证书信息，用以下命令核对证书指纹（对 DER 编码计算 SHA-256）。确认后在管理员终端执行 `certutil -addstore Root evernet-ca.crt`，在 `certlm.msc` 的“受信任的根证书颁发机构”核对证书。
+
+```powershell
+$ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path .\evernet-ca.crt).Path)
+[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($ca.RawData))
+```
 
 将下面域名换成管理员提供的两个主机名，在 Linux 或 macOS 检查引导地址和 Matrix 响应。Windows 可用 `curl.exe`。证书错误时核对系统时钟、DNS、证书 SAN、有效期及根证书所在的系统存储。
 
@@ -74,12 +105,13 @@ curl -fsS https://matrix.example.com/_matrix/client/versions
 
 ## 4. 写入 config.json
 
-每个字段按 **环境变量 > 用户文件 > 安装目录文件 > 内置默认值** 取值。首次安装推荐只写用户文件。创建父目录并限制为当前用户访问，配置文件权限设为 0600。
+每个字段按 **环境变量 > 用户文件 > 安装目录文件 > 内置默认值** 取值。首次安装推荐只写用户文件。创建父目录并限制为当前用户访问，Linux 和 macOS 配置文件权限设为 0600。Windows 用普通用户在资源管理器打开 `%LOCALAPPDATA%`，创建 `EverNet` 目录，检查安全权限后，将下方示例以 UTF-8 无 BOM 保存为 `config.json`，确认文件名没有 `.txt` 后缀。网络密钥在配置中为明文。
 
 | 系统 | 用户文件 | 安装目录文件 |
 | --- | --- | --- |
 | Linux | `~/.evernet/config.json` | `/opt/evernet/config.json` |
 | macOS | `~/Library/Application Support/EverNet/config.json` | `/Applications/EverNet.app/Contents/MacOS/config.json` |
+| Windows | `%LOCALAPPDATA%\EverNet\config.json` | `C:\Program Files\EverNet\config.json` |
 
 若显式设置 `EVERNET_DATA_DIR`，用户文件改为该目录下的 `config.json`。以下示例中，替换域名、密钥占位符和本机 IP。仅走中继时删除最后一项及其前面的逗号。
 
@@ -109,13 +141,39 @@ curl -fsS https://matrix.example.com/_matrix/client/versions
 
 - Linux 用普通用户登录桌面，从菜单打开 EverNet 或在终端执行 `evernet`。
 - macOS 从“应用程序”打开 EverNet。若 Gatekeeper 拦截，按第 2 节的步骤确认应用。
+- Windows 从开始菜单以普通用户打开 EverNet。聊天和会话密钥由当前 Windows 用户的 DPAPI 保护。重启后用同一用户验证会话恢复。
 
 三个配置层可以同时使用。例如安装文件只写 `{"easytier_network_name":"evernet"}`，用户文件补齐其余字段，Linux 终端运行 `EVERNET_EASYTIER_RELAY=tcp://relay.example.com:11010 evernet` 临时改中继。修改配置后彻底退出并重启。缺文件或省略字段会继承，已存在的每份文件都必须是有效 UTF-8 JSON 对象，未知字段、空白值或错误类型会报错。启动异常先查报错路径，再查启动进程继承的环境变量。
 
 ## 5. 验证无 TUN 联机和系统组网
 
-1. 两人分别注册、验证身份并登记设备，加入同一空间。关闭两端系统组网。在 A 的空测试目录放一个无敏感信息的 `index.html`，执行 `python3 -m http.server 18080 --bind 127.0.0.1`，先在 A 打开 `http://127.0.0.1:18080/`。
+1. 两人分别注册、验证身份并登记设备，加入同一空间。关闭两端系统组网。在 A 的空测试目录放一个无敏感信息的 `index.html`，执行 `python3 -m http.server 18080 --bind 127.0.0.1`，Windows 将 `python3` 换成 `python`。先在 A 打开 `http://127.0.0.1:18080/`。
 2. 在 A 的空间“联机服务”中开放本机 TCP 服务，目标填 `127.0.0.1:18080`，确认共享给该空间。B 对此服务来源申请访问，A 核对申请设备并批准，设置截止时间。
 3. **无 TUN 联机**。B 选择“连接服务 → 复制地址”，用浏览器通过 HTTP 访问复制的本机回环地址和分配端口，应看到同一页面。若联机离线，检查网络名、密钥、中继 DNS、11010/tcp 和 11010/udp，确认直连 IP 属于当前网卡。若连接被拒，检查 A 的服务和 B 的设备授权是否有效。
 4. **系统组网**。B 开启系统组网并完成系统授权，使用获准服务的虚拟 IP 或界面提供的本地域名，按原端口 18080 访问。Linux 检查桌面 Polkit 代理、`/dev/net/tun`、`pkexec` 和助手属主 root:root、权限 0755。仅域名失败时检查 `resolvectl status` 和 systemd-resolved。macOS 检查助手属主 root:wheel、权限 0755，用 `sudo launchctl print system/internal.evernet.mesh-cleanup-request` 核对按需任务。
 5. 在唯一服务来源上撤销授权，B 再次打开两个入口都应失败。检查聊天仍然可用。关闭系统组网和测试服务，用 Ctrl+C 结束 A 的 HTTP 进程。
+
+## 6. Windows 系统组网排障
+
+以管理员身份打开 PowerShell 读取系统状态。桌面应用始终由普通用户运行。
+
+```powershell
+Get-Service EverNetMeshHelper
+sc.exe qc EverNetMeshHelper
+Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'EverNet'
+Get-NetRoute -AddressFamily IPv4 | Where-Object DestinationPrefix -eq '100.118.0.0/16'
+Get-DnsClientNrptRule | Where-Object { $_.Namespace -contains '.evernet.internal' } |
+    Format-List DisplayName,Namespace,NameServers
+Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.evernet.internal' }
+```
+
+- 安装后 `EverNetMeshHelper` 应为 Running、AUTO_START、LocalSystem。冷启动只清理残留。服务缺失或停止时检查事件查看器“Windows 日志 → 系统”中的 Service Control Manager 事件，核对安装目录仅管理员和 SYSTEM 可写，用已校验的安装包修复。
+- 开启后检查 WinTUN 网卡和 `100.118.0.0/16` 路由。若开启失败，关闭开关后查同网段的 VPN 路由冲突。仅域名失败时，检查 NRPT 规则 `EverNetMeshHelper` 是否将 `.evernet.internal` 指向 `100.118.0.2`，再用 `Resolve-DnsName svc-example.evernet.internal -Type A` 查询界面给出的实际名称。已有同后缀规则或组策略可能阻止分流，联系管理员核对，期间用获准服务的虚拟 IP 测试。
+- 关闭、桌面进程退出或重启后，EverNet 的网卡、路由和 NRPT 规则应消失。卸载后 `Get-Service EverNetMeshHelper` 应报告找不到服务，`Test-Path 'C:\Program Files\EverNet'` 应返回 False。
+
+## 7. 三端联调清单
+
+- [ ] Windows / Linux、Windows / macOS、Linux / macOS 各一组，按第 5 节交换 A、B 复测。记录双方版本、设备、时间及中继或直连路径。
+- [ ] 关闭系统组网，双向收发加密消息、附件，核对私有加密文件批准后的下载摘要并验证撤权。检查无 TUN 联机的回环地址。
+- [ ] 开启系统组网，按原端口分别测试虚拟 IP 和本地域名。撤销唯一服务来源授权，检查 30 秒内旧连接断开、两个入口均拒绝新连接，聊天仍可用。
+- [ ] Windows 重新获准并开启后，在测试机结束 EverNet.exe，按第 6 节复查清理，重启再查一次。最后卸载并记录结果。
