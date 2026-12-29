@@ -20,9 +20,12 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 )
 
 type EasyTierConfig struct {
+	Events        *DiagnosticEvents
 	CorePath      string
 	CLIPath       string
 	NetworkName   string
@@ -72,28 +75,39 @@ func (tier *EasyTier) managementEndpoint() (string, string) {
 }
 
 func StartEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
-	if !validS2Ref(config.NetworkName) || config.NetworkSecret == "" ||
-		!utf8.ValidString(config.NetworkSecret) || strings.ContainsRune(config.NetworkSecret, 0) {
-		return nil, errors.New("EasyTier requires a named private network and its secret")
-	}
-	ip, err := netip.ParsePrefix(config.VirtualIPv4)
-	if err != nil || !ip.Addr().Is4() || !ip.Addr().IsGlobalUnicast() {
-		return nil, errors.New("invalid EasyTier virtual IPv4 prefix")
-	}
-	if config.Relay, err = validateEasyTierRelay(config.Relay); err != nil {
+	started := time.Now()
+	if err := validateTierConfig(&config); err != nil {
+		config.Events.tierResult("validate", started, err, nil)
 		return nil, err
-	}
-	config.Gates = slices.Clone(config.Gates)
-	for _, gate := range config.Gates {
-		if gate == nil || gate.listener == nil {
-			return nil, errors.New("invalid EasyTier Gate listener")
-		}
 	}
 	return startEasyTier(ctx, config)
 }
 
+func validateTierConfig(config *EasyTierConfig) error {
+	if !validS2Ref(config.NetworkName) || config.NetworkSecret == "" ||
+		!utf8.ValidString(config.NetworkSecret) || strings.ContainsRune(config.NetworkSecret, 0) {
+		return errors.New("EasyTier requires a named private network and its secret")
+	}
+	ip, err := netip.ParsePrefix(config.VirtualIPv4)
+	if err != nil || !ip.Addr().Is4() || !ip.Addr().IsGlobalUnicast() {
+		return errors.New("invalid EasyTier virtual IPv4 prefix")
+	}
+	if config.Relay, err = validateEasyTierRelay(config.Relay); err != nil {
+		return err
+	}
+	config.Gates = slices.Clone(config.Gates)
+	for _, gate := range config.Gates {
+		if gate == nil || gate.listener == nil {
+			return errors.New("invalid EasyTier Gate listener")
+		}
+	}
+	return nil
+}
+
 func startEasyTier(ctx context.Context, config EasyTierConfig) (*EasyTier, error) {
+	started := time.Now()
 	dir, cleanup, err := newTierDirectory()
+	config.Events.tierResult("directory", started, err, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -205,12 +219,17 @@ func easyTierEnv() []string {
 }
 
 func (tier *EasyTier) startLocked() error {
+	events := tier.config.Events
+	started := time.Now()
 	core, cli, err := verifiedEasyTierPair(tier.config.CorePath, tier.config.CLIPath)
+	events.tierResult("verify", started, err, nil)
 	if err != nil {
 		return err
 	}
 	tier.config.CorePath, tier.config.CLIPath = core, cli
+	started = time.Now()
 	configPath, err := tier.writeConfigLocked()
+	events.tierResult("config", started, err, nil)
 	if err != nil {
 		return err
 	}
@@ -222,7 +241,10 @@ func (tier *EasyTier) startLocked() error {
 		flag, endpoint)
 	cmd.Dir = tier.dir
 	cmd.Env = easyTierEnv()
+	started = time.Now()
+	events.record("easytier", diaglog.Event{Op: "tier", Stage: "spawn", ArgKind: "private_config", Outcome: "start"})
 	wait, stop, err := startTierChild(cmd)
+	events.tierCommandResult("spawn", "private_config", started, err, nil)
 	if err != nil {
 		return errors.Join(err, os.Remove(configPath))
 	}
@@ -230,6 +252,11 @@ func (tier *EasyTier) startLocked() error {
 	tier.child = child
 	go func() {
 		child.err = wait()
+		events.tierResult("exit", started, child.err, cmd.ProcessState)
+		if runtime.GOOS == "windows" {
+			// stop is a sync.OnceValue on Windows, shared with the natural exit path.
+			events.tierResult("job", started, stop(), nil)
+		}
 		_ = os.Remove(configPath)
 		_ = os.Remove(filepath.Join(tier.dir, easyTierManagementSocket))
 		close(child.done)
@@ -247,7 +274,10 @@ func (tier *EasyTier) stopLocked() error {
 		return nil
 	default:
 	}
-	if err := child.stop(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	started := time.Now()
+	err := child.stop()
+	tier.config.Events.tierResult("stop", started, err, nil)
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
 	select {
@@ -319,7 +349,9 @@ func (tier *EasyTier) Close() error {
 	for _, gate := range tier.config.Gates {
 		gate.release()
 	}
+	started := time.Now()
 	tier.closeErr = tier.cleanup()
+	tier.config.Events.tierResult("cleanup", started, tier.closeErr, nil)
 	return tier.closeErr
 }
 
@@ -364,6 +396,27 @@ func (tier *EasyTier) Status(ctx context.Context) EasyTierStatus {
 	return status
 }
 
+// Only the fixed command and subcommand select a category. Never record
+// command arguments, which can contain relay addresses and local endpoints.
+func tierCommandKind(args []string) string {
+	if len(args) < 2 {
+		return "unknown"
+	}
+	switch [2]string{args[0], args[1]} {
+	case [2]string{"node", "info"}:
+		return "node_info"
+	case [2]string{"connector", "list"}:
+		return "connector_list"
+	case [2]string{"route", "list"}:
+		return "route_list"
+	case [2]string{"port-forward", "add"}:
+		return "forward_add"
+	case [2]string{"port-forward", "remove"}:
+		return "forward_remove"
+	}
+	return "unknown"
+}
+
 func (tier *EasyTier) cliLocked(ctx context.Context, args ...string) ([]byte, error) {
 	if !tier.runningLocked() {
 		return nil, net.ErrClosed
@@ -381,7 +434,16 @@ func (tier *EasyTier) cliLocked(ctx context.Context, args ...string) ([]byte, er
 	cmd := exec.CommandContext(ctx, tier.config.CLIPath,
 		append([]string{flag, endpoint, "-o", "json"}, args...)...)
 	cmd.Dir, cmd.Env = tier.dir, easyTierEnv()
-	return tierCLIOutput(ctx, cmd)
+	stage := "unix_socket"
+	if runtime.GOOS == "windows" {
+		stage = "named_pipe"
+	}
+	started := time.Now()
+	kind := tierCommandKind(args)
+	tier.config.Events.record("easytier", diaglog.Event{Op: "tier", Stage: stage, ArgKind: kind, Outcome: "start"})
+	output, err := tierCLIOutput(ctx, cmd)
+	tier.config.Events.tierCommandResult(stage, kind, started, err, cmd.ProcessState)
+	return output, err
 }
 
 func (tier *EasyTier) forwardGate(ctx context.Context, destination netip.AddrPort) (string, func() error, error) {
@@ -486,4 +548,31 @@ func (tier *EasyTier) checkRouteLocked(ctx context.Context, destination netip.Ad
 		}
 	}
 	return errors.New("EasyTier Gate has no overlay route")
+}
+
+func (e *DiagnosticEvents) RecoverEasyTier() error {
+	started := time.Now()
+	err := RecoverEasyTier()
+	e.tierResult("recover", started, err, nil)
+	return err
+}
+
+func (e *DiagnosticEvents) tierResult(stage string, started time.Time, err error, state *os.ProcessState) {
+	e.tierCommandResult(stage, "", started, err, state)
+}
+
+func (e *DiagnosticEvents) tierCommandResult(stage, kind string, started time.Time, err error, state *os.ProcessState) {
+	if e == nil {
+		return
+	}
+	event := measured("tier", stage, started, err)
+	event.ArgKind = kind
+	if event.ErrKind == "ipc_error" {
+		event.ErrKind = "failed"
+	}
+	if state != nil {
+		code := state.ExitCode()
+		event.ExitCode = &code
+	}
+	e.record("easytier", event)
 }

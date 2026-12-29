@@ -73,12 +73,10 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	config, err := bootstrap.LoadDesktopConfig(installDir)
+	bridge, shutdown, err := bootstrap.StartDesktop(ctx, installDir, findHelper(installDir), devEasyTierCore())
 	if err != nil {
 		return err
 	}
-	config.CorePath = devEasyTierCore()
-	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), config)
 	stop := sync.OnceFunc(shutdown)
 	defer stop()
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {

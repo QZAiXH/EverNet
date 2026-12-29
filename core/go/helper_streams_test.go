@@ -26,6 +26,16 @@ var verificationUpdateFixture []byte
 func TestMain(m *testing.M) {
 	mode := os.Getenv("EVERNET_TICKET02_STREAM_FIXTURE")
 	switch mode {
+	case "diagnostic_failure":
+		for _, line := range []string{
+			`{"event":"stdout_write_error"}`, `{"event":"stdout_stalled"}`, `{"event":"profile_cleanup_failed"}`,
+			`{"event":"gateway","stage":"reply","outcome":"error","dur_ms":17,"win32_err":109,"err_kind":"ipc","secret":"private-token"}`,
+			`{"event":"probe","stage":"register_request","outcome":"ok","dur_ms":0,"http_status":401}`,
+			`{"event":"probe","stage":"private-token","outcome":"ok","dur_ms":0}`,
+		} {
+			fmt.Fprintln(os.Stderr, line)
+		}
+		os.Exit(42)
 	case "noisy_stderr":
 		os.Exit(noisyStderr())
 	case "oversized_stdout":
@@ -638,4 +648,61 @@ func TestHelperRejectsOversizedStdoutAndReapsChild(t *testing.T) {
 		t.Fatalf("oversized reply = %v", err)
 	}
 	waitForExit(t, helper, core.ErrHelperProtocol)
+}
+
+func TestPersistentHelperDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	opts := core.HelperOptions{Events: &events}
+	if _, err := core.StartHelper(t.Context(), filepath.Join(root, "private-token"), opts); err == nil {
+		t.Fatal("expected missing executable")
+	}
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "diagnostic_failure")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, opts)
+	waitForExit(t, helper, core.ErrHelperExited)
+	core.Diagnose(t.Context(), helper, "", time.Second)
+	for name, markers := range map[string][]string{
+		"host":        {"spawn_error", `"exit_code":42`, "unexpected_exit", "ping", "capabilities", "not_running"},
+		"rust-helper": {"stdout_write_error", "stdout_stalled", "profile_cleanup_failed", "reply", `"win32_err":109`, `"http_status":401`, "log_redacted"},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, "logs", "default", name+".log"))
+		if err != nil || bytes.Contains(data, []byte("private-token")) {
+			t.Fatalf("unsafe %s %v", name, err)
+		}
+		for _, marker := range markers {
+			if !bytes.Contains(data, []byte(marker)) {
+				t.Errorf("missing %s: %s", marker, data)
+			}
+		}
+	}
+}
+
+func TestPersistentProbeTimeout(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "blocked_stdin")
+	t.Setenv("EVERNET_TICKET02_STDIN_GATE", filepath.Join(root, "gate"))
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events core.DiagnosticEvents
+	if err = events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{Events: &events, RequestTimeout: 100 * time.Millisecond, ShutdownTimeout: 200 * time.Millisecond})
+	report := core.Diagnose(t.Context(), helper, "", time.Second)
+	if report.Rust.Ping.ErrorKind != "timeout" || report.Rust.Capabilities.ErrorKind != "timeout" {
+		t.Fatalf("wrong probes %+v", report.Rust)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "host.log"))
+	if err != nil || bytes.Count(data, []byte(`"err_kind":"timeout"`)) != 2 || !bytes.Contains(data, []byte(`"stage":"ping"`)) || !bytes.Contains(data, []byte(`"stage":"capabilities"`)) {
+		t.Fatalf("probe records %s %v", data, err)
+	}
 }

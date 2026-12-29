@@ -1,10 +1,13 @@
 package bootstrap
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1076,5 +1079,67 @@ func healthyDiagnosis() core.Diagnosis {
 			Status: core.StatusHealthy,
 			Health: core.HTTPProbe{Status: core.StatusHealthy, ElapsedMillis: 12.5},
 		},
+	}
+}
+
+func TestDesktopPersistentDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("EVERNET_DATA_DIR", root)
+	t.Setenv("EVERNET_PROFILE_ID", "diagnostic-test")
+	t.Setenv("EVERNET_CONTROL_PLANE_URL", "http://127.0.0.1:1")
+	bridge, stop := Start(t.Context(), "")
+	defer stop()
+	awaitProbe(t, bridge)
+	if _, err := bridge.ProbeHomeserver(); err == nil {
+		t.Fatal("accepted empty homeserver")
+	}
+	bridge.mu.Lock()
+	bridge.homeserver.DefaultURL = "https://private-host.example"
+	bridge.matrix = matrixFixture(func(string, any, any) error { return &core.HelperRPCError{Code: -32001} })
+	bridge.mu.Unlock()
+	if _, err := bridge.ProbeHomeserver(); err == nil {
+		t.Fatal("expected probe error")
+	}
+	for component, markers := range map[string][]string{
+		"host":        {"helper_path_missing", "not_running", "invalid_url", `"rpc_code":-32001`},
+		"system-mesh": {"recover"},
+		"easytier":    {"recover"},
+		"rust-helper": {"startup"},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, "logs", "diagnostic-test", component+".log"))
+		if err != nil || strings.Contains(string(data), "private-host") {
+			t.Fatalf("%s: %v", component, err)
+		}
+		for _, marker := range markers {
+			if !strings.Contains(string(data), marker) {
+				t.Errorf("missing %s in %s", marker, data)
+			}
+		}
+	}
+}
+
+func TestProbeLocalFailureCategories(t *testing.T) {
+	bridge := newBootstrapBridge(t.Context(), true)
+	bridge.homeserver.DefaultURL = "https://private-host.example"
+	for _, want := range []string{"helper_unavailable", "keyring_locked"} {
+		if want == "keyring_locked" {
+			bridge.keyringLocked.Store(true)
+			bridge.matrix = matrixFixture(func(string, any, any) error { t.Fatal("called locked helper"); return nil })
+		}
+		if _, err := bridge.ProbeHomeserver(); err == nil {
+			t.Fatal("expected local rejection")
+		}
+		data, err := bridge.diagnosticBundle(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := fs.ReadFile(archive, "summary.json")
+		if err != nil || !bytes.Contains(summary, []byte(`"probeError":"`+want+`"`)) {
+			t.Fatalf("missing %s: %s %v", want, summary, err)
+		}
 	}
 }

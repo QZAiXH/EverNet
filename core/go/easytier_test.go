@@ -28,7 +28,13 @@ func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
 	t.Setenv("ET_NETWORK_SECRET", "wrong-parent-secret")
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
+	root := t.TempDir()
+	var events DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
 	tier, err := startEasyTier(ctx, EasyTierConfig{
+		Events:   &events,
 		CorePath: corePath, CLIPath: cliPath, NetworkName: "evernet-test", NetworkSecret: "fixture-secret",
 		VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443",
 	})
@@ -91,6 +97,12 @@ func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
 	tier.mu.Lock()
 	err = tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.3"))
 	missing := tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.4"))
+	// The fixture rejects forwarding. Diagnostics still distinguish both mutations.
+	for _, action := range []string{"add", "remove"} {
+		if _, err := tier.cliLocked(ctx, "port-forward", action, "tcp", "private-bind", "private-destination"); err == nil {
+			t.Error("fixture accepted forwarding")
+		}
+	}
 	tier.mu.Unlock()
 	if err != nil || missing == nil {
 		t.Fatalf("overlay route validation: %v, %v", err, missing)
@@ -125,6 +137,20 @@ func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
 	}
 	if _, err := os.Stat(tier.dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("EasyTier process directory was not cleaned: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "easytier.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"spawn", "unix_socket", "exit_code", "cleanup", "private_config", "node_info", "connector_list", "route_list", "forward_add", "forward_remove"} {
+		if !strings.Contains(string(data), marker) {
+			t.Errorf("missing %s in tier history", marker)
+		}
+	}
+	for _, secret := range []string{"private-bind", "private-destination", "fixture-secret", "198.18.11", "evernet-test", "127.0.0.1", corePath, tier.dir} {
+		if strings.Contains(string(data), secret) {
+			t.Fatal("private EasyTier values in logs")
+		}
 	}
 }
 

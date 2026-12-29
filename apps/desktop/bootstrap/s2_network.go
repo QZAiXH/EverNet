@@ -429,6 +429,7 @@ func overlayIP() netip.Addr {
 
 func (session *s2Session) startTier(ctx context.Context, relay string, ip netip.Addr, gates ...*core.OverlayGateListener) (*core.EasyTier, error) {
 	tier, err := core.StartEasyTier(ctx, core.EasyTierConfig{
+		Events:   session.events,
 		CorePath: session.config.CorePath, NetworkName: session.config.NetworkName,
 		NetworkSecret: session.config.NetworkSecret, Relay: relay, VirtualIPv4: netip.PrefixFrom(ip, 8).String(), Gates: gates,
 	})

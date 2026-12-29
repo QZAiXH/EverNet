@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
@@ -56,5 +57,40 @@ func TestDiagnosticBundleSignedUpload(t *testing.T) {
 	}
 	if id, err := client.UploadDiagnosticBundle(t.Context(), data, identity.MXID, identity.DeviceID); err != nil || id != "report_123" {
 		t.Fatalf("receipt %q %v", id, err)
+	}
+}
+
+func TestPersistentDiagnosticBundle(t *testing.T) {
+	root := t.TempDir()
+	var events DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	events.Host("secret-token")
+	events.Probe("request", time.Now(), &HelperRPCError{Code: -32123})
+	events.Stop()
+	var restarted DiagnosticEvents
+	if err := restarted.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := restarted.Bundle(DiagnosticState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil || len(archive.File) != 5 || len(data) >= 5<<20 {
+		t.Fatalf("bad bundle: %v", err)
+	}
+	for _, file := range archive.File {
+		body, err := fs.ReadFile(archive, file.Name)
+		if err != nil || len(body) > 512<<10 || bytes.Contains(body, []byte("secret-token")) {
+			t.Fatalf("unsafe %s", file.Name)
+		}
+		if file.Name == "summary.json" && !bytes.Contains(body, []byte(`"probeCode":-32123`)) {
+			t.Fatalf("summary %s", body)
+		}
+		if file.Name == "host.log" && (!bytes.Contains(body, []byte("probe_homeserver")) || bytes.Contains(body, []byte(`"previous_crash":true`))) {
+			t.Fatalf("history %s", body)
+		}
 	}
 }

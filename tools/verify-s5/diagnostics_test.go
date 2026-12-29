@@ -95,6 +95,7 @@ func (s *liveStack) storedBundle(t *testing.T, mxid, report string) []byte {
 func (f *fixture) diagnostics(t *testing.T) {
 	d := f.device(t)
 	events := new(core.DiagnosticEvents)
+	require(t, "open diagnostic logs", events.Start(f.root, "diagnostic"))
 	samples := append([][]byte{[]byte(d.MXID), []byte(d.Device), []byte(randomHex(24) + ".wav"), []byte(randomHex(32))}, f.samples...)
 	for _, sample := range samples {
 		events.Host(string(sample))
@@ -150,6 +151,21 @@ func TestDiagnosticAudit(t *testing.T) {
 	}
 	samples := [][]byte{[]byte(marker)}
 	require(t, "clean archive", scanBundle(bundle("", "ready"), samples))
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	require(t, "open profile diagnostics", events.Start(root, "default"))
+	for _, value := range []string{"/home/private-session", "https://matrix.invalid", "@private:matrix.invalid", "DEVICE-PRIVATE", "private-password", "access_token", "private-service", "private-file.txt", "private-chat", "private error text"} {
+		samples = append(samples, []byte(value))
+		events.Host(value)
+		events.Helper(value)
+		events.EasyTier(value)
+		events.Mesh(value)
+	}
+	events.Probe("request", time.Now(), errors.New(marker))
+	require(t, "audit persisted log directory", scanPlaintext(root, samples))
+	persisted, err := events.Bundle(core.DiagnosticState{})
+	require(t, "export persisted logs", err)
+	require(t, "audit persistent archive", scanBundle(persisted, samples))
 	if scanBundle(bundle(marker, "ready"), samples) == nil {
 		t.Fatal("missed raw ZIP comment")
 	}

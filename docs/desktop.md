@@ -247,6 +247,27 @@ Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.eve
 
 ## 7. 三端联调清单
 
+### 三端诊断日志与回传
+
+复现后记录故障时间和操作步骤，在原用户、原配置下打开“诊断与帮助” → “导出诊断包”，通过支持渠道提交 ZIP。已登录时也可点“上传诊断包”，将诊断编号交给支持人员。若无法打开界面，请在卸载前仅收集下列目录中对应时间段的日志。
+
+| 平台 | 默认目录 |
+| --- | --- |
+| Linux | `$HOME/.evernet/logs/<profile>/` |
+| macOS | `$HOME/Library/Application Support/EverNet/logs/<profile>/` |
+| Windows | `%LOCALAPPDATA%\EverNet\logs\<profile>\` |
+
+`EVERNET_DATA_DIR` 可覆盖数据根目录，日志位于其下的 `logs/<profile>/`。`EVERNET_PROFILE_ID` 默认为 `default`。退出登录后保留日志。每路最多保留当前文件和一份 `.1`，每份上限 1 MiB。按 UTC 时间 `ts` 和启动序号 `gen` 对照以下记录。
+
+- `host.log` 记录助手启动、健康探测、退出及注册方式探测。重启后检查 `previous_crash` 和上次退出码。
+- `rust-helper.log` 记录会话恢复、退出登录和网关请求。注册探测失败时核对 `versions_request`、`register_request`、`reply` 的结果、状态码及耗时。
+- `easytier.log` 记录联机进程、私有管理通道和清理结果。
+- `system-mesh.log` 记录系统组网租约、网卡与路由等阶段。Windows 导出时只读合并 `%ProgramData%\EverNet\logs\service.log` 和 `.1`。若出现 `service_log`，按 `missing`（缺失）、`unreadable`（不可读）或 `unsafe`（路径或权限校验失败）排查，仍可回传诊断包。
+
+ZIP 包含 `summary.json` 和上述四路脱敏日志，每路最多取末尾 512 KiB。请勿附带配置、账号目录、密钥或原始进程输出。
+
+### 联调检查
+
 - [ ] Windows / Linux、Windows / macOS、Linux / macOS 各一组，按第 5 节交换 A、B 复测。记录双方版本、设备、时间及中继或直连路径。
 - [ ] 关闭系统组网，双向收发加密消息、附件，核对私有加密文件批准后的下载摘要并验证撤权。检查无 TUN 联机的回环地址。
 - [ ] 开启系统组网，按原端口分别测试虚拟 IP 和本地域名。按第 5 节第 5–7 步确认两条流活跃后撤权，记录各入口旧流退出和新请求持续失败的秒数，均须在 30 秒内，聊天仍可用。

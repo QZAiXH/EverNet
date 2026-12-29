@@ -135,3 +135,31 @@ func TestDesktopConfigPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestDesktopStartupConfigurationDiagnostics(t *testing.T) {
+	for _, kind := range []string{"config_invalid", "config_unreadable"} {
+		t.Run(kind, func(t *testing.T) {
+			install, root := configDirs(t)
+			t.Setenv("EVERNET_PROFILE_ID", "startup")
+			if kind == "config_invalid" {
+				writeConfig(t, install, `{"private-token":`)
+			} else if err := os.Mkdir(filepath.Join(install, "config.json"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := StartDesktop(t.Context(), install, "", "")
+			if err == nil {
+				t.Fatal("invalid configuration accepted")
+			}
+			for _, component := range []string{"host", "rust-helper", "easytier", "system-mesh"} {
+				data, err := os.ReadFile(filepath.Join(root, "logs", "startup", component+".log"))
+				body := string(data)
+				if err != nil || strings.Count(body, `"stage":"startup"`) != 1 || strings.Contains(body, "private-token") || strings.Contains(body, install) || strings.Contains(body, "config.json") {
+					t.Fatalf("unsafe startup log %s %v", component, err)
+				}
+				if component == "host" && !strings.Contains(body, kind) {
+					t.Fatalf("missing %s in %s", kind, body)
+				}
+			}
+		})
+	}
+}

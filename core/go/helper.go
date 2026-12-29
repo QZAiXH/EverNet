@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 )
 
 const (
@@ -38,6 +40,7 @@ var (
 // HelperOptions bounds each request and each shutdown phase.
 // Nonpositive durations use two seconds per request and one second per shutdown phase.
 type HelperOptions struct {
+	Events          *DiagnosticEvents
 	RequestTimeout  time.Duration
 	ShutdownTimeout time.Duration
 	// FixtureStderr captures unsanitized diagnostic bytes for isolated tests.
@@ -150,14 +153,28 @@ type helperReplyError struct {
 // StartHelper launches the supplied executable path with private standard streams.
 // The caller owns the bundled path and must keep hostCtx alive for the helper session.
 func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Helper, error) {
+	started := time.Now()
+	var attempt uint64
+	if opts.Events != nil {
+		attempt = opts.Events.helperAttempts.Add(1)
+	}
+	report := func(stage, kind string, cause error) {
+		event := measured("helper", stage, started, cause)
+		event.ErrKind = kind
+		event.Attempt = attempt
+		opts.Events.record("host", event)
+	}
 	if err := hostCtx.Err(); err != nil {
+		report("spawn", "canceled", err)
 		return nil, err
 	}
 	if path == "" {
+		report("path", "helper_path_missing", ErrHelperStart)
 		return nil, ErrHelperStart
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
+		report("path", "helper_path_missing", err)
 		return nil, ErrHelperStart
 	}
 	if opts.RequestTimeout <= 0 {
@@ -175,6 +192,7 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 	for index := range parentEnds {
 		reader, writer, err := os.Pipe()
 		if err != nil {
+			report("pipe", "pipe_create_error", err)
 			for _, pipe := range parentEnds[:index] {
 				_ = pipe.Close()
 			}
@@ -189,12 +207,14 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = childEnds[0], childEnds[1], childEnds[2]
 	if err := cmd.Start(); err != nil {
+		report("spawn", "spawn_error", err)
 		for _, pipe := range parentEnds {
 			_ = pipe.Close()
 		}
 		return nil, ErrHelperStart
 	}
 
+	report("spawn", "", nil)
 	h := &Helper{
 		process: cmd.Process, stdin: parentEnds[0], stdout: parentEnds[1], stderr: parentEnds[2], options: opts,
 		outbox: make(chan helperRequest), stopped: make(chan struct{}), done: make(chan struct{}),
@@ -209,6 +229,20 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 	stopWatching := context.AfterFunc(hostCtx, func() { _ = h.Close() })
 	go func() {
 		err := h.waitProcess(cmd)
+		h.mu.Lock()
+		closing := h.closing
+		h.mu.Unlock()
+		event := measured("helper", "exit", started, err)
+		event.Attempt = attempt
+		if cmd.ProcessState != nil {
+			code := cmd.ProcessState.ExitCode()
+			event.ExitCode = &code
+		}
+		if !closing {
+			event.Outcome = "error"
+			event.ErrKind = "unexpected_exit"
+		}
+		opts.Events.record("host", event)
 		_ = h.stdin.Close()
 		workersDone := make(chan struct{})
 		go func() {
@@ -240,8 +274,9 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 // PID is for the native host; the diagnostic report excludes process identifiers.
 func (h *Helper) PID() int { return h.process.Pid }
 
-func (h *Helper) Ping(ctx context.Context) (PingResult, error) {
-	var result PingResult
+func (h *Helper) Ping(ctx context.Context) (result PingResult, err error) {
+	started := time.Now()
+	defer func() { h.options.Events.helperProbe("ping", rustProbe(started, err), result.IPCProtocolVersion, "") }()
 	if err := h.probe(ctx, pingMethod, &result); err != nil {
 		return PingResult{}, err
 	}
@@ -251,8 +286,11 @@ func (h *Helper) Ping(ctx context.Context) (PingResult, error) {
 	return result, nil
 }
 
-func (h *Helper) Capabilities(ctx context.Context) (HelperCapabilities, error) {
-	var result HelperCapabilities
+func (h *Helper) Capabilities(ctx context.Context) (result HelperCapabilities, err error) {
+	started := time.Now()
+	defer func() {
+		h.options.Events.helperProbe("capabilities", rustProbe(started, err), result.IPCProtocolVersion, result.SecretStore)
+	}()
 	if err := h.probe(ctx, capabilityMethod, &result); err != nil {
 		return HelperCapabilities{}, err
 	}
@@ -640,6 +678,9 @@ func (h *Helper) Reaped() bool {
 // Concurrent calls wait for the same completed shutdown.
 func (h *Helper) Close() error {
 	h.closeOnce.Do(func() {
+		started := time.Now()
+		h.options.Events.record("host", diaglog.Event{Op: "helper", Stage: "close", Outcome: "start"})
+		defer func() { h.options.Events.record("host", measured("helper", "close", started, h.closeErr)) }()
 		h.drainRequests()
 		close(h.abandon)
 		ctx, cancel := context.WithTimeout(context.Background(), h.options.ShutdownTimeout)

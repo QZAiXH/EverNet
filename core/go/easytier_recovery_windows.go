@@ -33,6 +33,7 @@ func startTierJob(cmd *exec.Cmd, stdout *os.File, combined bool) (func() error, 
 	stop := sync.OnceValue(func() error { return windows.CloseHandle(job) })
 	wait := func() error {
 		state, err := cmd.Process.Wait()
+		cmd.ProcessState = state
 		if err == nil && !state.Success() {
 			err = &exec.ExitError{ProcessState: state}
 		}
