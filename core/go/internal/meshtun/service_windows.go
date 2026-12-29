@@ -14,6 +14,7 @@ import (
 	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 )
 
 type service struct{}
@@ -46,14 +47,24 @@ func Run(args []string) error {
 	return svc.Run(serviceName, service{})
 }
 
+func reportServiceLogFailure(id uint32, message string) {
+	log, err := eventlog.Open(serviceName)
+	if err != nil {
+		return
+	}
+	defer log.Close()
+	// This is the final best-effort sink. Never recurse into the file logger.
+	if err := log.Error(id, message); err != nil {
+		return
+	}
+}
+
 func (service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (specific bool, exit uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 	// A missing log must never prevent boot recovery. SCM also receives
 	// a distinct nonzero exit code for every fatal startup stage.
-	var emit reporter
-	if store, err := diaglog.OpenService(); err == nil {
-		emit = func(event diaglog.Event) { _ = store.Record(event) }
-	}
+	store, openErr := diaglog.OpenService()
+	emit := serviceReporter(store, openErr, reportServiceLogFailure)
 	started := emit.start("service")
 	defer func() {
 		if emit != nil {

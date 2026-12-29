@@ -7,7 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
-	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,11 +44,7 @@ func (emit reporter) result(stage string, start time.Time, err error) {
 		event.ErrKind = errorKind(err)
 		var code syscall.Errno
 		if errors.As(err, &code) {
-			if runtime.GOOS == "windows" {
-				event.Win32Err = uint32(code)
-			} else {
-				event.OSErrno = uint32(code)
-			}
+			event.SetErrno(code)
 		}
 	}
 	emit(event)
@@ -92,4 +88,20 @@ func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {
 	driver, dns, err := openMesh(ctx)
 	emit.result("open", start, err)
 	return driver, dns, err
+}
+
+// Keep Event Log RPC off the recovery and lease paths. Only fixed codes
+// cross this boundary, even when storage errors contain local paths.
+func serviceReporter(store interface{ Record(diaglog.Event) error }, openErr error, fallback func(uint32, string)) reporter {
+	if openErr != nil {
+		go fallback(1, "service_log_open_failed")
+		return nil
+	}
+	var once sync.Once
+	return func(event diaglog.Event) {
+		if err := store.Record(event); err != nil {
+			// Retry file writes normally but bound fallback to one worker per run.
+			once.Do(func() { go fallback(2, "service_log_record_failed") })
+		}
+	}
 }
