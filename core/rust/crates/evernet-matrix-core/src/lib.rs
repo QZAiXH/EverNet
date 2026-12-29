@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
+mod diagnostics;
+pub use diagnostics::enable_helper_diagnostics;
 mod identity;
 #[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
 pub mod linux_fixture_vault;

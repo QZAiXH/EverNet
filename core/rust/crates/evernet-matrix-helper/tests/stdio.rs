@@ -409,6 +409,185 @@ fn stdio_eof_exits_idle_helper_without_a_response() {
     );
 }
 
+fn diagnostics(helper: &mut Helper) -> Vec<Value> {
+    drop(helper.child.stdin.take());
+    assert!(helper.wait().success());
+    BufReader::new(helper.child.stderr.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn stdio_auth_errors_log_only_stage_duration_and_rpc_code() {
+    let mut helper = Helper::start();
+    let probe = helper.call(json!({
+        "jsonrpc":"2.0", "id":1, "method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":"https://private:secret@example.org"}
+    }));
+    assert_eq!(probe["error"]["code"], -32602);
+    assert_eq!(helper.rpc("auth.logout", 2)["error"]["code"], -32002);
+    let mut events = diagnostics(&mut helper);
+    for entry in &mut events {
+        if entry.get("stage").is_some() {
+            assert!(
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dur_ms")
+                    .unwrap()
+                    .is_u64()
+            );
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            json!({"event":"started"}),
+            json!({"event":"probe","stage":"operation","outcome":"start"}),
+            json!({"event":"probe","stage":"operation","outcome":"error","err_kind":"rpc","rpc_code":-32602}),
+            json!({"event":"logout","stage":"operation","outcome":"start"}),
+            json!({"event":"logout","stage":"operation","outcome":"error","err_kind":"rpc","rpc_code":-32002}),
+            json!({"event":"stdin_closed"}),
+        ]
+    );
+}
+
+#[test]
+fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(DEADLINE)).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let register = request.starts_with("POST ") && request.contains("/register ");
+            let (status, body) = if register {
+                (
+                    "401 Unauthorized",
+                    r#"{"flows":[{"stages":["m.login.dummy"]}],"session":"private-session","params":{},"completed":[]}"#,
+                )
+            } else {
+                assert!(request.starts_with("GET /_matrix/client/versions "));
+                ("200 OK", r#"{"versions":["v1.16"]}"#)
+            };
+            let mut size = 0usize;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            if register {
+                break;
+            }
+        }
+    });
+    let mut helper = Helper::start();
+    // Drain concurrently so the full probe fits even on small Windows pipes.
+    let stderr = helper.child.stderr.take().unwrap();
+    let logs = thread::spawn(move || std::io::read_to_string(stderr).unwrap());
+    let response = helper.call(json!({
+        "jsonrpc":"2.0","id":1,"method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":url}
+    }));
+    assert_eq!(response["result"]["registrationMode"], "open");
+    server.join().unwrap();
+    drop(helper.child.stdin.take());
+    assert!(helper.wait().success());
+    let logs = logs.join().unwrap();
+    assert!(!logs.contains(&url) && !logs.contains("private-session") && !logs.contains("m.login"));
+    let events: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (event, stages) in [
+        (
+            "probe",
+            &[
+                "operation",
+                "client_build",
+                "versions_request",
+                "register_request",
+            ][..],
+        ),
+        (
+            "gateway",
+            &[
+                "gateway_start",
+                "accept",
+                "parse",
+                "forward",
+                "response_body",
+                "reply",
+            ][..],
+        ),
+    ] {
+        for stage in stages {
+            assert!(
+                events.iter().any(|entry| entry["event"] == event
+                    && entry["stage"] == *stage
+                    && entry["outcome"] == "ok"
+                    && entry["dur_ms"].is_u64()),
+                "missing {event}/{stage}"
+            );
+        }
+    }
+    for stage in ["forward", "reply"] {
+        let statuses: Vec<_> = events
+            .iter()
+            .filter(|entry| entry["stage"] == stage && entry["outcome"] == "ok")
+            .map(|entry| entry["http_status"].as_u64().unwrap())
+            .collect();
+        assert!(statuses.starts_with(&[200]) && statuses.ends_with(&[401]));
+    }
+}
+
+#[test]
+fn stdio_probe_reports_truncated_upstream_body_without_response_text() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nprivate-body",
+            )
+            .unwrap();
+    });
+    let mut helper = Helper::start();
+    let response = helper.call(json!({
+        "jsonrpc":"2.0","id":1,"method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":url}
+    }));
+    assert_eq!(response["error"]["code"], -32001);
+    let events = diagnostics(&mut helper);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.to_string().contains("private-body"))
+    );
+    assert!(events.iter().any(|event| event["event"] == "gateway"
+        && event["stage"] == "response_body"
+        && event["outcome"] == "error"
+        && event["http_status"] == 200
+        && event["err_kind"] == "upstream"));
+}
+
 #[test]
 fn stdio_eof_cancels_an_inflight_homeserver_probe() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -443,6 +622,12 @@ fn stdio_eof_cancels_an_inflight_homeserver_probe() {
         helper.replies.recv_timeout(DEADLINE),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
+    assert!(diagnostics(&mut helper).iter().any(|entry| {
+        entry["event"] == "probe"
+            && entry["stage"] == "operation"
+            && entry["outcome"] == "error"
+            && entry["err_kind"] == "canceled"
+    }));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -607,6 +792,21 @@ fn linux_secret_store_contract() {
         let register = helper.call(json!({"jsonrpc":"2.0","id":3,"method":"auth.register",
             "params":{"homeserverUrl":"https://example.org","username":"alice","password":"test-password"}}));
         assert_eq!(register["error"]["code"], -32011);
+    }
+    let logs = diagnostics(&mut helper);
+    for stage in ["operation", "storage_open"] {
+        assert!(
+            logs.iter().any(|entry| {
+                entry["event"] == "restore"
+                    && entry["stage"] == stage
+                    && if cfg!(feature = "verify-linux-vault") {
+                        entry["outcome"] == "ok"
+                    } else {
+                        entry["outcome"] == "error" && entry["rpc_code"] == -32011
+                    }
+            }),
+            "missing restore/{stage}"
+        );
     }
 }
 

@@ -44,6 +44,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    evernet_matrix_core::enable_helper_diagnostics();
     log("started");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

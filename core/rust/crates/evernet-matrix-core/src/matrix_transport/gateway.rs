@@ -14,6 +14,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use super::{Base64, UrlSafe, prepare_url, strict_json, valid_base};
+use crate::diagnostics::{Failure, Span, Stage};
 use crate::network::{NetworkError, authenticated_http_client};
 
 const HOST: &str = "matrix.invalid";
@@ -53,6 +54,19 @@ impl Gateway {
     }
 
     pub(crate) fn start(base: Url) -> Result<(Self, Url, Client), NetworkError> {
+        let mut span = Span::gateway(Stage::GatewayStart);
+        let result = Self::start_inner(base, &mut span);
+        let failure = match &result {
+            Err(NetworkError::InvalidHomeserverUrl) => Some(Failure::Rejected),
+            Err(_) => Some(Failure::Ipc),
+            Ok((gateway, _, _)) if gateway.worker.is_none() => Some(Failure::Ipc),
+            Ok(_) => None,
+        };
+        span.finish(failure);
+        result
+    }
+
+    fn start_inner(base: Url, span: &mut Span) -> Result<(Self, Url, Client), NetworkError> {
         if !valid_base(&base) {
             return Err(NetworkError::InvalidHomeserverUrl);
         }
@@ -86,13 +100,18 @@ impl Gateway {
             let directory = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir()
+                .inspect_err(|error| span.io_error(error))
                 .map_err(|_| NetworkError::HttpClient)?;
             let path = directory.path().join("m");
-            let (worker, builder) = match tokio::net::UnixListener::bind(&path) {
+            let (worker, builder) = match tokio::net::UnixListener::bind(&path)
+                .inspect_err(|error| span.io_error(error))
+            {
                 Ok(listener) => {
                     let worker = tokio::spawn(async move {
                         let mut tasks = JoinSet::new();
-                        while let Ok((stream, _)) = listener.accept().await {
+                        while let Ok((stream, _)) =
+                            Span::gateway(Stage::Accept).io(listener.accept().await)
+                        {
                             upstream.dispatch(&mut tasks, stream);
                         }
                     });
@@ -134,7 +153,11 @@ impl Gateway {
             };
             let mut listeners = Vec::with_capacity(MAX_CONCURRENT_REQUESTS);
             for index in 0..MAX_CONCURRENT_REQUESTS {
-                listeners.push(listen(index == 0).map_err(|_| NetworkError::HttpClient)?);
+                listeners.push(
+                    listen(index == 0)
+                        .inspect_err(|error| span.io_error(error))
+                        .map_err(|_| NetworkError::HttpClient)?,
+                );
             }
             let worker = tokio::spawn(run_listeners(
                 listeners,
@@ -171,9 +194,12 @@ async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
         let mut pending = initial;
         let mut delays = [10, 50, 200].into_iter();
         loop {
-            if let Ok(connection) = pending
-                && let Ok(pipe) = connection.await
-            {
+            let span = Span::gateway(Stage::Accept);
+            let result = match pending {
+                Ok(connection) => connection.await,
+                Err(error) => Err(error),
+            };
+            if let Ok(pipe) = span.io(result) {
                 return Some(pipe);
             }
             let delay = delays.next()?;
@@ -202,6 +228,7 @@ impl Upstream {
     ) {
         while tasks.try_join_next().is_some() {}
         if tasks.len() >= MAX_CONCURRENT_REQUESTS {
+            Span::gateway(Stage::Accept).finish(Some(Failure::Capacity));
             return;
         }
         let upstream = Arc::clone(self);
@@ -212,10 +239,15 @@ impl Upstream {
     }
 
     async fn serve(&self, stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<(), ()> {
-        let request = tokio::time::timeout(Duration::from_secs(5), self.read_request(stream))
-            .await
-            .map_err(|_| ())?;
+        let parse = Span::gateway(Stage::Parse);
+        let Ok(request) =
+            tokio::time::timeout(Duration::from_secs(5), self.read_request(stream)).await
+        else {
+            parse.finish(Some(Failure::Timeout));
+            return Err(());
+        };
         let Ok((request, room_list)) = request else {
+            parse.finish(Some(Failure::Rejected));
             return reply(
                 stream,
                 StatusCode::FORBIDDEN,
@@ -223,9 +255,15 @@ impl Upstream {
             )
             .await;
         };
+        parse.finish(None);
+        let mut forward = Span::gateway(Stage::Forward);
         let mut result = match request.send().await {
             Ok(response) => response,
-            Err(error) if room_list && upstream_unavailable(&error) => {
+            Err(error) => {
+                forward.upstream_error(&error);
+                if !room_list || !upstream_unavailable(&error) {
+                    return Err(());
+                }
                 return reply(
                     stream,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -233,32 +271,50 @@ impl Upstream {
                 )
                 .await;
             }
-            Err(_) => return Err(()),
         };
         let status = result.status();
+        forward.status(status);
         if status.is_redirection()
             || result
                 .content_length()
                 .is_some_and(|size| size > RESPONSE_LIMIT as u64)
         {
+            forward.finish(Some(Failure::Rejected));
             return Err(());
         }
+        forward.finish(None);
         if room_list {
             let header = format!(
                 "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
             );
-            stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
+            Span::reply(status, stream.write_all(header.as_bytes())).await?;
         }
+        let mut body = Span::gateway(Stage::ResponseBody);
+        body.status(status);
         let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = result.chunk().await.map_err(|_| ())? {
-            if bytes.len() + chunk.len() > RESPONSE_LIMIT {
-                return Err(());
+        loop {
+            match result.chunk().await {
+                Ok(None) => break,
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= RESPONSE_LIMIT => {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(Some(_)) => {
+                    body.finish(Some(Failure::Rejected));
+                    return Err(());
+                }
+                Err(error) => {
+                    body.upstream_error(&error);
+                    return Err(());
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
+        body.finish(None);
         if room_list {
-            stream.write_all(&bytes).await.map_err(|_| ())?;
-            stream.shutdown().await.map_err(|_| ())
+            Span::reply(status, async {
+                stream.write_all(&bytes).await?;
+                stream.shutdown().await
+            })
+            .await
         } else {
             reply(stream, status, &bytes).await
         }
@@ -494,9 +550,12 @@ async fn reply(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
-    stream.write_all(body).await.map_err(|_| ())?;
-    stream.shutdown().await.map_err(|_| ())
+    Span::reply(status, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await
+    })
+    .await
 }
 
 pub(super) fn checked_url(
