@@ -29,7 +29,7 @@ const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 const NAMED_PIPE: bool = cfg!(windows);
 
 pub(crate) struct Gateway {
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Option<Failure>>>,
     stop_accepting: CancellationToken,
     account: Arc<OnceLock<matrix_sdk::WeakClient>>,
     #[cfg(unix)]
@@ -51,9 +51,37 @@ struct Upstream {
     secret: HeaderValue,
 }
 
-async fn drain_worker(worker: &mut JoinHandle<()>) -> Option<Failure> {
+// A failed request may be reaped to free capacity long before probe shutdown.
+// Keep only its sanitized classification and let the other replies finish.
+#[derive(Default)]
+struct AcceptedRequests {
+    tasks: JoinSet<()>,
+    failure: Option<Failure>,
+}
+
+impl AcceptedRequests {
+    fn reap_finished(&mut self) -> &mut JoinSet<()> {
+        while let Some(result) = self.tasks.try_join_next() {
+            if result.is_err() {
+                self.failure = Some(Failure::Ipc);
+            }
+        }
+        &mut self.tasks
+    }
+
+    async fn drain(mut self) -> Option<Failure> {
+        while let Some(result) = self.tasks.join_next().await {
+            if result.is_err() {
+                self.failure = Some(Failure::Ipc);
+            }
+        }
+        self.failure
+    }
+}
+
+async fn drain_worker(worker: &mut JoinHandle<Option<Failure>>) -> Option<Failure> {
     match tokio::time::timeout(Duration::from_secs(5), worker).await {
-        Ok(Ok(())) => None,
+        Ok(Ok(failure)) => failure,
         Ok(Err(_)) => Some(Failure::Ipc),
         Err(_) => Some(Failure::Timeout),
     }
@@ -133,7 +161,7 @@ impl Gateway {
                 Ok(listener) => {
                     let stop = stop_accepting.clone();
                     let worker = tokio::spawn(async move {
-                        let mut tasks = JoinSet::new();
+                        let mut requests = AcceptedRequests::default();
                         loop {
                             let span = Span::gateway(Stage::Accept);
                             let accepted = tokio::select! {
@@ -142,11 +170,12 @@ impl Gateway {
                                 result = listener.accept() => result,
                             };
                             let Ok((stream, _)) = span.io(accepted) else {
-                                return;
+                                requests.failure = Some(Failure::Ipc);
+                                break;
                             };
-                            upstream.dispatch(&mut tasks, stream);
+                            upstream.dispatch(requests.reap_finished(), stream);
                         }
-                        while tasks.join_next().await.is_some() {}
+                        requests.drain().await
                     });
                     (Some(worker), builder.unix_socket(path))
                 }
@@ -222,7 +251,7 @@ async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
     initial: Vec<F>,
     listen: impl Fn() -> std::io::Result<F>,
     mut dispatch: impl FnMut(&mut JoinSet<()>, T),
-) {
+) -> Option<Failure> {
     use futures_util::{StreamExt, stream::FuturesUnordered};
 
     // Back off only the failed instance. Other pipes can still accept requests.
@@ -246,7 +275,7 @@ async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
     };
     let mut listeners: FuturesUnordered<_> =
         initial.into_iter().map(|pipe| accept(Ok(pipe))).collect();
-    let mut tasks = JoinSet::new();
+    let mut requests = AcceptedRequests::default();
     while let Some(result) = tokio::select! {
         biased;
         _ = stop.cancelled() => None,
@@ -254,12 +283,12 @@ async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
     } {
         if let Some(pipe) = result {
             listeners.push(accept(listen()));
-            dispatch(&mut tasks, pipe);
+            dispatch(requests.reap_finished(), pipe);
         }
     }
     // Stop accepting on probe completion or exhausted listener retries.
     drop(listeners);
-    while tasks.join_next().await.is_some() {}
+    requests.drain().await
 }
 
 impl Upstream {
@@ -268,7 +297,6 @@ impl Upstream {
         tasks: &mut JoinSet<()>,
         mut stream: Stream,
     ) {
-        while tasks.try_join_next().is_some() {}
         if tasks.len() >= MAX_CONCURRENT_REQUESTS {
             Span::gateway(Stage::Accept).finish(Some(Failure::Capacity));
             return;
@@ -963,19 +991,57 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn probe_drain_classifies_timeout_and_worker_failure() {
-        let mut stalled = tokio::spawn(std::future::pending::<()>());
+        let mut stalled = tokio::spawn(std::future::pending());
         let failure = tokio::time::timeout(Duration::from_secs(6), drain_worker(&mut stalled))
             .await
             .unwrap();
         assert!(matches!(failure, Some(Failure::Timeout)));
         stalled.abort();
 
-        let mut failed = tokio::spawn(std::future::pending::<()>());
+        let mut failed = tokio::spawn(std::future::pending());
         failed.abort();
         assert!(matches!(
             drain_worker(&mut failed).await,
             Some(Failure::Ipc)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_drain_reports_failed_accepted_tasks_and_finishes_siblings() {
+        for reap_before_stop in [false, true] {
+            let stop = CancellationToken::new();
+            let accept = |delay| async move {
+                tokio::time::sleep(delay).await;
+                Ok(delay)
+            };
+            let mut initial = vec![accept(Duration::ZERO)];
+            if reap_before_stop {
+                initial.push(accept(Duration::from_millis(1)));
+            }
+            let (completed, mut replies) = tokio::sync::mpsc::unbounded_channel();
+            let mut worker = tokio::spawn(run_listeners(
+                stop.clone(),
+                initial,
+                || Err(std::io::ErrorKind::BrokenPipe.into()),
+                move |tasks, delay| {
+                    if delay.is_zero() {
+                        tasks.spawn(std::future::pending()).abort();
+                        if reap_before_stop {
+                            return;
+                        }
+                    }
+                    stop.cancel();
+                    let completed = completed.clone();
+                    tasks.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        completed.send(()).unwrap();
+                    });
+                },
+            ));
+            let failure = drain_worker(&mut worker).await;
+            assert_eq!(replies.try_recv(), Ok(()));
+            assert!(matches!(failure, Some(Failure::Ipc)));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1011,7 +1077,8 @@ mod tests {
             drop(reader);
         };
         tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(listeners, client);
+            let (failure, ()) = tokio::join!(listeners, client);
+            assert!(failure.is_none());
         })
         .await
         .unwrap();
@@ -1036,7 +1103,7 @@ mod tests {
             ready(Ok(2)),
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        run_listeners(CancellationToken::new(), initial, listen, |tasks, id| {
+        let failure = run_listeners(CancellationToken::new(), initial, listen, |tasks, id| {
             let tx = tx.clone();
             tasks.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1044,6 +1111,7 @@ mod tests {
             });
         })
         .await;
+        assert!(failure.is_none());
         let mut completed = Vec::new();
         while let Ok(id) = rx.try_recv() {
             completed.push(id);

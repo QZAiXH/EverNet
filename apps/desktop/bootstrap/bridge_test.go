@@ -1276,6 +1276,22 @@ func TestDesktopHelperRetry(t *testing.T) {
 	}
 }
 
+func TestHelperEventMatchesExactAttempt(t *testing.T) {
+	line := `{"op":"helper","stage":"spawn","attempt":10,"outcome":"ok"}`
+	if !matchesHelperEvent(line, "spawn", 10, `"outcome":"ok"`) || matchesHelperEvent(line, "spawn", 1, `"outcome":"ok"`) {
+		t.Fatal("attempt 10 must match only its own launch")
+	}
+}
+
+func matchesHelperEvent(line, stage string, attempt int, marker string) bool {
+	var event struct {
+		Op, Stage string
+		Attempt   int
+	}
+	return json.Unmarshal([]byte(line), &event) == nil && event.Op == "helper" &&
+		event.Stage == stage && event.Attempt == attempt && strings.Contains(line, marker)
+}
+
 // The error snapshot can precede completion of helper shutdown.
 func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker string) {
 	t.Helper()
@@ -1286,8 +1302,7 @@ func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker stri
 			t.Fatal(err)
 		}
 		for line := range strings.SplitSeq(string(data), "\n") {
-			if strings.Contains(line, `"op":"helper"`) && strings.Contains(line, `"stage":"`+stage+`"`) &&
-				(attempt == 0 || strings.Contains(line, fmt.Sprintf(`"attempt":%d`, attempt))) && strings.Contains(line, marker) {
+			if matchesHelperEvent(line, stage, attempt, marker) {
 				return
 			}
 		}
