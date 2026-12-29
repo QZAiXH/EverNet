@@ -14,8 +14,8 @@ import (
 )
 
 type workflowStep struct {
-	ID, Uses, Run, If, Shell string
-	With, Env                map[string]string
+	Name, ID, Uses, Run, If, Shell string
+	With, Env                      map[string]string
 }
 
 type workflowJob struct {
@@ -111,6 +111,18 @@ func TestDesktopWorkflow(t *testing.T) {
 			upload.With["if-no-files-found"] != "error" || upload.With["overwrite"] != "true" {
 			t.Fatalf("missing same-run %s transfer", producer)
 		}
+		if !strings.HasPrefix(download.Uses, "actions/download-artifact@") ||
+			download.With["repository"] != "" || download.With["run-id"] != "" ||
+			download.With["pattern"] != "" {
+			t.Fatalf("expected same-run named download for %s", producer)
+		}
+		if producer == "easytier" {
+			if upload.With["path"] != "easytier/" || download.With["path"] != "easytier" {
+				t.Fatal("EasyTier must download into the packager bundle directory")
+			}
+		} else if download.With["path"] != "" && download.With["path"] != "." {
+			t.Fatal("Matrix helper must download to the workspace root")
+		}
 		for _, row := range rows {
 			if job.Outputs[row.Platform] != "${{ steps.pin.outputs."+row.Platform+" }}" {
 				t.Fatalf("missing independent %s digest for %s", producer, row.Platform)
@@ -135,13 +147,11 @@ func TestDesktopWorkflow(t *testing.T) {
 		build.Env["EVERNET_PACKAGE_MATRIX"] != "matrix-helper${{ matrix.suffix }}" {
 		t.Fatal("helper artifact must retain native suffix")
 	}
-	if windowsHelper.Shell != "pwsh" || !strings.Contains(windowsHelper.Run, "evernet-matrix-helper.exe") ||
+	if windowsHelper.Shell != "pwsh" ||
 		!strings.Contains(windowsHelper.Run, "Launch-VsDevShell.ps1") || strings.Contains(windowsHelper.Run, "GITHUB_ENV") {
 		t.Fatal("compile the Windows .exe in the native developer shell")
 	}
-	helper := activeScript(step(t, jobs["helper"], "compile").Run)
-	if !strings.Contains(helper, "cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper") ||
-		build.Env["EVERNET_PACKAGE_MATRIX_SHA256"] != "${{ needs.helper.outputs[matrix.platform] }}" ||
+	if build.Env["EVERNET_PACKAGE_MATRIX_SHA256"] != "${{ needs.helper.outputs[matrix.platform] }}" ||
 		build.Env["EASYTIER_SHA256"] != "${{ needs.easytier.outputs[matrix.platform] }}" {
 		t.Fatal("expected pinned production helper and independent producer checksums")
 	}
@@ -199,6 +209,89 @@ printf '%s\n' "$@" >> args
 	}
 }
 
+func TestDesktopWorkflowProducers(t *testing.T) {
+	jobs := desktopWorkflow(t)
+	var unix workflowStep
+	for _, candidate := range jobs["easytier"].Steps {
+		if candidate.Name == "Build Unix EasyTier" {
+			unix = candidate
+		}
+	}
+	windows := step(t, jobs["easytier"], "windows-tools")
+	const easytier = "python -u core/go/easytier-dist/build.py easytier --target-dir .cargo-target"
+	if unix.If != "matrix.platform != 'windows'" || windows.If != "matrix.platform == 'windows'" ||
+		windows.Shell != "pwsh" || !strings.HasSuffix(strings.TrimSpace(activeScript(windows.Run)), "\n"+easytier) {
+		t.Fatal("expected native EasyTier builds on Unix and Windows")
+	}
+	compile := step(t, jobs["helper"], "compile")
+	windowsCompile := step(t, jobs["helper"], "windows-compile")
+	const cargo = "+1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper --manifest-path core/rust/Cargo.toml --target-dir .cargo-target"
+	if compile.If != "matrix.platform != 'windows'" || windowsCompile.If != "matrix.platform == 'windows'" ||
+		!strings.Contains(activeScript(windowsCompile.Run), "cargo "+cargo+"\n") ||
+		!strings.Contains(activeScript(windowsCompile.Run), `Copy-Item .cargo-target\release\evernet-matrix-helper.exe matrix-helper.exe`) {
+		t.Fatal("expected production helper command and Windows executable transfer")
+	}
+
+	dir := t.TempDir()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Substitute only native compilation. Execute the workflow's actual pin scripts.
+	write(t, filepath.Join(dir, "protoc"), `#!/bin/bash
+[[ "$*" == --version ]] || exit 1
+echo "libprotoc $PROTOC_VERSION"
+`)
+	write(t, filepath.Join(dir, "python"), `#!/bin/bash
+set -eu
+if [[ "$1" == -c ]]; then exec python3 "$@"; fi
+[[ "python $*" == "`+easytier+`" ]]
+mkdir -p easytier/licenses
+printf abc > easytier/easytier-core
+printf notice > easytier/licenses/.hidden
+`)
+	write(t, filepath.Join(dir, "cargo"), `#!/bin/bash
+set -eu
+[[ "$*" == "`+cargo+`" ]]
+mkdir -p .cargo-target/release
+printf abc > .cargo-target/release/evernet-matrix-helper
+`)
+	path := "PATH=" + dir + ":" + os.Getenv("PATH")
+	if runStep(t, dir, unix.Run, path, "PROTOC_VERSION=28.0") == nil {
+		t.Fatal("accepted wrong protoc")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "easytier")); !os.IsNotExist(err) {
+		t.Fatal("started EasyTier before checking protoc")
+	}
+	if err := runStep(t, dir, unix.Run, path, "PROTOC_VERSION=29.3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runStep(t, dir, compile.Run, path); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "matrix-helper.exe"), "windows")
+	for producer, digest := range map[string]string{
+		"easytier": "07c05779ecca4d3b8fe0eb8904764c42b8eff55bc96fd10f9a3fbcc1be62509a",
+		"helper":   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+	} {
+		for _, row := range jobs[producer].Strategy.Matrix.Include {
+			output := filepath.Join(dir, producer+"-"+row.Platform)
+			script := strings.NewReplacer("${{ matrix.platform }}", row.Platform, "${{ matrix.suffix }}", row.Suffix).Replace(step(t, jobs[producer], "pin").Run)
+			if err := runStep(t, dir, script, path, "PYTHONPATH="+root, "PYTHONDONTWRITEBYTECODE=1", "GITHUB_OUTPUT="+output); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output)
+			expected := digest
+			if producer == "helper" && row.Platform == "windows" {
+				expected = "340d600392818df2413382dc7d8325c360d83ea49a262d31760348484bbc10b5"
+			}
+			if err != nil || string(data) != row.Platform+"="+expected+"\n" {
+				t.Fatalf("%s pin: %q %v", producer, data, err)
+			}
+		}
+	}
+}
+
 func TestDesktopWorkflowCache(t *testing.T) {
 	jobs := desktopWorkflow(t)
 	if action(t, jobs["easytier"], "actions/upload-artifact").With["include-hidden-files"] != "true" {
@@ -207,7 +300,7 @@ func TestDesktopWorkflowCache(t *testing.T) {
 	for job, input := range map[string]string{"easytier": "core/go/easytier-dist/**", "helper": "core/rust/**"} {
 		t.Run(job, func(t *testing.T) {
 			cache := action(t, jobs[job], "actions/cache")
-			for _, value := range []string{job, "${{ runner.os }}", "${{ runner.arch }}", "steps.image.outputs.version", input, "release-desktop.yml"} {
+			for _, value := range []string{job, "${{ runner.os }}", "${{ runner.arch }}", "steps.image.outputs.version", "hashFiles('" + input + "', '.github/workflows/release-desktop.yml')"} {
 				if !strings.Contains(cache.With["key"], value) {
 					t.Errorf("missing cache scope %s", value)
 				}

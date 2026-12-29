@@ -101,8 +101,7 @@ def stage_matrix(destination):
         rust("sh", "-ec", """
             cargo build --release --locked --no-default-features -p evernet-matrix-helper
             cp "${CARGO_TARGET_DIR:-target}/release/evernet-matrix-helper" "$1"
-        """, "build-matrix", destination)
-    validate_helper(destination)
+        """, "build-matrix", destination, cwd=ROOT / "core/rust")
 
 
 def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | None,
@@ -119,6 +118,7 @@ def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | N
     run(*flags, destination / TUN, "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
 
     stage_matrix(destination / MATRIX)
+    validate_helper(destination / MATRIX)
 
     if config is not None:
         shutil.copyfile(config, destination / "config.json")

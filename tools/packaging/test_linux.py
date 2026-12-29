@@ -37,7 +37,9 @@ class LinuxPackage(unittest.TestCase):
             "go": """if [ "$1" = run ]; then exit 0; fi
             while [ "$1" != -o ]; do shift; done
             echo binary > "$2" """,
-            "cargo": """mkdir -p "$CARGO_TARGET_DIR/release"
+            "cargo": """test "$PWD" = "$FIXTURE_RUST_WORKSPACE" || { echo "unexpected Cargo cwd: $PWD" >&2; exit 1; }
+            test -f Cargo.toml
+            mkdir -p "$CARGO_TARGET_DIR/release"
             echo "${FIXTURE_MATRIX:-production}" > "$CARGO_TARGET_DIR/release/evernet-matrix-helper" """,
             "evernet-cache": 'exec "$@"',
         }.items():
@@ -58,7 +60,8 @@ class LinuxPackage(unittest.TestCase):
         command = [sys.executable, "-B", HERE / "linux.py", "--version", version,
                    "--output-dir", self.work, "--easytier-dir", self.work / "bundle", *options]
         env = {**os.environ, "FIXTURE_MATRIX": matrix, "PATH": f"{self.work}:{os.environ['PATH']}",
-               "CARGO_TARGET_DIR": str(self.work / "target")}
+               "CARGO_TARGET_DIR": str(self.work / "target"),
+               "FIXTURE_RUST_WORKSPACE": str(HERE.parents[1] / "core/rust")}
         result = subprocess.run(command, capture_output=True, text=True, env=env)
         if result.returncode:
             raise RuntimeError(result.stderr)
