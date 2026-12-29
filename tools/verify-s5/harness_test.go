@@ -174,6 +174,17 @@ func scanPlaintext(root string, needles [][]byte) error {
 			return err
 		}
 		defer file.Close()
+		// Windows rejects even an EOF read through the active profile lock.
+		if runtime.GOOS == "windows" && entry.Name() == ".profile.lock" {
+			info, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() != 0 {
+				return errors.New("nonempty profile lock")
+			}
+			return nil
+		}
 		kept := 0
 		for {
 			n, err := file.Read(buf[kept:])
