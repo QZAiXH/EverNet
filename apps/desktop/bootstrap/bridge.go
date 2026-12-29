@@ -16,8 +16,9 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
+var clientVersion = core.DesktopVersion
+
 const (
-	clientVersion          = core.DesktopVersion
 	defaultControlPlaneURL = "http://127.0.0.1:8080"
 	probeInterval          = 15 * time.Second
 	s3ProbeInterval        = 4 * time.Second
@@ -115,11 +116,11 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 }
 
 func StartWithHelperOptions(ctx context.Context, helperPath string, options core.HelperOptions) (*BootstrapBridge, func()) {
-	return desktopBridge(ctx).start(func() string { return helperPath }, options, S2Config{})
+	return desktopBridge(ctx).start(helperPath, options, S2Config{})
 }
 
 func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*BootstrapBridge, func()) {
-	return desktopBridge(ctx).startWithS2(func() string { return helperPath }, config)
+	return desktopBridge(ctx).start(helperPath, desktopHelperOptions(), config)
 }
 
 // StartDesktop records a single session even when configuration prevents
@@ -134,19 +135,14 @@ func StartDesktop(ctx context.Context, installDir, helperPath, corePath string) 
 		return nil, nil, err
 	}
 	config.CorePath = corePath
-	active, shutdown := bridge.startWithS2(func() string {
-		if helperPath != "" {
-			return helperPath
-		}
-		return FindHelper(installDir)
-	}, config)
+	options := desktopHelperOptions()
+	options.ResolvePath = func() (string, error) { return findHelper(installDir) }
+	active, shutdown := bridge.start(helperPath, options, config)
 	return active, shutdown, nil
 }
 
-func (bridge *BootstrapBridge) startWithS2(helperPath func() string, config S2Config) (*BootstrapBridge, func()) {
-	return bridge.start(helperPath, core.HelperOptions{
-		RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout,
-	}, config)
+func desktopHelperOptions() core.HelperOptions {
+	return core.HelperOptions{RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout}
 }
 
 func desktopBridge(ctx context.Context) *BootstrapBridge {
@@ -161,7 +157,7 @@ func desktopBridge(ctx context.Context) *BootstrapBridge {
 	return bridge
 }
 
-func (bridge *BootstrapBridge) start(helperPath func() string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
+func (bridge *BootstrapBridge) start(helperPath string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
 	started := time.Now()
 	endpoint, valid := controlPlaneURL(os.LookupEnv, config.origin)
 	ctx, cancel := context.WithCancel(bridge.ctx)
@@ -191,7 +187,7 @@ func (bridge *BootstrapBridge) start(helperPath func() string, options core.Help
 		if valid {
 			defer bridge.matrixHealth.CloseIdleConnections()
 			bridge.run(ctx, func() managedHelper {
-				helper, err := core.StartHelper(ctx, helperPath(), options)
+				helper, err := core.StartHelper(ctx, helperPath, options)
 				if err != nil {
 					return nil
 				}

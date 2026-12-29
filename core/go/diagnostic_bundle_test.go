@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -69,6 +71,18 @@ func TestPersistentDiagnosticBundle(t *testing.T) {
 	events.Host("secret-token")
 	events.Probe("request", time.Now(), &HelperRPCError{Code: -32123})
 	events.Stop()
+	// Simulate a profile last used by a different release.
+	path := filepath.Join(root, "logs", "default", "host.log")
+	history, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := []byte(`"app":"` + DesktopVersion + `"`)
+	previous := []byte(`"app":"1.2~rc1+build.3-1"`)
+	history = bytes.Replace(history, current, previous, 1)
+	if err := os.WriteFile(path, history, 0600); err != nil {
+		t.Fatal(err)
+	}
 	var restarted DiagnosticEvents
 	if err := restarted.Start(root, "default"); err != nil {
 		t.Fatal(err)
@@ -88,6 +102,9 @@ func TestPersistentDiagnosticBundle(t *testing.T) {
 		}
 		if file.Name == "summary.json" && !bytes.Contains(body, []byte(`"probeCode":-32123`)) {
 			t.Fatalf("summary %s", body)
+		}
+		if file.Name == "host.log" && (!bytes.Contains(body, previous) || !bytes.Contains(body, current) || bytes.Contains(body, []byte("desktop_log"))) {
+			t.Fatalf("missing version history: %s", body)
 		}
 		if file.Name == "host.log" && (!bytes.Contains(body, []byte("probe_homeserver")) || bytes.Contains(body, []byte(`"previous_crash":true`))) {
 			t.Fatalf("history %s", body)

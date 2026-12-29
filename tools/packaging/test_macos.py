@@ -16,7 +16,9 @@ HELPER = "/Library/PrivilegedHelperTools/evernet-tun-helper"
 LABEL = "internal.evernet.mesh-cleanup"
 
 
-def fixture_runtime(destination, config, easytier_dir, easytier_sha256):
+def fixture_runtime(destination, config, easytier_dir, easytier_sha256, version):
+    if version != "0.1.0":
+        raise AssertionError(version)
     destination.mkdir(parents=True, exist_ok=True)
     for name in ("EverNet", "evernet-matrix-helper", "evernet-tun-helper"):
         (destination / name).touch(mode=0o755)

@@ -40,6 +40,8 @@ var (
 // HelperOptions bounds each request and each shutdown phase.
 // Nonpositive durations use two seconds per request and one second per shutdown phase.
 type HelperOptions struct {
+	// ResolvePath runs once per launch attempt when no explicit path is supplied.
+	ResolvePath     func() (string, error)
 	Events          *DiagnosticEvents
 	RequestTimeout  time.Duration
 	ShutdownTimeout time.Duration
@@ -167,6 +169,14 @@ func StartHelper(hostCtx context.Context, path string, opts HelperOptions) (*Hel
 	if err := hostCtx.Err(); err != nil {
 		report("spawn", "canceled", err)
 		return nil, err
+	}
+	if path == "" && opts.ResolvePath != nil {
+		var err error
+		path, err = opts.ResolvePath()
+		if err != nil {
+			report("path", "helper_path_missing", err)
+			return nil, ErrHelperStart
+		}
 	}
 	if path == "" {
 		report("path", "helper_path_missing", ErrHelperStart)

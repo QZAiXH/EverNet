@@ -5,13 +5,12 @@ import hashlib
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from common import build_runtime
+from common import build_runtime, valid_desktop_version
 
 
 def install(path, content, mode=0o644):
@@ -22,7 +21,7 @@ def install(path, content, mode=0o644):
 
 def stage(root, args):
     app = root / "opt/evernet"
-    build_runtime(app, args.config, args.easytier_dir, args.easytier_sha256)
+    build_runtime(app, args.config, args.easytier_dir, args.easytier_sha256, args.version)
     helper = root / "usr/libexec/evernet-tun-helper"
     helper.parent.mkdir(parents=True)
     (app / helper.name).rename(helper)
@@ -77,7 +76,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or platform.machine() != "x86_64":
         parser.error("requires a native Linux amd64 builder")
-    if not re.fullmatch(r"[0-9][0-9A-Za-z.+~]*(?:-[0-9A-Za-z.+~]+)*", args.version):
+    if not valid_desktop_version(args.version):
         parser.error("invalid package version")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

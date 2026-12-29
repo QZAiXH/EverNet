@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -104,8 +105,20 @@ def stage_matrix(destination):
         """, "build-matrix", destination, cwd=ROOT / "core/rust")
 
 
+def valid_desktop_version(version):
+    # The Debian input grammar also covers Windows releases and numeric macOS versions.
+    return len(version) <= 64 and re.fullmatch(r"[0-9][0-9A-Za-z.+~]*(?:-[0-9A-Za-z.+~]+)*", version) is not None
+
+
+def desktop_version_flag(version):
+    if not valid_desktop_version(version):
+        raise ValueError("invalid desktop version")
+    return f"-X github.com/QZAiXH/EverNet/core/go/internal/diaglog.buildVersion={version}"
+
+
 def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | None,
-                  easytier_sha256: str | None = None):
+                  easytier_sha256: str | None, version: str):
+    version_flag = desktop_version_flag(version)
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     destination.chmod(0o755)
@@ -113,9 +126,9 @@ def build_runtime(destination: Path, config: Path | None, easytier_dir: Path | N
     if easytier_sha256 is not None:
         verify_bundle(destination / "easytier", easytier_sha256)
     build_web(destination)
-    flags = ("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o")
-    run(*flags, destination / "EverNet", "./apps/desktop", CGO_ENABLED="1")
-    run(*flags, destination / TUN, "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
+    flags = ("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false")
+    run(*flags, f"-ldflags={version_flag}", "-o", destination / "EverNet", "./apps/desktop", CGO_ENABLED="1")
+    run(*flags, "-o", destination / TUN, "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
 
     stage_matrix(destination / MATRIX)
     validate_helper(destination / MATRIX)

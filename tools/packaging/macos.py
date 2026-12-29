@@ -22,7 +22,7 @@ def stage(root, args):
     contents = root / APP / "Contents"
     contents.mkdir(parents=True)
     runtime = contents / "MacOS"
-    build_runtime(runtime, args.config, args.easytier_dir, args.easytier_sha256)
+    build_runtime(runtime, args.config, args.easytier_dir, args.easytier_sha256, args.version)
 
     info = plistlib.loads((ROOT / "apps/desktop/Info.plist").read_bytes())
     info.update(

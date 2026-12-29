@@ -15,7 +15,7 @@ from urllib.request import urlopen
 from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
-from common import ROOT, MATRIX, TUN, build_web, run, stage_easytier, stage_matrix, validate_helper, verify_bundle
+from common import ROOT, MATRIX, TUN, build_web, desktop_version_flag, run, stage_easytier, stage_matrix, validate_helper, verify_bundle
 
 HERE = Path(__file__).resolve().parent / "windows"
 ZIP_SHA256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
@@ -68,6 +68,7 @@ def validate_runtime(app):
 
 
 def build_runtime(app, args):
+    version_flag = desktop_version_flag(args.version)
     app.mkdir()
     stage_wintun(app, args.wintun_zip)
     if args.config:
@@ -78,7 +79,7 @@ def build_runtime(app, args):
         verify_bundle(app / "easytier", args.easytier_sha256)
     build_web(app)
     flags = ("go", "build", "-trimpath", "-buildvcs=false")
-    run(*flags, "-ldflags=-H=windowsgui", "-o", app / "EverNet.exe", "./apps/desktop")
+    run(*flags, f"-ldflags=-H=windowsgui {version_flag}", "-o", app / "EverNet.exe", "./apps/desktop")
     run(*flags, "-o", app / (TUN + ".exe"), "./core/go/cmd/evernet-tun-helper", CGO_ENABLED="0")
 
     stage_matrix(app / (MATRIX + ".exe"))

@@ -40,7 +40,7 @@ func Open(dataDir, profile string) (*Store, error) {
 	}
 	s := &Store{dir: dir, gen: uint64(time.Now().UnixMilli())}
 	// The session boundary is independent of the account-scoped upload consent marker.
-	previous, _ := readLogs(dir, "host", false)
+	previous, readErr := readLogs(dir, "host", false)
 	var last Line
 	if len(previous) > 0 {
 		previous = bytes.TrimSpace(previous)
@@ -63,10 +63,20 @@ func Open(dataDir, profile string) (*Store, error) {
 		reason = "crash_restart"
 	} else if last.Gen != 0 {
 		reason = "clean_restart"
+	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		reason = "unknown"
 	}
 	for _, comp := range components {
-		header := Line{Comp: comp, App: AppVersion, OS: runtime.GOOS, Arch: runtime.GOARCH, PreviousCrash: &crashed, StartupReason: reason}
+		header := Line{Comp: comp, App: AppVersion(), OS: runtime.GOOS, Arch: runtime.GOARCH, PreviousCrash: &crashed, StartupReason: reason}
+		if reason == "unknown" {
+			header.PreviousCrash = nil
+		}
 		if err := s.append(header, Event{Op: "session", Stage: "startup", Outcome: "ok"}); err != nil {
+			return nil, err
+		}
+	}
+	if readErr != nil && (len(previous) > 0 || !errors.Is(readErr, os.ErrNotExist)) {
+		if err := s.Write("host", readFailure("desktop_log", readErr)); err != nil {
 			return nil, err
 		}
 	}
@@ -161,7 +171,7 @@ func readLogs(dir, component string, service bool) ([]byte, error) {
 	for _, suffix := range []string{".log.1", ".log"} {
 		file, err := openFile(filepath.Join(dir, component+suffix), service, false)
 		if err != nil {
-			if suffix == ".log" || !errors.Is(err, os.ErrNotExist) {
+			if !errors.Is(err, os.ErrNotExist) || suffix == ".log" && failure == nil {
 				failure = err
 			}
 			continue
@@ -169,7 +179,9 @@ func readLogs(dir, component string, service bool) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(file, MaxFileBytes+1))
 		if err = errors.Join(err, file.Close()); err != nil {
 			failure = err
-			continue
+		}
+		if !service && len(bytes.TrimSpace(data)) == 0 && failure == nil {
+			failure = ErrUnsafe
 		}
 		if len(data) > MaxFileBytes {
 			failure = ErrUnsafe
@@ -215,9 +227,13 @@ func (s *Store) Snapshot(component string, fallback []byte) []byte {
 	var gen uint64
 	if s != nil {
 		s.mu.Lock()
-		data, _ = readLogs(s.dir, component, false)
+		var err error
+		data, err = readLogs(s.dir, component, false)
 		gen = s.gen
 		s.mu.Unlock()
+		if err != nil {
+			fallback = appendReadFailure(fallback, component, gen, "desktop_log", err)
+		}
 	}
 	data = tail(append(data, fallback...), MaxTailBytes)
 	if component != "system-mesh" || runtime.GOOS != "windows" {
@@ -232,17 +248,25 @@ func (s *Store) Snapshot(component string, fallback []byte) []byte {
 		}
 	}
 	if err != nil {
-		kind := "unreadable"
-		if errors.Is(err, os.ErrNotExist) {
-			kind = "missing"
-		} else if errors.Is(err, ErrUnsafe) {
-			kind = "unsafe"
-		}
-		marker := Line{TS: time.Now().UTC(), Comp: component, Gen: gen, Event: Event{Op: "service_log", Stage: "read", Outcome: "error", ErrKind: kind}}
-		raw, _ := json.Marshal(marker)
-		service = append(append(service, raw...), '\n')
+		service = appendReadFailure(service, component, gen, "service_log", err)
 	}
 	// Reserve room for both sources, lending unused space to the other.
 	service = tail(service, max(MaxTailBytes/2, MaxTailBytes-len(data)))
 	return append(tail(data, MaxTailBytes-len(service)), service...)
+}
+
+func readFailure(op string, err error) Event {
+	kind := "unreadable"
+	if errors.Is(err, os.ErrNotExist) {
+		kind = "missing"
+	} else if errors.Is(err, ErrUnsafe) {
+		kind = "unsafe"
+	}
+	return Event{Op: op, Stage: "read", Outcome: "error", ErrKind: kind}
+}
+
+func appendReadFailure(data []byte, component string, gen uint64, op string, err error) []byte {
+	marker := Line{TS: time.Now().UTC(), Comp: component, Gen: gen, Event: readFailure(op, err)}
+	raw, _ := json.Marshal(marker)
+	return append(append(data, raw...), '\n')
 }

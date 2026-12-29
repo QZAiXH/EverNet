@@ -13,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1242,7 +1244,18 @@ func TestDesktopHelperRetry(t *testing.T) {
 			}
 			logPath := filepath.Join(root, "logs", "retry", "host.log")
 			if fault == "missing" {
-				awaitHelperEvent(t, logPath, "path", 1, `"err_kind":"helper_path_missing"`)
+				line := awaitHelperEvent(t, logPath, "path", 1, `"err_kind":"helper_path_missing"`)
+				var fields map[string]any
+				key := "os_errno"
+				if runtime.GOOS == "windows" {
+					key = "win32_err"
+				}
+				if err := json.Unmarshal([]byte(line), &fields); err != nil || fields[key] != float64(syscall.ENOENT) {
+					t.Fatalf("missing discovery error: %s", line)
+				}
+				if elapsed, ok := fields["dur_ms"].(float64); !ok || elapsed < 0 {
+					t.Fatalf("missing discovery duration: %s", line)
+				}
 				name := "evernet-matrix-helper"
 				if filepath.Ext(binary) == ".exe" {
 					name += ".exe"
@@ -1293,7 +1306,7 @@ func matchesHelperEvent(line, stage string, attempt int, marker string) bool {
 }
 
 // The error snapshot can precede completion of helper shutdown.
-func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker string) {
+func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker string) string {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -1303,7 +1316,7 @@ func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker stri
 		}
 		for line := range strings.SplitSeq(string(data), "\n") {
 			if matchesHelperEvent(line, stage, attempt, marker) {
-				return
+				return line
 			}
 		}
 		if time.Now().After(deadline) {

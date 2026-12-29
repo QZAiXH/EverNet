@@ -3,6 +3,7 @@ package diaglog
 
 import (
 	"encoding/json"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,7 +13,23 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
-const AppVersion = "0.1.0-s0a"
+// Packagers set buildVersion with -X. Validate both the linked value and
+// historical headers before they cross the diagnostic boundary.
+var buildVersion string
+
+// Match the bounded Debian version grammar in tools/packaging/common.py.
+var releaseVersion = regexp.MustCompile(`^[0-9][0-9A-Za-z.+~]*(?:-[0-9A-Za-z.+~]+)*$`)
+
+func validVersion(version string) bool {
+	return len(version) <= 64 && releaseVersion.MatchString(version)
+}
+
+func AppVersion() string {
+	if validVersion(buildVersion) {
+		return buildVersion
+	}
+	return "0.1.0-s0a"
+}
 
 type Event struct {
 	Op         string `json:"op"`
@@ -58,6 +75,7 @@ var stages = map[string][]string{
 	"probe_homeserver": {"validate", "request", "state", "keyring"},
 	"tier":             {"validate", "directory", "verify", "config", "spawn", "unix_socket", "named_pipe", "exit", "job", "stop", "cleanup", "recover"},
 	"mesh":             strings.Fields("open recover lease elevate auth device route dns dns_rollback drop_privileges configure relay close cleanup service job startup_cleanup pipe parent_exit wintun_verify wintun_load nrpt nrpt_rollback route_rollback shutdown_cleanup"),
+	"desktop_log":      {"read"},
 	"service_log":      {"read"},
 	"stderr":           strings.Fields("started stdin_closed shutdown frame_too_large io_error parent_watch_error stdout_write_error stdout_stalled profile_cleanup_failed log_redacted"),
 	"probe":            {"operation", "client_build", "versions_request", "register_request"},
@@ -113,11 +131,11 @@ func (l Line) valid(component string) bool {
 	if l.Comp != component || l.TS.IsZero() || !l.Valid() {
 		return false
 	}
-	if l.App != "" && l.App != AppVersion {
+	if l.App != "" && (l.Op != "session" || l.Stage != "startup" || !validVersion(l.App)) {
 		return false
 	}
 	switch l.StartupReason {
-	case "", "first_launch", "clean_restart", "crash_restart":
+	case "", "unknown", "first_launch", "clean_restart", "crash_restart":
 	default:
 		return false
 	}

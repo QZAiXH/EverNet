@@ -93,19 +93,29 @@ func DevPaths(relative ...string) []string {
 
 // FindHelper checks the installed binary before any explicit development directories.
 func FindHelper(installDir string) string {
+	path, _ := findHelper(installDir)
+	return path
+}
+
+func findHelper(installDir string) (string, error) {
 	name := "evernet-matrix-helper"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	dirs := append([]string{installDir}, DevPaths("core/rust/target/debug", "../../core/rust/target/debug", ".")...)
+	var firstErr error
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
 		candidate := filepath.Join(dir, name)
-		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
+		info, err := os.Lstat(candidate)
+		if err == nil && info.Mode().IsRegular() {
+			return candidate, nil
+		}
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-	return ""
+	return "", firstErr
 }

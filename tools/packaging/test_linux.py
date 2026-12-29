@@ -35,8 +35,9 @@ class LinuxPackage(unittest.TestCase):
                 touch dist/index.html dist/app.js dist/theme-init.js dist/styles.css
             fi""",
             "go": """if [ "$1" = run ]; then exit 0; fi
+            args="$*"
             while [ "$1" != -o ]; do shift; done
-            echo binary > "$2" """,
+            echo "$args" > "$2" """,
             "cargo": """test "$PWD" = "$FIXTURE_RUST_WORKSPACE" || { echo "unexpected Cargo cwd: $PWD" >&2; exit 1; }
             test -f Cargo.toml
             mkdir -p "$CARGO_TARGET_DIR/release"
@@ -89,6 +90,9 @@ class LinuxPackage(unittest.TestCase):
         root = self.work / "root"
         subprocess.run(["dpkg-deb", "-x", deb, root], check=True)
         app = root / "opt/evernet"
+        if "EVERNET_TEST_DEB" not in os.environ:
+            self.assertIn(f"-X github.com/QZAiXH/EverNet/core/go/internal/diaglog.buildVersion={version} ",
+                          (app / "EverNet").read_text())
         for path in (app / "EverNet", app / "evernet-matrix-helper", app / "easytier/easytier-core",
                      app / "easytier/easytier-cli", root / "usr/bin/evernet"):
             self.assertEqual(path.stat().st_mode & 0o7777, 0o755, path)
@@ -124,6 +128,13 @@ class LinuxPackage(unittest.TestCase):
         config.write_text('{"control_plane_url":"https://example.org"}')
         config.chmod(0o600)
         self.check_installation(self.build("--config", config, version="0.2.1"), config)
+
+    def test_debian_versions(self):
+        self.fixture()
+        for version in ("1.2", "1.2~rc1+build.3-1"):
+            with self.subTest(version=version):
+                self.check_installation(self.build(version=version), None)
+                shutil.rmtree(self.work / "root")
 
     def test_parallel_matrix_input(self):
         self.fixture()

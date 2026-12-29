@@ -750,3 +750,33 @@ func TestPersistentProbeTimeout(t *testing.T) {
 		t.Fatalf("probe records %s %v", data, err)
 	}
 }
+
+func TestHelperLaunchMeasuresDiscovery(t *testing.T) {
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	opts := core.HelperOptions{Events: &events, ResolvePath: func() (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		_, err := os.Lstat(filepath.Join(root, "private-token"))
+		return "", err
+	}}
+	if _, err := core.StartHelper(t.Context(), "", opts); !errors.Is(err, core.ErrHelperStart) {
+		t.Fatalf("unexpected launch error: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "host.log"))
+	if err != nil || bytes.Contains(data, []byte("private-token")) {
+		t.Fatalf("unsafe discovery log: %v", err)
+	}
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+		var event struct {
+			Kind     string `json:"err_kind"`
+			Duration int64  `json:"dur_ms"`
+		}
+		if json.Unmarshal(line, &event) == nil && event.Kind == "helper_path_missing" && event.Duration >= 10 {
+			return
+		}
+	}
+	t.Fatalf("discovery duration missing: %s", data)
+}

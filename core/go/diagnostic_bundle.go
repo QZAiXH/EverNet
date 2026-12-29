@@ -18,7 +18,7 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
-const DesktopVersion = diaglog.AppVersion
+var DesktopVersion = diaglog.AppVersion()
 
 // Only closed vocabularies cross the archive boundary. Never collect process output,
 // RPC payloads, arbitrary metadata or formatted errors.

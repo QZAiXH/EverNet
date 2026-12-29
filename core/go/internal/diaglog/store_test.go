@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -168,7 +169,7 @@ func TestRejectRedirectedLogs(t *testing.T) {
 		if err = link(victim, path); err != nil {
 			t.Fatal(err)
 		}
-		if err = store.Write("host", State("ready")); err == nil || len(store.Tail("host")) != 0 {
+		if err = store.Write("host", State("ready")); err == nil || !bytes.Contains(store.Tail("host"), []byte(`"op":"desktop_log"`)) {
 			t.Fatal("used redirected file")
 		}
 		if err = os.Remove(path); err != nil {
@@ -242,6 +243,88 @@ func TestStartupReasons(t *testing.T) {
 			if err = store.Write("host", Event{Op: "session", Stage: "shutdown", Outcome: "ok"}); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+func TestIncompleteDesktopHistory(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "logs", "default", "host.log")
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(kind string) {
+		t.Helper()
+		data := store.Tail("host")
+		if !bytes.Contains(data, []byte(`"stage":"startup"`)) || !bytes.Contains(data, []byte(`"op":"desktop_log"`)) ||
+			!bytes.Contains(data, []byte(`"err_kind":"`+kind+`"`)) || bytes.Contains(data, []byte("private-token")) {
+			t.Errorf("incomplete snapshot: %s", data)
+		}
+	}
+	check("missing")
+	if err := os.Rename(path+".1", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".1", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if data := store.Tail("host"); !bytes.Contains(data, []byte(`"op":"desktop_log"`)) || !bytes.Contains(data, []byte("first_launch")) {
+		t.Errorf("unreadable backup: %s", data)
+	}
+	if err := os.Remove(path + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("private-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(root, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("unsafe")
+	if data := store.Tail("host"); !bytes.Contains(data, []byte(`"startup_reason":"unknown"`)) || bytes.Contains(data, []byte("first_launch")) {
+		t.Fatalf("lost history reported as first launch: %s", data)
+	}
+}
+
+func TestVersionHeadersAcrossUpgrade(t *testing.T) {
+	original := buildVersion
+	t.Cleanup(func() { buildVersion = original })
+	root := t.TempDir()
+	for _, version := range []string{"0.7.4", "1.2", "1.2~rc1+build.3-1", "0.7.5-rc.1"} {
+		buildVersion = version
+		store, err := Open(root, "default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, component := range components {
+			data := store.Tail(component)
+			if !bytes.Contains(data, []byte(`"app":"`+version+`"`)) || !bytes.Contains(data, []byte(`"app":"0.7.4"`)) {
+				t.Fatalf("missing release in %s: %s", component, data)
+			}
+		}
+	}
+	path := filepath.Join(root, "logs", "default", "host.log")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"0.7.4/private-token", "0.7.4-" + strings.Repeat("x", 65)} {
+		if err := os.WriteFile(path, bytes.Replace(data, []byte("0.7.4"), []byte(invalid), 1), 0600); err != nil {
+			t.Fatal(err)
+		}
+		buildVersion = invalid
+		store, err := Open(root, "default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tail := store.Tail("host")
+		if bytes.Contains(tail, []byte(invalid)) || !bytes.Contains(tail, []byte(`"app":"0.1.0-s0a"`)) || !bytes.Contains(tail, []byte(`"app":"0.7.5-rc.1"`)) {
+			t.Fatalf("invalid version handling: %s", tail)
 		}
 	}
 }

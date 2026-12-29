@@ -3,11 +3,25 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import windows
 
 
 class WindowsInstaller(unittest.TestCase):
+    def test_desktop_version(self):
+        args = SimpleNamespace(version="2.4.6-rc.1", config=None, wintun_zip=None,
+                               easytier_dir=None)
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                windows, stage_wintun=lambda *_: None, stage_easytier=lambda *_: None,
+                build_web=lambda *_: None, stage_matrix=lambda *_: None, validate_runtime=lambda *_: None
+        ), patch.object(windows, "run") as run:
+            windows.build_runtime(Path(tmp) / "app", args)
+            desktop, = [call.args for call in run.call_args_list if call.args[-1] == "./apps/desktop"]
+            self.assertIn("-ldflags=-H=windowsgui -X github.com/QZAiXH/EverNet/core/go/internal/diaglog.buildVersion=2.4.6-rc.1",
+                          desktop)
+
     def test_wintun_pins(self):
         code = (windows.ROOT / "core/go/internal/meshtun/install_windows.go").read_text()
         pin = re.search(r'const wintunSHA256 = "([0-9a-f]{64})"', code)[1]
