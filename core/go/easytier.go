@@ -52,6 +52,7 @@ type EasyTier struct {
 	child    *easyTierChild
 	forwards map[string]netip.AddrPort
 	closed   bool
+	closeErr error
 }
 
 type easyTierChild struct {
@@ -309,7 +310,7 @@ func (tier *EasyTier) Close() error {
 	tier.mu.Lock()
 	defer tier.mu.Unlock()
 	if tier.closed {
-		return nil
+		return tier.closeErr
 	}
 	if err := tier.stopLocked(); err != nil {
 		return err
@@ -318,7 +319,8 @@ func (tier *EasyTier) Close() error {
 	for _, gate := range tier.config.Gates {
 		gate.release()
 	}
-	return tier.cleanup()
+	tier.closeErr = tier.cleanup()
+	return tier.closeErr
 }
 
 func (tier *EasyTier) Status(ctx context.Context) EasyTierStatus {

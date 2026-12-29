@@ -175,8 +175,14 @@ func TestEasyTierWindowsRecoveryRetriesLockedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := cleanup(); err == nil {
+	ctx, cancel := context.WithCancel(t.Context())
+	tier := &EasyTier{ctx: ctx, cancel: cancel, dir: dir, cleanup: cleanup}
+	closeErr := tier.Close()
+	if closeErr == nil {
 		t.Fatal("cleanup succeeded while configuration was locked")
+	}
+	if err := tier.Close(); err != closeErr {
+		t.Fatalf("second Close returned %v, want original error %v", err, closeErr)
 	}
 	if err := RecoverEasyTier(); err == nil {
 		t.Fatal("lost recovery marker while configuration was locked")
