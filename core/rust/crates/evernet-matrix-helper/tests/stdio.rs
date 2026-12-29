@@ -453,40 +453,64 @@ fn stdio_auth_errors_log_only_stage_duration_and_rpc_code() {
     );
 }
 
-#[test]
-fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
+fn run_registration_probe(deny_versions: bool) -> Vec<Value> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        loop {
+        // matrix-sdk 0.20.0 fetches versions twice for an unauthenticated probe.
+        for step in 0..3 {
             let (mut socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(DEADLINE)).unwrap();
             let mut reader = BufReader::new(&socket);
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            let register = request.starts_with("POST ") && request.contains("/register ");
-            let (status, body) = if register {
-                (
-                    "401 Unauthorized",
-                    r#"{"flows":[{"stages":["m.login.dummy"]}],"session":"private-session","params":{},"completed":[]}"#,
-                )
+            let register = step == 2;
+            let expected = if register {
+                "POST /_matrix/client/v3/register HTTP/1.1\r\n"
             } else {
-                assert!(request.starts_with("GET /_matrix/client/versions "));
-                ("200 OK", r#"{"versions":["v1.16"]}"#)
+                "GET /_matrix/client/versions HTTP/1.1\r\n"
             };
+            assert!(request == expected, "unexpected probe step {step}");
             let mut size = 0usize;
             for line in reader.by_ref().lines() {
                 let line = line.unwrap();
                 if line.is_empty() {
                     break;
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                let (name, value) = line.split_once(':').unwrap();
+                assert!(!matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "authorization" | "cookie" | "evernet-local" | "transfer-encoding"
+                ));
+                if name.eq_ignore_ascii_case("content-length") {
                     size = value.trim().parse().unwrap();
                 }
             }
-            reader.read_exact(&mut vec![0; size]).unwrap();
+            let mut payload = vec![0; size];
+            reader.read_exact(&mut payload).unwrap();
+            let (status, body) = if register {
+                assert!(
+                    serde_json::from_slice::<Value>(&payload).ok()
+                        == Some(json!({"inhibit_login":true,"auth":{"session":""}})),
+                    "unexpected registration body"
+                );
+                (
+                    "401 Unauthorized",
+                    r#"{"flows":[{"stages":["m.login.dummy"]}],"session":"private-session","params":{},"completed":[]}"#,
+                )
+            } else {
+                assert!(payload.is_empty());
+                if deny_versions {
+                    (
+                        "403 Forbidden",
+                        r#"{"errcode":"M_FORBIDDEN","error":"private-reason"}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"versions":["v1.16"]}"#)
+                }
+            };
             write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            if register {
+            if deny_versions {
                 break;
             }
         }
@@ -499,16 +523,51 @@ fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
         "jsonrpc":"2.0","id":1,"method":"auth.probe_homeserver",
         "params":{"homeserverUrl":url}
     }));
-    assert_eq!(response["result"]["registrationMode"], "open");
-    server.join().unwrap();
+    if deny_versions {
+        assert_eq!(response["error"]["code"], -32001);
+    } else {
+        assert_eq!(response["result"]["registrationMode"], "open");
+    }
     drop(helper.child.stdin.take());
     assert!(helper.wait().success());
     let logs = logs.join().unwrap();
     assert!(!logs.contains(&url) && !logs.contains("private-session") && !logs.contains("m.login"));
+    assert!(!logs.contains("private-reason"));
     let events: Vec<Value> = logs
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    assert!(events.iter().any(|event| event["stage"] == "forward"
+        && event["http_status"] == if deny_versions { 403 } else { 401 }));
+    server.join().unwrap();
+    events
+}
+
+#[test]
+fn stdio_probe_drains_versions_denial_before_reporting_failure() {
+    let events = run_registration_probe(true);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["stage"] == "register_request")
+    );
+    let position = |stage: &str, outcome: &str| {
+        events
+            .iter()
+            .position(|event| event["stage"] == stage && event["outcome"] == outcome)
+            .unwrap_or_else(|| panic!("missing {stage}/{outcome}"))
+    };
+    let reply = position("reply", "ok");
+    assert_eq!(events[reply]["http_status"], 403);
+    let drain = position("drain", "ok");
+    let failed = position("operation", "error");
+    assert!(reply < drain && drain < failed);
+    assert!(position("versions_request", "error") < failed);
+}
+
+#[test]
+fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
+    let events = run_registration_probe(false);
     for (event, stages) in [
         (
             "probe",
@@ -528,6 +587,7 @@ fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
                 "forward",
                 "response_body",
                 "reply",
+                "drain",
             ][..],
         ),
     ] {
@@ -561,9 +621,7 @@ fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
             .collect::<Vec<_>>()
     };
     let forwarded = statuses("forward");
-    let (challenge, versions) = forwarded.split_last().unwrap();
-    assert_eq!(*challenge, 401);
-    assert!(!versions.is_empty() && versions.iter().all(|code| *code == 200));
+    assert_eq!(forwarded, [200, 200, 401]);
     assert_eq!(statuses("reply"), forwarded);
     let completed = events
         .iter()

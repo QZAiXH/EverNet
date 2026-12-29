@@ -41,6 +41,7 @@ pub(crate) enum Stage {
     Forward,
     ResponseBody,
     Reply,
+    Drain,
 }
 
 #[derive(Serialize)]

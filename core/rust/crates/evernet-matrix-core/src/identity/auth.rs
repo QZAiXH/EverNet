@@ -34,6 +34,14 @@ async fn probe_inner(homeserver: &str) -> RpcResult {
     }
     let (gateway, url, http) =
         crate::matrix_transport::Gateway::start(url).map_err(|_| MATRIX_ERROR)?;
+    // Keep all SDK exits inside the client scope so even a failed versions
+    // request drops its client before the gateway drains accepted replies.
+    let result = probe_via_gateway(url, http).await;
+    gateway.finish_probe().await;
+    result
+}
+
+async fn probe_via_gateway(url: reqwest::Url, http: reqwest::Client) -> RpcResult {
     let client = Span::start(Event::Probe, Stage::ClientBuild)
         .rpc(async {
             Client::builder()
@@ -53,12 +61,9 @@ async fn probe_inner(homeserver: &str) -> RpcResult {
     Span::start(Event::Probe, Stage::VersionsRequest)
         .rpc(async { client.server_versions().await.map_err(|_| MATRIX_ERROR) })
         .await?;
-    let result = Span::start(Event::Probe, Stage::RegisterRequest)
+    Span::start(Event::Probe, Stage::RegisterRequest)
         .rpc(probe_registration(&client))
-        .await;
-    drop(client);
-    gateway.finish_probe().await;
-    result
+        .await
 }
 
 async fn probe_registration(client: &Client) -> RpcResult {

@@ -63,7 +63,7 @@ var stages = map[string][]string{
 	"probe":            {"operation", "client_build", "versions_request", "register_request"},
 	"restore":          {"operation", "storage_open", "session_check"},
 	"logout":           {"operation", "remote_logout", "profile_cleanup"},
-	"gateway":          {"gateway_start", "accept", "parse", "forward", "response_body", "reply"},
+	"gateway":          {"gateway_start", "accept", "parse", "forward", "response_body", "reply", "drain"},
 }
 
 var states = strings.Fields("on off mesh_unavailable mesh_cancelled mesh_denied mesh_device mesh_install mesh_busy ready starting stopped healthy unconfigured degraded error paused awaiting_unlock probing_keyring crash LOGIN_RESET_UNCONFIRMED DEVICE_SIGN_OUT_FAILED DEVICE_SIGN_OUT_PENDING DEVICE_PASSWORD_REQUIRED KEYRING_LOCKED stale_session exported uploaded export_failed upload_failed cancelled unknown")

@@ -30,6 +30,7 @@ func TestMain(m *testing.M) {
 		for _, line := range []string{
 			`{"event":"stdout_write_error"}`, `{"event":"stdout_stalled"}`, `{"event":"profile_cleanup_failed"}`,
 			`{"event":"gateway","stage":"reply","outcome":"error","dur_ms":17,"win32_err":109,"err_kind":"ipc","secret":"private-token"}`,
+			`{"event":"gateway","stage":"drain","outcome":"error","dur_ms":5000,"err_kind":"timeout"}`,
 			`{"event":"probe","stage":"register_request","outcome":"ok","dur_ms":0,"http_status":401}`,
 			`{"event":"probe","stage":"private-token","outcome":"ok","dur_ms":0}`,
 		} {
@@ -670,7 +671,7 @@ func TestPersistentHelperDiagnostics(t *testing.T) {
 	core.Diagnose(t.Context(), helper, "", time.Second)
 	for name, markers := range map[string][]string{
 		"host":        {"spawn_error", `"exit_code":42`, "unexpected_exit", "ping", "capabilities", "not_running"},
-		"rust-helper": {"stdout_write_error", "stdout_stalled", "profile_cleanup_failed", "reply", `"win32_err":109`, `"http_status":401`, "log_redacted"},
+		"rust-helper": {"stdout_write_error", "stdout_stalled", "profile_cleanup_failed", "reply", `"stage":"drain"`, `"err_kind":"timeout"`, `"win32_err":109`, `"http_status":401`, "log_redacted"},
 	} {
 		data, err := os.ReadFile(filepath.Join(root, "logs", "default", name+".log"))
 		if err != nil || bytes.Contains(data, []byte("private-token")) {

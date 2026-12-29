@@ -51,14 +51,25 @@ struct Upstream {
     secret: HeaderValue,
 }
 
+async fn drain_worker(worker: &mut JoinHandle<()>) -> Option<Failure> {
+    match tokio::time::timeout(Duration::from_secs(5), worker).await {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some(Failure::Ipc),
+        Err(_) => Some(Failure::Timeout),
+    }
+}
+
 impl Gateway {
     // The SDK can finish reading the challenge before the pipe server observes
     // EOF. Let accepted requests finish before Drop aborts the worker.
     pub(crate) async fn finish_probe(mut self) {
+        let span = Span::gateway(Stage::Drain);
         self.stop_accepting.cancel();
-        if let Some(worker) = self.worker.as_mut() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
-        }
+        let failure = match self.worker.as_mut() {
+            Some(worker) => drain_worker(worker).await,
+            None => Some(Failure::Ipc),
+        };
+        span.finish(failure);
     }
 
     pub(crate) fn bind_account(&self, client: &matrix_sdk::Client) {
@@ -314,10 +325,11 @@ impl Upstream {
             return Err(());
         }
         forward.finish(None);
+        let chunked = room_list && NAMED_PIPE;
         if room_list {
             // Send status early for the room-list deadline. A pipe reader needs
             // an explicit end of body before it can close its side.
-            let framing = if NAMED_PIPE {
+            let framing = if chunked {
                 "Transfer-Encoding: chunked\r\n"
             } else {
                 ""
@@ -349,7 +361,7 @@ impl Upstream {
         body.finish(None);
         if room_list {
             Span::reply(status, async {
-                if NAMED_PIPE {
+                if chunked {
                     if !bytes.is_empty() {
                         stream
                             .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
@@ -947,6 +959,23 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_drain_classifies_timeout_and_worker_failure() {
+        let mut stalled = tokio::spawn(std::future::pending::<()>());
+        let failure = tokio::time::timeout(Duration::from_secs(6), drain_worker(&mut stalled))
+            .await
+            .unwrap();
+        assert!(matches!(failure, Some(Failure::Timeout)));
+        stalled.abort();
+
+        let mut failed = tokio::spawn(std::future::pending::<()>());
+        failed.abort();
+        assert!(matches!(
+            drain_worker(&mut failed).await,
+            Some(Failure::Ipc)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
