@@ -1143,3 +1143,157 @@ func TestProbeLocalFailureCategories(t *testing.T) {
 		}
 	}
 }
+
+// StartHelper owns both streams. Handle its requests before the test runner starts.
+func init() {
+	fault := os.Getenv("EVERNET_TEST_RETRY_HELPER")
+	if os.Getenv("EVERNET_HELPER_PARENT_PID") == "" || fault == "" {
+		return
+	}
+	if fault == "early-exit" {
+		os.Exit(7)
+	}
+	in := json.NewDecoder(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for {
+		var request struct {
+			ID     uint64
+			Method string
+		}
+		if in.Decode(&request) != nil {
+			os.Exit(1)
+		}
+		var result any
+		switch request.Method {
+		case "system.ping":
+			if fault == "ping-timeout" {
+				continue
+			}
+			result = map[string]any{"pong": true, "version": "0.1.0", "ipcProtocolVersion": "0.2.0"}
+		case "system.capabilities":
+			if fault == "incompatible" {
+				result = map[string]string{"ipcProtocolVersion": "0.1.0"}
+				break
+			}
+			result = map[string]any{
+				"matrixEngine": "matrix-sdk-0.20.0", "ipcProtocolVersion": "0.2.0",
+				"sqlcipherVersion": "4.0", "secretStore": "unsupported",
+				"methods": []string{
+					"system.ping", "system.capabilities", "system.shutdown",
+					"auth.probe_homeserver", "auth.restore_session", "auth.login", "auth.register", "auth.logout",
+					"session.status", "devices.list", "devices.confirm_password", "devices.delete", "devices.retry_delete",
+					"verification.request_self", "verification.accept", "verification.start_sas",
+					"verification.confirm_sas", "verification.mismatch_sas", "verification.cancel",
+					"recovery.setup", "recovery.reset_key", "recovery.claim_one_time_key",
+					"recovery.recover_with_key", "recovery.reset_identity",
+				},
+			}
+		case "auth.restore_session":
+		case "system.shutdown":
+			result = map[string]bool{"shutdown": true}
+		default:
+			os.Exit(2)
+		}
+		if out.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}) != nil {
+			os.Exit(3)
+		}
+		if request.Method == "system.shutdown" {
+			os.Exit(0)
+		}
+	}
+}
+
+func TestDesktopHelperRetry(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			fmt.Fprint(w, `{"ready":true,"serverTime":"2026-12-08T00:00:00Z","protocolVersion":"0.2.0","componentVersions":{"control-plane":"0.1.2"}}`)
+		case "/v1/bootstrap":
+			fmt.Fprint(w, `{"transport":"http","push":["ws","sse"],"capabilities":[],"defaultHomeserverUrl":"https://matrix.example"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("EVERNET_CONTROL_PLANE_URL", server.URL)
+	t.Setenv("EVERNET_PROFILE_ID", "retry")
+	t.Setenv("EVERNET_DESKTOP_DEV", "")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"missing", "early-exit", "ping-timeout", "incompatible"} {
+		t.Run(fault, func(t *testing.T) {
+			root, install := t.TempDir(), t.TempDir()
+			t.Setenv("EVERNET_DATA_DIR", root)
+			t.Setenv("EVERNET_TEST_RETRY_HELPER", fault)
+			override := binary
+			if fault == "missing" {
+				override = ""
+			}
+			bridge, stop, err := StartDesktop(t.Context(), install, override, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			if s := awaitProbe(t, bridge); s.LocalCore != core.StatusError || s.ConnectionState != "core-error" || s.HelperUnreaped {
+				t.Fatalf("initial core=%s state=%s unreaped=%t", s.LocalCore, s.ConnectionState, s.HelperUnreaped)
+			}
+			logPath := filepath.Join(root, "logs", "retry", "host.log")
+			if fault == "missing" {
+				awaitHelperEvent(t, logPath, "path", 1, `"err_kind":"helper_path_missing"`)
+				name := "evernet-matrix-helper"
+				if filepath.Ext(binary) == ".exe" {
+					name += ".exe"
+				}
+				executable, err := os.ReadFile(binary)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(install, name), executable, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// StartHelper records the exit code only after waiting for the child.
+				awaitHelperEvent(t, logPath, "exit", 1, `"exit_code":`)
+				switch fault {
+				case "early-exit":
+					awaitHelperEvent(t, logPath, "exit", 1, `"exit_code":7`)
+				case "ping-timeout":
+					awaitHelperEvent(t, logPath, "ping", 0, `"err_kind":"timeout"`)
+				case "incompatible":
+					awaitHelperEvent(t, logPath, "capabilities", 0, `"err_kind":"ipc_error"`)
+				}
+			}
+			t.Setenv("EVERNET_TEST_RETRY_HELPER", "healthy")
+			bridge.Retry()
+			if s := awaitProbe(t, bridge); s.LocalCore != core.StatusHealthy || s.ConnectionState != "online" || s.HelperUnreaped {
+				t.Fatalf("retry: core=%s state=%s unreaped=%t", s.LocalCore, s.ConnectionState, s.HelperUnreaped)
+			}
+			awaitHelperEvent(t, logPath, "spawn", 2, `"outcome":"ok"`)
+		})
+	}
+}
+
+// The error snapshot can precede completion of helper shutdown.
+func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if strings.Contains(line, `"op":"helper"`) && strings.Contains(line, `"stage":"`+stage+`"`) &&
+				(attempt == 0 || strings.Contains(line, fmt.Sprintf(`"attempt":%d`, attempt))) && strings.Contains(line, marker) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing helper %s attempt %d %s", stage, attempt, marker)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

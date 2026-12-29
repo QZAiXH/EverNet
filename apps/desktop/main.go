@@ -73,7 +73,7 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	bridge, shutdown, err := bootstrap.StartDesktop(ctx, installDir, findHelper(installDir), devEasyTierCore())
+	bridge, shutdown, err := bootstrap.StartDesktop(ctx, installDir, "", devEasyTierCore())
 	if err != nil {
 		return err
 	}
@@ -125,34 +125,6 @@ func devEasyTierCore() string {
 	return bundle
 }
 
-func findHelper(installDir string) string {
-	name := "evernet-matrix-helper"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	for _, dir := range append([]string{installDir}, devPaths("core/rust/target/debug", "../../core/rust/target/debug", ".")...) {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func devPaths(relative ...string) []string {
-	if os.Getenv("EVERNET_DESKTOP_DEV") != "1" {
-		return nil
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil
-	}
-	for i, path := range relative {
-		relative[i] = filepath.Join(cwd, path)
-	}
-	return relative
-}
-
 func frontendAssets(installDir string) (fs.FS, func()) {
 	if installed, err := os.OpenRoot(installDir); err == nil {
 		dist, err := installed.OpenRoot(filepath.Join("web", "dist"))
@@ -164,7 +136,7 @@ func frontendAssets(installDir string) (fs.FS, func()) {
 			_ = dist.Close()
 		}
 	}
-	return openAssets(devPaths("apps/desktop/web/dist", "web/dist")...)
+	return openAssets(bootstrap.DevPaths("apps/desktop/web/dist", "web/dist")...)
 }
 
 func openAssets(candidates ...string) (fs.FS, func()) {

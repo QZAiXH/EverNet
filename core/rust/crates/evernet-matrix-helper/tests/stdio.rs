@@ -1036,7 +1036,21 @@ fn windows_profiles_share_the_desktop_root_and_lock_only_the_active_profile() {
             .get("result"),
         Some(&Value::Null)
     );
-    assert!(other.join("profiles/alice/.profile.lock").is_file());
+    let profile = other.join("profiles/alice");
+    let lock = std::fs::metadata(profile.join(".profile.lock")).unwrap();
+    assert!(lock.is_file());
+    assert_eq!(lock.len(), 0);
+    std::fs::write(profile.join(".tmpABC123"), b"{").unwrap();
+    let mut restarted = start("alice", Some(&other));
+    assert_eq!(restarted.rpc("system.ping", 1)["result"]["pong"], true);
+    assert_eq!(
+        restarted.rpc("system.capabilities", 2)["result"]["secretStore"],
+        "windows-dpapi"
+    );
+    assert_eq!(
+        restarted.rpc("auth.restore_session", 3).get("result"),
+        Some(&Value::Null)
+    );
     assert_eq!(
         start("bob", None)
             .rpc("auth.restore_session", 5)

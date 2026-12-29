@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -73,4 +74,38 @@ func overlayConfig(path string, fields map[string]*string) error {
 		*dst = value
 	}
 	return nil
+}
+
+// DevPaths resolves working-directory resources only in explicit development mode.
+func DevPaths(relative ...string) []string {
+	if os.Getenv("EVERNET_DESKTOP_DEV") != "1" {
+		return nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil
+	}
+	for i, path := range relative {
+		relative[i] = filepath.Join(cwd, path)
+	}
+	return relative
+}
+
+// FindHelper checks the installed binary before any explicit development directories.
+func FindHelper(installDir string) string {
+	name := "evernet-matrix-helper"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dirs := append([]string{installDir}, DevPaths("core/rust/target/debug", "../../core/rust/target/debug", ".")...)
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return ""
 }

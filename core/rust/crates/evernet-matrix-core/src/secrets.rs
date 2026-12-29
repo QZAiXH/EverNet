@@ -294,12 +294,16 @@ mod windows_tests {
         store.set_secret(db, &key).unwrap();
         store.set_secret(session, &key).unwrap();
         profile.save_session(&store, &saved).unwrap();
+        // A killed writer leaves its pending ciphertext beside the committed entries.
+        let orphan = root.path().join("secrets/.tmpDEF456");
+        fs::write(&orphan, [0xff]).unwrap();
         let reopened = WindowsDpapiStore::new(Some(root.path()));
         assert!(reopened.get_secret(db).unwrap().unwrap() == key);
         let restored = profile.load_session(&reopened).unwrap().unwrap();
         assert!(restored.access_token == saved.access_token);
         assert!(restored.refresh_token == saved.refresh_token);
         assert!(reopened.get_secret(other).unwrap().is_none());
+        fs::remove_file(orphan).unwrap();
         // Release the mandatory Windows profile lock before scanning every file.
         drop(profile);
         audit(
