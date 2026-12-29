@@ -197,28 +197,31 @@ func matchesSecurity(actual, expected *windows.SECURITY_DESCRIPTOR) bool {
 	return true
 }
 
-func fileSecurity(service bool, directory *windows.SECURITY_DESCRIPTOR) (*windows.SECURITY_DESCRIPTOR, error) {
+// The caller owns the directory handle. Both reads and rotation validate
+// the same directory chain and use the same policy for each generation.
+func openLogDirectory(path string, service bool) (windows.Handle, *windows.SECURITY_DESCRIPTOR, error) {
+	dirSecurity, err := directorySecurity(service)
+	if err != nil {
+		return 0, nil, err
+	}
+	fileSecurity := dirSecurity
 	if service {
 		// Users can traverse directories but only read the actual logs.
-		return windows.SecurityDescriptorFromString("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
+		fileSecurity, err = windows.SecurityDescriptorFromString("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
+		if err != nil {
+			return 0, nil, err
+		}
 	}
-	return directory, nil
+	dir, err := walkDirectory(filepath.Dir(path), dirSecurity, false)
+	return dir, fileSecurity, err
 }
 
 func openFile(path string, service, appendMode bool) (*os.File, error) {
-	sd, err := directorySecurity(service)
-	if err != nil {
-		return nil, err
-	}
-	dir, err := walkDirectory(filepath.Dir(path), sd, false)
+	dir, sd, err := openLogDirectory(path, service)
 	if err != nil {
 		return nil, err
 	}
 	defer windows.CloseHandle(dir)
-	sd, err = fileSecurity(service, sd)
-	if err != nil {
-		return nil, err
-	}
 	access := uint32(windows.FILE_GENERIC_READ)
 	if appendMode {
 		access |= windows.FILE_APPEND_DATA
@@ -233,19 +236,11 @@ func openFile(path string, service, appendMode bool) (*os.File, error) {
 // Rename the validated source handle within the same directory. No second
 // lookup of the source or its ancestors occurs between validation and rename.
 func rotate(path string, service bool) error {
-	sd, err := directorySecurity(service)
-	if err != nil {
-		return err
-	}
-	dir, err := walkDirectory(filepath.Dir(path), sd, false)
+	dir, sd, err := openLogDirectory(path, service)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(dir)
-	sd, err = fileSecurity(service, sd)
-	if err != nil {
-		return err
-	}
 	name := filepath.Base(path)
 	source, err := openChild(dir, name, sd, false, windows.FILE_READ_ATTRIBUTES|windows.DELETE, false)
 	if err != nil {
