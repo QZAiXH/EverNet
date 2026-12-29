@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	MaxFileBytes = 1 << 20
-	MaxTailBytes = 512 << 10
+	MaxFileBytes   = 1 << 20
+	MaxTailBytes   = 512 << 10
+	MaxBatchEvents = 64
 )
 
 var ErrUnsafe = errors.New("unsafe diagnostic log")
@@ -64,9 +65,8 @@ func Open(dataDir, profile string) (*Store, error) {
 		reason = "clean_restart"
 	}
 	for _, comp := range components {
-		header := Line{Comp: comp, App: AppVersion, OS: runtime.GOOS, Arch: runtime.GOARCH, PreviousCrash: &crashed, StartupReason: reason,
-			Event: Event{Op: "session", Stage: "startup", Outcome: "ok"}}
-		if err := s.append(header); err != nil {
+		header := Line{Comp: comp, App: AppVersion, OS: runtime.GOOS, Arch: runtime.GOARCH, PreviousCrash: &crashed, StartupReason: reason}
+		if err := s.append(header, Event{Op: "session", Stage: "startup", Outcome: "ok"}); err != nil {
 			return nil, err
 		}
 	}
@@ -83,23 +83,40 @@ func OpenService() (*Store, error) {
 
 func (s *Store) Record(event Event) error { return s.Write("service", event) }
 
-func (s *Store) Write(component string, event Event) error {
-	if s.service && component != "service" || !s.service && !slices.Contains(components, component) || !event.Valid() {
+// Write validates the entire batch before opening a file. A batch stays
+// together across rotation and shares one checked file handle.
+func (s *Store) Write(component string, events ...Event) error {
+	if s.service && component != "service" || !s.service && !slices.Contains(components, component) {
 		return ErrUnsafe
 	}
-	return s.append(Line{Comp: component, Event: event})
+	if len(events) == 0 || len(events) > MaxBatchEvents {
+		return ErrUnsafe
+	}
+	for _, event := range events {
+		if !event.Valid() {
+			return ErrUnsafe
+		}
+	}
+	return s.append(Line{Comp: component}, events...)
 }
 
-func (s *Store) append(line Line) error {
+func (s *Store) append(line Line, events ...Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	line.Gen = s.gen
-	line.TS = time.Now().UTC()
-	data, err := json.Marshal(line)
-	if err != nil {
-		return err
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	for _, event := range events {
+		line.Event = event
+		line.TS = time.Now().UTC()
+		if err := encoder.Encode(line); err != nil {
+			return err
+		}
 	}
-	data = append(data, '\n')
+	data := buf.Bytes()
+	if len(data) > MaxFileBytes {
+		return ErrUnsafe
+	}
 	path := filepath.Join(s.dir, line.Comp+".log")
 	file, err := openFile(path, s.service, true)
 	if err != nil {
@@ -111,7 +128,7 @@ func (s *Store) append(line Line) error {
 	}
 	// A power loss can leave a partial JSON record. Keep the next header
 	// independently parseable without rewriting the interrupted generation.
-	if line.Stage == "startup" && info.Size() > 0 {
+	if events[0].Stage == "startup" && info.Size() > 0 {
 		var last [1]byte
 		if _, err = file.ReadAt(last[:], info.Size()-1); err != nil {
 			return errors.Join(err, file.Close())

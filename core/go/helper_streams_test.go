@@ -38,7 +38,9 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(42)
 	case "noisy_stderr":
-		os.Exit(noisyStderr())
+		os.Exit(noisyStderr(64))
+	case "persistent_burst":
+		os.Exit(noisyStderr(burstEvents))
 	case "oversized_stdout":
 		if bufio.NewScanner(os.Stdin).Scan() {
 			fmt.Fprintln(os.Stdout, strings.Repeat(" ", 256*1024)+`{"jsonrpc":"2.0","id":1,"result":true}`)
@@ -582,8 +584,10 @@ func TestHelperClosePreservesTimeoutBeforeWritingShutdown(t *testing.T) {
 	waitForExit(t, helper, nil)
 }
 
-func noisyStderr() int {
-	for range 64 {
+const burstEvents = 2048
+
+func noisyStderr(count int) int {
+	for range count {
 		fmt.Fprintln(os.Stderr, `{"event":"started","secret":"secret-token"}`)
 	}
 	fmt.Fprintln(os.Stderr, strings.Repeat("secret-token", 16*1024))
@@ -608,6 +612,45 @@ func noisyStderr() int {
 		}
 	}
 	return 0
+}
+
+func TestHelperPersistentBurstBeforePing(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "persistent_burst")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "burst"); err != nil {
+		t.Fatal(err)
+	}
+	// Use the production probe deadline. The child writes more than a pipe
+	// can buffer before it reads the ping.
+	helper, err := core.StartHelper(t.Context(), binary, core.HelperOptions{Events: &events})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer helper.Close()
+	start := time.Now()
+	_, err = helper.Ping(t.Context())
+	t.Logf("persistent burst ping took %v", time.Since(start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "burst", "rust-helper.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte(`"stage":"started"`)) != burstEvents ||
+		bytes.Count(data, []byte("log_redacted")) != 1 || bytes.Contains(data, []byte("secret-token")) ||
+		!bytes.Contains(data, []byte(`"stage":"shutdown"`)) {
+		t.Fatal("incomplete or unsanitized persisted burst")
+	}
 }
 
 func TestHelperDrainsAndRedactsStderrWithoutBlockingRPC(t *testing.T) {

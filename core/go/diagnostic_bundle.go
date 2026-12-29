@@ -103,14 +103,16 @@ func (e *DiagnosticEvents) ring(component string) *eventRing {
 	}
 }
 
-func (e *DiagnosticEvents) record(component string, event diaglog.Event) {
+func (e *DiagnosticEvents) record(component string, events ...diaglog.Event) {
 	if e == nil {
 		return
 	}
-	if e.store != nil && e.store.Write(component, event) == nil {
+	if e.store != nil && e.store.Write(component, events...) == nil {
 		return
 	}
-	e.ring(component).record(component, event)
+	for _, event := range events {
+		e.ring(component).record(component, event)
+	}
 }
 
 func (e *DiagnosticEvents) snapshot(component string) []byte {

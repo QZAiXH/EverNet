@@ -51,6 +51,39 @@ func TestProfileIsolationAndCrash(t *testing.T) {
 	}
 }
 
+func TestBufferedEventsValidateAndRotateTogether(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root, "burst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "logs", "burst", "rust-helper.log")
+	before := bytes.Repeat([]byte{'\n'}, MaxFileBytes-200)
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("rust-helper", State("ready"), Event{Op: "private-token"}); err == nil {
+		t.Fatal("accepted unsafe trailing event")
+	}
+	if err := store.Write("rust-helper", State("starting"), State("healthy"), State("ready")); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := os.ReadFile(path + ".1")
+	if err != nil || !bytes.Equal(backup, before) {
+		t.Fatal("batch split across generations or invalid prefix persisted")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) > MaxFileBytes || bytes.Count(data, []byte{'\n'}) != 3 {
+		t.Fatal("incorrect rolled file")
+	}
+	lines := bytes.Split(data, []byte{'\n'})
+	for i, stage := range []string{"starting", "healthy", "ready"} {
+		if !bytes.Contains(lines[i], []byte(stage)) {
+			t.Fatal("events out of order")
+		}
+	}
+}
+
 func TestRotateAndRevalidateEachComponent(t *testing.T) {
 	root := t.TempDir()
 	store, err := Open(root, "default")
