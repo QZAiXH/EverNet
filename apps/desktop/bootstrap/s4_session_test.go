@@ -468,9 +468,9 @@ func TestS4SessionTransfer(t *testing.T) {
 	if !feed.failed.Load() || !feed.withdrawn.Load() || read(url, "").Code != 404 {
 		t.Fatal("failed feed left the endpoint or preview active", feed.failed.Load(), feed.withdrawn.Load())
 	}
-	url = open()
-	if read(url, "bytes=0-2").Code != 206 {
-		t.Fatal("recovered service did not open the image")
+	// Start recovery and wait for re-registration to confirm fresh revocation proof.
+	if snapshot := b.GetS4TransferSnapshot(scope); !snapshot.OK {
+		t.Fatal("restart file service", snapshot.Reason)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for feed.registrations.Load() < 2 && time.Now().Before(deadline) {
@@ -478,6 +478,10 @@ func TestS4SessionTransfer(t *testing.T) {
 	}
 	if feed.registrations.Load() < 2 {
 		t.Fatal("recovered service did not re-register the sender's seed")
+	}
+	url = open()
+	if read(url, "bytes=0-2").Code != 206 {
+		t.Fatal("recovered service did not open the image")
 	}
 	event := (*result.Value).(core.S3Operation).EventID
 	revoke := fmt.Appendf(nil, `{"session_generation":1,"resource_ref":"chat:src1","source_id":"src1","room_id":"!room:test","event_id":"%s"}`, event)
