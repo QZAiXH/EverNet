@@ -28,6 +28,9 @@ var launchDesktop = run
 var microphoneDeclared = runtime.GOOS != "darwin"
 
 func main() {
+	if err := checkDesktopPrivilege(); err != nil {
+		log.Fatal(err)
+	}
 	if err := launchDesktop(); err != nil {
 		log.Fatal(err)
 	}
