@@ -61,6 +61,20 @@ class WindowsInstaller(unittest.TestCase):
         self.assertNotIn("taskkill", lifecycle.lower())
         self.assertNotIn("LOCALAPPDATA", lifecycle)
 
+    def test_uninstall_logs(self):
+        setup = (windows.HERE / "windows.iss").read_text()
+        self.assertIn("Manage('remove')", setup)
+        lifecycle = (windows.HERE / "lifecycle.ps1").read_text()
+        self.assertIn("GetFolderPath('CommonApplicationData')", lifecycle)
+        self.assertIn("Join-Path $data 'logs'", lifecycle)
+        self.assertIn("Assert-Protected $dataDir", lifecycle)
+        self.assertIn("Assert-Protected $logDir", lifecycle)
+        self.assertIn("$logDir.Delete($true)", lifecycle)
+        self.assertRegex(lifecycle, r"Stop-Helper \$service\s+if \(\$Action -eq 'remove'\) \{\s+Remove-ServiceLogs\s+Remove-Helper")
+        user = (windows.HERE / "uninstall.ps1").read_text()
+        self.assertIn("GetFolderPath('LocalApplicationData')", user)
+        self.assertIn("$choice -eq 'Yes' -and $setup.ExitCode -eq 0", user)
+        self.assertIn("[IO.Directory]::Delete($data, $true)", user)
 
     def test_independent_bundle_pin(self):
         with tempfile.TemporaryDirectory() as tmp:

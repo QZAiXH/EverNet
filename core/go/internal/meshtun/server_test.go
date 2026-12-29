@@ -4,6 +4,7 @@ package meshtun
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 	"golang.org/x/sys/unix"
 )
 
@@ -79,7 +81,7 @@ func TestKillParent(t *testing.T) {
 	defer host.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(conn, os.Getuid(), cmd.Process.Pid, func() (io.ReadWriteCloser, bool, error) { return device, false, nil })
+		done <- serve(conn, os.Getuid(), cmd.Process.Pid, func(reporter) (io.ReadWriteCloser, bool, error) { return device, false, nil })
 	}()
 	if !lines.Scan() || lines.Text() != "active" {
 		t.Fatal(lines.Text())
@@ -156,7 +158,7 @@ func TestRelayFailures(t *testing.T) {
 			defer host.Close()
 			result := make(chan error, 1)
 			go func() {
-				result <- serve(helper, os.Getuid(), os.Getpid(), func() (io.ReadWriteCloser, bool, error) { return failingDevice{tun, test.deviceErr}, true, nil })
+				result <- serve(helper, os.Getuid(), os.Getpid(), func(reporter) (io.ReadWriteCloser, bool, error) { return failingDevice{tun, test.deviceErr}, true, nil })
 			}()
 			parent.SetDeadline(time.Now().Add(2 * time.Second))
 			if _, err := parent.Write([]byte{1}); err != nil {
@@ -196,5 +198,56 @@ func TestRelayFailures(t *testing.T) {
 				t.Fatal("relay hung")
 			}
 		})
+	}
+}
+
+func TestLeaseSetupDiagnostics(t *testing.T) {
+	l, err := acquire(t.TempDir() + "/d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: l.marker, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := l.listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	parent.SetDeadline(time.Now().Add(2 * time.Second))
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(helper, os.Getuid(), os.Getpid(), func(reporter) (io.ReadWriteCloser, bool, error) {
+			return nil, false, &os.PathError{Op: "secret", Path: "/private/token", Err: unix.EACCES}
+		})
+	}()
+	if _, err := parent.Write([]byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(parent)
+	if err != nil || len(b) == 0 || b[len(b)-1] != denied {
+		t.Fatalf("missing lease response: %x %v", b, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("secret")) || bytes.Contains(b, []byte("token")) {
+		t.Fatal("raw error over lease")
+	}
+	var events []diaglog.Event
+	code, err := readSetup(bytes.NewReader(b), func(e diaglog.Event) { events = append(events, e) })
+	if err != nil || code != denied || len(events) != 2 || events[0].Stage != "auth" || events[0].Outcome != "ok" ||
+		events[1].Stage != "configure" || events[1].Outcome != "error" || events[1].ErrKind != "denied" || events[1].OSErrno != uint32(unix.EACCES) || !events[1].Valid() {
+		t.Fatal(code, events, err)
+	}
+}
+
+func TestMalformedLeaseDiagnostics(t *testing.T) {
+	for _, frame := range [][]byte{{128}, {128, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, {128, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 1}} {
+		if _, err := readSetup(bytes.NewReader(frame), func(diaglog.Event) { t.Fatal("published malformed event") }); err == nil {
+			t.Fatal("accepted malformed event")
+		}
 	}
 }

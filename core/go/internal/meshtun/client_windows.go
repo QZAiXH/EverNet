@@ -156,7 +156,10 @@ func request(ctx context.Context, op byte, wait time.Duration) (*os.File, bool, 
 	if err != nil {
 		return nil, false, ErrDenied
 	}
+	emit := diagnostics(ctx)
+	started := time.Now()
 	f, err := connect(ctx, wait)
+	emit.result("pipe", started, err)
 	if err != nil {
 		return nil, false, err
 	}
@@ -201,29 +204,34 @@ func request(ctx context.Context, op byte, wait time.Duration) (*os.File, bool, 
 	return f, dns, nil
 }
 
-func Recover() error {
+func recoverMesh(emit reporter) error {
 	// Only an unregistered optional service can be skipped. A stopped
 	// helper may still own a DNS lease, and a live one can reject the ACL.
 	if _, err := serviceStatus(); err == windows.ERROR_SERVICE_DOES_NOT_EXIST {
 		return CheckDesktopPrivilege()
 	}
-	_, _, err := request(context.Background(), requestRecover, 250*time.Millisecond)
+	_, _, err := request(WithDiagnostics(context.Background(), emit), requestRecover, 250*time.Millisecond)
 	if err == ErrBusy {
 		return nil
 	}
 	return err
 }
 
-func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {
+func openMesh(ctx context.Context) (io.ReadWriteCloser, bool, error) {
 	f, dns, err := request(ctx, requestOpen, 250*time.Millisecond)
 	if err != nil {
 		return nil, false, err
 	}
 	return &driver{packets{f}, sync.OnceValue(func() error {
+		emit := diagnostics(ctx)
+		start := time.Now()
 		if err := f.Close(); err != nil {
+			emit.result("close", start, err)
 			return err
 		}
-		return waitCleanup()
+		err := waitCleanup()
+		emit.result("close", start, err)
+		return err
 	})}, dns, nil
 }
 

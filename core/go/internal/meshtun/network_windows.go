@@ -55,6 +55,7 @@ for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 100
 }
 if (!$route) { throw 'missing route' }
+[Console]::WriteLine('route')
 try {
     foreach ($rule in Get-DnsClientNrptRule) {
         if ($rule.Namespace -contains $suffix) { return }
@@ -77,6 +78,7 @@ try {
     }
 } catch { }
 Recover $owner
+[Console]::WriteLine('rollback')
 `
 
 // Only a kernel-derived unsigned interface index enters the fixed script.
@@ -116,6 +118,8 @@ func cleanupLease(owner string) error {
 // wakes the same PowerShell process that installed the rule for immediate
 // removal. The registry journal also covers loss of both processes.
 func (d *device) configureNetwork(index uint32) (bool, error) {
+	start := time.Now()
+	emit := diagnostics(d.ctx)
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	d.owner = "EverNetMeshHelper:" + hex.EncodeToString(nonce[:])
@@ -135,7 +139,8 @@ func (d *device) configureNetwork(index uint32) (bool, error) {
 		in.Close()
 		return false, ErrSetup
 	}
-	if cmd.Start() != nil {
+	if err := cmd.Start(); err != nil {
+		emit.result("route", start, err)
 		return false, ErrSetup
 	}
 	d.network = cmd
@@ -144,31 +149,62 @@ func (d *device) configureNetwork(index uint32) (bool, error) {
 	defer timeout.Stop()
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
-	line, err := bufio.NewReader(out).ReadString('\n')
-	if err == io.EOF && line == "" {
+	dns, err := networkStatus(out, emit, start)
+	if err == nil && !dns {
 		d.network = nil
-		if cmd.Wait() == nil {
-			return false, nil
+		if err := cmd.Wait(); err != nil {
+			emit.result("nrpt_rollback", start, err)
+			return false, ErrSetup
 		}
 	}
-	if err != nil || line != "dns\r\n" {
+	return dns, err
+}
+
+// Consume only fixed PowerShell markers. The lease stays open on DNS
+// success and EOF alone can signal fallback only after route confirmation.
+func networkStatus(out io.Reader, emit reporter, start time.Time) (bool, error) {
+	reader := bufio.NewReader(out)
+	line, err := reader.ReadSlice('\n')
+	if err != nil || string(line) != "route\r\n" {
+		emit.result("route", start, ErrSetup)
 		return false, ErrSetup
 	}
-	return true, nil
+	emit.result("route", start, nil)
+	start = time.Now()
+	line, err = reader.ReadSlice('\n')
+	if err == nil && string(line) == "dns\r\n" {
+		emit.result("nrpt", start, nil)
+		return true, nil
+	}
+	emit.result("nrpt", start, ErrSetup)
+	if err == io.EOF && len(line) == 0 {
+		return false, nil
+	}
+	if err == nil && string(line) == "rollback\r\n" {
+		emit.result("nrpt_rollback", start, nil)
+		return false, nil
+	}
+	return false, ErrSetup
 }
 
 func (d *device) releaseNetwork() error {
+	start := time.Now()
+	emit := diagnostics(d.ctx)
 	if d.stopNetwork != nil {
 		defer d.stopNetwork()
 		if d.network != nil {
 			d.lease.Close()
 			timeout := time.AfterFunc(5*time.Second, d.stopNetwork)
 			defer timeout.Stop()
-			d.network.Wait()
+			if err := d.network.Wait(); err != nil {
+				emit.result("nrpt_rollback", start, err)
+			}
 		}
 	}
 	if d.owner == "" {
 		return nil
 	}
-	return cleanupLease(d.owner)
+	err := cleanupLease(d.owner)
+	emit.result("nrpt_rollback", start, err)
+	return err
 }

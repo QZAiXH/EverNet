@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 	"golang.org/x/sys/windows"
 )
 
@@ -144,5 +146,31 @@ func TestWindowsServiceLive(t *testing.T) {
 		time.Sleep(time.Minute)
 	default:
 		t.Fatal("unknown mode")
+	}
+}
+
+func TestWindowsNetworkDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		dns    bool
+		failed bool
+		stages string
+	}{
+		{"route\r\ndns\r\n", true, false, "route:ok nrpt:ok"},
+		{"route\r\n", false, false, "route:ok nrpt:error"},
+		{"route\r\nrollback\r\n", false, false, "route:ok nrpt:error nrpt_rollback:ok"},
+		{"", false, true, "route:error"},
+		{"route\r\nsecret-token\r\n", false, true, "route:ok nrpt:error"},
+	} {
+		var got []string
+		dns, err := networkStatus(strings.NewReader(tc.output), func(e diaglog.Event) {
+			if !e.Valid() {
+				t.Fatal(e)
+			}
+			got = append(got, e.Stage+":"+e.Outcome)
+		}, time.Now())
+		if dns != tc.dns || (err != nil) != tc.failed || strings.Join(got, " ") != tc.stages {
+			t.Fatal(tc, got, err)
+		}
 	}
 }

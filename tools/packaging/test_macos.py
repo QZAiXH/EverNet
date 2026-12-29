@@ -115,11 +115,12 @@ class MacPackage(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
             job = plistlib.loads(path.read_bytes())
             self.assertEqual(job["Label"], label)
-            self.assertEqual(job["ProgramArguments"], [HELPER, "cleanup"])
             self.assertEqual(job["UserName"], "root")
             if label == LABEL:
+                self.assertEqual(job["ProgramArguments"], [HELPER, "cleanup"])
                 self.assertIs(job["RunAtLoad"], True)
             else:
+                self.assertEqual(job["ProgramArguments"], [HELPER, "cleanup-request"])
                 self.assertEqual(job["inetdCompatibility"], {"Wait": False})
                 self.assertEqual(job["Sockets"]["Listeners"], {
                     "SockType": "stream", "SockPathMode": 0o666,

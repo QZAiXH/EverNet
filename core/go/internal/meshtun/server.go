@@ -14,7 +14,7 @@ import (
 
 // Pin the kernel's process identity before accepting any setup request.
 // A duplicated socket held by a descendant must not keep the route alive.
-func serve(conn *net.UnixConn, uid, pid int, configure func() (io.ReadWriteCloser, bool, error)) error {
+func serve(conn *net.UnixConn, uid, pid int, configure func(reporter) (io.ReadWriteCloser, bool, error)) error {
 	defer conn.Close()
 	fd, err := watchProcess(pid)
 	if err != nil {
@@ -45,11 +45,29 @@ func serve(conn *net.UnixConn, uid, pid int, configure func() (io.ReadWriteClose
 		}
 	}()
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	start := time.Now()
 	var request [1]byte
-	if _, err := io.ReadFull(conn, request[:]); err != nil || request[0] != 1 || !authenticated(conn, uid, pid) {
+	if _, err := io.ReadFull(conn, request[:]); err != nil || (request[0] != 1 && request[0] != requestEvents) || !authenticated(conn, uid, pid) {
 		return ErrDenied
 	}
-	tun, dns, err := configure()
+	var emit reporter
+	var sendErr error
+	if request[0] == requestEvents {
+		emit = forwardEvents(conn, &sendErr)
+	}
+	emit.result("auth", start, nil)
+	if sendErr != nil {
+		return sendErr
+	}
+	start = time.Now()
+	tun, dns, err := configure(emit)
+	emit.result("configure", start, err)
+	if sendErr != nil {
+		if tun != nil {
+			return errors.Join(sendErr, tun.Close())
+		}
+		return sendErr
+	}
 	if err != nil {
 		code := failed
 		if errors.Is(err, os.ErrPermission) || errors.Is(err, ErrDenied) {

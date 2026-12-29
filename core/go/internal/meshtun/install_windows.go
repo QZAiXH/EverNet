@@ -3,12 +3,14 @@ package meshtun
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"golang.org/x/sys/windows"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const wintunSHA256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
@@ -73,7 +75,24 @@ func installDir() (string, error) {
 	return dir, nil
 }
 
-func loadWintun() (*windows.DLL, error) {
+func loadWintun(emit reporter) (*windows.DLL, error) {
+	start := time.Now()
+	f, err := verifyWintun()
+	emit.result("wintun_verify", start, err)
+	if err != nil {
+		return nil, ErrInstall
+	}
+	defer f.Close()
+	start = time.Now()
+	module, err := windows.LoadLibraryEx(f.Name(), 0, windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
+	emit.result("wintun_load", start, err)
+	if err != nil {
+		return nil, ErrInstall
+	}
+	return &windows.DLL{Name: f.Name(), Handle: module}, nil
+}
+
+func verifyWintun() (*os.File, error) {
 	dir, err := installDir()
 	if err != nil {
 		return nil, err
@@ -86,17 +105,17 @@ func loadWintun() (*windows.DLL, error) {
 	name, _ := windows.UTF16PtrFromString(path)
 	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
-		return nil, ErrInstall
+		return nil, err
 	}
 	f := os.NewFile(uintptr(h), path)
-	defer f.Close()
 	digest := sha256.New()
-	if _, err := io.Copy(digest, f); err != nil || hex.EncodeToString(digest.Sum(nil)) != wintunSHA256 {
+	if _, err := io.Copy(digest, f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if hex.EncodeToString(digest.Sum(nil)) != wintunSHA256 {
+		f.Close()
 		return nil, ErrInstall
 	}
-	module, err := windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
-	if err != nil {
-		return nil, ErrInstall
-	}
-	return &windows.DLL{Name: path, Handle: module}, nil
+	return f, nil
 }

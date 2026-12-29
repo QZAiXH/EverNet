@@ -9,7 +9,7 @@ $image = '"' + $root + '\evernet-tun-helper.exe"'
 $trusted = @('S-1-5-32-544', 'S-1-5-18')
 $read = [int][Security.AccessControl.FileSystemRights]'ReadAndExecute,Synchronize'
 
-function Assert-Protected($item) {
+function Assert-Protected($item, [switch] $ServiceData, [switch] $Shallow) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Unexpected link in installation'
     }
@@ -29,10 +29,23 @@ function Assert-Protected($item) {
             $readable = $true
         }
     }
-    if (!$readable) { throw 'Missing Users read and execute permission' }
-    if ($item -is [IO.DirectoryInfo]) {
-        foreach ($child in $item.GetFileSystemInfos()) { Assert-Protected $child }
+    if (!$ServiceData -and !$readable) { throw 'Missing Users read and execute permission' }
+    if (!$Shallow -and $item -is [IO.DirectoryInfo]) {
+        foreach ($child in $item.GetFileSystemInfos()) { Assert-Protected $child -ServiceData:$ServiceData }
     }
+}
+
+function Remove-ServiceLogs {
+    $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'EverNet'
+    if (!(Test-Path -LiteralPath $data)) { return }
+    $dataDir = Get-Item -Force -LiteralPath $data
+    Assert-Protected $dataDir -ServiceData -Shallow
+    $logs = Join-Path $data 'logs'
+    if (!(Test-Path -LiteralPath $logs)) { return }
+    $logDir = Get-Item -Force -LiteralPath $logs
+    if (!$logDir.PSIsContainer) { throw 'Unexpected service log path' }
+    Assert-Protected $logDir -ServiceData
+    $logDir.Delete($true)
 }
 
 function New-InstallDirectory {
@@ -155,6 +168,7 @@ if ($service) {
     try {
         Stop-Helper $service
         if ($Action -eq 'remove') {
+            Remove-ServiceLogs
             Remove-Helper
             return
         }
@@ -165,4 +179,7 @@ if ($service) {
         throw
     }
     try { New-InstallDirectory } catch { Restore-Installation $true; throw }
+}
+elseif ($Action -eq 'remove') {
+    Remove-ServiceLogs
 }

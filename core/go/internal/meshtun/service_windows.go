@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
@@ -45,22 +46,48 @@ func Run(args []string) error {
 	return svc.Run(serviceName, service{})
 }
 
-func (service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+func (service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (specific bool, exit uint32) {
 	status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
-	if bindServiceJob() != nil {
+	// A missing log must never prevent boot recovery. SCM also receives
+	// a distinct nonzero exit code for every fatal startup stage.
+	var emit reporter
+	if store, err := diaglog.OpenService(); err == nil {
+		emit = func(event diaglog.Event) { _ = store.Record(event) }
+	}
+	started := emit.start("service")
+	defer func() {
+		if emit != nil {
+			code := int(exit)
+			event := diaglog.Event{Op: "mesh", Stage: "service", Outcome: "ok", ExitCode: &code, DurMS: time.Since(started).Milliseconds()}
+			if exit != 0 {
+				event.Outcome = "error"
+				event.ErrKind = "setup"
+			}
+			emit(event)
+		}
+	}()
+	start := time.Now()
+	err := bindServiceJob()
+	emit.result("job", start, err)
+	if err != nil {
 		return true, 5
 	}
-	if cleanup() != nil {
+	start = emit.start("startup_cleanup")
+	err = cleanup()
+	emit.result("startup_cleanup", start, err)
+	if err != nil {
 		return true, 2
 	}
+	start = time.Now()
 	h, err := createPipe()
+	emit.result("pipe", start, err)
 	if err != nil {
 		return true, 1
 	}
 	pipe := os.NewFile(uintptr(h), pipeName)
 	defer pipe.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(WithDiagnostics(context.Background(), emit))
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- listen(ctx, h, pipe) }()
@@ -68,7 +95,8 @@ func (service) Execute(_ []string, requests <-chan svc.ChangeRequest, status cha
 	status <- running
 	for {
 		select {
-		case <-done:
+		case err := <-done:
+			emit.result("pipe", started, err)
 			return true, 3
 		case req := <-requests:
 			switch req.Cmd {
@@ -78,7 +106,10 @@ func (service) Execute(_ []string, requests <-chan svc.ChangeRequest, status cha
 				status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
 				cancel()
 				<-done
-				if cleanup() != nil {
+				start = emit.start("shutdown_cleanup")
+				err = cleanup()
+				emit.result("shutdown_cleanup", start, err)
+				if err != nil {
 					return true, 4
 				}
 				return false, 0
@@ -211,6 +242,8 @@ func verifyClient(pipe, process windows.Handle, pid uint32, start uint64) error 
 }
 
 func serveClient(parent context.Context, h windows.Handle, pipe *os.File) (failure error) {
+	emit := diagnostics(parent)
+	start := time.Now()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	interrupted := make(chan struct{})
@@ -220,14 +253,17 @@ func serveClient(parent context.Context, h windows.Handle, pipe *os.File) (failu
 			<-interrupted
 		}
 	}()
-	if pipe.SetDeadline(time.Now().Add(3*time.Second)) != nil {
+	if err := pipe.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		emit.result("pipe", start, err)
 		return
 	}
 	var hello [13]byte
 	if _, err := io.ReadFull(pipe, hello[:]); err != nil {
+		emit.result("auth", start, err)
 		return
 	}
 	process, err := authorize(h, hello[:])
+	emit.result("auth", start, err)
 	if err != nil {
 		reply(pipe, false, err)
 		return
@@ -239,19 +275,28 @@ func serveClient(parent context.Context, h windows.Handle, pipe *os.File) (failu
 		for ctx.Err() == nil {
 			if result, err := windows.WaitForSingleObject(process, 50); err != nil || result != uint32(windows.WAIT_TIMEOUT) {
 				cancel()
+				emit.result("parent_exit", start, err)
 				return
 			}
 		}
 	}()
 	defer func() { cancel(); <-watched }()
-	if pipe.SetDeadline(time.Now().Add(handshakeTimeout)) != nil || ctx.Err() != nil {
+	if err := pipe.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		emit.result("pipe", start, err)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	switch hello[0] {
 	case requestRecover:
-		failure = cleanup()
-		if failure != nil {
+		for range 2 {
+			begin := time.Now()
 			failure = cleanup()
+			emit.result("recover", begin, failure)
+			if failure == nil {
+				break
+			}
 		}
 		reply(pipe, false, failure)
 	case requestOpen:
@@ -267,29 +312,47 @@ func serveClient(parent context.Context, h windows.Handle, pipe *os.File) (failu
 			}
 			ack <- valid
 		}()
+		begin := emit.start("configure")
 		tun, dns, err := configure(ctx)
+		emit.result("configure", begin, err)
 		if tun != nil {
 			defer func() {
-				if tun.Close() != nil {
+				closed := time.Now()
+				err := tun.Close()
+				emit.result("close", closed, err)
+				if err != nil {
 					// Retry only this lease before admitting another client.
 					failure = cleanupLease(tun.owner)
+					emit.result("cleanup", closed, failure)
 				}
 			}()
 		}
 		if _, writeErr := pipe.Write([]byte{statusFor(dns, err)}); writeErr != nil {
 			cancel()
+			emit.result("pipe", begin, writeErr)
 		}
-		if !<-ack || err != nil || pipe.SetDeadline(time.Time{}) != nil || ctx.Err() != nil {
+		if !<-ack {
+			emit.result("pipe", begin, io.ErrUnexpectedEOF)
+			return
+		}
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		if err := pipe.SetDeadline(time.Time{}); err != nil {
+			emit.result("pipe", begin, err)
 			return
 		}
 		channel := packets{pipe}
-		done := make(chan struct{}, 2)
-		go func() { forward(tun, channel, true); done <- struct{}{} }()
-		go func() { forward(channel, tun, false); done <- struct{}{} }()
-		<-done
+		relay := emit.start("relay")
+		done := make(chan error, 2)
+		go func() { done <- forward(tun, channel, true) }()
+		go func() { done <- forward(channel, tun, false) }()
+		relayErr := <-done
 		cancel()
 		<-done
+		emit.result("relay", relay, relayErr)
 	default:
+		emit.result("pipe", start, ErrDenied)
 		reply(pipe, false, ErrDenied)
 	}
 	return

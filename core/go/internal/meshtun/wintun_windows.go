@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os/exec"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -26,20 +27,24 @@ type device struct {
 var moveMemory = windows.NewLazySystemDLL("ntdll.dll").NewProc("RtlMoveMemory")
 
 func configure(ctx context.Context) (*device, bool, error) {
-	dll, err := loadWintun()
+	emit := diagnostics(ctx)
+	dll, err := loadWintun(emit)
 	if err != nil {
 		return nil, false, err
 	}
+	start := time.Now()
 	d := &device{ctx: ctx, dll: dll}
 	// Return partially initialized devices to the service for checked rollback.
 	name, _ := windows.UTF16PtrFromString("EverNet")
 	guid, _ := windows.GUIDFromString("{D71523B5-BAC1-457C-B0E9-AF012BD3E6ED}")
-	d.adapter, _, _ = dll.MustFindProc("WintunCreateAdapter").Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&guid)))
+	d.adapter, _, err = dll.MustFindProc("WintunCreateAdapter").Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&guid)))
 	if d.adapter == 0 {
+		emit.result("device", start, err)
 		return d, false, ErrDevice
 	}
-	d.session, _, _ = dll.MustFindProc("WintunStartSession").Call(d.adapter, 4<<20)
+	d.session, _, err = dll.MustFindProc("WintunStartSession").Call(d.adapter, 4<<20)
 	if d.session == 0 {
+		emit.result("device", start, err)
 		return d, false, ErrDevice
 	}
 	event, _, _ := dll.MustFindProc("WintunGetReadWaitEvent").Call(d.session)
@@ -53,8 +58,10 @@ func configure(ctx context.Context) (*device, bool, error) {
 	var index uint32
 	result, _, _ := windows.NewLazySystemDLL("iphlpapi.dll").NewProc("ConvertInterfaceLuidToIndex").Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&index)))
 	if result != 0 || index == 0 {
+		emit.result("device", start, ErrSetup)
 		return d, false, ErrSetup
 	}
+	emit.result("device", start, nil)
 	dns, err := d.configureNetwork(index)
 	if err != nil || ctx.Err() != nil {
 		return d, false, ErrSetup
@@ -64,11 +71,13 @@ func configure(ctx context.Context) (*device, bool, error) {
 }
 
 func (d *device) Close() error {
+	start := time.Now()
 	if d.session != 0 {
 		d.dll.MustFindProc("WintunEndSession").Call(d.session)
 	}
 	if d.adapter != 0 {
 		d.dll.MustFindProc("WintunCloseAdapter").Call(d.adapter)
+		diagnostics(d.ctx).result("route_rollback", start, nil)
 	}
 	d.dll.Release()
 	return d.releaseNetwork()
