@@ -20,6 +20,7 @@ const HOST: &str = "matrix.invalid";
 const PRIVATE_HEADER: &str = "evernet-local";
 pub(super) const LIST_HEADER: &str = "evernet-local-room-list";
 pub(super) const ATTACHMENT_HEADER: &str = "evernet-attachment-source-id";
+const MAX_CONCURRENT_REQUESTS: usize = 32;
 const HEADER_LIMIT: usize = 32 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
@@ -114,6 +115,7 @@ impl Gateway {
         #[cfg(windows)]
         let (gateway, builder) = {
             use tokio::net::windows::named_pipe::ServerOptions;
+
             let mut random = [0; 32];
             getrandom::fill(&mut random).map_err(|_| NetworkError::HttpClient)?;
             let path = format!(
@@ -121,24 +123,24 @@ impl Gateway {
                 Base64::<UrlSafe>::new(random.to_vec()).encode()
             );
             let builder = builder.windows_named_pipe(path.clone());
-            let mut pipe = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&path)
-                .map_err(|_| NetworkError::HttpClient)?;
-            let worker = tokio::spawn(async move {
-                let mut tasks = JoinSet::new();
-                while pipe.connect().await.is_ok() {
-                    let Ok(next) = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&path)
-                    else {
-                        break;
-                    };
-                    upstream.dispatch(&mut tasks, pipe);
-                    pipe = next;
-                }
-            });
+            // reqwest opens a pipe once per request. A burst can arrive before
+            // the accept task runs, so create the listening instances up front.
+            let listen = move |first| {
+                ServerOptions::new()
+                    .first_pipe_instance(first)
+                    .reject_remote_clients(true)
+                    .create(&path)
+                    .map(|pipe| async move { pipe.connect().await.map(|()| pipe) })
+            };
+            let mut listeners = Vec::with_capacity(MAX_CONCURRENT_REQUESTS);
+            for index in 0..MAX_CONCURRENT_REQUESTS {
+                listeners.push(listen(index == 0).map_err(|_| NetworkError::HttpClient)?);
+            }
+            let worker = tokio::spawn(run_listeners(
+                listeners,
+                move || listen(false),
+                move |tasks, pipe| upstream.dispatch(tasks, pipe),
+            ));
             (
                 Self {
                     worker: Some(worker),
@@ -155,6 +157,43 @@ impl Gateway {
     }
 }
 
+#[cfg(any(windows, test))]
+async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
+    initial: Vec<F>,
+    listen: impl Fn() -> std::io::Result<F>,
+    mut dispatch: impl FnMut(&mut JoinSet<()>, T),
+) {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    // Back off only the failed instance. Other pipes can still accept requests.
+    let listen = &listen;
+    let accept = |initial: std::io::Result<F>| async move {
+        let mut pending = initial;
+        let mut delays = [10, 50, 200].into_iter();
+        loop {
+            if let Ok(connection) = pending
+                && let Ok(pipe) = connection.await
+            {
+                return Some(pipe);
+            }
+            let delay = delays.next()?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            pending = listen();
+        }
+    };
+    let mut listeners: FuturesUnordered<_> =
+        initial.into_iter().map(|pipe| accept(Ok(pipe))).collect();
+    let mut tasks = JoinSet::new();
+    while let Some(result) = listeners.next().await {
+        if let Some(pipe) = result {
+            listeners.push(accept(listen()));
+            dispatch(&mut tasks, pipe);
+        }
+    }
+    // All instances exhausted their retries. Finish already accepted requests.
+    while tasks.join_next().await.is_some() {}
+}
+
 impl Upstream {
     fn dispatch<Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         self: &Arc<Self>,
@@ -162,7 +201,7 @@ impl Upstream {
         mut stream: Stream,
     ) {
         while tasks.try_join_next().is_some() {}
-        if tasks.len() >= 32 {
+        if tasks.len() >= MAX_CONCURRENT_REQUESTS {
             return;
         }
         let upstream = Arc::clone(self);
@@ -671,6 +710,40 @@ mod tests {
         },
         owned_event_id, owned_room_id, owned_user_id,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_errors_preserve_other_connections_and_drain_requests() {
+        use std::{cell::Cell, future::ready, io::ErrorKind};
+
+        let attempts = Cell::new(0);
+        let listen = || {
+            attempts.set(attempts.get() + 1);
+            match attempts.get() {
+                2 => Ok(ready(Ok(3))),
+                _ => Err(ErrorKind::PermissionDenied.into()),
+            }
+        };
+        let initial = vec![
+            ready(Ok(1)),
+            ready(Err(ErrorKind::BrokenPipe.into())),
+            ready(Ok(2)),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_listeners(initial, listen, |tasks, id| {
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(id).unwrap();
+            });
+        })
+        .await;
+        let mut completed = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            completed.push(id);
+        }
+        completed.sort();
+        assert_eq!(completed, [1, 2, 3]);
+    }
 
     async fn forward_sdk<Request: OutgoingRequest<PathBuilder = VersionHistory>>(
         request: Request,

@@ -94,7 +94,7 @@ impl MatrixService {
         self.secrets()?;
         let mut profile = self.profile().map_err(|_| STORAGE_ERROR)?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
-            profile = self.resume_profile_cleanup(profile)?;
+            profile = self.resume_profile_cleanup(profile).await?;
         }
         let secrets = self.secrets()?;
         if profile
@@ -110,7 +110,7 @@ impl MatrixService {
                 .map_err(|_| STORAGE_ERROR)?
                 .is_some()
         {
-            profile.clear(secrets).map_err(profile_error)?;
+            profile.clear(secrets).await.map_err(profile_error)?;
         }
         self.storage = Some(
             MatrixStorage::open(profile, homeserver, secrets)
@@ -135,7 +135,11 @@ impl MatrixService {
                 }
             }
             if let Some(profile) = self.release_storage().await? {
-                profile.clear(self.secrets()?).map_err(profile_error)?;
+                // Activation can fail after save_session. Keep the pending marker
+                // and ownership across cancellation, even during SQLite teardown.
+                let previous = std::mem::replace(&mut self.logout, LogoutState::Idle);
+                self.resume_profile_cleanup(profile).await?;
+                self.logout = previous;
             }
         }
         result
@@ -280,7 +284,7 @@ impl MatrixService {
             _ => STORAGE_ERROR,
         })?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
-            self.resume_profile_cleanup(profile)?;
+            self.resume_profile_cleanup(profile).await?;
             return Ok(Value::Null);
         }
         let Some(session) = profile.load_session(secrets).map_err(secret_error)? else {
@@ -418,28 +422,23 @@ impl MatrixService {
         if let Some(profile) = self.release_storage().await? {
             self.cleanup_profile = Some(profile);
         }
-        self.clear_pending_profile()?;
+        self.clear_pending_profile().await?;
         stopped
     }
 
-    fn resume_profile_cleanup(&mut self, profile: Profile) -> Result<Profile, RpcError> {
+    async fn resume_profile_cleanup(&mut self, profile: Profile) -> Result<Profile, RpcError> {
         self.logout = LogoutState::Pending(Instant::now());
         self.cleanup_profile = Some(profile);
-        self.clear_pending_profile()
+        self.clear_pending_profile().await
     }
 
-    fn clear_pending_profile(&mut self) -> Result<Profile, RpcError> {
-        let profile = self.cleanup_profile.take().ok_or(STORAGE_ERROR)?;
-        let result = self.secrets().and_then(|secrets| {
-            profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
-            profile.clear(secrets).map_err(profile_error)
-        });
-        if let Err(error) = result {
-            self.cleanup_profile = Some(profile);
-            return Err(error);
-        }
+    async fn clear_pending_profile(&mut self) -> Result<Profile, RpcError> {
+        let profile = self.cleanup_profile.as_ref().ok_or(STORAGE_ERROR)?;
+        let secrets = self.secrets()?;
+        profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
+        profile.clear(secrets).await.map_err(profile_error)?;
         self.logout = LogoutState::Complete;
-        Ok(profile)
+        self.cleanup_profile.take().ok_or(STORAGE_ERROR)
     }
 }
 

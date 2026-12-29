@@ -968,6 +968,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_handles_concurrent_requests_before_the_worker_runs() {
+        let (_gateway, origin, http) =
+            Gateway::start(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
+        // Rejected routes exercise the local connection without an upstream server.
+        let request = || http.get(origin.clone()).send();
+        let (first, second) = tokio::join!(request(), request());
+        for result in [first, second] {
+            let response = result.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                br#"{"errcode":"M_FORBIDDEN","error":"request rejected"}"#
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn transport_sends_only_offline_sync_and_private_markers_to_homeserver() {
         use matrix_sdk::ruma::api::client::{receipt::create_receipt, sync::sync_events};
         use std::{

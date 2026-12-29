@@ -236,8 +236,24 @@ impl Profile {
         Ok(())
     }
 
-    pub(crate) fn clear(&self, store: &dyn SecretStore) -> Result<(), ProfileError> {
-        match fs::remove_dir_all(self.store_directory()) {
+    async fn remove_store(&self) -> io::Result<()> {
+        let directory = self.store_directory();
+        // SQLite connections may finish closing on background tasks after pause.
+        // On Windows only ERROR_SHARING_VIOLATION warrants waiting for them.
+        #[cfg(windows)]
+        for delay_ms in [10, 20, 40, 80, 160, 320] {
+            match fs::remove_dir_all(&directory) {
+                Err(error) if error.raw_os_error() == Some(32) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                result => return result,
+            }
+        }
+        fs::remove_dir_all(directory)
+    }
+
+    pub(crate) async fn clear(&self, store: &dyn SecretStore) -> Result<(), ProfileError> {
+        match self.remove_store().await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
