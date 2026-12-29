@@ -135,6 +135,10 @@ if ($Action -eq 'start') {
     }
     Start-Service -Name $name
     if ((Get-MeshService).State -ne 'Running') { throw 'Mesh service startup failed' }
+    # A crash kills the DNS lease process too. Restart the service to reap
+    # its journal. Normal SCM stops during rollback must stay stopped.
+    & "$env:SystemRoot\System32\sc.exe" failure $name reset= 86400 actions= restart/3000/restart/10000/restart/60000
+    if ($LASTEXITCODE -ne 0) { throw 'Mesh service recovery configuration failed' }
     return
 }
 

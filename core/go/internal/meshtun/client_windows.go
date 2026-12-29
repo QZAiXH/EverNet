@@ -78,21 +78,26 @@ func trustedServer(pipe windows.Handle) bool {
 	if windows.GetNamedPipeServerProcessId(pipe, &pid) != nil || pid == 0 {
 		return false
 	}
+	status, err := serviceStatus()
+	return err == nil && status.CurrentState == windows.SERVICE_RUNNING && status.ProcessId == pid
+}
+
+func serviceStatus() (windows.SERVICE_STATUS_PROCESS, error) {
+	var status windows.SERVICE_STATUS_PROCESS
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return false
+		return status, err
 	}
 	defer windows.CloseServiceHandle(scm)
 	name, _ := windows.UTF16PtrFromString(serviceName)
 	service, err := windows.OpenService(scm, name, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
-		return false
+		return status, err
 	}
 	defer windows.CloseServiceHandle(service)
-	var status windows.SERVICE_STATUS_PROCESS
 	var n uint32
-	return windows.QueryServiceStatusEx(service, windows.SC_STATUS_PROCESS_INFO, (*byte)(unsafe.Pointer(&status)), uint32(unsafe.Sizeof(status)), &n) == nil &&
-		status.CurrentState == windows.SERVICE_RUNNING && status.ProcessId == pid
+	err = windows.QueryServiceStatusEx(service, windows.SC_STATUS_PROCESS_INFO, (*byte)(unsafe.Pointer(&status)), uint32(unsafe.Sizeof(status)), &n)
+	return status, err
 }
 
 func dialPipe() (*os.File, error) {
@@ -197,8 +202,13 @@ func request(ctx context.Context, op byte, wait time.Duration) (*os.File, bool, 
 }
 
 func Recover() error {
+	// Only an unregistered optional service can be skipped. A stopped
+	// helper may still own a DNS lease, and a live one can reject the ACL.
+	if _, err := serviceStatus(); err == windows.ERROR_SERVICE_DOES_NOT_EXIST {
+		return CheckDesktopPrivilege()
+	}
 	_, _, err := request(context.Background(), requestRecover, 250*time.Millisecond)
-	if err == ErrBusy || err == ErrInstall {
+	if err == ErrBusy {
 		return nil
 	}
 	return err

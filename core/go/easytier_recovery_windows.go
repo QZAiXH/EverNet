@@ -207,6 +207,25 @@ func newTierDirectory() (string, func() error, error) {
 	return dir, cleanup, nil
 }
 
+func ownedTierDirectory(dir string, sid *windows.SID) (bool, error) {
+	attrs, err := windows.GetFileAttributes(windows.StringToUTF16Ptr(dir))
+	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, err
+	}
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return false, err
+	}
+	if owner == nil {
+		return false, windows.ERROR_INVALID_OWNER
+	}
+	return owner.Equals(sid), nil
+}
+
 func RecoverEasyTier() error {
 	return recoverEasyTier(os.Lstat)
 }
@@ -227,16 +246,11 @@ func recoverEasyTier(lstat func(string) (os.FileInfo, error)) error {
 			continue
 		}
 		dir := filepath.Join(root, entry.Name())
-		attrs, err := windows.GetFileAttributes(windows.StringToUTF16Ptr(dir))
-		if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			continue
+		owned, err := ownedTierDirectory(dir, user.User.Sid)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = errors.Join(failures, &os.PathError{Op: "inspect", Path: dir, Err: err})
 		}
-		sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-		if err != nil {
-			continue
-		}
-		owner, _, err := sd.Owner()
-		if err != nil || !owner.Equals(user.User.Sid) {
+		if !owned {
 			continue
 		}
 		marker, err := lstat(filepath.Join(dir, tierMarker))

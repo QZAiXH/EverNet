@@ -158,6 +158,54 @@ func TestEasyTierWindowsLifecycle(t *testing.T) {
 	}
 }
 
+func TestEasyTierWindowsRecoveryReportsOwnerAccessError(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMP", root)
+	t.Setenv("TEMP", root)
+	denied := filepath.Join(root, tierPrefix+"denied")
+	stale := filepath.Join(root, tierPrefix+"stale")
+	// OWNER RIGHTS removes the owner's implicit READ_CONTROL. Keep file
+	// operations available so the directory and its marker remain visible.
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;RC;;;OW)(A;;FA;;;OW)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	if err := windows.CreateDirectory(windows.StringToUTF16Ptr(denied), &sa); err != nil {
+		t.Fatal(err)
+	}
+	// RemoveAll opens the directory with READ_CONTROL on Windows.
+	t.Cleanup(func() {
+		if err := os.Remove(filepath.Join(denied, tierMarker)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+		if err := os.Remove(denied); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := os.Mkdir(stale, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{denied, stale} {
+		if err := os.WriteFile(filepath.Join(dir, tierMarker), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := windows.GetNamedSecurityInfo(denied, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("expected owner read to be denied, got %v", err)
+	}
+	if err := RecoverEasyTier(); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("lost owner inspection failure: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(denied, tierMarker)); err != nil {
+		t.Fatal("removed an unverified directory", err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("skipped the next stale directory", err)
+	}
+}
+
 func TestEasyTierWindowsRecoveryReportsMarkerErrors(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMP", root)

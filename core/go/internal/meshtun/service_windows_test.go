@@ -39,6 +39,19 @@ func TestWindowsServiceLive(t *testing.T) {
 		t.Skip("requires installed Windows fixture")
 	}
 	switch mode {
+	case "unavailable", "unsafe":
+		// Run once with a stopped service, then with the authenticated
+		// service rejecting the installed desktop's ACL.
+		if err := Recover(); err != ErrInstall {
+			t.Fatalf("recovery with %s installation: got %v, want %v", mode, err, ErrInstall)
+		}
+	case "absent":
+		if err := Recover(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Open(t.Context()); err != ErrInstall {
+			t.Fatal(err)
+		}
 	case "denied", "install":
 		want := ErrDenied
 		if mode == "install" {

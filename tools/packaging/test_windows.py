@@ -79,6 +79,15 @@ class WindowsInstaller(unittest.TestCase):
                     windows.verify_bundle(bundle, pin.hexdigest())
                 (bundle / name).write_bytes(b"trusted")
 
+    def test_service_crash_recovery(self):
+        lifecycle = (windows.HERE / "lifecycle.ps1").read_text()
+        start = lifecycle.split("if ($Action -eq 'start') {", 1)[1].split("    return", 1)[0]
+        # Both fresh and upgraded services must reach Running before arming
+        # recovery, so a failed initial start cannot queue a restart.
+        self.assertLess(start.index("Mesh service startup failed"), start.index("sc.exe\" failure $name"))
+        self.assertIn("actions= restart/", start)
+        self.assertIn("if ($LASTEXITCODE -ne 0)", start)
+
     def test_rollback_contract(self):
         setup = (windows.HERE / "windows.iss").read_text()
         self.assertIn("DeinitializeSetup", setup)

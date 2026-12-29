@@ -239,7 +239,9 @@ Get-DnsClientNrptRule | Where-Object { $_.Namespace -contains '.evernet.internal
 Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.evernet.internal' }
 ```
 
-- 安装后 `EverNetMeshHelper` 应为 Running、AUTO_START、LocalSystem。冷启动只清理残留。服务缺失或停止时检查事件查看器“Windows 日志 → 系统”中的 Service Control Manager 事件，核对安装目录仅管理员和 SYSTEM 可写，用已校验的安装包修复。
+- 安装后 `EverNetMeshHelper` 应为 Running、AUTO_START、LocalSystem。冷启动只清理残留。进程意外退出时，Windows 会尝试重启服务并清理上次的 DNS 规则。用 `sc.exe qfailure EverNetMeshHelper` 检查重启策略。
+- 修复前退出 EverNet，检查事件查看器“Windows 日志 → 系统”中的 Service Control Manager 事件，确认安装目录仅管理员和 SYSTEM 可写。若服务存在但已停止，用已校验的安装包覆盖安装，再核对服务状态。
+- 若 `sc.exe query EverNetMeshHelper` 返回 1060（服务缺失），覆盖安装会拒绝接管现有目录。先按上方命令检查网卡、路由和 NRPT，若有残留请联系管理员核查归属。确认无残留后，从“设置 → 应用 → 已安装的应用”卸载 EverNet 并保留用户数据，确认安装目录已移除，再用已校验的安装包全新安装并核对服务状态。
 - 开启后检查 WinTUN 网卡和 `100.118.0.0/16` 路由。若开启失败，关闭开关后查同网段的 VPN 路由冲突。仅域名失败时，检查 NRPT 规则 `EverNetMeshHelper` 是否将 `.evernet.internal` 指向 `100.118.0.2`，再用 `Resolve-DnsName svc-example.evernet.internal -Type A` 查询界面给出的实际名称。已有同后缀规则或组策略可能阻止分流，联系管理员核对，期间用获准服务的虚拟 IP 测试。
 - 关闭、桌面进程退出或重启后，EverNet 的网卡、路由和 NRPT 规则应消失。卸载后 `Get-Service EverNetMeshHelper` 应报告找不到服务，`Test-Path 'C:\Program Files\EverNet'` 应返回 False。
 
