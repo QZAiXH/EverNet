@@ -8,10 +8,19 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import common
 import windows
 
 
 class WindowsInstaller(unittest.TestCase):
+    def test_run_removes_env_keys_case_insensitively(self):
+        with patch.dict(os.environ, clear=True, PSMODULEPATH="upper", PSModulePath="mixed",
+                        GOWORK="parent", KEEP="inherited"), patch("subprocess.run") as run:
+            common.run("powershell.exe", PSModulePath=None, EXTRA="child")
+            self.assertEqual(run.call_args.kwargs["env"],
+                             {"GOWORK": "off", "KEEP": "inherited", "EXTRA": "child"})
+            self.assertEqual(os.environ["PSModulePath"], "mixed")
+
     def test_app_local_matrix_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -54,9 +63,14 @@ class WindowsInstaller(unittest.TestCase):
                 def dependents(command):
                     return b"VCRUNTIME140.dll" if Path(command[-1]).name == binary else b"kernel32.dll"
 
-                with patch.dict(os.environ, VCToolsRedistDir=tmp), patch.object(windows, "run"), \
-                        patch("subprocess.check_output", side_effect=dependents):
+                with patch.dict(os.environ, VCToolsRedistDir=tmp, PSModulePath="pwsh-modules"), \
+                        patch("subprocess.check_output", side_effect=dependents), patch("subprocess.run") as run:
                     windows.stage_crt(app)
+                run.assert_called_once()
+                command, = run.call_args.args
+                self.assertEqual(command[0], "powershell.exe")
+                self.assertEqual(command[-2:], (windows.HERE / "verify-crt.ps1", root / "crt/vcruntime140.dll"))
+                self.assertNotIn("PSMODULEPATH", {key.upper() for key in run.call_args.kwargs["env"]})
                 windows.verify_bundle(app / "easytier", hashlib.sha256().hexdigest())
                 self.assertFalse((app / "vcruntime140.dll").exists())
                 self.assertEqual((root / "crt/vcruntime140.dll").read_bytes(), source.read_bytes())

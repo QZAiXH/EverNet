@@ -15,7 +15,11 @@ TUN = "evernet-tun-helper"
 
 
 def run(*args, cwd=ROOT, **env):
-    subprocess.run(args, cwd=cwd, check=True, env={**os.environ, "GOWORK": "off", **env})
+    child_env = {**os.environ, "GOWORK": "off", **env}
+    removed = {key.casefold() for key, value in env.items() if value is None}
+    if removed:
+        child_env = {key: value for key, value in child_env.items() if key.casefold() not in removed}
+    subprocess.run(args, cwd=cwd, check=True, env=child_env)
 
 
 def rust(*args, cwd=ROOT):
