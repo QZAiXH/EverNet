@@ -86,8 +86,9 @@ def stage_crt(app):
         dll = destination / "vcruntime140.dll"
         shutil.copyfile(sources[0], dll)
         validate_amd64(dll)
+        # Let Windows PowerShell 5.1 build its own module path when launched from pwsh.
         run("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", HERE / "verify-crt.ps1", dll)
+            "-File", HERE / "verify-crt.ps1", dll, PSModulePath=None)
 
 
 def validate_runtime(app):
