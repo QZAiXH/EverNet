@@ -169,7 +169,8 @@ func TestDesktopWorkflow(t *testing.T) {
 			t.Errorf("missing Windows prerequisite %s", prerequisite)
 		}
 	}
-	if !strings.Contains(windows.Run, "ISCC.exe") ||
+	if !strings.Contains(windows.Run, "Launch-VsDevShell.ps1") ||
+		!strings.Contains(windows.Run, "ISCC.exe") ||
 		!strings.Contains(windows.Run, `python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$env:EASYTIER_SHA256"`) ||
 		strings.Contains(windows.Run, "--config") {
 		t.Fatal("expected Windows production source build with no preset")

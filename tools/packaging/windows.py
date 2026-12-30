@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from urllib.request import urlopen
@@ -43,16 +44,56 @@ def stage_wintun(app, archive):
     shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.md", app / "THIRD_PARTY_LICENSES.md")
 
 
+def validate_amd64(path):
+    with path.open("rb") as image:
+        header = image.read(64)
+        if len(header) != 64 or not header.startswith(b"MZ"):
+            raise ValueError(f"invalid executable: {path.name}")
+        image.seek(struct.unpack_from("<I", header, 60)[0])
+        if image.read(6) != b"PE\0\0\x64\x86":
+            raise ValueError(f"expected Windows amd64: {path.name}")
+
+
+def needs_crt(binary):
+    output = subprocess.check_output(["dumpbin.exe", "/nologo", "/dependents", binary])
+    imports = {line.strip() for line in output.lower().splitlines() if line.strip().endswith(b".dll")}
+    if not imports:
+        raise ValueError(f"cannot determine DLL imports for {binary.name}")
+    runtime = {name for name in imports if name.startswith((b"vcruntime", b"msvcp", b"concrt"))}
+    if runtime - {b"vcruntime140.dll"}:
+        raise ValueError(f"unsupported MSVC runtime imports for {binary.name}: {sorted(runtime)}")
+    return bool(runtime)
+
+
+def stage_crt(app):
+    matrix = needs_crt(app / (MATRIX + ".exe"))
+    core = needs_crt(app / "easytier/easytier-core.exe")
+    cli = needs_crt(app / "easytier/easytier-cli.exe")
+    if not (matrix or core or cli):
+        return
+    redist = os.environ.get("VCToolsRedistDir")
+    if not redist:
+        raise ValueError("set VCToolsRedistDir using the x64 Visual Studio developer shell")
+    sources = list(Path(redist).glob("x64/Microsoft.VC14[0-9].CRT/vcruntime140.dll"))
+    if len(sources) != 1:
+        raise ValueError("expected one x64 vcruntime140.dll under VCToolsRedistDir")
+    destinations = [app] if matrix else []
+    if core or cli:
+        # Inno installs this beside EasyTier without modifying the pinned bundle.
+        destinations.append(app.parent / "crt")
+    for destination in destinations:
+        destination.mkdir(exist_ok=True)
+        dll = destination / "vcruntime140.dll"
+        shutil.copyfile(sources[0], dll)
+        validate_amd64(dll)
+        run("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", HERE / "verify-crt.ps1", dll)
+
+
 def validate_runtime(app):
     for name in ("EverNet.exe", MATRIX + ".exe", TUN + ".exe", "wintun.dll",
                  "easytier/easytier-core.exe", "easytier/easytier-cli.exe"):
-        with (app / name).open("rb") as image:
-            header = image.read(64)
-            if len(header) != 64 or not header.startswith(b"MZ"):
-                raise ValueError(f"invalid executable: {name}")
-            image.seek(struct.unpack_from("<I", header, 60)[0])
-            if image.read(6) != b"PE\0\0\x64\x86":
-                raise ValueError(f"expected Windows amd64: {name}")
+        validate_amd64(app / name)
     validate_helper(app / (MATRIX + ".exe"))
     for name in ("web/dist/index.html", "web/dist/app.js", "web/dist/theme-init.js",
                  "web/dist/styles.css", "THIRD_PARTY_LICENSES.md", "licenses/GPL-2.0.txt",
@@ -84,6 +125,7 @@ def build_runtime(app, args):
 
     stage_matrix(app / (MATRIX + ".exe"))
     validate_runtime(app)
+    stage_crt(app)
 
 
 def compile_installer(stage, version, output):

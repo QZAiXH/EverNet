@@ -47,6 +47,10 @@ $env:CMAKE_GENERATOR = 'Ninja'
 python tools/packaging/windows.py --version 1.0.0 --output-dir dist
 ```
 
+本地与 CI 均使用 x64 开发者环境中的 `dumpbin.exe /dependents` 检查 Matrix 助手及 EasyTier 的 core、cli。若手动配置工具链，将 `VCToolsRedistDir` 指向匹配的 Visual Studio `VC\Redist\MSVC\<版本>\`，其中应有 `x64\Microsoft.VC143.CRT\vcruntime140.dll`（以 VS 2022 为例）。打包脚本校验 x64 架构、Microsoft 签名和原始文件名，遇到未支持的 MSVC 依赖会停止。发布前核对[再分发许可](../THIRD_PARTY_LICENSES.md#windows-visual-c-运行库)，更新工具链安全补丁后重新打包发布。
+
+安装器按[应用本地部署](https://learn.microsoft.com/en-us/cpp/windows/choosing-a-deployment-method)将 `vcruntime140.dll` 放在导入它的程序旁。当前仅 Matrix 助手需要该文件。验收时从普通用户开始菜单启动，避免开发者 PATH 掩盖缺失依赖。若助手以 `0xC0000135` 退出，核对安装目录内助手旁的 DLL 和签名，使用校验通过的安装包修复。
+
 三种脚本均编译前端、桌面宿主、Matrix 助手、EasyTier 和系统组网助手。可追加 `--config /absolute/path/defaults.json` 预置公开默认值。安装目录可被其他用户读取，网络密钥应私下发放。产物在 `dist/`，本地产物使用随包的 `.deb.sha256`、`.pkg.sha256` 或 `.exe.sha256` 单文件校验单。
 
 ## 2. 校验、安装与卸载

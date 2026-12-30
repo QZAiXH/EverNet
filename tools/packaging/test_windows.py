@@ -1,6 +1,8 @@
 import hashlib
+import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,12 +12,94 @@ import windows
 
 
 class WindowsInstaller(unittest.TestCase):
+    def test_app_local_matrix_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "app"
+            redist = root / "Redist/MSVC/14.44.35112"
+            crt = redist / "x64/Microsoft.VC143.CRT"
+            crt.mkdir(parents=True)
+            image = b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x64\x86"
+            (crt / "vcruntime140.dll").write_bytes(image)
+            (crt / "msvcp140.dll").write_bytes(b"unused")
+            args = SimpleNamespace(version="0.7.6", config=None, wintun_zip=None,
+                                   easytier_dir=root, easytier_sha256=hashlib.sha256().hexdigest())
+
+            def dependents(command, **kwargs):
+                if Path(command[-1]).name == "evernet-matrix-helper.exe":
+                    return b"    VCRUNTIME140.dll\r\n    api-ms-win-crt-string-l1-1-0.dll\r\n"
+                return b"    KERNEL32.dll\r\n"
+
+            with patch.dict(os.environ, VCToolsRedistDir=str(redist)), patch.multiple(
+                    windows, stage_wintun=lambda *_: None, stage_easytier=lambda dest, *_: dest.mkdir(),
+                    build_web=lambda *_: None, stage_matrix=lambda *_: None, validate_runtime=lambda *_: None
+            ), patch("subprocess.check_output", side_effect=dependents), patch.object(windows, "run") as run:
+                windows.build_runtime(app, args)
+            self.assertEqual(list(app.rglob("*.dll")), [app / "vcruntime140.dll"])
+            self.assertEqual((app / "vcruntime140.dll").read_bytes(), image)
+            windows.verify_bundle(app / "easytier", args.easytier_sha256)
+            self.assertEqual(run.call_args.args[-2:], (windows.HERE / "verify-crt.ps1", app / "vcruntime140.dll"))
+            self.assertIn("vcruntime140.dll", (windows.ROOT / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8"))
+
+    def test_easytier_crt_outside_pin(self):
+        for binary in ("easytier-cli.exe", "easytier-core.exe"):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = root / "app"
+                (app / "easytier").mkdir(parents=True)
+                source = root / "x64/Microsoft.VC143.CRT/vcruntime140.dll"
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x64\x86")
+
+                def dependents(command):
+                    return b"VCRUNTIME140.dll" if Path(command[-1]).name == binary else b"kernel32.dll"
+
+                with patch.dict(os.environ, VCToolsRedistDir=tmp), patch.object(windows, "run"), \
+                        patch("subprocess.check_output", side_effect=dependents):
+                    windows.stage_crt(app)
+                windows.verify_bundle(app / "easytier", hashlib.sha256().hexdigest())
+                self.assertFalse((app / "vcruntime140.dll").exists())
+                self.assertEqual((root / "crt/vcruntime140.dll").read_bytes(), source.read_bytes())
+                self.assertIn(r'Source: "{#Stage}\crt\vcruntime140.dll"; DestDir: "{app}\easytier"',
+                              (windows.HERE / "windows.iss").read_text())
+
+    def test_crt_rejections(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, VCToolsRedistDir=tmp), \
+                patch("subprocess.check_output") as dumpbin, patch.object(windows, "run") as verify:
+            app = Path(tmp) / "app"
+            app.mkdir()
+            dumpbin.return_value = b"kernel32.dll"
+            windows.stage_crt(app)
+            self.assertEqual(list(app.iterdir()), [])
+            for imports in (b"", b"vcruntime140d.dll", b"msvcp140.dll"):
+                dumpbin.return_value = imports
+                with self.assertRaises(ValueError):
+                    windows.stage_crt(app)
+            dumpbin.return_value = b"vcruntime140.dll"
+            with self.assertRaisesRegex(ValueError, "x64"):
+                windows.stage_crt(app)
+            dll = Path(tmp) / "x64/Microsoft.VC143.CRT/vcruntime140.dll"
+            dll.parent.mkdir(parents=True)
+            dll.write_bytes(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x64\xaa")
+            with self.assertRaisesRegex(ValueError, "amd64"):
+                windows.stage_crt(app)
+            verify.assert_not_called()
+            dll.write_bytes(dll.read_bytes()[:-2] + b"\x64\x86")
+            verify.side_effect = subprocess.CalledProcessError(1, "powershell.exe")
+            with self.assertRaises(subprocess.CalledProcessError):
+                windows.stage_crt(app)
+            script = (windows.HERE / "verify-crt.ps1").read_text()
+            for check in ("Get-AuthenticodeSignature", "Status -ne 'Valid'", "SignerCertificate.Subject",
+                          "O=Microsoft Corporation", "OriginalFilename -ne 'vcruntime140.dll'"):
+                self.assertIn(check, script)
+
     def test_desktop_version(self):
         args = SimpleNamespace(version="2.4.6-rc.1", config=None, wintun_zip=None,
                                easytier_dir=None)
         with tempfile.TemporaryDirectory() as tmp, patch.multiple(
                 windows, stage_wintun=lambda *_: None, stage_easytier=lambda *_: None,
-                build_web=lambda *_: None, stage_matrix=lambda *_: None, validate_runtime=lambda *_: None
+                build_web=lambda *_: None, stage_matrix=lambda *_: None, validate_runtime=lambda *_: None,
+                stage_crt=lambda *_: None
         ), patch.object(windows, "run") as run:
             windows.build_runtime(Path(tmp) / "app", args)
             desktop, = [call.args for call in run.call_args_list if call.args[-1] == "./apps/desktop"]

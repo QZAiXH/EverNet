@@ -459,6 +459,10 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+## Windows Visual C++ 运行库
+
+Microsoft Visual C++ Runtime（x64，`vcruntime140.dll`），© Microsoft Corporation。Windows 安装包按程序导入项随附 Visual Studio Redist 目录中的原版签名 DLL。再分发者须持有适用的 Visual Studio 许可并遵守对应 Microsoft 软件许可条款中的 Distributable Code 条款及 REDIST 清单。参见 [Microsoft 再分发说明与许可清单](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files)。
+
 ## Windows 系统组网
 
 - 独立 LocalSystem 服务 `evernet-tun-helper.exe` 仅通过官方 `wintun.h` 公布的 API 动态加载外置 [Wintun 0.14.1](https://www.wintun.net/builds/wintun-0.14.1.zip) 的 `wintun/bin/amd64/wintun.dll`。桌面进程不嵌入或加载该 DLL。官方 ZIP SHA-256 为 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，DLL SHA-256 为 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`。

@@ -18,6 +18,7 @@ Compression=zip/5
 [Files]
 Source: "{#Stage}\app\evernet-tun-helper.exe"; Flags: dontcopy
 Source: "{#Stage}\app\*"; DestDir: "{app}"; Excludes: "evernet-tun-helper.exe"; Flags: ignoreversion recursesubdirs
+Source: "{#Stage}\crt\vcruntime140.dll"; DestDir: "{app}\easytier"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

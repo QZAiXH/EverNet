@@ -275,7 +275,9 @@ jobs:
         shell: pwsh
         run: |
           $env:Path = "${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
-          Get-Command ISCC.exe
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command ISCC.exe, dumpbin.exe
           python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$env:EASYTIER_SHA256"
       - name: Package desktop
         id: package
