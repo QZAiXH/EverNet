@@ -631,9 +631,16 @@ func TestBoundMethods(t *testing.T) {
 	}
 }
 
+const probeWait = 3 * time.Second
+
 func awaitProbe(t *testing.T, bridge *BootstrapBridge) Snapshot {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	return awaitProbeWithin(t, bridge, probeWait)
+}
+
+func awaitProbeWithin(t *testing.T, bridge *BootstrapBridge, timeout time.Duration) Snapshot {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
@@ -1280,8 +1287,13 @@ func TestDesktopHelperRetry(t *testing.T) {
 				}
 			}
 			t.Setenv("EVERNET_TEST_RETRY_HELPER", "healthy")
+			retryWait := probeWait
+			if fault == "missing" && runtime.GOOS == "windows" {
+				// Spawning the freshly copied executable alone can take three seconds.
+				retryWait = 10 * time.Second
+			}
 			bridge.Retry()
-			if s := awaitProbe(t, bridge); s.LocalCore != core.StatusHealthy || s.ConnectionState != "online" || s.HelperUnreaped {
+			if s := awaitProbeWithin(t, bridge, retryWait); s.LocalCore != core.StatusHealthy || s.ConnectionState != "online" || s.HelperUnreaped {
 				t.Fatalf("retry: core=%s state=%s unreaped=%t", s.LocalCore, s.ConnectionState, s.HelperUnreaped)
 			}
 			awaitHelperEvent(t, logPath, "spawn", 2, `"outcome":"ok"`)
