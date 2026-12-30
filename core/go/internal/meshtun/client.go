@@ -53,14 +53,19 @@ func trustedDirectory(path string) bool {
 	}
 }
 
-func Recover() error {
+func recoverMesh(emit reporter) error {
 	if os.Geteuid() == 0 {
 		return ErrDenied
 	}
-	return recoverLease(directory(os.Getuid()), recoverPlatform)
+	return recoverLease(directory(os.Getuid()), func() error {
+		start := time.Now()
+		err := recoverPlatform()
+		emit.result("cleanup", start, err)
+		return err
+	})
 }
 
-func Open(ctx context.Context) (io.ReadWriteCloser, bool, error) {
+func openMesh(ctx context.Context) (io.ReadWriteCloser, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -84,13 +89,18 @@ type driver struct {
 func (d *driver) Close() error { return d.close() }
 
 func launch(ctx context.Context, dir string, cmd *exec.Cmd) (io.ReadWriteCloser, bool, error) {
+	emit := diagnostics(ctx)
+	start := time.Now()
 	l, err := acquire(dir)
+	emit.result("lease", start, err)
 	if err != nil {
 		return nil, false, err
 	}
 	var output bytes.Buffer
 	cmd.Stdout = &output
+	start = emit.start("elevate")
 	if err = cmd.Start(); err != nil {
+		emit.result("elevate", start, err)
 		return nil, false, errors.Join(ErrDenied, l.Close())
 	}
 	done := make(chan struct{})
@@ -109,15 +119,21 @@ func launch(ctx context.Context, dir string, cmd *exec.Cmd) (io.ReadWriteCloser,
 	if err != nil {
 		if startup.Err() != nil {
 			cmd.Process.Kill()
+			emit.result("elevate", start, startup.Err())
 			return nil, false, errors.Join(startup.Err(), l.Close())
 		}
 		<-done
+		failure := ErrDenied
 		if cmd.ProcessState.ExitCode() == 126 || output.String() == "cancelled\n" {
-			return nil, false, errors.Join(ErrCancelled, l.Close())
+			failure = ErrCancelled
 		}
-		return nil, false, errors.Join(ErrDenied, l.Close())
+		emit.result("elevate", start, failure)
+		return nil, false, errors.Join(failure, l.Close())
 	}
+	emit.result("elevate", start, nil)
+	var relay time.Time
 	closeDriver := sync.OnceValue(func() error {
+		closed := time.Now()
 		conn.Close()
 		var failure error
 		select {
@@ -128,36 +144,49 @@ func launch(ctx context.Context, dir string, cmd *exec.Cmd) (io.ReadWriteCloser,
 		case <-time.After(6 * time.Second):
 			failure = ErrSetup
 		}
-		return errors.Join(failure, l.Close())
+		if !relay.IsZero() {
+			emit.result("relay", relay, failure)
+		}
+		failure = errors.Join(failure, l.Close())
+		emit.result("close", closed, failure)
+		return failure
 	})
 	status, err := handshake(startup, conn)
 	if err != nil {
 		return nil, false, errors.Join(err, closeDriver())
 	}
+	relay = emit.start("relay")
 	return &driver{packets{conn}, closeDriver}, status == ready, nil
 }
 
 func handshake(ctx context.Context, conn *net.UnixConn) (byte, error) {
+	emit := diagnostics(ctx)
+	start := time.Now()
 	if !authenticated(conn, 0, 0) {
+		emit.result("auth", start, ErrDenied)
 		return 0, ErrDenied
 	}
+	emit.result("auth", start, nil)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	if _, err := conn.Write([]byte{1}); err != nil {
+	request := byte(1)
+	if emit != nil {
+		request = requestEvents
+	}
+	if _, err := conn.Write([]byte{request}); err != nil {
 		return 0, ErrSetup
 	}
-	var status [1]byte
-	_, err := io.ReadFull(conn, status[:])
+	status, err := readSetup(conn, emit)
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
 	if err != nil {
 		return 0, ErrSetup
 	}
-	switch status[0] {
+	switch status {
 	case ready, ipOnly:
-		return status[0], conn.SetDeadline(time.Time{})
+		return status, conn.SetDeadline(time.Time{})
 	case missing:
 		return 0, ErrDevice
 	case denied:

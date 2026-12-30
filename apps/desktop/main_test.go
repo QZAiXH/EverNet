@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"image/png"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +13,28 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/QZAiXH/EverNet/apps/desktop/bootstrap"
 )
+
+func TestWindowsTrayHasVisibleTemplate(t *testing.T) {
+	options := desktopTrayOptions("windows", nil)
+	icon, err := png.Decode(bytes.NewReader(options.Icon))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !options.IconIsTemplate {
+		t.Fatal("tray must adapt to a dark taskbar")
+	}
+	for y := 0; y < icon.Bounds().Dy(); y++ {
+		for x := 0; x < icon.Bounds().Dx(); x++ {
+			if _, _, _, alpha := icon.At(x, y).RGBA(); alpha == 0xffff {
+				return
+			}
+		}
+	}
+	t.Fatal("tray icon has no opaque pixels")
+}
 
 func TestFrontendWithoutBuiltAssets(t *testing.T) {
 	assets, closeAssets := openAssets(filepath.Join(t.TempDir(), "web", "dist"))
@@ -83,18 +106,18 @@ func TestDesktopAssetAndHelperDiscovery(t *testing.T) {
 	write(devHelper, "dev helper")
 	for _, production := range []string{"", "true", "0"} {
 		t.Setenv("EVERNET_DESKTOP_DEV", production)
-		if page := read(); !strings.Contains(page, "桌面界面资源尚未安装") || findHelper(install) != "" {
+		if page := read(); !strings.Contains(page, "桌面界面资源尚未安装") || bootstrap.FindHelper(install) != "" {
 			t.Fatalf("production used a working directory resource with flag %q", production)
 		}
 	}
 	t.Setenv("EVERNET_DESKTOP_DEV", "1")
-	if read() != "dev page" || findHelper(install) != devHelper {
+	if read() != "dev page" || bootstrap.FindHelper(install) != devHelper {
 		t.Fatal("explicit development mode did not use working directory resources")
 	}
 	installedHelper := filepath.Join(install, name)
 	write(filepath.Join(install, "web", "dist", "index.html"), "installed page")
 	write(installedHelper, "installed helper")
-	if read() != "installed page" || findHelper(install) != installedHelper {
+	if read() != "installed page" || bootstrap.FindHelper(install) != installedHelper {
 		t.Fatal("installed resources did not take precedence")
 	}
 }

@@ -1,18 +1,23 @@
 package bootstrap
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -38,7 +43,7 @@ func TestControlPlaneURL(t *testing.T) {
 					t.Fatalf("lookup key = %q", key)
 				}
 				return test.input, test.present
-			})
+			}, "")
 			if endpoint != test.expected || valid != test.valid {
 				t.Fatalf("controlPlaneURL = %q, %t", endpoint, valid)
 			}
@@ -626,9 +631,16 @@ func TestBoundMethods(t *testing.T) {
 	}
 }
 
+const probeWait = 3 * time.Second
+
 func awaitProbe(t *testing.T, bridge *BootstrapBridge) Snapshot {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	return awaitProbeWithin(t, bridge, probeWait)
+}
+
+func awaitProbeWithin(t *testing.T, bridge *BootstrapBridge, timeout time.Duration) Snapshot {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
@@ -1076,5 +1088,252 @@ func healthyDiagnosis() core.Diagnosis {
 			Status: core.StatusHealthy,
 			Health: core.HTTPProbe{Status: core.StatusHealthy, ElapsedMillis: 12.5},
 		},
+	}
+}
+
+func TestDesktopPersistentDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("EVERNET_DATA_DIR", root)
+	t.Setenv("EVERNET_PROFILE_ID", "diagnostic-test")
+	t.Setenv("EVERNET_CONTROL_PLANE_URL", "http://127.0.0.1:1")
+	bridge, stop := Start(t.Context(), "")
+	defer stop()
+	awaitProbe(t, bridge)
+	if _, err := bridge.ProbeHomeserver(); err == nil {
+		t.Fatal("accepted empty homeserver")
+	}
+	bridge.mu.Lock()
+	bridge.homeserver.DefaultURL = "https://private-host.example"
+	bridge.matrix = matrixFixture(func(string, any, any) error { return &core.HelperRPCError{Code: -32001} })
+	bridge.mu.Unlock()
+	if _, err := bridge.ProbeHomeserver(); err == nil {
+		t.Fatal("expected probe error")
+	}
+	for component, markers := range map[string][]string{
+		"host":        {"helper_path_missing", "not_running", "invalid_url", `"rpc_code":-32001`},
+		"system-mesh": {"recover"},
+		"easytier":    {"recover"},
+		"rust-helper": {"startup"},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, "logs", "diagnostic-test", component+".log"))
+		if err != nil || strings.Contains(string(data), "private-host") {
+			t.Fatalf("%s: %v", component, err)
+		}
+		for _, marker := range markers {
+			if !strings.Contains(string(data), marker) {
+				t.Errorf("missing %s in %s", marker, data)
+			}
+		}
+	}
+}
+
+func TestProbeLocalFailureCategories(t *testing.T) {
+	bridge := newBootstrapBridge(t.Context(), true)
+	bridge.homeserver.DefaultURL = "https://private-host.example"
+	for _, want := range []string{"helper_unavailable", "keyring_locked"} {
+		if want == "keyring_locked" {
+			bridge.keyringLocked.Store(true)
+			bridge.matrix = matrixFixture(func(string, any, any) error { t.Fatal("called locked helper"); return nil })
+		}
+		if _, err := bridge.ProbeHomeserver(); err == nil {
+			t.Fatal("expected local rejection")
+		}
+		data, err := bridge.diagnosticBundle(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := fs.ReadFile(archive, "summary.json")
+		if err != nil || !bytes.Contains(summary, []byte(`"probeError":"`+want+`"`)) {
+			t.Fatalf("missing %s: %s %v", want, summary, err)
+		}
+	}
+}
+
+// StartHelper owns both streams. Handle its requests before the test runner starts.
+func init() {
+	fault := os.Getenv("EVERNET_TEST_RETRY_HELPER")
+	if os.Getenv("EVERNET_HELPER_PARENT_PID") == "" || fault == "" {
+		return
+	}
+	if fault == "early-exit" {
+		os.Exit(7)
+	}
+	in := json.NewDecoder(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for {
+		var request struct {
+			ID     uint64
+			Method string
+		}
+		if in.Decode(&request) != nil {
+			os.Exit(1)
+		}
+		var result any
+		switch request.Method {
+		case "system.ping":
+			if fault == "ping-timeout" {
+				continue
+			}
+			result = map[string]any{"pong": true, "version": "0.1.0", "ipcProtocolVersion": "0.2.0"}
+		case "system.capabilities":
+			if fault == "incompatible" {
+				result = map[string]string{"ipcProtocolVersion": "0.1.0"}
+				break
+			}
+			result = map[string]any{
+				"matrixEngine": "matrix-sdk-0.20.0", "ipcProtocolVersion": "0.2.0",
+				"sqlcipherVersion": "4.0", "secretStore": "unsupported",
+				"methods": []string{
+					"system.ping", "system.capabilities", "system.shutdown",
+					"auth.probe_homeserver", "auth.restore_session", "auth.login", "auth.register", "auth.logout",
+					"session.status", "devices.list", "devices.confirm_password", "devices.delete", "devices.retry_delete",
+					"verification.request_self", "verification.accept", "verification.start_sas",
+					"verification.confirm_sas", "verification.mismatch_sas", "verification.cancel",
+					"recovery.setup", "recovery.reset_key", "recovery.claim_one_time_key",
+					"recovery.recover_with_key", "recovery.reset_identity",
+				},
+			}
+		case "auth.restore_session":
+		case "system.shutdown":
+			result = map[string]bool{"shutdown": true}
+		default:
+			os.Exit(2)
+		}
+		if out.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}) != nil {
+			os.Exit(3)
+		}
+		if request.Method == "system.shutdown" {
+			os.Exit(0)
+		}
+	}
+}
+
+func TestDesktopHelperRetry(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			fmt.Fprint(w, `{"ready":true,"serverTime":"2026-12-08T00:00:00Z","protocolVersion":"0.2.0","componentVersions":{"control-plane":"0.1.2"}}`)
+		case "/v1/bootstrap":
+			fmt.Fprint(w, `{"transport":"http","push":["ws","sse"],"capabilities":[],"defaultHomeserverUrl":"https://matrix.example"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("EVERNET_CONTROL_PLANE_URL", server.URL)
+	t.Setenv("EVERNET_PROFILE_ID", "retry")
+	t.Setenv("EVERNET_DESKTOP_DEV", "")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"missing", "early-exit", "ping-timeout", "incompatible"} {
+		t.Run(fault, func(t *testing.T) {
+			root, install := t.TempDir(), t.TempDir()
+			t.Setenv("EVERNET_DATA_DIR", root)
+			t.Setenv("EVERNET_TEST_RETRY_HELPER", fault)
+			override := binary
+			if fault == "missing" {
+				override = ""
+			}
+			bridge, stop, err := StartDesktop(t.Context(), install, override, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			if s := awaitProbe(t, bridge); s.LocalCore != core.StatusError || s.ConnectionState != "core-error" || s.HelperUnreaped {
+				t.Fatalf("initial core=%s state=%s unreaped=%t", s.LocalCore, s.ConnectionState, s.HelperUnreaped)
+			}
+			logPath := filepath.Join(root, "logs", "retry", "host.log")
+			if fault == "missing" {
+				line := awaitHelperEvent(t, logPath, "path", 1, `"err_kind":"helper_path_missing"`)
+				var fields map[string]any
+				key := "os_errno"
+				if runtime.GOOS == "windows" {
+					key = "win32_err"
+				}
+				if err := json.Unmarshal([]byte(line), &fields); err != nil || fields[key] != float64(syscall.ENOENT) {
+					t.Fatalf("missing discovery error: %s", line)
+				}
+				if elapsed, ok := fields["dur_ms"].(float64); !ok || elapsed < 0 {
+					t.Fatalf("missing discovery duration: %s", line)
+				}
+				name := "evernet-matrix-helper"
+				if filepath.Ext(binary) == ".exe" {
+					name += ".exe"
+				}
+				executable, err := os.ReadFile(binary)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(install, name), executable, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// StartHelper records the exit code only after waiting for the child.
+				awaitHelperEvent(t, logPath, "exit", 1, `"exit_code":`)
+				switch fault {
+				case "early-exit":
+					awaitHelperEvent(t, logPath, "exit", 1, `"exit_code":7`)
+				case "ping-timeout":
+					awaitHelperEvent(t, logPath, "ping", 0, `"err_kind":"timeout"`)
+				case "incompatible":
+					awaitHelperEvent(t, logPath, "capabilities", 0, `"err_kind":"ipc_error"`)
+				}
+			}
+			t.Setenv("EVERNET_TEST_RETRY_HELPER", "healthy")
+			retryWait := probeWait
+			if fault == "missing" && runtime.GOOS == "windows" {
+				// Spawning the freshly copied executable alone can take three seconds.
+				retryWait = 10 * time.Second
+			}
+			bridge.Retry()
+			if s := awaitProbeWithin(t, bridge, retryWait); s.LocalCore != core.StatusHealthy || s.ConnectionState != "online" || s.HelperUnreaped {
+				t.Fatalf("retry: core=%s state=%s unreaped=%t", s.LocalCore, s.ConnectionState, s.HelperUnreaped)
+			}
+			awaitHelperEvent(t, logPath, "spawn", 2, `"outcome":"ok"`)
+		})
+	}
+}
+
+func TestHelperEventMatchesExactAttempt(t *testing.T) {
+	line := `{"op":"helper","stage":"spawn","attempt":10,"outcome":"ok"}`
+	if !matchesHelperEvent(line, "spawn", 10, `"outcome":"ok"`) || matchesHelperEvent(line, "spawn", 1, `"outcome":"ok"`) {
+		t.Fatal("attempt 10 must match only its own launch")
+	}
+}
+
+func matchesHelperEvent(line, stage string, attempt int, marker string) bool {
+	var event struct {
+		Op, Stage string
+		Attempt   int
+	}
+	return json.Unmarshal([]byte(line), &event) == nil && event.Op == "helper" &&
+		event.Stage == stage && event.Attempt == attempt && strings.Contains(line, marker)
+}
+
+// The error snapshot can precede completion of helper shutdown.
+func awaitHelperEvent(t *testing.T, path, stage string, attempt int, marker string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if matchesHelperEvent(line, stage, attempt, marker) {
+				return line
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing helper %s attempt %d %s", stage, attempt, marker)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

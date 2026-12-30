@@ -1499,7 +1499,14 @@ async fn locked_registration(sign_out: bool) {
             if path.is_dir() {
                 check_files(&path);
             } else if path.is_file() {
-                let bytes = std::fs::read(path).unwrap();
+                // Windows rejects even an EOF read on the active, empty lock file.
+                #[cfg(windows)]
+                if path.ends_with(".profile.lock") {
+                    assert_eq!(path.metadata().unwrap().len(), 0);
+                    continue;
+                }
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("audit {:?}: {error}", path.file_name()));
                 for marker in [PASSWORD, TOKEN, "access-fixture-A"] {
                     assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
                 }
@@ -1636,6 +1643,47 @@ async fn unlock_retries_failed_messaging_start() {
     .expect("session sync did not restart");
     assert_eq!(server.state.lock().unwrap().logout_attempts, 0);
     service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_restore_ignores_abandoned_profile_and_secret_writes() {
+    let root = rpc_profile_root();
+    let secrets = FailingSecretStore::default();
+    let (sender, _events) = mpsc::channel(128);
+    let start = || {
+        MatrixService::new(
+            sender.clone(),
+            "first".into(),
+            Some(root.path().to_owned()),
+            Ok(Box::new(secrets.clone())),
+        )
+    };
+    let server = MatrixFixture::start();
+    let mut service = start();
+    register_fixture_device(&mut service, server.address).await;
+    service.close().await.unwrap();
+    drop(service);
+
+    let profile = root.path().join("profiles/first");
+    let vault = root.path().join("secrets");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(profile.join(".profile.lock"), []).unwrap();
+    std::fs::write(profile.join(".tmpABC123"), b"{").unwrap();
+    std::fs::write(vault.join(".tmpDEF456"), [0xff]).unwrap();
+
+    let lock = crate::profile::Profile::open(root.path(), "first").unwrap();
+    let mut restarted = start();
+    let ping = rpc(&mut restarted, "system.ping", Value::Null).await;
+    assert_eq!(ping["result"]["pong"], true);
+    let caps = rpc(&mut restarted, "system.capabilities", Value::Null).await;
+    assert_eq!(caps["result"]["ipcProtocolVersion"], "0.2.0");
+    let busy = rpc(&mut restarted, "auth.restore_session", Value::Null).await;
+    assert_eq!(busy["error"]["code"], -32003);
+    drop(lock);
+
+    let restored = rpc(&mut restarted, "auth.restore_session", Value::Null).await;
+    assert_eq!(restored["result"]["deviceId"], "A", "{restored}");
+    restarted.close().await.unwrap();
 }
 
 #[tokio::test]

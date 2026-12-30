@@ -16,8 +16,9 @@ import (
 	v1 "github.com/QZAiXH/EverNet/protocol/gen/go/evernet/v1"
 )
 
+var clientVersion = core.DesktopVersion
+
 const (
-	clientVersion          = "0.1.0-s0a"
 	defaultControlPlaneURL = "http://127.0.0.1:8080"
 	probeInterval          = 15 * time.Second
 	s3ProbeInterval        = 4 * time.Second
@@ -115,29 +116,67 @@ func Start(ctx context.Context, helperPath string) (*BootstrapBridge, func()) {
 }
 
 func StartWithHelperOptions(ctx context.Context, helperPath string, options core.HelperOptions) (*BootstrapBridge, func()) {
-	return start(ctx, helperPath, options, S2Config{})
+	return desktopBridge(ctx).start(helperPath, options, S2Config{})
 }
 
 func StartWithS2(ctx context.Context, helperPath string, config S2Config) (*BootstrapBridge, func()) {
-	return start(ctx, helperPath, core.HelperOptions{
-		RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout,
-	}, config)
+	return desktopBridge(ctx).start(helperPath, desktopHelperOptions(), config)
 }
 
-func start(ctx context.Context, helperPath string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
-	endpoint, valid := controlPlaneURL(os.LookupEnv)
-	ctx, cancel := context.WithCancel(ctx)
-	bridge := newBootstrapBridge(ctx, valid)
+// StartDesktop records a single session even when configuration prevents
+// the native window and helper from starting.
+func StartDesktop(ctx context.Context, installDir, helperPath, corePath string) (*BootstrapBridge, func(), error) {
+	bridge := desktopBridge(ctx)
+	started := time.Now()
+	config, err := LoadDesktopConfig(installDir)
+	if err != nil {
+		bridge.events.ConfigFailure(started, err)
+		bridge.events.Stop()
+		return nil, nil, err
+	}
+	config.CorePath = corePath
+	options := desktopHelperOptions()
+	options.ResolvePath = func() (string, error) { return findHelper(installDir) }
+	active, shutdown := bridge.start(helperPath, options, config)
+	return active, shutdown, nil
+}
+
+func desktopHelperOptions() core.HelperOptions {
+	return core.HelperOptions{RequestTimeout: probeTimeout, ShutdownTimeout: hostHelperTimeout}
+}
+
+func desktopBridge(ctx context.Context) *BootstrapBridge {
+	bridge := newBootstrapBridge(ctx, false)
+	if err := bridge.events.Start(desktopDataDir(), desktopProfile()); err != nil {
+		slog.Warn("无法写入本地诊断日志")
+	}
+	bridge.events.Host("starting")
+	bridge.events.Helper("unconfigured")
+	bridge.events.EasyTier("stopped")
+	bridge.events.Mesh("off")
+	return bridge
+}
+
+func (bridge *BootstrapBridge) start(helperPath string, options core.HelperOptions, config S2Config) (*BootstrapBridge, func()) {
+	started := time.Now()
+	endpoint, valid := controlPlaneURL(os.LookupEnv, config.origin)
+	ctx, cancel := context.WithCancel(bridge.ctx)
+	bridge.ctx = ctx
+	bridge.configure(valid)
+	options.Events = &bridge.events
+	if !valid {
+		bridge.events.ConfigFailure(started, nil)
+	}
 	if valid {
 		bridge.matrixHealth = newMatrixHealthClient()
 	}
 	config.origin = endpoint
-	if err := core.RecoverEasyTier(); err != nil {
+	if err := bridge.events.RecoverEasyTier(); err != nil {
 		bridge.events.EasyTier("error")
 		slog.Warn("未能清理上次的联机临时目录")
 	}
 	// Recovery is unprivileged. Retry a failed recovery on explicit activation.
-	adapter, err := core.NewPlatformMeshAdapter()
+	adapter, err := bridge.events.NewPlatformMeshAdapter()
 	if err != nil {
 		bridge.events.Mesh("error")
 		reportMeshFailure("系统组网启动清理失败", err)
@@ -159,6 +198,7 @@ func start(ctx context.Context, helperPath string, options core.HelperOptions, c
 				custom := bridge.homeserver.CustomURL
 				bridge.mu.Unlock()
 				return core.DiagnoseWithOptions(ctx, native, endpoint, probeTimeout, core.DiagnoseOptions{
+					Events:              &bridge.events,
 					CustomHomeserverURL: custom,
 					OnBootstrap:         bridge.updateBootstrap,
 				})
@@ -183,6 +223,7 @@ func (bridge *BootstrapBridge) startRuntime(cancel context.CancelFunc, probe fun
 		cancel()
 		bridge.operations.Unlock()
 		<-done
+		bridge.events.Stop()
 	}
 }
 
@@ -193,30 +234,35 @@ func newBootstrapBridge(ctx context.Context, valid bool) *BootstrapBridge {
 		url, _ = core.LoadCustomHomeserverURL(path)
 	}
 	bridge := &BootstrapBridge{
-		saveDiagnostic:   saveDiagnosticFile,
-		removeTemp:       os.Remove,
-		s4Open:           chooseNativeFile,
-		s4Save:           saveNativeFile,
-		ctx:              ctx,
-		diagnostics:      summarize(core.Diagnosis{}, valid),
-		sessionAdmission: sessionAdmission{logout: logoutNeedsRestore, restoring: valid},
+		saveDiagnostic: saveDiagnosticFile,
+		removeTemp:     os.Remove,
+		s4Open:         chooseNativeFile,
+		s4Save:         saveNativeFile,
+		ctx:            ctx,
+
+		sessionAdmission: sessionAdmission{logout: logoutNeedsRestore},
 		homeserver:       Homeserver{CustomURL: url},
 		homeserverPath:   path,
 		recheck:          make(chan struct{}, 1),
 	}
 	bridge.host.load(path)
-	bridge.events.Host("starting")
-	bridge.events.Helper("unconfigured")
-	bridge.events.EasyTier("stopped")
-	bridge.events.Mesh("off")
-	bridge.diagnostics.Checking = valid
+	bridge.configure(valid)
 	return bridge
 }
 
-func controlPlaneURL(lookup func(string) (string, bool)) (string, bool) {
+func (bridge *BootstrapBridge) configure(valid bool) {
+	bridge.restoring = valid
+	bridge.diagnostics = summarize(core.Diagnosis{}, valid)
+	bridge.diagnostics.Checking = valid
+}
+
+func controlPlaneURL(lookup func(string) (string, bool), fallback string) (string, bool) {
 	endpoint, overridden := lookup("EVERNET_CONTROL_PLANE_URL")
 	if !overridden {
-		endpoint = defaultControlPlaneURL
+		endpoint = fallback
+		if endpoint == "" {
+			endpoint = defaultControlPlaneURL
+		}
 	}
 	if core.ValidateBootstrapURL(endpoint) != nil {
 		return "", false
@@ -377,7 +423,9 @@ func (b *BootstrapBridge) run(ctx context.Context, start func() managedHelper, d
 }
 
 func (b *BootstrapBridge) watchHelper(ctx context.Context, helper *core.Helper) {
-	_ = helper.Wait(ctx)
+	started := time.Now()
+	err := helper.Wait(ctx)
+	b.events.WatchHelper(started, err)
 	if ctx.Err() != nil {
 		return
 	}

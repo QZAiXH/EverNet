@@ -458,3 +458,14 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
+
+## Windows Visual C++ 运行库
+
+Microsoft Visual C++ Runtime（x64，`vcruntime140.dll`），© Microsoft Corporation。Windows 安装包按程序导入项随附 Visual Studio Redist 目录中的原版签名 DLL。再分发者须持有适用的 Visual Studio 许可并遵守对应 Microsoft 软件许可条款中的 Distributable Code 条款及 REDIST 清单。参见 [Microsoft 再分发说明与许可清单](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files)。
+
+## Windows 系统组网
+
+- 独立 LocalSystem 服务 `evernet-tun-helper.exe` 仅通过官方 `wintun.h` 公布的 API 动态加载外置 [Wintun 0.14.1](https://www.wintun.net/builds/wintun-0.14.1.zip) 的 `wintun/bin/amd64/wintun.dll`。桌面进程不嵌入或加载该 DLL。官方 ZIP SHA-256 为 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，DLL SHA-256 为 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`。
+- WireGuard LLC 签名的原版 DLL 适用压缩包内的 [Prebuilt Binaries License 全文](core/go/cmd/evernet-tun-helper/licenses/Wintun-0.14.1.txt)。保留原版二进制和声明，按第 3(d) 条与仅使用许可 API 的应用一同分发。
+- Wintun 源码采用 [GPL v2 全文](core/go/cmd/evernet-tun-helper/licenses/GPL-2.0.txt)。获取对应源码可执行 `git clone --branch 0.14.1 --depth 1 https://git.zx2c4.com/wintun`，按[该版本 README](https://git.zx2c4.com/wintun/tree/README.md?h=0.14.1) 构建。源码授权与官方签名二进制授权各自适用。公开大规模分发前复核独立助手的许可证策略。
+- Windows 服务控制、命名管道和令牌检查使用既有 `golang.org/x/sys/windows` 及其 `svc` 包 v0.50.0，随附 [BSD 三条款许可](core/go/cmd/evernet-tun-helper/licenses/Go-Sys.txt)。

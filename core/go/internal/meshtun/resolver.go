@@ -4,6 +4,7 @@ package meshtun
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -63,7 +64,18 @@ func (r resolverLease) requestCleanup(socket string) error {
 	if err != nil {
 		return err
 	}
-	return conn.Close()
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(conn, status[:]); err != nil {
+		return errors.Join(ErrSetup, err)
+	}
+	if status[0] != cleanupOK {
+		return ErrSetup
+	}
+	return nil
 }
 
 func (r resolverLease) lock() (*os.File, error) {

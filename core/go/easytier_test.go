@@ -23,37 +23,18 @@ func TestEasyTierSupervisorSwitchesRelayAndReapsProcesses(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix executable fixtures")
 	}
-	dir := t.TempDir()
-	corePath := filepath.Join(dir, "easytier-core")
-	cliPath := filepath.Join(dir, "easytier-cli")
-	if err := os.WriteFile(corePath, []byte(`#!/bin/sh
-test -z "$ET_NETWORK_SECRET" && test -z "$ET_CONFIG_FILE" || exit 7
-test "$1" = "--config-file" && test -r "$2" || exit 8
-test "$#" -eq 5 && test "$3 $4 $5" = "--disable-env-parsing --rpc-portal-unix management.sock" || exit 9
-printf '%s\n' "$@" > params
-exec sleep 120
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cliPath, []byte(`#!/bin/sh
-test "$1 $2" = "--rpc-portal-unix management.sock" || exit 8
-shift 4
-case "$1 $2" in
-  'node info') test -s params && printf '{}\n' ;;
-  'connector list') config=$(sed -n '2p' params)
-                    relay=$(sed -n 's/^uri = "\(.*\)"$/\1/p' "$config")
-                    test -n "$relay" && printf '[{"url":{"url":"%s"}}]\n' "$relay" ;;
-  'route list') printf '[{"ipv4":"198.18.11.3/24","path_len":2}]\n' ;;
-  *) exit 3 ;;
-esac
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
+	corePath, cliPath, _, _ := writeBundleFixture(t, t.TempDir())
 	t.Setenv("ET_CONFIG_FILE", "/path/from/parent")
 	t.Setenv("ET_NETWORK_SECRET", "wrong-parent-secret")
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
+	root := t.TempDir()
+	var events DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
 	tier, err := startEasyTier(ctx, EasyTierConfig{
+		Events:   &events,
 		CorePath: corePath, CLIPath: cliPath, NetworkName: "evernet-test", NetworkSecret: "fixture-secret",
 		VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443",
 	})
@@ -116,6 +97,12 @@ esac
 	tier.mu.Lock()
 	err = tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.3"))
 	missing := tier.checkRouteLocked(ctx, netip.MustParseAddr("198.18.11.4"))
+	// The fixture rejects forwarding. Diagnostics still distinguish both mutations.
+	for _, action := range []string{"add", "remove"} {
+		if _, err := tier.cliLocked(ctx, "port-forward", action, "tcp", "private-bind", "private-destination"); err == nil {
+			t.Error("fixture accepted forwarding")
+		}
+	}
 	tier.mu.Unlock()
 	if err != nil || missing == nil {
 		t.Fatalf("overlay route validation: %v, %v", err, missing)
@@ -150,6 +137,20 @@ esac
 	}
 	if _, err := os.Stat(tier.dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("EasyTier process directory was not cleaned: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "easytier.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"spawn", "unix_socket", "exit_code", "cleanup", "private_config", "node_info", "connector_list", "route_list", "forward_add", "forward_remove"} {
+		if !strings.Contains(string(data), marker) {
+			t.Errorf("missing %s in tier history", marker)
+		}
+	}
+	for _, secret := range []string{"private-bind", "private-destination", "fixture-secret", "198.18.11", "evernet-test", "127.0.0.1", corePath, tier.dir} {
+		if strings.Contains(string(data), secret) {
+			t.Fatal("private EasyTier values in logs")
+		}
 	}
 }
 
@@ -205,21 +206,37 @@ func TestEasyTierInstalledBinaryAcceptsS2Flags(t *testing.T) {
 	}
 }
 
+func TestEasyTierDeployedRelay(t *testing.T) {
+	relay := os.Getenv("EVERNET_TEST_EASYTIER_RELAY")
+	if relay == "" {
+		t.Skip("requires a scoped EasyTier deployment")
+	}
+	corePath, cliPath := easyTierTestPair(t)
+	testEasyTierGate(t, corePath, cliPath, os.Getenv("EVERNET_EASYTIER_NETWORK_NAME"), os.Getenv("EVERNET_EASYTIER_NETWORK_SECRET"), relay, "")
+}
+
 func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
-	target := startTestEcho(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix CLI wrapper to delay port-forward acknowledgement")
+	}
 	corePath, cliPath := easyTierTestPair(t)
 	relayPath := easyTierTestRelay(t, corePath)
 	t.Setenv("EVERNET_TEST_LITERAL_SECRET", "must-remain-unexpanded")
-	listener, err := ListenOverlayGate()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
 	nonce := s2Nonce()
 	network := "evernet-test-" + s2Base64(nonce[:8])
 	secret := s2Base64(nonce[8:]) + "-${EVERNET_TEST_LITERAL_SECRET}"
 	first := startTestRelay(t, relayPath, network, secret)
 	second := startTestRelay(t, relayPath, network, secret)
+	testEasyTierGate(t, corePath, cliPath, network, secret, first, second)
+}
+
+func testEasyTierGate(t *testing.T, corePath, cliPath, network, secret, first, second string) {
+	target := startTestEcho(t)
+	listener, err := ListenOverlayGate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
 	providerConfig := EasyTierConfig{
 		CorePath: corePath, CLIPath: cliPath, NetworkName: network, NetworkSecret: secret,
 		VirtualIPv4: "198.18.11.2/24", Relay: first, Gates: []*OverlayGateListener{listener},
@@ -235,10 +252,11 @@ func TestEasyTierGateLoopbackAcrossRelaySwitch(t *testing.T) {
 	visitorConfig := providerConfig
 	visitorConfig.VirtualIPv4 = "198.18.11.3/24"
 	visitorConfig.Gates = nil
-	// Hold one successful add before its acknowledgement reaches the caller.
-	visitorConfig.CLIPath = filepath.Join(t.TempDir(), "easytier-cli")
-	t.Setenv("EVERNET_TEST_EASYTIER_CLI", cliPath)
-	if err := os.WriteFile(visitorConfig.CLIPath, []byte(`#!/bin/sh
+	if second != "" {
+		// Hold one successful add before its acknowledgement reaches the caller.
+		visitorConfig.CLIPath = filepath.Join(t.TempDir(), "easytier-cli")
+		t.Setenv("EVERNET_TEST_EASYTIER_CLI", cliPath)
+		if err := os.WriteFile(visitorConfig.CLIPath, []byte(`#!/bin/sh
 if [ "$5 $6" = "port-forward add" ] && [ -f pause-add ]; then
   "$EVERNET_TEST_EASYTIER_CLI" "$@" || exit $?
   printf '%s\n' "$8" > pending-bind
@@ -247,9 +265,11 @@ if [ "$5 $6" = "port-forward add" ] && [ -f pause-add ]; then
 fi
 exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
 `), 0700); err != nil {
-		t.Fatal(err)
+			t.Fatal(err)
+		}
+		visitorConfig.CorePath = bundleWrappedCLI(t, corePath, visitorConfig.CLIPath)
 	}
-	visitor, err := startEasyTier(t.Context(), visitorConfig)
+	visitor, err := StartEasyTier(t.Context(), visitorConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,6 +332,9 @@ exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
 	}
 	expectEcho(t, udp)
 	original := check()
+	if second == "" {
+		return
+	}
 	pause := filepath.Join(visitor.dir, "pause-add")
 	if err := os.WriteFile(pause, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -406,7 +429,7 @@ exec "$EVERNET_TEST_EASYTIER_CLI" "$@"
 	t.Setenv("EVERNET_TEST_LITERAL_SECRET", "must-remain-unexpanded")
 	nonce := s2Nonce()
 	tier, err := startEasyTier(t.Context(), EasyTierConfig{
-		CorePath: corePath, CLIPath: cliWrapper, NetworkName: "evernet-test-" + s2Base64(nonce[:8]),
+		CorePath: bundleWrappedCLI(t, corePath, cliWrapper), CLIPath: cliWrapper, NetworkName: "evernet-test-" + s2Base64(nonce[:8]),
 		NetworkSecret: s2Base64(nonce[8:]) + "-${EVERNET_TEST_LITERAL_SECRET}",
 		VirtualIPv4:   "198.18.11.3/24", Relay: "tcp://127.0.0.1:1",
 	})
@@ -534,8 +557,78 @@ func TestEasyTierRemoteOnlyForwardRejectsHostTCP(t *testing.T) {
 	requireRefused()
 }
 
-func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
-	dir := t.TempDir()
+func TestEasyTierInstalledBundle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix launcher")
+	}
+	const child = "EVERNET_TEST_SYMLINK_LAUNCH"
+	if os.Getenv(child) == "1" {
+		tier, err := StartEasyTier(t.Context(), EasyTierConfig{
+			NetworkName: "evernet-test", NetworkSecret: "fixture-secret",
+			VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tier.Close()
+		waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(t.Context()).RelayConnected })
+		return
+	}
+	install := t.TempDir()
+	dir := filepath.Join(install, "easytier")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeBundleFixture(t, dir)
+	app := filepath.Join(install, "EverNet")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(app, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "evernet")
+	if err := os.Symlink(app, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"direct": app, "launcher": link} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), path, "-test.run=^TestEasyTierInstalledBundle$")
+			cmd.Env = append(os.Environ(), child+"=1")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				for _, line := range strings.Split(string(output), "\n") {
+					t.Logf("child: %s", line)
+				}
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func bundleWrappedCLI(t *testing.T, corePath, cliPath string) string {
+	t.Helper()
+	dir := filepath.Dir(cliPath)
+	core := filepath.Join(dir, "easytier-core")
+	if err := os.Link(corePath, core); err != nil {
+		data, err := os.ReadFile(corePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(core, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixtureManifest(t, dir)
+	return core
+}
+
+func writeBundleFixture(t *testing.T, dir string) (string, string, *easyTierManifest, func()) {
+	t.Helper()
 	coreName, cliName := "easytier-core", "easytier-cli"
 	if runtime.GOOS == "windows" {
 		coreName += ".exe"
@@ -543,11 +636,44 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 	}
 	corePath := filepath.Join(dir, coreName)
 	cliPath := filepath.Join(dir, cliName)
-	coreBytes, cliBytes := []byte("fixture core"), []byte("fixture cli")
+	coreBytes := []byte(`#!/bin/sh
+test -z "$ET_NETWORK_SECRET" && test -z "$ET_CONFIG_FILE" || exit 7
+test "$1" = "--config-file" && test -r "$2" || exit 8
+test "$#" -eq 5 && test "$3 $4 $5" = "--disable-env-parsing --rpc-portal-unix management.sock" || exit 9
+printf '%s\n' "$@" > params
+exec sleep 120
+`)
+	cliBytes := []byte(`#!/bin/sh
+test "$1 $2" = "--rpc-portal-unix management.sock" || exit 8
+shift 4
+case "$1 $2" in
+  'node info') test -s params && printf '{}\n' ;;
+  'connector list') config=$(sed -n '2p' params)
+                    relay=$(sed -n 's/^uri = "\(.*\)"$/\1/p' "$config")
+                    test -n "$relay" && printf '[{"url":{"url":"%s"}}]\n' "$relay" ;;
+  'route list') printf '[{"ipv4":"198.18.11.3/24","path_len":2}]\n' ;;
+  *) exit 3 ;;
+esac
+`)
 	if err := os.WriteFile(corePath, coreBytes, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(cliPath, cliBytes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest, write := writeFixtureManifest(t, dir)
+	return corePath, cliPath, manifest, write
+}
+
+func writeFixtureManifest(t *testing.T, dir string) (*easyTierManifest, func()) {
+	t.Helper()
+	coreName, cliName := easyTierExecutableNames()
+	coreBytes, err := os.ReadFile(filepath.Join(dir, coreName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliBytes, err := os.ReadFile(filepath.Join(dir, cliName))
+	if err != nil {
 		t.Fatal(err)
 	}
 	manifest := easyTierManifest{
@@ -567,10 +693,16 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 		}
 	}
 	writeManifest()
+	return &manifest, writeManifest
+}
+
+func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
+	corePath, cliPath, manifest, writeManifest := writeBundleFixture(t, t.TempDir())
+	originalChecksum := manifest.CoreSHA256
 	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := verifiedEasyTierPair(corePath, filepath.Join(t.TempDir(), cliName)); err == nil {
+	if _, _, err := verifiedEasyTierPair(corePath, filepath.Join(t.TempDir(), filepath.Base(cliPath))); err == nil {
 		t.Fatal("accepted CLI from a separate bundle")
 	}
 	// Previous release allowed wildcard TCP port leases.
@@ -591,7 +723,7 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 	if _, _, err := verifiedEasyTierPair(corePath, cliPath); err == nil {
 		t.Fatal("accepted the wrong core checksum")
 	}
-	manifest.CoreSHA256 = fmt.Sprintf("%x", sha256.Sum256(coreBytes))
+	manifest.CoreSHA256 = originalChecksum
 	writeManifest()
 	if err := os.WriteFile(cliPath, []byte("changed CLI"), 0700); err != nil {
 		t.Fatal(err)
@@ -603,9 +735,6 @@ func TestEasyTierRejectsMismatchedBundle(t *testing.T) {
 
 func easyTierTestPair(t *testing.T) (string, string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("uses Unix socket management")
-	}
 	dir := os.Getenv("EVERNET_TEST_EASYTIER_BUNDLE")
 	if dir == "" {
 		t.Skip("EverNet EasyTier bundle unavailable (set EVERNET_TEST_EASYTIER_BUNDLE)")
@@ -623,6 +752,10 @@ func easyTierTestPair(t *testing.T) (string, string) {
 
 func requirePrivateEasyTierSocket(t *testing.T, tier *EasyTier) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// The native lifecycle test checks the pipe and configuration DACLs.
+		return
+	}
 	easyTierFixtureConfig(t, tier.dir)
 	info, err := os.Lstat(filepath.Join(tier.dir, easyTierManagementSocket))
 	if err != nil {
@@ -700,6 +833,10 @@ time.sleep(15)
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "easytier-cli"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureManifest(t, dir)
 	parent := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestEasyTierHostCrash$")
 	parent.Env = append(os.Environ(), "EVERNET_CRASH_PARENT=1")
 	data, err := parent.Output()
@@ -726,5 +863,35 @@ time.sleep(15)
 	}
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatal("stale private directory")
+	}
+}
+
+func TestEasyTierRejectsPostStartTampering(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix executable fixtures")
+	}
+	core, cli, manifest, writeManifest := writeBundleFixture(t, t.TempDir())
+	tier, err := StartEasyTier(t.Context(), EasyTierConfig{CorePath: core, CLIPath: cli, NetworkName: "evernet-test", NetworkSecret: "fixture", VirtualIPv4: "198.18.11.2/24", Relay: "tcp://127.0.0.1:23443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tier.Close()
+	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	manifest.ManagementPatchSHA256 = ""
+	writeManifest()
+	if err := tier.Reconnect(); err == nil || tier.Status(t.Context()).Running {
+		t.Fatal("restarted with a modified patch pin")
+	}
+	manifest.ManagementPatchSHA256 = easyTierManagementPatchSHA256
+	writeManifest()
+	if err := tier.Reconnect(); err != nil {
+		t.Fatal(err)
+	}
+	waitEasyTierTest(t, 3*time.Second, func() bool { return tier.Status(t.Context()).Ready })
+	if err := os.WriteFile(cli, []byte("changed"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := tier.SetRelay("tcp://127.0.0.1:23444"); err == nil || tier.Status(t.Context()).Running {
+		t.Fatal("restarted with a modified CLI")
 	}
 }

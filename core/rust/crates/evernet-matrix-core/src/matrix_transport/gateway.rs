@@ -11,21 +11,26 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::{JoinHandle, JoinSet},
 };
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::{Base64, UrlSafe, prepare_url, strict_json, valid_base};
+use crate::diagnostics::{Failure, Span, Stage};
 use crate::network::{NetworkError, authenticated_http_client};
 
 const HOST: &str = "matrix.invalid";
 const PRIVATE_HEADER: &str = "evernet-local";
 pub(super) const LIST_HEADER: &str = "evernet-local-room-list";
 pub(super) const ATTACHMENT_HEADER: &str = "evernet-attachment-source-id";
+const MAX_CONCURRENT_REQUESTS: usize = 32;
 const HEADER_LIMIT: usize = 32 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+const NAMED_PIPE: bool = cfg!(windows);
 
 pub(crate) struct Gateway {
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Option<Failure>>>,
+    stop_accepting: CancellationToken,
     account: Arc<OnceLock<matrix_sdk::WeakClient>>,
     #[cfg(unix)]
     _directory: tempfile::TempDir,
@@ -46,12 +51,73 @@ struct Upstream {
     secret: HeaderValue,
 }
 
+// A failed request may be reaped to free capacity long before probe shutdown.
+// Keep only its sanitized classification and let the other replies finish.
+#[derive(Default)]
+struct AcceptedRequests {
+    tasks: JoinSet<()>,
+    failure: Option<Failure>,
+}
+
+impl AcceptedRequests {
+    fn reap_finished(&mut self) -> &mut JoinSet<()> {
+        while let Some(result) = self.tasks.try_join_next() {
+            if result.is_err() {
+                self.failure = Some(Failure::Ipc);
+            }
+        }
+        &mut self.tasks
+    }
+
+    async fn drain(mut self) -> Option<Failure> {
+        while let Some(result) = self.tasks.join_next().await {
+            if result.is_err() {
+                self.failure = Some(Failure::Ipc);
+            }
+        }
+        self.failure
+    }
+}
+
+async fn drain_worker(worker: &mut JoinHandle<Option<Failure>>) -> Option<Failure> {
+    match tokio::time::timeout(Duration::from_secs(5), worker).await {
+        Ok(Ok(failure)) => failure,
+        Ok(Err(_)) => Some(Failure::Ipc),
+        Err(_) => Some(Failure::Timeout),
+    }
+}
+
 impl Gateway {
+    // The SDK can finish reading the challenge before the pipe server observes
+    // EOF. Let accepted requests finish before Drop aborts the worker.
+    pub(crate) async fn finish_probe(mut self) {
+        let span = Span::gateway(Stage::Drain);
+        self.stop_accepting.cancel();
+        let failure = match self.worker.as_mut() {
+            Some(worker) => drain_worker(worker).await,
+            None => Some(Failure::Ipc),
+        };
+        span.finish(failure);
+    }
+
     pub(crate) fn bind_account(&self, client: &matrix_sdk::Client) {
         let _ = self.account.set(client.downgrade());
     }
 
     pub(crate) fn start(base: Url) -> Result<(Self, Url, Client), NetworkError> {
+        let mut span = Span::gateway(Stage::GatewayStart);
+        let result = Self::start_inner(base, &mut span);
+        let failure = match &result {
+            Err(NetworkError::InvalidHomeserverUrl) => Some(Failure::Rejected),
+            Err(_) => Some(Failure::Ipc),
+            Ok((gateway, _, _)) if gateway.worker.is_none() => Some(Failure::Ipc),
+            Ok(_) => None,
+        };
+        span.finish(failure);
+        result
+    }
+
+    fn start_inner(base: Url, span: &mut Span) -> Result<(Self, Url, Client), NetworkError> {
         if !valid_base(&base) {
             return Err(NetworkError::InvalidHomeserverUrl);
         }
@@ -72,6 +138,7 @@ impl Gateway {
             secret,
             account: account.clone(),
         });
+        let stop_accepting = CancellationToken::new();
         let builder = Client::builder()
             .default_headers(headers)
             .no_proxy()
@@ -85,15 +152,30 @@ impl Gateway {
             let directory = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir()
+                .inspect_err(|error| span.io_error(error))
                 .map_err(|_| NetworkError::HttpClient)?;
             let path = directory.path().join("m");
-            let (worker, builder) = match tokio::net::UnixListener::bind(&path) {
+            let (worker, builder) = match tokio::net::UnixListener::bind(&path)
+                .inspect_err(|error| span.io_error(error))
+            {
                 Ok(listener) => {
+                    let stop = stop_accepting.clone();
                     let worker = tokio::spawn(async move {
-                        let mut tasks = JoinSet::new();
-                        while let Ok((stream, _)) = listener.accept().await {
-                            upstream.dispatch(&mut tasks, stream);
+                        let mut requests = AcceptedRequests::default();
+                        loop {
+                            let span = Span::gateway(Stage::Accept);
+                            let accepted = tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => break,
+                                result = listener.accept() => result,
+                            };
+                            let Ok((stream, _)) = span.io(accepted) else {
+                                requests.failure = Some(Failure::Ipc);
+                                break;
+                            };
+                            upstream.dispatch(requests.reap_finished(), stream);
                         }
+                        requests.drain().await
                     });
                     (Some(worker), builder.unix_socket(path))
                 }
@@ -105,6 +187,7 @@ impl Gateway {
             (
                 Self {
                     worker,
+                    stop_accepting,
                     account,
                     _directory: directory,
                 },
@@ -114,6 +197,7 @@ impl Gateway {
         #[cfg(windows)]
         let (gateway, builder) = {
             use tokio::net::windows::named_pipe::ServerOptions;
+
             let mut random = [0; 32];
             getrandom::fill(&mut random).map_err(|_| NetworkError::HttpClient)?;
             let path = format!(
@@ -121,27 +205,33 @@ impl Gateway {
                 Base64::<UrlSafe>::new(random.to_vec()).encode()
             );
             let builder = builder.windows_named_pipe(path.clone());
-            let mut pipe = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&path)
-                .map_err(|_| NetworkError::HttpClient)?;
-            let worker = tokio::spawn(async move {
-                let mut tasks = JoinSet::new();
-                while pipe.connect().await.is_ok() {
-                    let Ok(next) = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&path)
-                    else {
-                        break;
-                    };
-                    upstream.dispatch(&mut tasks, pipe);
-                    pipe = next;
-                }
-            });
+            // reqwest opens a pipe once per request. A burst can arrive before
+            // the accept task runs, so create the listening instances up front.
+            let listen = move |first| {
+                ServerOptions::new()
+                    .first_pipe_instance(first)
+                    .reject_remote_clients(true)
+                    .create(&path)
+                    .map(|pipe| async move { pipe.connect().await.map(|()| pipe) })
+            };
+            let mut listeners = Vec::with_capacity(MAX_CONCURRENT_REQUESTS);
+            for index in 0..MAX_CONCURRENT_REQUESTS {
+                listeners.push(
+                    listen(index == 0)
+                        .inspect_err(|error| span.io_error(error))
+                        .map_err(|_| NetworkError::HttpClient)?,
+                );
+            }
+            let worker = tokio::spawn(run_listeners(
+                stop_accepting.clone(),
+                listeners,
+                move || listen(false),
+                move |tasks, pipe| upstream.dispatch(tasks, pipe),
+            ));
             (
                 Self {
                     worker: Some(worker),
+                    stop_accepting,
                     account,
                 },
                 builder,
@@ -155,14 +245,60 @@ impl Gateway {
     }
 }
 
+#[cfg(any(windows, test))]
+async fn run_listeners<T, F: Future<Output = std::io::Result<T>>>(
+    stop: CancellationToken,
+    initial: Vec<F>,
+    listen: impl Fn() -> std::io::Result<F>,
+    mut dispatch: impl FnMut(&mut JoinSet<()>, T),
+) -> Option<Failure> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    // Back off only the failed instance. Other pipes can still accept requests.
+    let listen = &listen;
+    let accept = |initial: std::io::Result<F>| async move {
+        let mut pending = initial;
+        let mut delays = [10, 50, 200].into_iter();
+        loop {
+            let span = Span::gateway(Stage::Accept);
+            let result = match pending {
+                Ok(connection) => connection.await,
+                Err(error) => Err(error),
+            };
+            if let Ok(pipe) = span.io(result) {
+                return Some(pipe);
+            }
+            let delay = delays.next()?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            pending = listen();
+        }
+    };
+    let mut listeners: FuturesUnordered<_> =
+        initial.into_iter().map(|pipe| accept(Ok(pipe))).collect();
+    let mut requests = AcceptedRequests::default();
+    while let Some(result) = tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        result = listeners.next() => result,
+    } {
+        if let Some(pipe) = result {
+            listeners.push(accept(listen()));
+            dispatch(requests.reap_finished(), pipe);
+        }
+    }
+    // Stop accepting on probe completion or exhausted listener retries.
+    drop(listeners);
+    requests.drain().await
+}
+
 impl Upstream {
     fn dispatch<Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         self: &Arc<Self>,
         tasks: &mut JoinSet<()>,
         mut stream: Stream,
     ) {
-        while tasks.try_join_next().is_some() {}
-        if tasks.len() >= 32 {
+        if tasks.len() >= MAX_CONCURRENT_REQUESTS {
+            Span::gateway(Stage::Accept).finish(Some(Failure::Capacity));
             return;
         }
         let upstream = Arc::clone(self);
@@ -173,55 +309,103 @@ impl Upstream {
     }
 
     async fn serve(&self, stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<(), ()> {
-        let request = tokio::time::timeout(Duration::from_secs(5), self.read_request(stream))
-            .await
-            .map_err(|_| ())?;
+        let parse = Span::gateway(Stage::Parse);
+        let Ok(request) =
+            tokio::time::timeout(Duration::from_secs(5), self.read_request(stream)).await
+        else {
+            parse.finish(Some(Failure::Timeout));
+            return Err(());
+        };
         let Ok((request, room_list)) = request else {
-            return reply(
+            parse.finish(Some(Failure::Rejected));
+            return reply::<NAMED_PIPE>(
                 stream,
                 StatusCode::FORBIDDEN,
                 br#"{"errcode":"M_FORBIDDEN","error":"request rejected"}"#,
             )
             .await;
         };
+        parse.finish(None);
+        let mut forward = Span::gateway(Stage::Forward);
         let mut result = match request.send().await {
             Ok(response) => response,
-            Err(error) if room_list && upstream_unavailable(&error) => {
-                return reply(
+            Err(error) => {
+                forward.upstream_error(&error);
+                if !room_list || !upstream_unavailable(&error) {
+                    return Err(());
+                }
+                return reply::<NAMED_PIPE>(
                     stream,
                     StatusCode::SERVICE_UNAVAILABLE,
                     br#"{"errcode":"M_UNAVAILABLE","error":"upstream unavailable"}"#,
                 )
                 .await;
             }
-            Err(_) => return Err(()),
         };
         let status = result.status();
+        forward.status(status);
         if status.is_redirection()
             || result
                 .content_length()
                 .is_some_and(|size| size > RESPONSE_LIMIT as u64)
         {
+            forward.finish(Some(Failure::Rejected));
             return Err(());
         }
+        forward.finish(None);
+        let chunked = room_list && NAMED_PIPE;
         if room_list {
+            // Send status early for the room-list deadline. A pipe reader needs
+            // an explicit end of body before it can close its side.
+            let framing = if chunked {
+                "Transfer-Encoding: chunked\r\n"
+            } else {
+                ""
+            };
             let header = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{framing}\r\n"
             );
-            stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
+            Span::reply(status, stream.write_all(header.as_bytes())).await?;
         }
+        let mut body = Span::gateway(Stage::ResponseBody);
+        body.status(status);
         let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = result.chunk().await.map_err(|_| ())? {
-            if bytes.len() + chunk.len() > RESPONSE_LIMIT {
-                return Err(());
+        loop {
+            match result.chunk().await {
+                Ok(None) => break,
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= RESPONSE_LIMIT => {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(Some(_)) => {
+                    body.finish(Some(Failure::Rejected));
+                    return Err(());
+                }
+                Err(error) => {
+                    body.upstream_error(&error);
+                    return Err(());
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
+        body.finish(None);
         if room_list {
-            stream.write_all(&bytes).await.map_err(|_| ())?;
-            stream.shutdown().await.map_err(|_| ())
+            Span::reply(status, async {
+                if chunked {
+                    if !bytes.is_empty() {
+                        stream
+                            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+                            .await?;
+                        stream.write_all(&bytes).await?;
+                        stream.write_all(b"\r\n").await?;
+                    }
+                    stream.write_all(b"0\r\n\r\n").await?;
+                } else {
+                    stream.write_all(&bytes).await?;
+                }
+                finish_response(stream, NAMED_PIPE).await
+            })
+            .await
         } else {
-            reply(stream, status, &bytes).await
+            reply::<NAMED_PIPE>(stream, status, &bytes).await
         }
     }
 
@@ -446,8 +630,28 @@ fn upstream_unavailable(error: &reqwest::Error) -> bool {
     false
 }
 
-async fn reply(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn finish_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    named_pipe: bool,
+) -> std::io::Result<()> {
+    if named_pipe {
+        // Tokio pipe flush/shutdown are no-ops. With Connection: close and
+        // explicit framing, reqwest closes after reading the response. Keep
+        // the server alive until EOF, but bound the time a stalled client
+        // can hold a request slot after the final write.
+        let mut extra = [0];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut extra))
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)??;
+        if read != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    stream.shutdown().await
+}
+
+async fn reply<const PIPE: bool>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     status: StatusCode,
     body: &[u8],
 ) -> Result<(), ()> {
@@ -455,9 +659,12 @@ async fn reply(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await.map_err(|_| ())?;
-    stream.write_all(body).await.map_err(|_| ())?;
-    stream.shutdown().await.map_err(|_| ())
+    Span::reply(status, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body).await?;
+        finish_response(stream, PIPE).await
+    })
+    .await
 }
 
 pub(super) fn checked_url(
@@ -671,6 +878,247 @@ mod tests {
         },
         owned_event_id, owned_room_id, owned_user_id,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn pipe_reply_waits_for_reader_to_consume_the_frame_and_close() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut response = std::pin::pin!(reply::<true>(&mut writer, StatusCode::OK, b"{}"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response)
+                .await
+                .is_err(),
+            "released the pipe while the response was unread"
+        );
+        let expected = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut frame = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(1), reader.read_exact(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.as_slice(), expected);
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(1), response)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipe_reply_bounds_wait_for_unresponsive_reader() {
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let response = reply::<true>(&mut writer, StatusCode::OK, b"{}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(6), response).await,
+            Ok(Err(()))
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_clients_receive_complete_versions_and_registration_responses() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        const CLIENTS: usize = 16;
+        const ROUNDS: usize = 4;
+        const VERSIONS: &str = r#"{"versions":["v1.16"]}"#;
+        const CHALLENGE: &str = r#"{"flows":[{"stages":["m.login.dummy"]}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (_gateway, origin, http) = Gateway::start(base).unwrap();
+        let server = async {
+            for _ in 0..CLIENTS * ROUNDS * 2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let (status, body) = match line.as_str() {
+                    "GET /_matrix/client/versions HTTP/1.1\r\n" => (StatusCode::OK, VERSIONS),
+                    "POST /_matrix/client/v3/register HTTP/1.1\r\n" => {
+                        (StatusCode::UNAUTHORIZED, CHALLENGE)
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    let mut payload = [0; 2];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload, b"{}");
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let clients = futures_util::future::join_all((0..CLIENTS).map(|_| async {
+            for round in 0..ROUNDS {
+                let mut get = http.get(origin.join("/_matrix/client/versions").unwrap());
+                if round % 2 == 1 {
+                    get = get.header(LIST_HEADER, "1");
+                }
+                let versions = get.send().await.unwrap();
+                assert_eq!(versions.status(), StatusCode::OK);
+                assert_eq!(
+                    versions.bytes().await.unwrap().as_ref(),
+                    VERSIONS.as_bytes()
+                );
+                let registration = http
+                    .post(origin.join("/_matrix/client/v3/register").unwrap())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(registration.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    registration.bytes().await.unwrap().as_ref(),
+                    CHALLENGE.as_bytes()
+                );
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(server, clients);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_drain_classifies_timeout_and_worker_failure() {
+        let mut stalled = tokio::spawn(std::future::pending());
+        let failure = tokio::time::timeout(Duration::from_secs(6), drain_worker(&mut stalled))
+            .await
+            .unwrap();
+        assert!(matches!(failure, Some(Failure::Timeout)));
+        stalled.abort();
+
+        let mut failed = tokio::spawn(std::future::pending());
+        failed.abort();
+        assert!(matches!(
+            drain_worker(&mut failed).await,
+            Some(Failure::Ipc)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_drain_reports_failed_accepted_tasks_and_finishes_siblings() {
+        for reap_before_stop in [false, true] {
+            let stop = CancellationToken::new();
+            let accept = |delay| async move {
+                tokio::time::sleep(delay).await;
+                Ok(delay)
+            };
+            let mut initial = vec![accept(Duration::ZERO)];
+            if reap_before_stop {
+                initial.push(accept(Duration::from_millis(1)));
+            }
+            let (completed, mut replies) = tokio::sync::mpsc::unbounded_channel();
+            let mut worker = tokio::spawn(run_listeners(
+                stop.clone(),
+                initial,
+                || Err(std::io::ErrorKind::BrokenPipe.into()),
+                move |tasks, delay| {
+                    if delay.is_zero() {
+                        tasks.spawn(std::future::pending()).abort();
+                        if reap_before_stop {
+                            return;
+                        }
+                    }
+                    stop.cancel();
+                    let completed = completed.clone();
+                    tasks.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        completed.send(()).unwrap();
+                    });
+                },
+            ));
+            let failure = drain_worker(&mut worker).await;
+            assert_eq!(replies.try_recv(), Ok(()));
+            assert!(matches!(failure, Some(Failure::Ipc)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_shutdown_waits_for_the_last_pipe_reply() {
+        let stop = CancellationToken::new();
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        let (completed, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let accept = |pipe| async move {
+            match pipe {
+                Some(pipe) => Ok(pipe),
+                None => std::future::pending().await,
+            }
+        };
+        let listeners = run_listeners(
+            stop.clone(),
+            vec![accept(Some(writer))],
+            || Ok(accept(None)),
+            |tasks, mut pipe| {
+                let completed = completed.clone();
+                tasks.spawn(async move {
+                    let result = reply::<true>(&mut pipe, StatusCode::UNAUTHORIZED, b"{}").await;
+                    completed.send(result).unwrap();
+                });
+            },
+        );
+        let client = async {
+            let mut frame = Vec::new();
+            while !frame.ends_with(b"\r\n\r\n{}") {
+                assert_ne!(reader.read_buf(&mut frame).await.unwrap(), 0);
+            }
+            stop.cancel();
+            tokio::task::yield_now().await;
+            drop(reader);
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (failure, ()) = tokio::join!(listeners, client);
+            assert!(failure.is_none());
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies.try_recv(), Ok(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_errors_preserve_other_connections_and_drain_requests() {
+        use std::{cell::Cell, future::ready, io::ErrorKind};
+
+        let attempts = Cell::new(0);
+        let listen = || {
+            attempts.set(attempts.get() + 1);
+            match attempts.get() {
+                2 => Ok(ready(Ok(3))),
+                _ => Err(ErrorKind::PermissionDenied.into()),
+            }
+        };
+        let initial = vec![
+            ready(Ok(1)),
+            ready(Err(ErrorKind::BrokenPipe.into())),
+            ready(Ok(2)),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let failure = run_listeners(CancellationToken::new(), initial, listen, |tasks, id| {
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(id).unwrap();
+            });
+        })
+        .await;
+        assert!(failure.is_none());
+        let mut completed = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            completed.push(id);
+        }
+        completed.sort();
+        assert_eq!(completed, [1, 2, 3]);
+    }
 
     async fn forward_sdk<Request: OutgoingRequest<PathBuilder = VersionHistory>>(
         request: Request,

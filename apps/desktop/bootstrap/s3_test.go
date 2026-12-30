@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	core "github.com/QZAiXH/EverNet/core/go"
@@ -329,6 +330,44 @@ func TestS3MatrixHealthUsesUnauthenticatedPinnedEndpoint(t *testing.T) {
 	if !matrixUnavailable(t.Context(), client, "https://matrix.example/prefix/") || requests != 5 {
 		t.Fatal("Matrix health did not recognize a service outage")
 	}
+}
+
+func TestS3MatrixHealthSameTickRecoveryIgnoresLateOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := &desktopS3Session{ctx: t.Context(), origin: "https://matrix.example"}
+		bridge := &BootstrapBridge{s3: session}
+		bridge.diagnostics.Readiness = Readiness{Configuration: "valid", LocalCore: core.StatusHealthy, Service: core.StatusHealthy}
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls int
+		bridge.matrixHealth = &http.Client{Transport: s3HealthTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			status := http.StatusServiceUnavailable
+			switch calls {
+			case 1:
+				close(started)
+				<-release
+			case 3:
+				status = http.StatusOK
+			}
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})}
+
+		go bridge.checkS3MatrixHealth(session)
+		<-started
+		bridge.checkS3MatrixHealth(session)
+		if got := bridge.GetSanitizedDiagnostics().ConnectionState; got != "offline" {
+			t.Errorf("outage = %s", got)
+		}
+		bridge.checkS3MatrixHealth(session)
+		if got := bridge.GetSanitizedDiagnostics().ConnectionState; got != "online" {
+			t.Errorf("same-tick recovery = %s", got)
+		}
+		close(release)
+		synctest.Wait()
+		if got := bridge.GetSanitizedDiagnostics().ConnectionState; got != "online" {
+			t.Errorf("after stale outage = %s", got)
+		}
+	})
 }
 
 func TestS3RoomReadDistinguishesOutageFromAdmissionDenial(t *testing.T) {

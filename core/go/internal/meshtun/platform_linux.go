@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -31,7 +32,8 @@ func permitted(uid string) bool { return os.Getenv("PKEXEC_UID") == uid }
 
 const resolver = "/usr/bin/resolvectl"
 
-func configureLinux(run func(string, ...string) error, name string) (bool, error) {
+func configureLinux(run func(string, ...string) error, name string, emit reporter) (bool, error) {
+	start := time.Now()
 	ip := "/usr/sbin/ip"
 	if _, err := os.Stat(ip); os.IsNotExist(err) {
 		ip = "/usr/bin/ip"
@@ -42,11 +44,15 @@ func configureLinux(run func(string, ...string) error, name string) (bool, error
 		{"-4", "route", "add", Route, "dev", name, "src", Host},
 	} {
 		if err := run(ip, args...); err != nil {
+			emit.result("route", start, err)
 			return false, err
 		}
 	}
+	emit.result("route", start, nil)
+	start = time.Now()
 	// An unavailable resolver is safe to skip before any per-link mutation.
 	if err := run(resolver, "status"); err != nil {
+		emit.result("dns", start, err)
 		return false, nil
 	}
 	// Install the server last so even a partial setup cannot become default DNS.
@@ -56,12 +62,17 @@ func configureLinux(run func(string, ...string) error, name string) (bool, error
 		{"dns", name, DNS},
 	} {
 		if err := run(resolver, args...); err != nil {
-			if rollback := run(resolver, "revert", name); rollback != nil {
+			emit.result("dns", start, err)
+			start = time.Now()
+			rollback := run(resolver, "revert", name)
+			emit.result("dns_rollback", start, rollback)
+			if rollback != nil {
 				return false, errors.Join(err, rollback)
 			}
 			return false, nil
 		}
 	}
+	emit.result("dns", start, nil)
 	return true, nil
 }
 
@@ -77,26 +88,33 @@ func dropPrivileges(uid int) error {
 	return syscall.Setresuid(uid, uid, uid)
 }
 
-func configure(uid int) (io.ReadWriteCloser, bool, error) {
+func configure(uid int, emit reporter) (io.ReadWriteCloser, bool, error) {
+	start := time.Now()
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
+		emit.result("device", start, err)
 		return nil, false, errors.Join(ErrDevice, err)
 	}
 	file := os.NewFile(uintptr(fd), "tun")
 	req, err := unix.NewIfreq("evernet%d")
 	if err != nil {
+		emit.result("device", start, err)
 		file.Close()
 		return nil, false, err
 	}
 	req.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_TUN_EXCL)
 	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, req); err != nil {
 		file.Close()
+		emit.result("device", start, err)
 		return nil, false, errors.Join(ErrDevice, err)
 	}
+	emit.result("device", start, nil)
 	name := req.Name()
-	dns, err := configureLinux(run, name)
+	dns, err := configureLinux(run, name, emit)
 	if err == nil {
+		start = time.Now()
 		err = dropPrivileges(uid)
+		emit.result("drop_privileges", start, err)
 	}
 	if err != nil {
 		file.Close()

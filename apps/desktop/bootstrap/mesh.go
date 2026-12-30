@@ -284,7 +284,7 @@ func (b *BootstrapBridge) meshCall(generation uint64, enabled *bool, change bool
 				reportMeshStop(err)
 			}
 			if s.meshAdapter == nil {
-				adapter, err := core.NewPlatformMeshAdapter()
+				adapter, err := b.events.NewPlatformMeshAdapter()
 				if err != nil {
 					return S2Result[MeshStatus]{Reason: "REASON_UNAVAILABLE"}
 				}

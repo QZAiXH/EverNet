@@ -689,12 +689,19 @@ func checkMeshForwardRelease(t *testing.T, client *S2Client, visitor *EasyTier, 
 		t.Fatal(err)
 	}
 	expectEcho(t, packet)
+	// Keep a valid manifest so both failures identify the missing executable.
+	core, cli, _, _ := writeBundleFixture(t, t.TempDir())
+	for _, path := range []string{core, cli} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	visitor.mu.Lock()
-	visitor.config.CLIPath = visitor.dir + "/missing-remove"
-	visitor.config.CorePath = visitor.dir + "/missing-restart"
+	visitor.config.CLIPath = cli
+	visitor.config.CorePath = core
 	visitor.mu.Unlock()
 	err = mesh.Close()
-	if !errors.Is(err, os.ErrNotExist) || strings.Count(err.Error(), "missing-remove") != 1 || strings.Count(err.Error(), "missing-restart") != 1 {
+	if !errors.Is(err, os.ErrNotExist) || strings.Count(err.Error(), cli) != 1 || strings.Count(err.Error(), core) != 1 {
 		t.Fatalf("expected both release failures exactly once, got %v", err)
 	}
 }

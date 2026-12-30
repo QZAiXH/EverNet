@@ -28,6 +28,9 @@ var launchDesktop = run
 var microphoneDeclared = runtime.GOOS != "darwin"
 
 func main() {
+	if err := checkDesktopPrivilege(); err != nil {
+		log.Fatal(err)
+	}
 	if err := launchDesktop(); err != nil {
 		log.Fatal(err)
 	}
@@ -70,7 +73,10 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	bridge, shutdown := bootstrap.StartWithS2(ctx, findHelper(installDir), desktopS2Config())
+	bridge, shutdown, err := bootstrap.StartDesktop(ctx, installDir, "", devEasyTierCore())
+	if err != nil {
+		return err
+	}
 	stop := sync.OnceFunc(shutdown)
 	defer stop()
 	if err := mygo.Protocol.Handle("mygo", bootstrap.WithFilePreviews(bridge, frontendHandler(assets))); err != nil {
@@ -105,7 +111,7 @@ func runWindowWithBindings(options mygo.WindowOptions, onReady func(*mygo.Page),
 	return mygo.App.Run()
 }
 
-func desktopS2Config() bootstrap.S2Config {
+func devEasyTierCore() string {
 	bundle := ""
 	if os.Getenv("EVERNET_DESKTOP_DEV") == "1" {
 		if dir := os.Getenv("EVERNET_EASYTIER_BUNDLE"); dir != "" {
@@ -116,39 +122,7 @@ func desktopS2Config() bootstrap.S2Config {
 			bundle = filepath.Join(dir, name)
 		}
 	}
-	return bootstrap.S2Config{
-		CorePath: bundle, NetworkName: os.Getenv("EVERNET_EASYTIER_NETWORK_NAME"),
-		NetworkSecret: os.Getenv("EVERNET_EASYTIER_NETWORK_SECRET"), Relay: os.Getenv("EVERNET_EASYTIER_RELAY"),
-		DirectListenIP: os.Getenv("EVERNET_S2_DIRECT_LISTEN_IP"),
-	}
-}
-
-func findHelper(installDir string) string {
-	name := "evernet-matrix-helper"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	for _, dir := range append([]string{installDir}, devPaths("core/rust/target/debug", "../../core/rust/target/debug", ".")...) {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func devPaths(relative ...string) []string {
-	if os.Getenv("EVERNET_DESKTOP_DEV") != "1" {
-		return nil
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil
-	}
-	for i, path := range relative {
-		relative[i] = filepath.Join(cwd, path)
-	}
-	return relative
+	return bundle
 }
 
 func frontendAssets(installDir string) (fs.FS, func()) {
@@ -162,7 +136,7 @@ func frontendAssets(installDir string) (fs.FS, func()) {
 			_ = dist.Close()
 		}
 	}
-	return openAssets(devPaths("apps/desktop/web/dist", "web/dist")...)
+	return openAssets(bootstrap.DevPaths("apps/desktop/web/dist", "web/dist")...)
 }
 
 func openAssets(candidates ...string) (fs.FS, func()) {

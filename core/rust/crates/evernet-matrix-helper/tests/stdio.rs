@@ -409,6 +409,271 @@ fn stdio_eof_exits_idle_helper_without_a_response() {
     );
 }
 
+fn diagnostics(helper: &mut Helper) -> Vec<Value> {
+    drop(helper.child.stdin.take());
+    assert!(helper.wait().success());
+    BufReader::new(helper.child.stderr.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn stdio_auth_errors_log_only_stage_duration_and_rpc_code() {
+    let mut helper = Helper::start();
+    let probe = helper.call(json!({
+        "jsonrpc":"2.0", "id":1, "method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":"https://private:secret@example.org"}
+    }));
+    assert_eq!(probe["error"]["code"], -32602);
+    assert_eq!(helper.rpc("auth.logout", 2)["error"]["code"], -32002);
+    let mut events = diagnostics(&mut helper);
+    for entry in &mut events {
+        if entry.get("stage").is_some() {
+            assert!(
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("dur_ms")
+                    .unwrap()
+                    .is_u64()
+            );
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            json!({"event":"started"}),
+            json!({"event":"probe","stage":"operation","outcome":"start"}),
+            json!({"event":"probe","stage":"operation","outcome":"error","err_kind":"rpc","rpc_code":-32602}),
+            json!({"event":"logout","stage":"operation","outcome":"start"}),
+            json!({"event":"logout","stage":"operation","outcome":"error","err_kind":"rpc","rpc_code":-32002}),
+            json!({"event":"stdin_closed"}),
+        ]
+    );
+}
+
+fn run_registration_probe(deny_versions: bool) -> Vec<Value> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        // matrix-sdk 0.20.0 fetches versions twice for an unauthenticated probe.
+        for step in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(DEADLINE)).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let register = step == 2;
+            let expected = if register {
+                "POST /_matrix/client/v3/register HTTP/1.1\r\n"
+            } else {
+                "GET /_matrix/client/versions HTTP/1.1\r\n"
+            };
+            assert!(request == expected, "unexpected probe step {step}");
+            let mut size = 0usize;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                assert!(!matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "authorization" | "cookie" | "evernet-local" | "transfer-encoding"
+                ));
+                if name.eq_ignore_ascii_case("content-length") {
+                    size = value.trim().parse().unwrap();
+                }
+            }
+            let mut payload = vec![0; size];
+            reader.read_exact(&mut payload).unwrap();
+            let (status, body) = if register {
+                assert!(
+                    serde_json::from_slice::<Value>(&payload).ok()
+                        == Some(json!({"inhibit_login":true,"auth":{"session":""}})),
+                    "unexpected registration body"
+                );
+                (
+                    "401 Unauthorized",
+                    r#"{"flows":[{"stages":["m.login.dummy"]}],"session":"private-session","params":{},"completed":[]}"#,
+                )
+            } else {
+                assert!(payload.is_empty());
+                if deny_versions {
+                    (
+                        "403 Forbidden",
+                        r#"{"errcode":"M_FORBIDDEN","error":"private-reason"}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"versions":["v1.16"]}"#)
+                }
+            };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            if deny_versions {
+                break;
+            }
+        }
+    });
+    let mut helper = Helper::start();
+    // Drain concurrently so the full probe fits even on small Windows pipes.
+    let stderr = helper.child.stderr.take().unwrap();
+    let logs = thread::spawn(move || std::io::read_to_string(stderr).unwrap());
+    let response = helper.call(json!({
+        "jsonrpc":"2.0","id":1,"method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":url}
+    }));
+    if deny_versions {
+        assert_eq!(response["error"]["code"], -32001);
+    } else {
+        assert_eq!(response["result"]["registrationMode"], "open");
+    }
+    drop(helper.child.stdin.take());
+    assert!(helper.wait().success());
+    let logs = logs.join().unwrap();
+    assert!(!logs.contains(&url) && !logs.contains("private-session") && !logs.contains("m.login"));
+    assert!(!logs.contains("private-reason"));
+    let events: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| event["stage"] == "forward"
+        && event["http_status"] == if deny_versions { 403 } else { 401 }));
+    server.join().unwrap();
+    events
+}
+
+#[test]
+fn stdio_probe_drains_versions_denial_before_reporting_failure() {
+    let events = run_registration_probe(true);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["stage"] == "register_request")
+    );
+    let position = |stage: &str, outcome: &str| {
+        events
+            .iter()
+            .position(|event| event["stage"] == stage && event["outcome"] == outcome)
+            .unwrap_or_else(|| panic!("missing {stage}/{outcome}"))
+    };
+    let reply = position("reply", "ok");
+    assert_eq!(events[reply]["http_status"], 403);
+    let drain = position("drain", "ok");
+    let failed = position("operation", "error");
+    assert!(reply < drain && drain < failed);
+    assert!(position("versions_request", "error") < failed);
+}
+
+#[test]
+fn stdio_probe_distinguishes_registration_challenge_from_gateway_failure() {
+    let events = run_registration_probe(false);
+    for (event, stages) in [
+        (
+            "probe",
+            &[
+                "operation",
+                "client_build",
+                "versions_request",
+                "register_request",
+            ][..],
+        ),
+        (
+            "gateway",
+            &[
+                "gateway_start",
+                "accept",
+                "parse",
+                "forward",
+                "response_body",
+                "reply",
+                "drain",
+            ][..],
+        ),
+    ] {
+        for stage in stages {
+            assert!(
+                events.iter().any(|entry| entry["event"] == event
+                    && entry["stage"] == *stage
+                    && entry["outcome"] == "ok"
+                    && entry["dur_ms"].is_u64()),
+                "missing {event}/{stage}"
+            );
+        }
+    }
+    let statuses = |stage: &str| {
+        events
+            .iter()
+            .filter(|entry| {
+                entry["event"] == "gateway"
+                    && entry["stage"] == stage
+                    && entry["outcome"] != "start"
+            })
+            .map(|entry| {
+                let status = entry["http_status"].as_u64().unwrap();
+                assert_eq!(
+                    entry["outcome"], "ok",
+                    "{stage} HTTP {status} failed with {}",
+                    entry["err_kind"]
+                );
+                status
+            })
+            .collect::<Vec<_>>()
+    };
+    let forwarded = statuses("forward");
+    assert_eq!(forwarded, [200, 200, 401]);
+    assert_eq!(statuses("reply"), forwarded);
+    let completed = events
+        .iter()
+        .position(|entry| {
+            entry["event"] == "probe" && entry["stage"] == "operation" && entry["outcome"] == "ok"
+        })
+        .unwrap();
+    assert!(
+        events[..completed].iter().any(|entry| {
+            entry["stage"] == "reply" && entry["outcome"] == "ok" && entry["http_status"] == 401
+        }),
+        "probe completed before the registration reply drained"
+    );
+}
+
+#[test]
+fn stdio_probe_reports_truncated_upstream_body_without_response_text() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nprivate-body",
+            )
+            .unwrap();
+    });
+    let mut helper = Helper::start();
+    let response = helper.call(json!({
+        "jsonrpc":"2.0","id":1,"method":"auth.probe_homeserver",
+        "params":{"homeserverUrl":url}
+    }));
+    assert_eq!(response["error"]["code"], -32001);
+    let events = diagnostics(&mut helper);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.to_string().contains("private-body"))
+    );
+    assert!(events.iter().any(|event| event["event"] == "gateway"
+        && event["stage"] == "response_body"
+        && event["outcome"] == "error"
+        && event["http_status"] == 200
+        && event["err_kind"] == "upstream"));
+}
+
 #[test]
 fn stdio_eof_cancels_an_inflight_homeserver_probe() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -443,6 +708,12 @@ fn stdio_eof_cancels_an_inflight_homeserver_probe() {
         helper.replies.recv_timeout(DEADLINE),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
+    assert!(diagnostics(&mut helper).iter().any(|entry| {
+        entry["event"] == "probe"
+            && entry["stage"] == "operation"
+            && entry["outcome"] == "error"
+            && entry["err_kind"] == "canceled"
+    }));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -608,6 +879,21 @@ fn linux_secret_store_contract() {
             "params":{"homeserverUrl":"https://example.org","username":"alice","password":"test-password"}}));
         assert_eq!(register["error"]["code"], -32011);
     }
+    let logs = diagnostics(&mut helper);
+    for stage in ["operation", "storage_open"] {
+        assert!(
+            logs.iter().any(|entry| {
+                entry["event"] == "restore"
+                    && entry["stage"] == stage
+                    && if cfg!(feature = "verify-linux-vault") {
+                        entry["outcome"] == "ok"
+                    } else {
+                        entry["outcome"] == "error" && entry["rpc_code"] == -32011
+                    }
+            }),
+            "missing restore/{stage}"
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "verify-linux-vault"))]
@@ -710,3 +996,92 @@ fn fixture_rejects_invalid_scope_before_processing_input() {
 #[cfg(all(target_os = "linux", not(feature = "verify-linux-vault")))]
 #[path = "support/secret_service.rs"]
 mod secret_service;
+
+#[cfg(windows)]
+#[test]
+fn windows_profiles_share_the_desktop_root_and_lock_only_the_active_profile() {
+    let local = tempfile::tempdir().unwrap();
+    let default = local.path().join("EverNet");
+    let start = |profile: &str, root: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        command
+            .env("LOCALAPPDATA", local.path())
+            .env_remove("EVERNET_DATA_DIR")
+            .env("EVERNET_PROFILE_ID", profile);
+        if let Some(root) = root {
+            command.env("EVERNET_DATA_DIR", root);
+        }
+        Helper::start_command(command)
+    };
+    let mut helper = start("alice", None);
+    assert_eq!(
+        helper.rpc("system.capabilities", 1)["result"]["secretStore"],
+        "windows-dpapi"
+    );
+    assert!(!default.exists());
+    assert_eq!(
+        helper.rpc("auth.restore_session", 2).get("result"),
+        Some(&Value::Null)
+    );
+    assert!(default.join("profiles/alice/.profile.lock").is_file());
+    let _lock = evernet_matrix_core::profile::Profile::open(&default, "alice").unwrap();
+    assert_eq!(
+        helper.rpc("auth.restore_session", 3)["error"]["code"],
+        -32003
+    );
+    let other = local.path().join("override");
+    assert_eq!(
+        start("alice", Some(&other))
+            .rpc("auth.restore_session", 4)
+            .get("result"),
+        Some(&Value::Null)
+    );
+    let profile = other.join("profiles/alice");
+    let lock = std::fs::metadata(profile.join(".profile.lock")).unwrap();
+    assert!(lock.is_file());
+    assert_eq!(lock.len(), 0);
+    std::fs::write(profile.join(".tmpABC123"), b"{").unwrap();
+    let mut restarted = start("alice", Some(&other));
+    assert_eq!(restarted.rpc("system.ping", 1)["result"]["pong"], true);
+    assert_eq!(
+        restarted.rpc("system.capabilities", 2)["result"]["secretStore"],
+        "windows-dpapi"
+    );
+    assert_eq!(
+        restarted.rpc("auth.restore_session", 3).get("result"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        start("bob", None)
+            .rpc("auth.restore_session", 5)
+            .get("result"),
+        Some(&Value::Null)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_invalid_data_roots_report_storage_failure_with_dpapi_available() {
+    let local = tempfile::tempdir().unwrap();
+    for empty_override in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evernet-matrix-helper"));
+        command
+            .env_remove("EVERNET_DATA_DIR")
+            .env_remove("LOCALAPPDATA");
+        if empty_override {
+            command
+                .env("LOCALAPPDATA", local.path())
+                .env("EVERNET_DATA_DIR", "");
+        }
+        let mut helper = Helper::start_command(command);
+        assert_eq!(
+            helper.rpc("system.capabilities", 1)["result"]["secretStore"],
+            "windows-dpapi"
+        );
+        assert_eq!(
+            helper.rpc("auth.restore_session", 2)["error"]["code"],
+            -32003
+        );
+    }
+    assert!(!local.path().join("EverNet").exists());
+}

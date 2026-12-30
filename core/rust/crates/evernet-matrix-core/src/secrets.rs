@@ -9,6 +9,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxSecretServiceStore;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::WindowsDpapiStore;
+
 impl SecretError {
     pub(crate) fn from_keychain_status(status: i32) -> Self {
         match status {
@@ -32,6 +37,9 @@ pub enum SecretError {
     InvalidService,
     #[error("Keychain operation failed (OSStatus {0})")]
     Keychain(i32),
+    #[cfg(windows)]
+    #[error("Windows protected storage operation failed")]
+    WindowsStorage,
     #[error("invalid saved Matrix session")]
     InvalidSession,
 }
@@ -197,5 +205,142 @@ impl SecretStore for MemorySecretStore {
     fn delete_secret(&self, account: &str) -> Result<(), SecretError> {
         self.0.lock().unwrap().remove(account);
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    fn audit(dir: &Path, markers: &[&[u8]]) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                audit(&path, markers);
+            } else {
+                let data = fs::read(path).unwrap();
+                for marker in markers {
+                    assert!(!data.windows(marker.len()).any(|window| window == *marker));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dpapi_entry_access_denied_is_a_storage_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store = WindowsDpapiStore::new(Some(root.path()));
+        let account = "profile:alice:db-key";
+        let key = Zeroizing::new(vec![42; 32]);
+        store.set_secret(account, &key).unwrap();
+        assert!(store.get_secret(account).unwrap().unwrap() == key);
+        let entry = fs::read_dir(root.path().join("secrets"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        assert_eq!(
+            fs::File::open(entry).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(matches!(
+            store.get_secret(account),
+            Err(SecretError::WindowsStorage)
+        ));
+    }
+
+    #[test]
+    fn dpapi_refuses_a_preexisting_directory_with_inherited_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        fs::create_dir(&dir).unwrap();
+        let store = WindowsDpapiStore::new(Some(root.path()));
+        assert!(
+            store
+                .set_secret("profile:alice:db-key", &Zeroizing::new(vec![42; 32]))
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dpapi_roundtrips_large_sessions_and_rejects_account_and_profile_swaps() {
+        let root = tempfile::tempdir().unwrap();
+        let store = WindowsDpapiStore::new(Some(root.path()));
+        assert_eq!(store.capability_name(), "windows-dpapi");
+        assert!(
+            store
+                .get_secret("evernet:unwritten-keychain-availability-probe")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let db = "profile:alice:db-key";
+        let session = "profile:alice:matrix-session";
+        let other = "profile:bob:matrix-session";
+        let key = Zeroizing::new(vec![0x56; 32]);
+        let profile = crate::profile::Profile::open(root.path(), "alice").unwrap();
+        let saved = MatrixSession {
+            access_token: Zeroizing::new("long-test-session.".repeat(512)),
+            refresh_token: Some(Zeroizing::new("refresh-marker".into())),
+            user_id: "@alice:example.com".into(),
+            device_id: "DEVICE".into(),
+        };
+        store.set_secret(db, &key).unwrap();
+        store.set_secret(session, &key).unwrap();
+        profile.save_session(&store, &saved).unwrap();
+        // A killed writer leaves its pending ciphertext beside the committed entries.
+        let orphan = root.path().join("secrets/.tmpDEF456");
+        fs::write(&orphan, [0xff]).unwrap();
+        let reopened = WindowsDpapiStore::new(Some(root.path()));
+        assert!(reopened.get_secret(db).unwrap().unwrap() == key);
+        let restored = profile.load_session(&reopened).unwrap().unwrap();
+        assert!(restored.access_token == saved.access_token);
+        assert!(restored.refresh_token == saved.refresh_token);
+        assert!(reopened.get_secret(other).unwrap().is_none());
+        fs::remove_file(orphan).unwrap();
+        // Release the mandatory Windows profile lock before scanning every file.
+        drop(profile);
+        audit(
+            root.path(),
+            &[
+                &key,
+                &saved.access_token.as_bytes()[..32],
+                b"refresh-marker",
+            ],
+        );
+        let files: Vec<_> = fs::read_dir(root.path().join("secrets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 2);
+        let encrypted_session = fs::read(
+            files
+                .iter()
+                .find(|file| file.metadata().unwrap().len() > 4096)
+                .unwrap(),
+        )
+        .unwrap();
+        store.delete_secret(session).unwrap();
+        store.delete_secret(session).unwrap();
+        assert!(store.get_secret(session).unwrap().is_none());
+        for account in [db, other] {
+            store.set_secret(account, &key).unwrap();
+            assert!(store.get_secret(account).unwrap().unwrap() == key);
+            let entry = fs::read_dir(root.path().join("secrets"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::write(entry, &encrypted_session).unwrap();
+            assert!(store.get_secret(account).is_err());
+            store.delete_secret(account).unwrap();
+        }
     }
 }

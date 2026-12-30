@@ -69,11 +69,10 @@ func TestSameBootResolverRecovery(t *testing.T) {
 	}
 	defer listener.Close()
 	// Model launchd handing a connection to the fixed cleanup command.
-	restart := func() {
+	restart := func(reply byte, want error) {
 		t.Helper()
-		if err := recoverLease(dir+"/desktop", request); err != nil {
-			t.Fatal(err)
-		}
+		done := make(chan error, 1)
+		go func() { done <- recoverLease(dir+"/desktop", request) }()
 		if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -81,16 +80,22 @@ func TestSameBootResolverRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("no cleanup request on restart: %v", err)
 		}
-		conn.Close()
-		lock, err := r.lock()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return
+		defer conn.Close()
+		if reply == 1 {
+			lock, err := r.lock()
+			if err == nil {
+				lock.Close()
+			} else if !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatal(err)
+			}
 		}
-		if err != nil {
-			t.Fatal(err)
+		conn.Write([]byte{reply})
+		if err := <-done; !errors.Is(err, want) {
+			t.Fatalf("cleanup reply %d: got %v, want %v", reply, err, want)
 		}
-		lock.Close()
 	}
+	restart(2, ErrSetup)
+	restart(255, ErrSetup)
 	active, err := os.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -99,14 +104,14 @@ func TestSameBootResolverRecovery(t *testing.T) {
 	if err := unix.Flock(int(active.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	restart()
+	restart(1, nil)
 	if _, err := os.Stat(r.path); err != nil {
 		t.Fatal("removed active resolver", err)
 	}
 	if err := unix.Flock(int(active.Fd()), unix.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	restart()
+	restart(1, nil)
 	if _, err := os.Lstat(r.path); !os.IsNotExist(err) {
 		t.Fatal("abandoned resolver survived restart")
 	}

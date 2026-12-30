@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 )
 
 func TestLinuxSplitDNS(t *testing.T) {
@@ -19,7 +21,7 @@ func TestLinuxSplitDNS(t *testing.T) {
 			}
 			return nil
 		}
-		dns, err := configureLinux(run, "evernet0")
+		dns, err := configureLinux(run, "evernet0", nil)
 		if err != nil || dns == offline {
 			t.Fatal(dns, err)
 		}
@@ -62,6 +64,7 @@ func TestRelayDropsRoot(t *testing.T) {
 
 func TestDNSRollbackFailureAbortsSetup(t *testing.T) {
 	setup, rollback := errors.New("dns failed"), errors.New("revert failed")
+	var events []diaglog.Event
 	dns, err := configureLinux(func(_ string, args ...string) error {
 		switch args[0] {
 		case "dns":
@@ -70,7 +73,10 @@ func TestDNSRollbackFailureAbortsSetup(t *testing.T) {
 			return rollback
 		}
 		return nil
-	}, "evernet0")
+	}, "evernet0", func(event diaglog.Event) { events = append(events, event) })
+	if len(events) != 3 || events[0].Stage != "route" || events[0].Outcome != "ok" || events[1].Stage != "dns" || events[1].Outcome != "error" || events[2].Stage != "dns_rollback" || events[2].Outcome != "error" {
+		t.Fatal(events)
+	}
 	if dns || !errors.Is(err, setup) || !errors.Is(err, rollback) {
 		t.Fatal(dns, err)
 	}

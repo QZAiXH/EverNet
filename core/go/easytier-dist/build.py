@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ VERSION = "v2.7.1"
 REVISION = "0d9c52b169dc2112687ddefcf571cd01d383193c"
 PATCH_SHA256 = "57ca3aa703e34f42c2ca5bc366df057b1da694797bcd60b52feb542e431cbfdb"
 PATCH = HERE / "overlay-only.patch"
-MANAGEMENT_PATCH_SHA256 = "2d438b7b0ca8c044513a31e62a64724a4748f7fa348f276ae65a42b6ca77945f"
+MANAGEMENT_PATCH_SHA256 = "45ab56eca2f924a57fa74fb829c03d2ec48bbe19c027bcc4ab8915da0ef190bf"
 MANAGEMENT_PATCH = HERE / "private-management.patch"
 UPSTREAM_NOTICES = HERE / "upstream-notices"
 TOOLCHAIN = "+1.96.0"
@@ -30,7 +31,7 @@ def run(*args, cwd=None, **kwargs):
 
 
 def text(*args, cwd=None):
-    return run(*args, cwd=cwd, capture_output=True, text=True).stdout.strip()
+    return run(*args, cwd=cwd, capture_output=True, encoding="utf-8").stdout.strip()
 
 
 def sha256(path):
@@ -39,6 +40,8 @@ def sha256(path):
 
 
 def platform_for(host):
+    if host == "x86_64-pc-windows-msvc":
+        return "windows", "amd64"
     cpu = host.split("-", 1)[0]
     goarch = {"aarch64": "arm64", "x86_64": "amd64"}.get(cpu)
     goos = next((name for name in ("darwin", "linux") if name in host), None)
@@ -57,6 +60,7 @@ def prepare_source(source, local_repo):
     else:
         run("git", "init", "--quiet", source)
         run("git", "fetch", "--depth", "1", UPSTREAM, REVISION, cwd=source)
+    run("git", "config", "core.autocrlf", "false", cwd=source)
     run("git", "checkout", "--quiet", "--detach", REVISION, cwd=source)
     if text("git", "rev-parse", "HEAD", cwd=source) != REVISION:
         raise SystemExit("源码提交与固定版本不符")
@@ -67,9 +71,21 @@ def prepare_source(source, local_repo):
         run("git", "apply", patch, cwd=source)
 
 
+def feature_args(source, host):
+    if platform_for(host)[0] != "windows":
+        return []
+    # FakeTCP links pnet_datalink against Packet.dll even for ordinary TCP.
+    with (source / "easytier" / "Cargo.toml").open("rb") as manifest:
+        features = tomllib.load(manifest)["features"]["default"]
+    features.remove("faketcp")
+    return ["--no-default-features", "--features", ",".join(features)]
+
+
 def binary_manifest(output, artifacts, host):
     goos, goarch = platform_for(host)
-    for binary in BINARIES:
+    suffix = ".exe" if goos == "windows" else ""
+    core, cli = (name + suffix for name in BINARIES)
+    for binary in (core, cli):
         shutil.copy2(artifacts / binary, output)
     manifest = {
         "version": VERSION,
@@ -78,8 +94,8 @@ def binary_manifest(output, artifacts, host):
         "management_patch_sha256": MANAGEMENT_PATCH_SHA256,
         "goos": goos,
         "goarch": goarch,
-        "core_sha256": sha256(output / "easytier-core"),
-        "cli_sha256": sha256(output / "easytier-cli"),
+        "core_sha256": sha256(output / core),
+        "cli_sha256": sha256(output / cli),
     }
     (output / "evernet-easytier.json").write_text(
         json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8"
@@ -89,6 +105,11 @@ def binary_manifest(output, artifacts, host):
 def source_filter(member):
     if ".git" in PurePosixPath(member.name).parts:
         return None
+    # Fresh checkouts vary in timestamps, ownership and umask. Preserve executable bits.
+    member.mtime = member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    if member.isfile() or member.isdir():
+        member.mode = 0o755 if member.isdir() or member.mode & 0o111 else 0o644
     return member
 
 
@@ -146,8 +167,11 @@ def write_source_and_notices(output, source, messages, sysroot, toolchain_info):
 
     roots = {source: "EasyTier"}
     dependency_list = []
-    with tarfile.open(output / f"easytier-{VERSION}-corresponding-source.tar.gz",
-                      "w:gz", compresslevel=3) as archive:
+    with (
+        (output / f"easytier-{VERSION}-corresponding-source.tar.gz").open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=3, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
         archive.add(source, "EasyTier", filter=source_filter)
         for package_id, (manifest, kinds) in sorted(compiled.items()):
             package_dir = manifest.parent
@@ -207,7 +231,7 @@ def write_source_and_notices(output, source, messages, sysroot, toolchain_info):
         inventory.write_text(json.dumps(dependency_list, indent=2) + "\n", encoding="utf-8")
         for path in (PATCH, MANAGEMENT_PATCH, HERE / "build.py", HERE / "README.md", HERE / "GPL-3.0.txt",
                      UPSTREAM_NOTICES, inventory, toolchain_info):
-            archive.add(path, path.name)
+            archive.add(path, path.name, filter=source_filter)
 
 
 def main():
@@ -215,6 +239,7 @@ def main():
     parser.add_argument("output", type=Path, help="尚不存在的发行输出目录")
     parser.add_argument("--source", type=Path, help="可复用的上游 Git 对象库")
     parser.add_argument("--offline", action="store_true", help="只使用已有 Cargo 缓存")
+    parser.add_argument("--target-dir", type=Path, help="复用受信任的独立 Cargo 编译目录")
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists():
@@ -231,19 +256,23 @@ def main():
         raise SystemExit(f"Rust 工具链缺少随包运行库版权文件 {sysroot}")
 
     work = Path(tempfile.mkdtemp(prefix="evernet-easytier-release.")).resolve()
-    print(f"构建目录 {work}\n构建日志 {work / 'build.log'}", flush=True)
+    print(f"构建目录 {work}", flush=True)
+    if not args.target_dir:
+        print(f"构建日志 {work / 'build.log'}", flush=True)
     source = work / "source"
     prepare_source(source, args.source.resolve() if args.source else None)
     toolchain_info = work / "toolchain.log"
     toolchain_info.write_text(toolchain + "\n" + text("protoc", "--version") + "\n", encoding="utf-8")
-    target_dir = work / "target"
+    target_dir = args.target_dir.resolve() if args.target_dir else work / "target"
     messages = work / "cargo-artifacts.jsonl"
     command = ["cargo", TOOLCHAIN, "build", "--release", "--locked", "--target", host,
                "--package", "easytier", "--bin", BINARIES[0], "--bin", BINARIES[1],
-               "--message-format=json-render-diagnostics"]
+               "--message-format=json-render-diagnostics", *feature_args(source, host)]
     if args.offline:
         command.append("--offline")
-    with messages.open("w", encoding="utf-8") as stdout, (work / "build.log").open("w") as stderr:
+    # Hosted builds need live Cargo progress and errors during long native compiles.
+    with messages.open("w", encoding="utf-8") as stdout, (work / "build.log").open("w") as log:
+        stderr = None if args.target_dir else log
         run(*command, cwd=source, env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
             stdout=stdout, stderr=stderr)
 

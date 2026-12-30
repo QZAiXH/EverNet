@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,40 +154,18 @@ func TestGoRustSubprocess(t *testing.T) {
 		}
 	})
 	t.Run("homeserver_probe_roundtrip", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			writer.Header().Set("Content-Type", "application/json")
-			if request.Header.Get("Authorization") != "" {
-				t.Error("probe sent authorization")
-			}
-			switch request.URL.Path {
-			case "/_matrix/client/versions":
-				fmt.Fprint(writer, `{"versions":["v1.16"]}`)
-			case "/_matrix/client/v3/register":
-				var body map[string]any
-				decodeErr := json.NewDecoder(request.Body).Decode(&body)
-				auth, _ := body["auth"].(map[string]any)
-				if request.Method != http.MethodPost || decodeErr != nil || body["inhibit_login"] != true ||
-					body["password"] != nil || body["username"] != nil || len(auth) != 1 || auth["session"] != "" {
-					t.Error("unexpected registration probe body")
-				}
-				writer.WriteHeader(http.StatusUnauthorized)
-				fmt.Fprint(writer, `{"flows":[{"stages":["m.login.dummy"]}],"session":"fixture-session"}`)
-			default:
-				t.Errorf("unexpected Matrix probe path: %s", request.URL.Path)
-				writer.WriteHeader(http.StatusNotFound)
-			}
-		}))
-		defer server.Close()
+		url, checkRound := registrationProbeServer(t)
 		helper := startRustHelper(t, binary, core.HelperOptions{})
 		var result struct {
 			Mode   string     `json:"registrationMode"`
 			Stages [][]string `json:"uiaaStages"`
 		}
-		if err := helper.Call(t.Context(), "auth.probe_homeserver", map[string]string{"homeserverUrl": server.URL}, &result); err != nil {
-			t.Fatal(err)
+		if err := helper.Call(t.Context(), "auth.probe_homeserver", map[string]string{"homeserverUrl": url}, &result); err != nil {
+			t.Fatalf("registration probe failed (%T)", err)
 		}
+		checkRound(1)
 		if result.Mode != "open" || len(result.Stages) != 1 || len(result.Stages[0]) != 1 || result.Stages[0][0] != "m.login.dummy" {
-			t.Fatalf("registration probe result = %+v", result)
+			t.Fatal("unexpected anonymous registration result")
 		}
 	})
 	t.Run("direct_parent_eof_reaps_real_helper", func(t *testing.T) {

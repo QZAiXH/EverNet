@@ -23,6 +23,7 @@ const (
 	matrixKeyringLocked        = -32022
 )
 
+var errLocalKeyringLocked = errors.New("请先解锁电脑，再重试。")
 var errKeyringLocked = errors.New("暂时无法读取登录信息，请解锁电脑后重试。")
 var errMatrixSessionEnded = errors.New("Matrix 会话已退出")
 var errHomeserverChanged = errors.New("Matrix 服务地址已变更，请确认后重试")
@@ -159,6 +160,8 @@ func (b *BootstrapBridge) ProbeHomeserverFor(homeserver string) (Snapshot, error
 }
 
 func (b *BootstrapBridge) probeHomeserver(intended *string) (Snapshot, error) {
+	started := time.Now()
+	b.events.Probe("validate", started, nil)
 	b.operations.Lock()
 	defer b.operations.Unlock()
 	b.mu.Lock()
@@ -166,11 +169,13 @@ func (b *BootstrapBridge) probeHomeserver(intended *string) (Snapshot, error) {
 	if intended != nil && *intended != homeserver {
 		snapshot := b.snapshotLocked()
 		b.mu.Unlock()
+		b.events.Probe("state", started, errHomeserverChanged)
 		return snapshot, errHomeserverChanged
 	}
 	b.clearHomeserverProbeLocked()
 	b.mu.Unlock()
-	if core.ValidateBootstrapURL(homeserver) != nil {
+	if err := core.ValidateBootstrapURL(homeserver); err != nil {
+		b.events.Probe("validate", started, err)
 		return b.GetSnapshot(), errors.New("Matrix 服务地址无效")
 	}
 	var registration struct {
@@ -178,6 +183,14 @@ func (b *BootstrapBridge) probeHomeserver(intended *string) (Snapshot, error) {
 		Stages [][]string `json:"uiaaStages"`
 	}
 	if err := b.callMatrix("auth.probe_homeserver", map[string]string{"homeserverUrl": homeserver}, &registration); err != nil {
+		stage := "request"
+		cause := err
+		if errors.Is(err, errLocalKeyringLocked) {
+			stage = "keyring"
+		} else if errors.Is(err, errKeyringLocked) {
+			cause = &core.HelperRPCError{Code: matrixKeyringLocked}
+		}
+		b.events.Probe(stage, started, cause)
 		return b.GetSnapshot(), err
 	}
 	b.mu.Lock()
@@ -187,7 +200,12 @@ func (b *BootstrapBridge) probeHomeserver(intended *string) (Snapshot, error) {
 		case "open", "token", "disabled":
 			b.probedURL = homeserver
 			b.homeserver.RegistrationMode, b.homeserver.UIAAStages = registration.Mode, registration.Stages
+			b.events.Probe("request", started, nil)
+		default:
+			b.events.Probe("request", started, core.ErrHelperProtocol)
 		}
+	} else {
+		b.events.Probe("state", started, errHomeserverChanged)
 	}
 	return b.snapshotLocked(), nil
 }
@@ -542,7 +560,7 @@ func (b *BootstrapBridge) callMatrix(method string, params, result any) error {
 	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
 	defer cancel()
 	if !b.canCallMatrix(method) {
-		return errors.New("请先解锁电脑，再重试。")
+		return errLocalKeyringLocked
 	}
 	err := matrix.Call(ctx, method, params, result)
 	if rpc, ok := errors.AsType[*core.HelperRPCError](err); ok && rpc.Code == matrixKeyringLocked {

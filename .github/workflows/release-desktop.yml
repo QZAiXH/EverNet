@@ -1,0 +1,397 @@
+name: Release desktop
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (vX.Y.Z or X.Y.Z, defaults to selected tag or 0.0.run-number)
+        type: string
+      publish:
+        description: Publish to GitHub Releases
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark as a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - id: resolve
+        env:
+          REQUESTED: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag=${GITHUB_REF#refs/tags/}
+            [[ -z "$REQUESTED" || "v${REQUESTED#v}" == "$tag" ]]
+          else
+            tag="v${REQUESTED#v}"
+            if [[ -z "$REQUESTED" ]]; then tag="v0.0.$GITHUB_RUN_NUMBER"; fi
+          fi
+          # CFBundleVersion is numeric. Preserve the full tag for release identity.
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]; then
+            echo "Expected vX.Y.Z with an optional prerelease suffix" >&2
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          if [[ "$tag" == *-* ]]; then PRERELEASE=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE:-false}" >> "$GITHUB_OUTPUT"
+
+  easytier:
+    needs: [version]
+    timeout-minutes: 120
+    strategy: &native
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux
+            arch: amd64
+            extension: deb
+            protoc: linux-x86_64
+            digest: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
+          - runner: macos-latest
+            platform: macos
+            arch: arm64
+            extension: pkg
+            protoc: osx-aarch_64
+            digest: 2b8a3403cd097f95f3ba656e14b76c732b6b26d7f183330b11e36ef2bc028765
+          - runner: windows-latest
+            platform: windows
+            arch: amd64
+            extension: exe
+            protoc: win64
+            suffix: .exe
+            digest: 57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383
+    runs-on: ${{ matrix.runner }}
+    outputs: &pins
+      linux: ${{ steps.pin.outputs.linux }}
+      macos: ${{ steps.pin.outputs.macos }}
+      windows: ${{ steps.pin.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - name: Install Linux build dependencies
+        id: linux-deps
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential mold pkg-config libssl-dev
+      - id: image
+        run: |
+          df -h .
+          echo "version=${ImageOS:?}-${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v5
+        with:
+          path: .cargo-target
+          key: easytier-1.96.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('core/go/easytier-dist/**', '.github/workflows/release-desktop.yml') }}
+      - id: cold
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf -- .cargo-target
+      - name: Install EasyTier toolchain
+        id: toolchains
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rust-docs
+          curl -fsSL --retry 3 -o protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-${{ matrix.protoc }}.zip
+      - name: Build Windows EasyTier
+        id: windows-tools
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if ((Get-FileHash protoc.zip -Algorithm SHA256).Hash -ne '${{ matrix.digest }}') { throw 'Invalid protoc archive' }
+          $tools = "$env:RUNNER_TEMP\protoc"
+          Expand-Archive protoc.zip $tools
+          $env:PROTOC = "$tools\bin\protoc.exe"
+          $env:PROTOC_INCLUDE = "$tools\include"
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:PYTHONUTF8 = '1'
+          $env:Path = "$tools\bin;$env:Path"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe
+          Get-Item "$env:LIBCLANG_PATH\libclang.dll", "$env:PROTOC_INCLUDE\google\protobuf\descriptor.proto"
+          if ((protoc --version) -ne 'libprotoc 29.3') { throw 'Unexpected protoc version' }
+          python -u core/go/easytier-dist/build.py easytier --target-dir .cargo-target
+      - name: Extract protoc
+        if: matrix.platform != 'windows'
+        run: |
+          test -s "$(rustc +1.96.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+          echo "${{ matrix.digest }}  protoc.zip" | shasum -a 256 -c -
+          unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: Build Unix EasyTier
+        if: matrix.platform != 'windows'
+        run: |
+          test "$(protoc --version)" = "libprotoc 29.3"
+          python -u core/go/easytier-dist/build.py easytier --target-dir .cargo-target
+      - name: Check build disk usage
+        if: always()
+        run: df -h .
+      - id: pin
+        run: |
+          digest=$(python -c 'from pathlib import Path; from tools.packaging.common import bundle_digest; print(bundle_digest(Path("easytier")))')
+          echo "${{ matrix.platform }}=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easytier-${{ matrix.platform }}
+          path: easytier/
+          include-hidden-files: true
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+
+  helper:
+    needs: [version]
+    timeout-minutes: 120
+    strategy: *native
+    runs-on: ${{ matrix.runner }}
+    outputs: *pins
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - id: image
+        run: |
+          df -h .
+          echo "version=${ImageOS:?}-${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v5
+        with:
+          path: .cargo-target
+          key: helper-1.100.1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('core/rust/**', '.github/workflows/release-desktop.yml') }}
+      - id: cold
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf -- .cargo-target
+      - name: Install Linux Matrix dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+      - name: Install Matrix toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - id: windows-compile
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, nmake.exe, perl.exe, cmake.exe, ninja.exe
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper --manifest-path core/rust/Cargo.toml --target-dir .cargo-target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item .cargo-target\release\evernet-matrix-helper.exe matrix-helper.exe
+      - id: compile
+        if: matrix.platform != 'windows'
+        run: |
+          cargo +1.100.1 build --release --locked --no-default-features -p evernet-matrix-helper --manifest-path core/rust/Cargo.toml --target-dir .cargo-target
+          cp .cargo-target/release/evernet-matrix-helper matrix-helper
+      - name: Check build disk usage
+        if: always()
+        run: df -h .
+      - id: pin
+        run: |
+          digest=$(python -c 'import hashlib; print(hashlib.file_digest(open("matrix-helper${{ matrix.suffix }}", "rb"), "sha256").hexdigest())')
+          echo "${{ matrix.platform }}=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-${{ matrix.platform }}
+          path: matrix-helper${{ matrix.suffix }}
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+
+  build:
+    needs: [version, easytier, helper]
+    timeout-minutes: 60
+    strategy: *native
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GOTOOLCHAIN: local
+      EVERNET_PACKAGE_MATRIX: matrix-helper${{ matrix.suffix }}
+      EVERNET_PACKAGE_MATRIX_SHA256: ${{ needs.helper.outputs[matrix.platform] }}
+      EASYTIER_SHA256: ${{ needs.easytier.outputs[matrix.platform] }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.1.0'
+          cache: npm
+          cache-dependency-path: apps/desktop/web/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - uses: actions/download-artifact@v5
+        id: easytier
+        with:
+          name: easytier-${{ matrix.platform }}
+          path: easytier
+      - uses: actions/download-artifact@v5
+        id: helper
+        with:
+          name: helper-${{ matrix.platform }}
+      - name: Install Linux desktop dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev
+      - name: Package Windows desktop
+        id: windows-package
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $env:Path = "${env:ProgramFiles(x86)}\Inno Setup 6;$env:Path"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command ISCC.exe, dumpbin.exe
+          python tools/packaging/windows.py --version "$env:VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$env:EASYTIER_SHA256"
+      - name: Package desktop
+        id: package
+        if: matrix.platform != 'windows'
+        run: |
+          python3 tools/packaging/${{ matrix.platform }}.py --version "$VERSION" --output-dir dist --easytier-dir easytier --easytier-sha256 "$EASYTIER_SHA256"
+      - name: Inspect the product archive
+        id: inspect
+        if: matrix.platform == 'macos'
+        run: |
+          expanded="$RUNNER_TEMP/expanded"
+          pkgutil --expand-full "dist/EverNet-$VERSION-macos-arm64.pkg" "$expanded"
+          components=("$expanded"/*.pkg)
+          test "${#components[@]}" = 1
+          payload="${components[0]}/Payload"
+          contents="$payload/Applications/EverNet.app/Contents"
+          plutil -extract NSMicrophoneUsageDescription raw "$contents/Info.plist" | grep -q .
+          for binary in EverNet evernet-matrix-helper easytier/easytier-core easytier/easytier-cli; do
+            test -x "$contents/MacOS/$binary"
+            lipo "$contents/MacOS/$binary" -verify_arch arm64
+          done
+          test -s "$contents/MacOS/web/dist/index.html"
+          tools="$payload/Library/PrivilegedHelperTools"
+          test "$(stat -f '%Lp' "$tools/evernet-tun-helper")" = 755
+          lipo "$tools/evernet-tun-helper" -verify_arch arm64
+          test -x "$tools/evernet-uninstall"
+          test -x "${components[0]}/Scripts/postinstall"
+          for suffix in '' -request; do
+            plutil -lint "$payload/Library/LaunchDaemons/internal.evernet.mesh-cleanup$suffix.plist"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          compression-level: 0
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}
+            dist/EverNet-${{ env.VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.extension }}.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  bundle:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        id: download
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
+      - id: checksums
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          : > SHA256SUMS
+          for file in "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" "EverNet-$VERSION-windows-amd64.exe"; do
+            shasum -a 256 "$file" | cmp - "$file.sha256"
+            cat "$file.sha256" >> SHA256SUMS
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          compression-level: 0
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [version, bundle]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: desktop-release-${{ needs.version.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        id: download
+        with:
+          name: desktop
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          shasum -a 256 --check --strict SHA256SUMS
+          windows="EverNet-$VERSION-windows-amd64.exe"
+          shasum -a 256 "$windows" | cmp - "$windows.sha256"
+          # Resolve annotated tags to commits too. Never attach a rebuild to another revision.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            revision=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
+            if [[ "$revision" != "$GITHUB_SHA" ]]; then
+              echo "Release tag does not match the build commit" >&2
+              exit 1
+            fi
+          elif [[ $? -ne 1 ]]; then
+            echo "Cannot check the Git tag list" >&2
+            exit 1
+          fi
+          # The write token can see drafts. Finish every page before deciding to create.
+          tags=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$tags"; then
+            echo "Reusing release for $TAG"
+          elif [[ $? -eq 1 ]]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes ""
+          else
+            echo "Cannot check the release tag list" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "EverNet-$VERSION-linux-amd64.deb" "EverNet-$VERSION-macos-arm64.pkg" "$windows" "$windows.sha256" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --target "$GITHUB_SHA"

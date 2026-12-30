@@ -199,6 +199,6 @@ async fn sqlcipher_reopens_and_profile_clear_removes_last_entry() {
     vault.delete_secret("item").unwrap();
     vault.delete_secret("item").unwrap();
     assert!(vault.get_secret("item").unwrap().is_none());
-    profile.clear(&vault).unwrap();
+    profile.clear(&vault).await.unwrap();
     assert!(!root.join(".vault/alice.vault").exists());
 }

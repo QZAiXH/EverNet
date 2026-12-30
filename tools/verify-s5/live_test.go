@@ -146,10 +146,8 @@ rc_login:
 	if err := stack.up(ctx, "control-plane"); err != nil {
 		t.Fatal(err)
 	}
-	if err := stack.assertControlPlane(ctx); err != nil {
-		t.Fatal(err)
-	}
 	control := stack.endpoint(t, ctx, "control-plane", "8080")
+	require(t, "control-plane health check", checkControlPlane(ctx, control))
 
 	outage := startProxy(t, listener, control, deletion)
 	f := &fixture{
@@ -322,6 +320,10 @@ func newLiveStack(serverDir, entry string, seed []byte) *liveStack {
 	digest := sha256.Sum256(seed)
 	project := "evernet-s5-" + hex.EncodeToString(digest[:6])
 	env := usePermitSeed(os.Environ(), seed)
+	// Keep the fixture on its own database even when the host uses external PostgreSQL.
+	env = append(env, "COMPOSE_PROFILES=bundled-db", "EVERNET_DATABASE_URL=", "EVERNET_DB_CA_DIR=",
+		"SYNAPSE_DB_HOST=", "SYNAPSE_DB_PORT=", "SYNAPSE_DB_NAME=", "SYNAPSE_DB_USER=",
+		"SYNAPSE_DB_SSLMODE=", "SYNAPSE_DB_SSLROOTCERT=")
 	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+randomHex(32), "SYNAPSE_DB_PASSWORD="+randomHex(32), "EVERNET_DB_PASSWORD="+randomHex(32), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008", "EVERNET_MATRIX_ENTRY_BINARY="+entry, "SYNAPSE_REGISTRATION_MODE=open", "EVERNET_DEFAULT_HOMESERVER_URL=")
 	return &liveStack{project: project, dir: serverDir, env: env}
 }
@@ -352,10 +354,22 @@ func (s *liveStack) up(ctx context.Context, services ...string) error {
 	return nil
 }
 
-func (s *liveStack) assertControlPlane(ctx context.Context) error {
-	out, err := s.compose(ctx, "exec", "-T", "control-plane", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/health")
+func checkControlPlane(ctx context.Context, control string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, control+"/v1/health", nil)
 	if err != nil {
-		return fmt.Errorf("control-plane health check failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected health status %s", resp.Status)
 	}
 	return nil
 }

@@ -35,6 +35,8 @@ type HostDiagnostic struct {
 	Arch      string           `json:"arch"`
 }
 
+// RustProbe reports nonnegative elapsed time. Calls within one clock tick
+// can take zero milliseconds, so Status and ErrorKind describe the outcome.
 type RustProbe struct {
 	Status        DiagnosticStatus `json:"status"`
 	ElapsedMillis float64          `json:"elapsedMillis"`
@@ -75,6 +77,7 @@ type ControlPlaneDiagnostic struct {
 }
 
 type DiagnoseOptions struct {
+	Events              *DiagnosticEvents
 	CustomHomeserverURL string
 	OnBootstrap         func(*v1.GetBootstrapResponse)
 }
@@ -87,9 +90,14 @@ func Diagnose(ctx context.Context, helper *Helper, bootstrapURL string, httpTime
 }
 
 func DiagnoseWithOptions(ctx context.Context, helper *Helper, bootstrapURL string, httpTimeout time.Duration, opts DiagnoseOptions) Diagnosis {
+	rust := diagnoseRust(ctx, helper)
+	if helper == nil {
+		opts.Events.helperProbe("ping", rust.Ping, "", "")
+		opts.Events.helperProbe("capabilities", rust.Capabilities, "", "")
+	}
 	report := Diagnosis{
 		GoHost:       HostDiagnostic{Status: StatusHealthy, GoVersion: runtime.Version(), OS: runtime.GOOS, Arch: runtime.GOARCH},
-		Rust:         diagnoseRust(ctx, helper),
+		Rust:         rust,
 		ControlPlane: diagnoseControlPlane(ctx, bootstrapURL, httpTimeout, opts),
 	}
 	report.Status = report.ControlPlane.Status

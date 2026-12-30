@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && esbuild app=src/main.tsx theme-init=src/theme-init.ts --bundle --minify --target=safari16,chrome105,firefox110 --outdir=dist && tailwindcss -i src/styles.css -o dist/styles.css --minify && node -e 'require(\"node:fs\").copyFileSync(\"src/index.html\", \"dist/index.html\")'",
+    "build": "tsc --noEmit && esbuild app=src/main.tsx theme-init=src/theme-init.ts --bundle --minify --target=safari16,chrome105,firefox110 --outdir=dist && tailwindcss -i src/styles.css -o dist/styles.css --minify && node -e \"require('node:fs').copyFileSync('src/index.html', 'dist/index.html')\"",
     "test": "vitest run",
     "test:junit": "./node_modules/.bin/vitest run --reporter=junit --outputFile=\"${JUNIT_OUTPUT_FILE:-junit.xml}\""
   },

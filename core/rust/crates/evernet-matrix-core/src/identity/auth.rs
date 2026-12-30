@@ -12,6 +12,7 @@ use matrix_sdk::{
 
 use super::*;
 use crate::{
+    diagnostics::{Event, Span, Stage},
     network::parse_homeserver_url,
     profile::ProfileMetadata,
     secrets::{MatrixSession, SecretError},
@@ -21,25 +22,51 @@ use crate::{
 const KEYCHAIN_AVAILABILITY_PROBE: &str = "evernet:unwritten-keychain-availability-probe";
 
 pub(super) async fn probe(homeserver: &str) -> RpcResult {
+    Span::start(Event::Probe, Stage::Operation)
+        .rpc(probe_inner(homeserver))
+        .await
+}
+
+async fn probe_inner(homeserver: &str) -> RpcResult {
     let url = parse_homeserver_url(homeserver).map_err(|_| INVALID_PARAMS)?;
     if !crate::matrix_transport::valid_base(&url) {
         return Err(INVALID_PARAMS);
     }
-    let (_gateway, url, http) =
+    let (gateway, url, http) =
         crate::matrix_transport::Gateway::start(url).map_err(|_| MATRIX_ERROR)?;
-    let client = Client::builder()
-        .homeserver_url(url)
-        .http_client(http)
-        .disable_well_known_lookup(true)
-        .request_config(
-            RequestConfig::new()
-                .timeout(Duration::from_secs(5))
-                .disable_retry(),
-        )
-        .build()
+    // Keep all SDK exits inside the client scope so even a failed versions
+    // request drops its client before the gateway drains accepted replies.
+    let result = probe_via_gateway(url, http).await;
+    gateway.finish_probe().await;
+    result
+}
+
+async fn probe_via_gateway(url: reqwest::Url, http: reqwest::Client) -> RpcResult {
+    let client = Span::start(Event::Probe, Stage::ClientBuild)
+        .rpc(async {
+            Client::builder()
+                .homeserver_url(url)
+                .http_client(http)
+                .disable_well_known_lookup(true)
+                .request_config(
+                    RequestConfig::new()
+                        .timeout(Duration::from_secs(5))
+                        .disable_retry(),
+                )
+                .build()
+                .await
+                .map_err(|_| MATRIX_ERROR)
+        })
+        .await?;
+    Span::start(Event::Probe, Stage::VersionsRequest)
+        .rpc(async { client.server_versions().await.map_err(|_| MATRIX_ERROR) })
+        .await?;
+    Span::start(Event::Probe, Stage::RegisterRequest)
+        .rpc(probe_registration(&client))
         .await
-        .map_err(|_| MATRIX_ERROR)?;
-    client.server_versions().await.map_err(|_| MATRIX_ERROR)?;
+}
+
+async fn probe_registration(client: &Client) -> RpcResult {
     let mut request = register::v3::Request::new();
     request.inhibit_login = true;
     request.auth = Some(uiaa::AuthData::fallback_acknowledgement(String::new()));
@@ -94,7 +121,7 @@ impl MatrixService {
         self.secrets()?;
         let mut profile = self.profile().map_err(|_| STORAGE_ERROR)?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
-            profile = self.resume_profile_cleanup(profile)?;
+            profile = self.resume_profile_cleanup(profile).await?;
         }
         let secrets = self.secrets()?;
         if profile
@@ -110,7 +137,7 @@ impl MatrixService {
                 .map_err(|_| STORAGE_ERROR)?
                 .is_some()
         {
-            profile.clear(secrets).map_err(profile_error)?;
+            profile.clear(secrets).await.map_err(profile_error)?;
         }
         self.storage = Some(
             MatrixStorage::open(profile, homeserver, secrets)
@@ -135,7 +162,11 @@ impl MatrixService {
                 }
             }
             if let Some(profile) = self.release_storage().await? {
-                profile.clear(self.secrets()?).map_err(profile_error)?;
+                // Activation can fail after save_session. Keep the pending marker
+                // and ownership across cancellation, even during SQLite teardown.
+                let previous = std::mem::replace(&mut self.logout, LogoutState::Idle);
+                self.resume_profile_cleanup(profile).await?;
+                self.logout = previous;
             }
         }
         result
@@ -240,12 +271,21 @@ impl MatrixService {
     }
 
     pub(super) async fn restore(&mut self) -> RpcResult {
+        Span::start(Event::Restore, Stage::Operation)
+            .rpc(self.restore_inner())
+            .await
+    }
+
+    async fn restore_inner(&mut self) -> RpcResult {
         if self.pending_login.is_some() {
             return self.finish_login().await;
         }
         if let Some(account) = &self.account {
             if account.needs_validation.load(Ordering::Relaxed) {
-                match check_session(self.client()?).await {
+                match Span::start(Event::Restore, Stage::SessionCheck)
+                    .rpc(async { check_session(self.client()?).await })
+                    .await
+                {
                     Ok(SessionCheck::Verified) => {
                         account.needs_validation.store(false, Ordering::Relaxed);
                     }
@@ -271,6 +311,23 @@ impl MatrixService {
             self.clean_logged_out_profile().await?;
             return Ok(Value::Null);
         }
+        let Some((sdk_session, homeserver)) = Span::start(Event::Restore, Stage::StorageOpen)
+            .rpc(self.open_saved_session())
+            .await?
+        else {
+            return Ok(Value::Null);
+        };
+        let result = self.resume(sdk_session, homeserver).await;
+        if result.is_err()
+            && result != Err(OUTPUT_STALLED)
+            && !matches!(self.logout, LogoutState::Pending(_))
+        {
+            self.release_storage().await?;
+        }
+        result
+    }
+
+    async fn open_saved_session(&mut self) -> Result<Option<(SdkSession, String)>, RpcError> {
         let secrets = self.secrets()?;
         let profile = self.profile().map_err(|error| match error {
             ProfileError::MissingDataDirectory | ProfileError::Directory(_) => secrets
@@ -280,11 +337,11 @@ impl MatrixService {
             _ => STORAGE_ERROR,
         })?;
         if profile.logout_pending().map_err(|_| STORAGE_ERROR)? {
-            self.resume_profile_cleanup(profile)?;
-            return Ok(Value::Null);
+            self.resume_profile_cleanup(profile).await?;
+            return Ok(None);
         }
         let Some(session) = profile.load_session(secrets).map_err(secret_error)? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let meta = profile
             .load_metadata()
@@ -308,14 +365,7 @@ impl MatrixService {
                 .await
                 .map_err(storage_error)?,
         );
-        let result = self.resume(sdk_session, meta.homeserver_url).await;
-        if result.is_err()
-            && result != Err(OUTPUT_STALLED)
-            && !matches!(self.logout, LogoutState::Pending(_))
-        {
-            self.release_storage().await?;
-        }
-        result
+        Ok(Some((sdk_session, meta.homeserver_url)))
     }
 
     async fn resume(&mut self, sdk_session: SdkSession, homeserver: String) -> RpcResult {
@@ -324,7 +374,10 @@ impl MatrixService {
             .restore_session(sdk_session)
             .await
             .map_err(|_| STORAGE_ERROR)?;
-        let online = match check_session(client).await? {
+        let online = match Span::start(Event::Restore, Stage::SessionCheck)
+            .rpc(check_session(client))
+            .await?
+        {
             SessionCheck::Verified => true,
             SessionCheck::Unavailable => false,
             SessionCheck::Revoked => {
@@ -352,6 +405,12 @@ impl MatrixService {
     }
 
     pub(super) async fn logout(&mut self) -> RpcResult {
+        Span::start(Event::Logout, Stage::Operation)
+            .rpc(self.logout_inner())
+            .await
+    }
+
+    async fn logout_inner(&mut self) -> RpcResult {
         if matches!(self.logout, LogoutState::RestoreLocked) {
             // Prefer remote logout if the keyring has become accessible since startup.
             match self.restore().await {
@@ -418,28 +477,29 @@ impl MatrixService {
         if let Some(profile) = self.release_storage().await? {
             self.cleanup_profile = Some(profile);
         }
-        self.clear_pending_profile()?;
+        self.clear_pending_profile().await?;
         stopped
     }
 
-    fn resume_profile_cleanup(&mut self, profile: Profile) -> Result<Profile, RpcError> {
+    async fn resume_profile_cleanup(&mut self, profile: Profile) -> Result<Profile, RpcError> {
         self.logout = LogoutState::Pending(Instant::now());
         self.cleanup_profile = Some(profile);
-        self.clear_pending_profile()
+        self.clear_pending_profile().await
     }
 
-    fn clear_pending_profile(&mut self) -> Result<Profile, RpcError> {
-        let profile = self.cleanup_profile.take().ok_or(STORAGE_ERROR)?;
-        let result = self.secrets().and_then(|secrets| {
-            profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
-            profile.clear(secrets).map_err(profile_error)
-        });
-        if let Err(error) = result {
-            self.cleanup_profile = Some(profile);
-            return Err(error);
-        }
+    async fn clear_pending_profile(&mut self) -> Result<Profile, RpcError> {
+        Span::start(Event::Logout, Stage::ProfileCleanup)
+            .rpc(self.clear_pending_profile_inner())
+            .await
+    }
+
+    async fn clear_pending_profile_inner(&mut self) -> Result<Profile, RpcError> {
+        let profile = self.cleanup_profile.as_ref().ok_or(STORAGE_ERROR)?;
+        let secrets = self.secrets()?;
+        profile.mark_logout_pending().map_err(|_| STORAGE_ERROR)?;
+        profile.clear(secrets).await.map_err(profile_error)?;
         self.logout = LogoutState::Complete;
-        Ok(profile)
+        self.cleanup_profile.take().ok_or(STORAGE_ERROR)
     }
 }
 
@@ -471,14 +531,18 @@ fn secret_error(error: SecretError) -> RpcError {
 }
 
 async fn logout_remote(client: &Client) -> Result<(), RpcError> {
-    match client.logout().await {
-        Ok(()) => Ok(()),
-        Err(error) => match token_rejection(error.as_client_api_error()) {
-            Some(false) => Ok(()),
-            Some(true) => Err(AUTH_ERROR),
-            None => Err(MATRIX_ERROR),
-        },
-    }
+    Span::start(Event::Logout, Stage::RemoteLogout)
+        .rpc(async {
+            match client.logout().await {
+                Ok(()) => Ok(()),
+                Err(error) => match token_rejection(error.as_client_api_error()) {
+                    Some(false) => Ok(()),
+                    Some(true) => Err(AUTH_ERROR),
+                    None => Err(MATRIX_ERROR),
+                },
+            }
+        })
+        .await
 }
 
 pub(super) fn token_rejection(

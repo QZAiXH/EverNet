@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -173,6 +174,17 @@ func scanPlaintext(root string, needles [][]byte) error {
 			return err
 		}
 		defer file.Close()
+		// Windows rejects even an EOF read through the active profile lock.
+		if runtime.GOOS == "windows" && entry.Name() == ".profile.lock" {
+			info, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() != 0 {
+				return errors.New("nonempty profile lock")
+			}
+			return nil
+		}
 		kept := 0
 		for {
 			n, err := file.Read(buf[kept:])
@@ -278,8 +290,9 @@ func startHelper(t *testing.T, profile string) *core.Helper {
 	if err != nil || caps.SQLCipherVersion == "" {
 		t.Fatalf("SQLCipher capabilities: %v", err)
 	}
-	if caps.SecretStore != "linux-fixture-vault" && caps.SecretStore != "macos-keychain" {
-		t.Fatalf("unsupported secretStore=%q, rebuild Helper with --features verify-linux-vault", caps.SecretStore)
+	wantStore := map[string]string{"linux": "linux-fixture-vault", "darwin": "macos-keychain", "windows": "windows-dpapi"}[runtime.GOOS]
+	if caps.SecretStore != wantStore {
+		t.Fatalf("secretStore=%q, want %q", caps.SecretStore, wantStore)
 	}
 	t.Logf("Helper SQLCipher=%s secretStore=%s", caps.SQLCipherVersion, caps.SecretStore)
 	return h

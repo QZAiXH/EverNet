@@ -4,6 +4,7 @@ package meshtun
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -21,9 +22,26 @@ func run(path string, args ...string) error {
 	return cmd.Run()
 }
 
+const (
+	cleanupOK     byte = 1
+	cleanupFailed byte = 2
+)
+
 func Run(args []string) error {
-	if len(args) == 1 && args[0] == "cleanup" && os.Getuid() == 0 && os.Geteuid() == 0 {
-		return cleanup()
+	if len(args) == 1 && os.Getuid() == 0 && os.Geteuid() == 0 {
+		switch args[0] {
+		case "cleanup":
+			return cleanup()
+		case "cleanup-request":
+			// launchd inetdCompatibility connects stdout to the accepted socket.
+			err := cleanup()
+			code := cleanupOK
+			if err != nil {
+				code = cleanupFailed
+			}
+			_, writeErr := os.Stdout.Write([]byte{code})
+			return errors.Join(err, writeErr)
+		}
 	}
 	if len(args) != 2 || os.Geteuid() != 0 || os.Getuid() != 0 || !permitted(args[0]) {
 		return ErrDenied
@@ -40,5 +58,5 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	return serve(conn.(*net.UnixConn), uid, pid, func() (io.ReadWriteCloser, bool, error) { return configure(uid) })
+	return serve(conn.(*net.UnixConn), uid, pid, func(emit reporter) (io.ReadWriteCloser, bool, error) { return configure(uid, emit) })
 }

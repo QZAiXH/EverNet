@@ -76,13 +76,18 @@ func (s *liveStack) storedBundle(t *testing.T, mxid, report string) []byte {
 	defer cancel()
 	id, err := s.compose(ctx, "ps", "-q", "control-plane")
 	require(t, "control container", err)
+	container := strings.TrimSpace(string(id))
 	const dir = "/var/lib/evernet/diagnostics"
-	mount, err := exec.CommandContext(ctx, "docker", "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/var/lib/evernet/diagnostics"}}{{.Type}} {{.Name}}{{end}}{{end}}`, strings.TrimSpace(string(id))).Output()
+	mount, err := exec.CommandContext(ctx, "docker", "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/var/lib/evernet/diagnostics"}}{{.Type}} {{.Name}}{{end}}{{end}}`, container).Output()
 	require(t, "inspect diagnostic mount", err)
 	if strings.TrimSpace(string(mount)) != "volume "+s.project+"_diagnostic-data" {
 		t.Fatal("diagnostic directory lacks independent project volume")
 	}
-	data, err := s.compose(ctx, "exec", "-T", "control-plane", "cat", dir+"/"+digest([]byte(mxid))+"/"+report+".zip")
+	source := container + ":" + dir + "/" + digest([]byte(mxid)) + "/" + report + ".zip"
+	dest := filepath.Join(t.TempDir(), "stored.zip")
+	_, err = exec.CommandContext(ctx, "docker", "cp", source, dest).Output()
+	require(t, "copy uploaded report", err)
+	data, err := os.ReadFile(dest)
 	require(t, "read uploaded report by ID", err)
 	return data
 }
@@ -90,6 +95,7 @@ func (s *liveStack) storedBundle(t *testing.T, mxid, report string) []byte {
 func (f *fixture) diagnostics(t *testing.T) {
 	d := f.device(t)
 	events := new(core.DiagnosticEvents)
+	require(t, "open diagnostic logs", events.Start(f.root, "diagnostic"))
 	samples := append([][]byte{[]byte(d.MXID), []byte(d.Device), []byte(randomHex(24) + ".wav"), []byte(randomHex(32))}, f.samples...)
 	for _, sample := range samples {
 		events.Host(string(sample))
@@ -145,6 +151,21 @@ func TestDiagnosticAudit(t *testing.T) {
 	}
 	samples := [][]byte{[]byte(marker)}
 	require(t, "clean archive", scanBundle(bundle("", "ready"), samples))
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	require(t, "open profile diagnostics", events.Start(root, "default"))
+	for _, value := range []string{"/home/private-session", "https://matrix.invalid", "@private:matrix.invalid", "DEVICE-PRIVATE", "private-password", "access_token", "private-service", "private-file.txt", "private-chat", "private error text"} {
+		samples = append(samples, []byte(value))
+		events.Host(value)
+		events.Helper(value)
+		events.EasyTier(value)
+		events.Mesh(value)
+	}
+	events.Probe("request", time.Now(), errors.New(marker))
+	require(t, "audit persisted log directory", scanPlaintext(root, samples))
+	persisted, err := events.Bundle(core.DiagnosticState{})
+	require(t, "export persisted logs", err)
+	require(t, "audit persistent archive", scanBundle(persisted, samples))
 	if scanBundle(bundle(marker, "ready"), samples) == nil {
 		t.Fatal("missed raw ZIP comment")
 	}

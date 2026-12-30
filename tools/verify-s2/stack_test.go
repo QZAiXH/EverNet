@@ -124,6 +124,9 @@ func startStack(t *testing.T, ctx context.Context, serverDir, image, origin stri
 	}
 	s.args = append(s.args, "-f", overridePath)
 	s.env = withEnv(s.env, map[string]string{
+		"COMPOSE_PROFILES": "bundled-db", "EVERNET_DATABASE_URL": "", "EVERNET_DB_CA_DIR": "",
+		"SYNAPSE_DB_HOST": "", "SYNAPSE_DB_PORT": "", "SYNAPSE_DB_NAME": "", "SYNAPSE_DB_USER": "",
+		"SYNAPSE_DB_SSLMODE": "", "SYNAPSE_DB_SSLROOTCERT": "",
 		"EVERNET_HTTP_PORT": "0", "SYNAPSE_HTTP_PORT": "0", "SYNAPSE_REGISTRATION_MODE": "open",
 		"POSTGRES_PASSWORD": hex.EncodeToString(randomBytes(24)), "EVERNET_DB_PASSWORD": hex.EncodeToString(randomBytes(24)),
 		"SYNAPSE_DB_PASSWORD": hex.EncodeToString(randomBytes(24)), "SYNAPSE_REGISTRATION_SHARED_SECRET": "",

@@ -10,7 +10,7 @@ import (
 	core "github.com/QZAiXH/EverNet/core/go"
 )
 
-func customHomeserverPath() string {
+func desktopProfile() string {
 	profile, present := os.LookupEnv("EVERNET_PROFILE_ID")
 	if !present {
 		profile = "default"
@@ -18,8 +18,31 @@ func customHomeserverPath() string {
 	if profile == "" || len(profile) > 128 || strings.Trim(profile, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
 		return ""
 	}
+	return profile
+}
+
+func customHomeserverPath() string {
+	profile := desktopProfile()
+	if profile == "" {
+		return ""
+	}
+	root := desktopDataDir()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "homeserver-"+profile+".url")
+}
+
+func desktopDataDir() string {
 	root, present := os.LookupEnv("EVERNET_DATA_DIR")
 	if !present {
+		if runtime.GOOS == "windows" {
+			local := os.Getenv("LOCALAPPDATA")
+			if local == "" {
+				return ""
+			}
+			return filepath.Join(local, "EverNet")
+		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return ""
@@ -29,10 +52,7 @@ func customHomeserverPath() string {
 			root = filepath.Join(home, "Library", "Application Support", "EverNet")
 		}
 	}
-	if root == "" {
-		return ""
-	}
-	return filepath.Join(root, "homeserver-"+profile+".url")
+	return root
 }
 
 func persistCustomHomeserver(path, rawURL string) error {

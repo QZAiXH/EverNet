@@ -583,7 +583,14 @@ func (stack *stack) verifyMatrixIsolation(t *testing.T, ctx context.Context) {
 	status := stack.run(t, ctx, "exec", "-T", "synapse", "curl", "--noproxy", "*", "-sS", "-m", "3",
 		"-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8009/health")
 	check(t, status == "200", "private Synapse health did not return HTTP 200")
-	stack.run(t, ctx, "exec", "-T", "control-plane", "wget", "-qO", "/dev/null", "-T", "3", "http://synapse:8008/health")
+	// Use Synapse's curl from the scratch control plane's network namespace.
+	probeImage, err := stack.docker(ctx, "container", "inspect", "--format", "{{.Image}}", container)
+	require(t, "resolve local Synapse probe image", err)
+	status, err = stack.docker(ctx, "run", "--rm", "--pull", "never", "--network", "container:"+stack.container,
+		"--entrypoint", "curl", probeImage, "--noproxy", "*", "-sS", "-m", "3",
+		"-o", "/dev/null", "-w", "%{http_code}", "http://synapse:8008/health")
+	require(t, "probe Matrix gateway from control-plane network", err)
+	check(t, status == "200", "Matrix gateway health did not return HTTP 200")
 	matrixRequest(t, ctx, stack.matrix, http.MethodPost, "/health", "", nil, http.StatusForbidden)
 	t.Log("Matrix deployment published=8008 loopback-only upstream=127.0.0.1:8009 federation listeners=0 project health=ok reachable POST health=403")
 }
@@ -678,6 +685,9 @@ rc_invites: {per_room: {per_second: 100, burst_count: 100}, per_user: {per_secon
 	live.compose = []string{"compose", "--env-file", os.DevNull, "-p", live.project,
 		"-f", filepath.Join(deploy, "docker-compose.yml"), "-f", filepath.Join(deploy, "docker-compose.release.yml"), "-f", overridePath}
 	for name, value := range map[string]string{
+		"COMPOSE_PROFILES": "bundled-db", "EVERNET_DATABASE_URL": "", "EVERNET_DB_CA_DIR": "",
+		"SYNAPSE_DB_HOST": "", "SYNAPSE_DB_PORT": "", "SYNAPSE_DB_NAME": "", "SYNAPSE_DB_USER": "",
+		"SYNAPSE_DB_SSLMODE": "", "SYNAPSE_DB_SSLROOTCERT": "",
 		"EVERNET_HTTP_PORT": "0", "SYNAPSE_HTTP_PORT": "0", "SYNAPSE_REGISTRATION_MODE": "open",
 		"POSTGRES_PASSWORD": randomHex(24), "EVERNET_DB_PASSWORD": randomHex(24), "SYNAPSE_DB_PASSWORD": randomHex(24),
 		"SYNAPSE_REGISTRATION_SHARED_SECRET": "", "EVERNET_CONTROL_PLANE_IMAGE": *image,

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+[ "$(/usr/bin/id -u)" = 0 ] || exit 1
+# launchctl targets the running system only.
+[ "${3:-}" = / ] || exit 1
+
+helper=/Library/PrivilegedHelperTools/evernet-tun-helper
+daemons=/Library/LaunchDaemons
+[ ! -L /Library/PrivilegedHelperTools ] && [ ! -L "$daemons" ] || exit 1
+[ -f "$helper" ] && [ ! -L "$helper" ] || exit 1
+/usr/sbin/chown root:wheel "$helper"
+/bin/chmod 0755 "$helper"
+
+for label in internal.evernet.mesh-cleanup internal.evernet.mesh-cleanup-request; do
+    plist="$daemons/$label.plist"
+    [ -f "$plist" ] && [ ! -L "$plist" ] || exit 1
+    /usr/sbin/chown root:wheel "$plist"
+    /bin/chmod 0644 "$plist"
+    if error=$(/bin/launchctl print "system/$label" 2>&1 >/dev/null); then
+        /bin/launchctl bootout "system/$label"
+    else
+        status=$?
+        # launchctl returns 113 for an absent service.
+        if [ "$status" -ne 113 ]; then
+            printf '%s\n' "$error" >&2
+            exit "$status"
+        fi
+    fi
+    /bin/launchctl bootstrap system "$plist"
+done

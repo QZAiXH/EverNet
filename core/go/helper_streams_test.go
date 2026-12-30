@@ -26,8 +26,21 @@ var verificationUpdateFixture []byte
 func TestMain(m *testing.M) {
 	mode := os.Getenv("EVERNET_TICKET02_STREAM_FIXTURE")
 	switch mode {
+	case "diagnostic_failure":
+		for _, line := range []string{
+			`{"event":"stdout_write_error"}`, `{"event":"stdout_stalled"}`, `{"event":"profile_cleanup_failed"}`,
+			`{"event":"gateway","stage":"reply","outcome":"error","dur_ms":17,"win32_err":109,"err_kind":"ipc","secret":"private-token"}`,
+			`{"event":"gateway","stage":"drain","outcome":"error","dur_ms":5000,"err_kind":"timeout"}`,
+			`{"event":"probe","stage":"register_request","outcome":"ok","dur_ms":0,"http_status":401}`,
+			`{"event":"probe","stage":"private-token","outcome":"ok","dur_ms":0}`,
+		} {
+			fmt.Fprintln(os.Stderr, line)
+		}
+		os.Exit(42)
 	case "noisy_stderr":
-		os.Exit(noisyStderr())
+		os.Exit(noisyStderr(64))
+	case "persistent_burst":
+		os.Exit(noisyStderr(burstEvents))
 	case "oversized_stdout":
 		if bufio.NewScanner(os.Stdin).Scan() {
 			fmt.Fprintln(os.Stdout, strings.Repeat(" ", 256*1024)+`{"jsonrpc":"2.0","id":1,"result":true}`)
@@ -571,8 +584,10 @@ func TestHelperClosePreservesTimeoutBeforeWritingShutdown(t *testing.T) {
 	waitForExit(t, helper, nil)
 }
 
-func noisyStderr() int {
-	for range 64 {
+const burstEvents = 2048
+
+func noisyStderr(count int) int {
+	for range count {
 		fmt.Fprintln(os.Stderr, `{"event":"started","secret":"secret-token"}`)
 	}
 	fmt.Fprintln(os.Stderr, strings.Repeat("secret-token", 16*1024))
@@ -597,6 +612,45 @@ func noisyStderr() int {
 		}
 	}
 	return 0
+}
+
+func TestHelperPersistentBurstBeforePing(t *testing.T) {
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "persistent_burst")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "burst"); err != nil {
+		t.Fatal(err)
+	}
+	// Use the production probe deadline. The child writes more than a pipe
+	// can buffer before it reads the ping.
+	helper, err := core.StartHelper(t.Context(), binary, core.HelperOptions{Events: &events})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer helper.Close()
+	start := time.Now()
+	_, err = helper.Ping(t.Context())
+	t.Logf("persistent burst ping took %v", time.Since(start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "burst", "rust-helper.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte(`"stage":"started"`)) != burstEvents ||
+		bytes.Count(data, []byte("log_redacted")) != 1 || bytes.Contains(data, []byte("secret-token")) ||
+		!bytes.Contains(data, []byte(`"stage":"shutdown"`)) {
+		t.Fatal("incomplete or unsanitized persisted burst")
+	}
 }
 
 func TestHelperDrainsAndRedactsStderrWithoutBlockingRPC(t *testing.T) {
@@ -638,4 +692,91 @@ func TestHelperRejectsOversizedStdoutAndReapsChild(t *testing.T) {
 		t.Fatalf("oversized reply = %v", err)
 	}
 	waitForExit(t, helper, core.ErrHelperProtocol)
+}
+
+func TestPersistentHelperDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	opts := core.HelperOptions{Events: &events}
+	if _, err := core.StartHelper(t.Context(), filepath.Join(root, "private-token"), opts); err == nil {
+		t.Fatal("expected missing executable")
+	}
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "diagnostic_failure")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, opts)
+	waitForExit(t, helper, core.ErrHelperExited)
+	core.Diagnose(t.Context(), helper, "", time.Second)
+	for name, markers := range map[string][]string{
+		"host":        {"spawn_error", `"exit_code":42`, "unexpected_exit", "ping", "capabilities", "not_running"},
+		"rust-helper": {"stdout_write_error", "stdout_stalled", "profile_cleanup_failed", "reply", `"stage":"drain"`, `"err_kind":"timeout"`, `"win32_err":109`, `"http_status":401`, "log_redacted"},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, "logs", "default", name+".log"))
+		if err != nil || bytes.Contains(data, []byte("private-token")) {
+			t.Fatalf("unsafe %s %v", name, err)
+		}
+		for _, marker := range markers {
+			if !bytes.Contains(data, []byte(marker)) {
+				t.Errorf("missing %s: %s", marker, data)
+			}
+		}
+	}
+}
+
+func TestPersistentProbeTimeout(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("EVERNET_TICKET02_STREAM_FIXTURE", "blocked_stdin")
+	t.Setenv("EVERNET_TICKET02_STDIN_GATE", filepath.Join(root, "gate"))
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events core.DiagnosticEvents
+	if err = events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	helper := startRustHelper(t, binary, core.HelperOptions{Events: &events, RequestTimeout: 100 * time.Millisecond, ShutdownTimeout: 200 * time.Millisecond})
+	report := core.Diagnose(t.Context(), helper, "", time.Second)
+	if report.Rust.Ping.ErrorKind != "timeout" || report.Rust.Capabilities.ErrorKind != "timeout" {
+		t.Fatalf("wrong probes %+v", report.Rust)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "host.log"))
+	if err != nil || bytes.Count(data, []byte(`"err_kind":"timeout"`)) != 2 || !bytes.Contains(data, []byte(`"stage":"ping"`)) || !bytes.Contains(data, []byte(`"stage":"capabilities"`)) {
+		t.Fatalf("probe records %s %v", data, err)
+	}
+}
+
+func TestHelperLaunchMeasuresDiscovery(t *testing.T) {
+	root := t.TempDir()
+	var events core.DiagnosticEvents
+	if err := events.Start(root, "default"); err != nil {
+		t.Fatal(err)
+	}
+	opts := core.HelperOptions{Events: &events, ResolvePath: func() (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		_, err := os.Lstat(filepath.Join(root, "private-token"))
+		return "", err
+	}}
+	if _, err := core.StartHelper(t.Context(), "", opts); !errors.Is(err, core.ErrHelperStart) {
+		t.Fatalf("unexpected launch error: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "logs", "default", "host.log"))
+	if err != nil || bytes.Contains(data, []byte("private-token")) {
+		t.Fatalf("unsafe discovery log: %v", err)
+	}
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+		var event struct {
+			Kind     string `json:"err_kind"`
+			Duration int64  `json:"dur_ms"`
+		}
+		if json.Unmarshal(line, &event) == nil && event.Kind == "helper_path_missing" && event.Duration >= 10 {
+			return
+		}
+	}
+	t.Fatalf("discovery duration missing: %s", data)
 }

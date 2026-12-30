@@ -24,7 +24,8 @@ type desktopS3Session struct {
 	cancel        context.CancelFunc
 	ctx           context.Context
 	origin        string
-	matrixCheck   time.Time
+	matrixCheck   uint64
+	matrixApplied uint64
 	matrixOffline bool
 }
 
@@ -97,16 +98,20 @@ func (b *BootstrapBridge) checkS3MatrixHealth(session *desktopS3Session) {
 	if b.matrixHealth == nil {
 		return
 	}
-	started := time.Now()
+	b.mu.Lock()
+	session.matrixCheck++
+	probeSeq := session.matrixCheck
+	b.mu.Unlock()
+
 	offline := matrixUnavailable(session.ctx, b.matrixHealth, session.origin)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.s3 != session || !started.After(session.matrixCheck) {
+	if b.s3 != session || probeSeq <= session.matrixApplied {
 		return
 	}
 	reconnected := session.matrixOffline && !offline
 	session.matrixOffline = offline
-	session.matrixCheck = started
+	session.matrixApplied = probeSeq
 	if reconnected && session.generation != 0 {
 		b.s3Core.Refresh(session.generation)
 	}

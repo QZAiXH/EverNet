@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -36,6 +37,7 @@ var (
 )
 
 type liveStack struct {
+	control  string
 	override string
 	project  string
 	dir      string
@@ -142,20 +144,20 @@ func TestS4Live(t *testing.T) {
 	if err := stack.up(ctx, "control-plane"); err != nil {
 		t.Fatal(err)
 	}
+	stack.control = stack.endpoint(t, ctx, "control-plane", "8080")
 	if err := stack.assertControlPlane(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var cache sync.Map
-	control := stack.endpoint(t, ctx, "control-plane", "8080")
 	// Pin both dynamically assigned loopback ports for service recreation.
-	for key, address := range map[string]string{"EVERNET_HTTP_PORT": control, "SYNAPSE_HTTP_PORT": matrix} {
+	for key, address := range map[string]string{"EVERNET_HTTP_PORT": stack.control, "SYNAPSE_HTTP_PORT": matrix} {
 		_, port, err := net.SplitHostPort(strings.TrimPrefix(address, "http://"))
 		require(t, "mapped port", err)
 		stack.env = append(stack.env, key+"="+port)
 	}
 	var binding bindingFixture
 	var unregister unregisterProbe
-	offline := startProxy(t, listener, control, &cache, &binding, &unregister)
+	offline := startProxy(t, listener, stack.control, &cache, &binding, &unregister)
 	f := &fixture{unregister: &unregister, binding: &binding, matrix: newMatrixServer(matrix), origin: origin, key: ed25519.NewKeyFromSeed(seed), root: root, offline: offline, cacheResponses: &cache}
 	f.samples = append(vaultSamples(t, os.Getenv("EVERNET_VERIFY_VAULT_KEY")), []byte(f.matrix.password))
 	t.Run("direct_and_overlay_transfer", f.transfer)
@@ -187,7 +189,7 @@ func TestS4Live(t *testing.T) {
 			stack.env = append(baseEnv, "EVERNET_S4_OFFLINE_CACHE_"+setting)
 			require(t, "configure cache", stack.up(ctx, "--no-deps", "control-plane"))
 			require(t, "check control", stack.assertControlPlane(ctx))
-			if stack.endpoint(t, ctx, "control-plane", "8080") != control {
+			if stack.endpoint(t, ctx, "control-plane", "8080") != stack.control {
 				t.Fatal("control port changed")
 			}
 			f.chatFallback(t, mode)
@@ -335,6 +337,9 @@ func newLiveStack(serverDir, entry string, seed []byte) (*liveStack, error) {
 	digest := sha256.Sum256(seed)
 	project := "evernet-s4-" + hex.EncodeToString(digest[:6])
 	env := usePermitSeed(os.Environ(), seed)
+	env = append(env, "COMPOSE_PROFILES=bundled-db", "EVERNET_DATABASE_URL=", "EVERNET_DB_CA_DIR=",
+		"SYNAPSE_DB_HOST=", "SYNAPSE_DB_PORT=", "SYNAPSE_DB_NAME=", "SYNAPSE_DB_USER=",
+		"SYNAPSE_DB_SSLMODE=", "SYNAPSE_DB_SSLROOTCERT=")
 	env = append(env, "EVERNET_HTTP_PORT=0", "SYNAPSE_HTTP_PORT=0", "POSTGRES_PASSWORD="+randomHex(32), "SYNAPSE_DB_PASSWORD="+randomHex(32), "EVERNET_DB_PASSWORD="+randomHex(32), "EVERNET_S2_SYNAPSE_URL=http://synapse:8008", "EVERNET_MATRIX_ENTRY_BINARY="+entry, "SYNAPSE_REGISTRATION_MODE=open", "EVERNET_DEFAULT_HOMESERVER_URL=")
 	return &liveStack{project: project, dir: serverDir, env: env}, nil
 }
@@ -355,10 +360,45 @@ func (s *liveStack) up(ctx context.Context, services ...string) error {
 	return nil
 }
 
+func TestControlPlaneHealth(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusFound, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/health" {
+					t.Errorf("unexpected probe %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Location", "/redirected")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			stack := liveStack{control: server.URL}
+			if err := stack.assertControlPlane(t.Context()); (err == nil) != (status == http.StatusOK) {
+				t.Fatalf("health HTTP %d: %v", status, err)
+			}
+		})
+	}
+}
+
 func (s *liveStack) assertControlPlane(ctx context.Context) error {
-	out, err := s.compose(ctx, "exec", "-T", "control-plane", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/health")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.control+"/v1/health", nil)
 	if err != nil {
-		return fmt.Errorf("control-plane health check failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("control-plane health check failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected health status %s", resp.Status)
 	}
 	return nil
 }

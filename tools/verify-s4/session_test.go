@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -64,8 +65,9 @@ func helperAt(t *testing.T, profile, binary string) *core.Helper {
 	if err != nil || caps.SQLCipherVersion == "" {
 		t.Fatalf("SQLCipher capabilities: %v", err)
 	}
-	if caps.SecretStore != "linux-fixture-vault" && caps.SecretStore != "macos-keychain" {
-		t.Fatalf("unsupported secretStore=%q, rebuild Helper with --features verify-linux-vault", caps.SecretStore)
+	wantStore := map[string]string{"linux": "linux-fixture-vault", "darwin": "macos-keychain", "windows": "windows-dpapi"}[runtime.GOOS]
+	if caps.SecretStore != wantStore {
+		t.Fatalf("secretStore=%q, want %q", caps.SecretStore, wantStore)
 	}
 	t.Logf("Helper SQLCipher=%s secretStore=%s", caps.SQLCipherVersion, caps.SecretStore)
 	return h

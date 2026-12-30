@@ -2,10 +2,12 @@ package core
 
 import (
 	"bufio"
-	"encoding/json"
+	"bytes"
 	"errors"
 	"io"
 	"os"
+
+	"github.com/QZAiXH/EverNet/core/go/internal/diaglog"
 )
 
 const helperLogCapacity = 32
@@ -41,6 +43,7 @@ func (h *Helper) readLogs(stderr *os.File) {
 		source = io.TeeReader(stderr, h.options.FixtureStderr)
 	}
 	reader := bufio.NewReaderSize(source, 4096)
+	batch := make([]diaglog.Event, 0, diaglog.MaxBatchEvents)
 	discarding := false
 	for {
 		line, err := reader.ReadSlice('\n')
@@ -49,15 +52,14 @@ func (h *Helper) readLogs(stderr *os.File) {
 			continue
 		}
 		if discarding || len(line) > 0 {
-			entry := HelperLog{Event: "log_redacted"}
-			if !discarding {
-				var wire HelperLog
-				if json.Unmarshal(line, &wire) == nil {
-					switch wire.Event {
-					case "started", "stdin_closed", "shutdown", "frame_too_large", "io_error", "parent_watch_error":
-						entry = wire
-					}
-				}
+			if discarding {
+				line = nil
+			}
+			event := diaglog.RustEvent(line)
+			batch = append(batch, event)
+			entry := HelperLog{Event: event.Op}
+			if event.Op == "stderr" {
+				entry.Event = event.Stage
 			}
 			h.mu.Lock()
 			log := &h.logs
@@ -66,6 +68,13 @@ func (h *Helper) readLogs(stderr *os.File) {
 			log.count = min(log.count+1, len(log.entries))
 			h.mu.Unlock()
 			discarding = false
+			// Persist complete buffered lines together so file opens cannot
+			// stall the helper on every stderr write. Never wait for more input.
+			buffered, _ := reader.Peek(reader.Buffered())
+			if len(batch) == cap(batch) || !bytes.ContainsRune(buffered, '\n') {
+				h.options.Events.record("rust-helper", batch...)
+				batch = batch[:0]
+			}
 		}
 		if err != nil {
 			return

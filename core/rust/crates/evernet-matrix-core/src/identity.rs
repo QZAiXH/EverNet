@@ -106,9 +106,14 @@ impl MatrixService {
     pub fn from_env(output: mpsc::Sender<Frame>) -> Self {
         #[cfg(target_os = "linux")]
         use crate::secrets::LinuxSecretServiceStore as NativeStore;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         use crate::secrets::MacOsKeychainStore as NativeStore;
+        #[cfg(windows)]
+        use crate::secrets::WindowsDpapiStore as NativeStore;
 
+        #[cfg(windows)]
+        let secrets = Ok(Box::new(NativeStore::from_env()) as Box<dyn SecretStore>);
+        #[cfg(not(windows))]
         let secrets = NativeStore::from_env()
             .map(|store| Box::new(store) as Box<dyn SecretStore>)
             .map_err(|_| UNSUPPORTED_STORAGE);

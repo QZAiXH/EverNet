@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -149,6 +150,20 @@ func TestHostHelperCrashRecovery(t *testing.T) {
 		stop()
 		if snapshot.SessionState != "ready" {
 			t.Fatal("cleanup did not finish")
+		}
+		for component, markers := range map[string][]string{
+			"host":        {"unexpected_exit", "watch", "linux-secret-service", `"protocol":"0.2.0"`},
+			"rust-helper": {"started", "restore"},
+		} {
+			data, err := os.ReadFile(filepath.Join(dir, "logs", "first", component+".log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, marker := range markers {
+				if !strings.Contains(string(data), marker) {
+					t.Fatalf("missing %s after logout cleanup: %s", marker, data)
+				}
+			}
 		}
 		for _, path := range []string{meta, pending} {
 			if _, err := os.Stat(path); !os.IsNotExist(err) {

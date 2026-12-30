@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -121,19 +122,24 @@ func (u *utun) Close() error {
 	return errors.Join(u.file.Close(), split.remove(), u.lock.Close())
 }
 
-func configure(_ int) (io.ReadWriteCloser, bool, error) {
+func configure(_ int, emit reporter) (io.ReadWriteCloser, bool, error) {
+	start := time.Now()
 	lock, err := lockResolver()
+	emit.result("cleanup", start, err)
 	if err != nil {
 		return nil, false, err
 	}
+	start = time.Now()
 	const control = 2 // SYSPROTO_CONTROL
 	fd, err := unix.Socket(unix.AF_SYSTEM, unix.SOCK_DGRAM, control)
 	if err != nil {
 		lock.Close()
+		emit.result("device", start, err)
 		return nil, false, errors.Join(ErrDevice, err)
 	}
 	unix.CloseOnExec(fd)
 	if err = unix.SetNonblock(fd, true); err != nil {
+		emit.result("device", start, err)
 		unix.Close(fd)
 		lock.Close()
 		return nil, false, err
@@ -146,8 +152,11 @@ func configure(_ int) (io.ReadWriteCloser, bool, error) {
 	}
 	if err != nil {
 		u.Close()
+		emit.result("device", start, err)
 		return nil, false, errors.Join(ErrDevice, err)
 	}
+	emit.result("device", start, nil)
+	start = time.Now()
 	const interfaceName = 2 // UTUN_OPT_IFNAME
 	name, err := unix.GetsockoptString(fd, control, interfaceName)
 	if err == nil {
@@ -156,11 +165,17 @@ func configure(_ int) (io.ReadWriteCloser, bool, error) {
 	if err == nil {
 		err = run("/sbin/route", "-n", "add", "-net", Route, "-interface", name)
 	}
+	emit.result("route", start, err)
 	if err == nil {
+		start = time.Now()
 		err = split.install()
+		emit.result("dns", start, err)
 	}
 	if err != nil {
-		return nil, false, errors.Join(err, u.Close())
+		start = time.Now()
+		rollback := u.Close()
+		emit.result("cleanup", start, rollback)
+		return nil, false, errors.Join(err, rollback)
 	}
 	return u, true, nil
 }
